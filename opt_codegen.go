@@ -1333,6 +1333,7 @@ type optCodegen struct {
 	inGenerator     bool
 	genStructName   string
 	usesUnicodeCase bool
+	sys             *optSys // re / net / http / proc state (opt_sys_codegen.go)
 }
 
 var cKeywords = map[string]bool{
@@ -1426,6 +1427,9 @@ func (g *optCodegen) typeOf(e Expr) *VType {
 }
 
 func (g *optCodegen) typeOfRaw(e Expr) *VType {
+	if t := g.sysTypeOf(e); t != nil {
+		return t
+	}
 	// int ** <negative literal> is a float, as in the interpreter (2 ** -1 == 0.5).
 	if be, ok := e.(*BinaryExpr); ok && be.Op == "**" {
 		if cv, isConst := optIntConst(be.Right); isConst && cv < 0 {
@@ -1627,6 +1631,9 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 func (g *optCodegen) cType(t *VType, span Span) string {
 	if t == nil {
 		g.fail(span, "missing static type (annotate or use --native)")
+	}
+	if c := g.sysCType(t); c != "" {
+		return c
 	}
 	switch t.Kind {
 	case "int":
@@ -2045,6 +2052,9 @@ func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
 	if to == nil || from == nil || to.Kind == "void" || to.Kind == "any" {
 		return code
 	}
+	if c, ok := g.sysConvert(code, from, to, span); ok {
+		return c
+	}
 	if from.Kind == "int" && to.Kind == "float" {
 		return "((double)(" + code + "))"
 	}
@@ -2312,7 +2322,10 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			case "math", "simd", "raw", "arena", "time", "os", "io", "array", "random":
 				g.defineVar(alias, &optVar{cName: alias, isMod: d.Path})
 			default:
-				g.fail(d.GetSpan(), "module %q is not yet supported in --opt (use --native)", d.Path)
+				if !g.sysUseModule(d) {
+					g.fail(d.GetSpan(), "module %q is not yet supported in --opt (use --native)", d.Path)
+				}
+				g.defineVar(alias, &optVar{cName: alias, isMod: d.Path})
 			}
 		case *LetStmt:
 			if d.Const && d.Value != nil {
@@ -2480,6 +2493,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		if g.usesUnicodeCase {
 			out.WriteString(emitUnicodeCaseRuntime())
 		}
+		out.WriteString(g.sysRuntimeC())
 	}
 	out.WriteString("\n// ---- User types ----\n")
 	out.WriteString(g.typeDecls.String())
@@ -2547,6 +2561,9 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 }
 
 func (g *optCodegen) inferParamFromCalls(fnName string, idx int) *VType {
+	if t := g.sysParamType(fnName, idx); t != nil {
+		return t
+	}
 	var found *VType
 	var walkE func(Expr)
 	var walkS func([]Stmt)
@@ -3192,6 +3209,9 @@ static inline VStr v_str_lower(VStr s) { return v_str_case(s, 1); }
 }
 
 func (g *optCodegen) inferRetType(body []Stmt) *VType {
+	if t := g.sysRetType(body); t != nil {
+		return t
+	}
 	if ContainsYield(body) {
 		var elem *VType
 		var walkY func([]Stmt)
@@ -5443,6 +5463,9 @@ func (g *optCodegen) eqExpr(lc, rc string, t *VType, span Span) string {
 
 func (g *optCodegen) genExpr(e Expr) string {
 	span := e.GetSpan()
+	if c, ok := g.sysGenExpr(e); ok {
+		return c
+	}
 	switch ex := e.(type) {
 	case *IntLit:
 		return strconv.FormatInt(ex.Val, 10) + "LL"
@@ -5809,7 +5832,7 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 		tmp := g.temp()
 		optT := lt
 		g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(optT, span), tmp, g.genExpr(ex.Left)))
-		return fmt.Sprintf("(%s.some ? %s.val : %s)", tmp, tmp, g.genExpr(ex.Right))
+		return fmt.Sprintf("(%s.some ? %s.val : %s)", tmp, tmp, g.genExprAs(ex.Right, lt.Elem, span))
 	}
 	lc := g.genExpr(ex.Left)
 	rc := g.genExpr(ex.Right)
@@ -5881,6 +5904,9 @@ func enumVariantIndex(info *enumInfo, name string) int {
 }
 
 func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
+	if c, ok := g.sysGenCall(ex, span); ok {
+		return c
+	}
 	// Method / module / enum variant constructor calls
 	if fe, ok := ex.Fn.(*FieldExpr); ok {
 		if ve, ok2 := fe.Obj.(*VarExpr); ok2 {
@@ -6899,6 +6925,9 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 
 func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, span Span, quoted bool) {
 	if t == nil {
+		return
+	}
+	if g.sysPrint(w, code, t, span, quoted) {
 		return
 	}
 	switch t.Kind {

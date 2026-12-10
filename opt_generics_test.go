@@ -287,9 +287,11 @@ func TestOptGenericVecMatchesHandWritten(t *testing.T) {
 		{"static void S_3Vec_i_push(S_3Vec_i* v_self, int64_t v_x) {", "static void S_IntVec_push(S_IntVec* v_self, int64_t v_x) {"},
 	}
 	temps := regexp.MustCompile(`__t[0-9]+`)
+	pos := regexp.MustCompile(`vrt_pos = "[^"]*"`)
 	norm := func(body string) string {
 		body = strings.NewReplacer("S_3Vec_i", "S_V", "S_IntVec", "S_V", "fn_sum_generic", "fn_sum", "fn_sum_int", "fn_sum").Replace(body)
-		return temps.ReplaceAllString(body, "__t")
+		body = temps.ReplaceAllString(body, "__t")
+		return pos.ReplaceAllString(body, "vrt_pos = X")
 	}
 	for _, p := range pairs {
 		g, h := optGenFnBody(t, c, p[0]), optGenFnBody(t, c, p[1])

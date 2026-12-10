@@ -1487,7 +1487,7 @@ func (g *optCodegen) genBindLambda(pt *VType, a Expr, m map[string]*VType) {
 	if !ok || pt == nil || pt.Kind != "fn" || len(pt.Params) != len(fx.Params) {
 		return
 	}
-	if at := g.typeOf(fx); g.optGenConcrete(at) {
+	if at := g.genLower(g.typeOf(fx)); g.optGenConcrete(at) {
 		g.genBind(pt, at, m)
 		return
 	}

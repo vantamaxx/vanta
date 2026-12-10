@@ -3579,6 +3579,10 @@ func (g *optCodegen) inferRetType(body []Stmt) *VType {
 	}
 	if len(body) > 0 {
 		if es, ok := body[len(body)-1].(*ExprStmt); ok {
+			if _, isAssign := es.Expr.(*AssignExpr); isAssign {
+				// a trailing assignment statement returns nothing
+				return tVoid
+			}
 			// a trailing statement with no value (`if c { f() }`, `x += 1`) is
 			// typed any by the checker: the function returns nothing
 			if t := g.typeOf(es.Expr); t == nil || t.Kind != "any" {
@@ -3703,6 +3707,15 @@ func (g *optCodegen) optFnHasDrops(params []Param, sig *VType, body []Stmt, isDr
 		}
 	}
 	found := false
+	// Read checker-recorded types directly: g.typeOf has side effects
+	// (generic-call inference can fail the whole compile when called
+	// speculatively before this function's scopes exist).
+	rawType := func(e Expr) *VType {
+		if e == nil {
+			return nil
+		}
+		return g.types[e]
+	}
 	var walkStmts func([]Stmt)
 	walkStmts = func(stmts []Stmt) {
 		for _, st := range stmts {
@@ -3717,7 +3730,7 @@ func (g *optCodegen) optFnHasDrops(params []Param, sig *VType, body []Stmt, isDr
 				if d.Type != nil {
 					t = g.chk.resolveType(d.Type)
 				} else if d.Value != nil {
-					t = g.typeOf(d.Value)
+					t = rawType(d.Value)
 				}
 				if isDropT(t) {
 					found = true
@@ -3725,7 +3738,7 @@ func (g *optCodegen) optFnHasDrops(params []Param, sig *VType, body []Stmt, isDr
 				}
 			case *LetTupleStmt:
 				if d.Value != nil {
-					if tt := g.typeOf(d.Value); tt != nil {
+					if tt := rawType(d.Value); tt != nil {
 						for _, et := range tt.Params {
 							if isDropT(et) {
 								found = true
@@ -3735,7 +3748,7 @@ func (g *optCodegen) optFnHasDrops(params []Param, sig *VType, body []Stmt, isDr
 					}
 				}
 			case *ForStmt:
-				if it := g.typeOf(d.Iter); it != nil {
+				if it := rawType(d.Iter); it != nil {
 					var et *VType
 					switch it.Kind {
 					case "list", "array", "fixedarray":
@@ -7319,7 +7332,9 @@ func (g *optCodegen) inferGenericSubst(gd *FnDecl, ex *CallExpr) map[string]*VTy
 	g.chk.generics = savedGen
 	for i, pt := range sig.Params {
 		if i < len(ex.Args) {
-			g.genBind(pt, g.typeOf(ex.Args[i]), subst)
+			// Lower through the enclosing instantiation first: inside
+			// lift<T>, id(x) must bind T:=int, not the type variable T.
+			g.genBind(pt, g.genLower(g.typeOf(ex.Args[i])), subst)
 		}
 	}
 	for i, pt := range sig.Params {

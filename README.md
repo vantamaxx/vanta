@@ -1,4 +1,4 @@
-# <img src="docs/img/logo.png" width="28" height="28" alt=""> Vanta
+# <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/logo.png"><img src="docs/img/logo-light.png" width="28" height="28" alt=""></picture> Vanta
 
 **Python-simple. Rust-safe. C/LLVM-fast.**
 

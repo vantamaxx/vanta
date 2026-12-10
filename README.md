@@ -28,7 +28,7 @@ print(evens |> map(fn(x) => x + 1) |> sum())      // pipe operator
 ```sh
 make build                   # single static binary, zero external dependencies
 # or via Homebrew:
-brew tap ihateSAS/vanta && brew install vanta
+brew tap vantamaxx/vanta && brew install vanta
 
 vanta -e 'print("hello vanta!", 21 * 2)'                     # inline one-liner
 vanta run examples/hello.vt                                  # bytecode VM (default)
@@ -340,7 +340,7 @@ Run `vanta lsp` from any editor supporting LSP (VS Code, Neovim, Zed, Helix, Ema
 ## Release & Homebrew packaging
 
 - Formula: `packaging/homebrew/vanta.rb` (installs `vanta`, `docs/vanta.1` man page, and `bash`/`zsh`/`fish` completions)
-- Release helper: `./scripts/release.sh 1.0.0 ihateSAS`
+- Release helper: `./scripts/release.sh 1.0.0 vantamaxx`
 - GitHub Actions: `.github/workflows/ci.yml` (macOS + Linux `-race` CI) and `.github/workflows/release.yml` (tagged `v*` cross-compiled release archives + `SHA256SUMS.txt`)
 - Editor & GitHub Linguist support: `editors/vscode/` TextMate grammar, `.gitattributes`, and `editors/linguist-grammar.yml`
 

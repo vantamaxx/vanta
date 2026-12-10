@@ -2297,7 +2297,8 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				f.IP = ip
 				panic(rtErr(vm.spanAtIP(f, ip), "send requires a channel, got %s", typeNameOf(chv)))
 			}
-			ch.Ch <- v
+			f.IP = ip
+			ch.Send(v, vm.spanAtIP(f, ip))
 			vm.pushVal(vmVal{})
 		case OpRecv:
 			chv := vm.pop()
@@ -2306,7 +2307,8 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				f.IP = ip
 				panic(rtErr(vm.spanAtIP(f, ip), "<- requires a channel, got %s", typeNameOf(chv)))
 			}
-			vm.push(<-ch.Ch)
+			f.IP = ip
+			vm.push(ch.RecvOrErr(vm.spanAtIP(f, ip)))
 		case OpImportStd:
 			name := consts[int(instr.Arg)].obj.(string)
 			vm.pushVal(vmObj(makeStdlibModule(name, vm.ctx)))
@@ -3018,6 +3020,7 @@ type vmIterator struct {
 	runes []rune
 	keys  []interface{}
 	gen   *VGenerator
+	ch    *VChan
 }
 
 func makeVMIterator(coll Value, span Span) *vmIterator {
@@ -3030,11 +3033,20 @@ func makeVMIterator(coll Value, span Span) *vmIterator {
 		return &vmIterator{keys: c.sortedKeys()}
 	case *VGenerator:
 		return &vmIterator{gen: c}
+	case *VChan:
+		return &vmIterator{ch: c}
 	}
 	panic(rtErr(span, "cannot iterate over %s", typeNameOf(coll)))
 }
 
 func (it *vmIterator) next() Value {
+	if it.ch != nil {
+		v, open := it.ch.Recv()
+		if !open {
+			return nil
+		}
+		return &VOption{Some: true, Val: v}
+	}
 	if it.gen != nil {
 		if it.gen.IsClosed() {
 			return nil

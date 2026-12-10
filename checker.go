@@ -103,6 +103,11 @@ func (t *VType) String() string {
 			return "generator<" + t.Elem.String() + ">"
 		}
 		return "generator"
+	case "fiber":
+		if t.Elem != nil && t.Elem.Kind != "void" {
+			return "fiber<" + t.Elem.String() + ">"
+		}
+		return "fiber"
 	case "fn":
 		ps := make([]string, len(t.Params))
 		for i, p := range t.Params {
@@ -192,6 +197,13 @@ func compatible(expected, actual *VType) bool {
 		return compatible(expected.Key, actual.Key) && compatible(expected.Val, actual.Val)
 	case "chan", "generator":
 		return compatible(expected.Elem, actual.Elem)
+	case "fiber":
+		// fiber<T> carries the spawn body's result type; an unannotated
+		// `fiber` (nil element) matches any fiber.
+		if expected.Elem == nil || actual.Elem == nil || expected.Elem.Kind == "void" || actual.Elem.Kind == "void" {
+			return expected.Elem == nil || actual.Elem == nil || expected.Elem.Kind == actual.Elem.Kind
+		}
+		return compatible(expected.Elem, actual.Elem)
 	case "result":
 		return compatible(expected.Elem, actual.Elem) && compatible(expected.Val, actual.Val)
 	case "tuple":
@@ -230,6 +242,49 @@ func compatible(expected, actual *VType) bool {
 	default:
 		return true
 	}
+}
+
+// spawnResultType is the type `join()` returns for a fiber running body: the
+// unified type of its `return` values and of a trailing expression statement
+// (which, as in a function body, is the fiber's result). It is nil (unknown)
+// when they disagree, and void when the body produces no value.
+func spawnResultType(body []Stmt, rets []*VType, last *VType) *VType {
+	var res *VType
+	seen := false
+	add := func(t *VType) {
+		if t == nil || t.Kind == "any" || t.Kind == "typevar" {
+			res, seen = nil, true
+			return
+		}
+		if !seen {
+			res, seen = t, true
+			return
+		}
+		if res == nil {
+			return
+		}
+		if compatible(res, t) && compatible(t, res) {
+			return
+		}
+		u := unify(res, t)
+		if u == nil || u.Kind == "any" {
+			res = nil
+			return
+		}
+		res = u
+	}
+	for _, t := range rets {
+		add(t)
+	}
+	if n := len(body); n > 0 {
+		if _, isExpr := body[n-1].(*ExprStmt); isExpr && last != nil && last.Kind != "void" {
+			add(last)
+		}
+	}
+	if !seen {
+		return tVoid
+	}
+	return res
 }
 
 // unify two branch types (least upper bound-ish)
@@ -362,6 +417,13 @@ type spawnFrame struct {
 	seen   map[*sym]bool
 	moved  map[*sym]bool
 	shared map[*sym]bool
+}
+
+// capturesScope reports whether a binding declared in sc is outside the spawn
+// body (so the fiber shares it with its spawner): declared in the scope the
+// spawn appears in or a scope nested in it, but not inside the body itself.
+func (sf *spawnFrame) capturesScope(sc *scope) bool {
+	return sf.outer.encloses(sc) && !sf.body.encloses(sc)
 }
 
 type sym struct {
@@ -1043,6 +1105,9 @@ func (c *Checker) resolveType(te *TypeExpr) *VType {
 		case "error":
 			return tError
 		case "fiber":
+			if len(te.Args) == 1 {
+				return &VType{Kind: "fiber", Elem: c.resolveType(te.Args[0])}
+			}
 			return &VType{Kind: "fiber"}
 		case "bigint":
 			return &VType{Kind: "bigint"}
@@ -1824,7 +1889,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			elemT = it.Key
 		case "string":
 			elemT = tString
-		case "generator":
+		case "generator", "chan":
 			elemT = it.Elem
 		case "any", "typevar":
 			elemT = tAny
@@ -2888,8 +2953,13 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		savedLoops := c.loops
 		c.loops = nil
 		c.retStack = append(c.retStack, nil)
+		c.retInfer = append(c.retInfer, nil)
+		c.yieldInfer = append(c.yieldInfer, nil)
 		c.preRegister(ex.Body, spScope)
-		c.checkStmtSeq(ex.Body, spScope, true, false)
+		last := c.checkStmtSeq(ex.Body, spScope, true, false)
+		spawnRets := c.retInfer[len(c.retInfer)-1]
+		c.retInfer = c.retInfer[:len(c.retInfer)-1]
+		c.yieldInfer = c.yieldInfer[:len(c.yieldInfer)-1]
 		c.retStack = c.retStack[:len(c.retStack)-1]
 		c.loops = savedLoops
 		c.loopDepth = savedLoop
@@ -2898,7 +2968,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		for sy := range sf.moved {
 			c.setMoved(sy, ex.GetSpan())
 		}
-		return &VType{Kind: "fiber"}
+		return &VType{Kind: "fiber", Elem: spawnResultType(ex.Body, spawnRets, last)}
 	case *RecvExpr:
 		if root, _, _ := placeRoot(ex.Ch); root != nil {
 			if csy, found := s.lookup(root.Name); found && isValueSym(csy) {
@@ -3450,6 +3520,9 @@ func (c *Checker) methodTypeOn(rt *VType, name string) *VType {
 	case "fiber":
 		switch name {
 		case "join", "await", "wait":
+			if rt.Elem != nil && rt.Elem.Kind != "void" {
+				return fnType(nil, rt.Elem)
+			}
 			return fnType(nil, tAny)
 		case "done":
 			return fnType(nil, tBool)
@@ -6721,7 +6794,7 @@ func (c *Checker) noteMutation(place Expr, s *scope, span Span, kind mutKind, wh
 	}
 	// rule 3: spawned fibers cannot mutate outer bindings / shared state
 	for _, sf := range c.spawnFrames {
-		if sy.scope != nil && sf.outer.encloses(sy.scope) && !isThreadSafeHandle(sy.typ) {
+		if sy.scope != nil && sf.capturesScope(sy.scope) && !isThreadSafeHandle(sy.typ) {
 			c.errAt(span, "cannot mutate outer variable '%s' inside spawn (send via a channel or copy it instead)", name)
 			break
 		}
@@ -6831,7 +6904,7 @@ func (c *Checker) noteVarUse(ex *VarExpr, sy *sym, s *scope) {
 		}
 	}
 	for _, sf := range c.spawnFrames {
-		if sy.scope == nil || !sf.outer.encloses(sy.scope) {
+		if sy.scope == nil || !sf.capturesScope(sy.scope) {
 			continue
 		}
 		if (sy.typ != nil && sy.typ.Kind == "ref") || len(sy.refs) > 0 || c.containsRefType(sy.typ) {
@@ -6886,7 +6959,7 @@ func (c *Checker) noteFnUse(key interface{}, name string, sy *sym, s *scope, spa
 	if len(c.spawnFrames) > 0 {
 		inSpawn := false
 		for _, sf := range c.spawnFrames {
-			if sy == nil || (sy.scope != nil && sf.outer.encloses(sy.scope)) {
+			if sy == nil || (sy.scope != nil && sf.capturesScope(sy.scope)) {
 				inSpawn = true
 				break
 			}

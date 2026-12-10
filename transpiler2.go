@@ -386,6 +386,29 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 		t.emit("}")
 		return
 	}
+	// channel iteration: receive until the channel is closed and drained
+	if itT := t.typesOf(d.Iter); itT != nil && itT.Kind == "chan" {
+		elemT := itT.Elem
+		if elemT == nil {
+			elemT = tAny
+		}
+		coll := t.temp()
+		valT := t.temp()
+		t.emit(fmt.Sprintf("var %s chan any = %s", coll, t.convert(t.genExpr(d.Iter), itT, itT)))
+		t.emit(fmt.Sprintf("for %s := range %s {", valT, coll))
+		t.pushScope()
+		t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: elemT})
+		t.emit(fmt.Sprintf("var %s %s = %s", goIdent(d.Var), t.goType(elemT), t.convert(valT, tAny, elemT)))
+		if d.Var != "_" {
+			t.emit("_ = " + goIdent(d.Var))
+		}
+		t.enterLoop()
+		t.genStmts(d.Body)
+		t.leaveLoop()
+		t.popScope()
+		t.emit("}")
+		return
+	}
 	// generic iteration
 	collCode := t.genExpr(d.Iter)
 	collT := t.typesOf(d.Iter)
@@ -871,7 +894,7 @@ func (t *transpiler) genExpr(e Expr) string {
 		}
 		// native channels carry any; `chan<T>` gives the receive a static
 		// type, so convert back to it
-		return t.convert("(<-"+chCode+")", tAny, t.typesOf(ex))
+		return t.convert("vChanRecv("+chCode+")", tAny, t.typesOf(ex))
 	}
 	t.fail(span, "native backend: unhandled expression %T", e)
 	return "nil"
@@ -946,7 +969,7 @@ func (t *transpiler) genBinary(ex *BinaryExpr, span Span) string {
 		if lt == nil || lt.Kind != "chan" {
 			chCode = "vAssert[chan any](" + chCode + ")"
 		}
-		return "(func() any { " + chCode + " <- " + rc() + "; return nil })()"
+		return "(func() any { vChanSend(" + chCode + ", " + rc() + "); return nil })()"
 	case "+":
 		if lt.Kind == "string" && rt.Kind == "string" {
 			return "(" + tl() + " + " + tr() + ")"

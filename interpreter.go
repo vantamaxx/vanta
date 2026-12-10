@@ -643,6 +643,19 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 		}
 		return
 	}
+	if ch, isChan := iter.(*VChan); isChan {
+		for {
+			v, open := ch.Recv()
+			if !open {
+				return
+			}
+			benv := newEnv(env)
+			benv.define(d.Var, v)
+			if it.execLoopBodyEnv(d.Body, benv) == loopBreak {
+				return
+			}
+		}
+	}
 	var items []Value
 	switch t := iter.(type) {
 	case *VList:
@@ -1045,7 +1058,7 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 		if !ok {
 			panic(rtErr(ex.GetSpan(), "<- requires a channel, got %s", typeNameOf(chv)))
 		}
-		return <-ch.Ch
+		return ch.RecvOrErr(ex.GetSpan())
 	}
 	panic(rtErr(e.GetSpan(), "internal error: unhandled expression %T", e))
 }
@@ -1084,7 +1097,7 @@ func (it *Interpreter) evalBinary(ex *BinaryExpr, env *Env) Value {
 			panic(rtErr(ex.GetSpan(), "send requires a channel, got %s", typeNameOf(chv)))
 		}
 		v := it.evalExpr(ex.Right, env)
-		ch.Ch <- v
+		ch.Send(v, ex.GetSpan())
 		return nil
 	}
 	lv := it.evalExpr(ex.Left, env)
@@ -2227,7 +2240,8 @@ func (it *Interpreter) evalSpawn(ex *SpawnExpr, env *Env) Value {
 		var panicVal interface{}
 		func() {
 			defer func() { panicVal = recover() }()
-			f.result = it.execStmts(ex.Body, bodyEnv)
+			// `return g(x)` in the body must not escape as a tail-call request.
+			f.result = it.noTail(func() Value { return it.execStmts(ex.Body, bodyEnv) })
 		}()
 		dp := it.runEnvDrops(bodyEnv)
 		switch r := panicVal.(type) {

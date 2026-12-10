@@ -926,6 +926,7 @@ var httpServerMethods = map[string]bool{"addr": true, "close": true}
 var fiberMethods = map[string]bool{
 	"join": true, "await": true, "wait": true, "done": true,
 }
+var chanMethods = map[string]bool{"close": true}
 
 func isBuiltinMethodName(recv Value, name string) bool {
 	switch recv.(type) {
@@ -943,6 +944,8 @@ func isBuiltinMethodName(recv Value, name string) bool {
 		return resultMethods[name]
 	case *VFiber:
 		return fiberMethods[name]
+	case *VChan:
+		return chanMethods[name]
 	case *VSet:
 		return setMethods[name]
 	case *VRegex:
@@ -1895,6 +1898,13 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 		case "close":
 			r.Close()
 			return nil, true, nil
+		}
+	case *VChan:
+		if name == "close" {
+			if err := needArgs(name, args, 0); err != nil {
+				return nil, true, err
+			}
+			return nil, true, r.Close(Span{})
 		}
 	case *VFiber:
 		switch name {

@@ -1,0 +1,117 @@
+// Tests for the sqlite package. They call C, so run them on a compiled
+// backend: vanta test --opt packages/sqlite/tests
+
+import "../sqlite.vt" as sqlite
+
+fn fresh() -> Db {
+    let db = sqlite.open(":memory:")
+    db.exec("create table kv (k text primary key, v integer, f real)")
+    return db
+}
+
+fn test_version() {
+    let v = sqlite.version()
+    assert(v.starts_with("3."), "unexpected version ${v}")
+}
+
+fn test_exec_and_query() {
+    let db = fresh()
+    db.exec("insert into kv values ('a', 1, 1.5); insert into kv values ('b', 2, null)")
+    let rows = db.query("select k, v, f from kv order by k")
+    assert(len(rows) == 2, "want 2 rows")
+    assert(rows[0][0] == "a" && rows[0][1] == "1" && rows[0][2] == "1.5", "row 0")
+    assert(rows[1][2] == "", "NULL reads as empty text")
+    assert(db.query_int("select sum(v) from kv") == 3, "sum")
+}
+
+fn test_prepared_statements() {
+    let db = fresh()
+    let ins: Stmt = db.prepare("insert into kv (k, v, f) values (?, ?, ?)")
+    for i in 0..10 {
+        ins.bind_text(1, "key${i}")
+        ins.bind_int(2, i * i)
+        ins.bind_float(3, i / 2.0)
+        assert(!ins.step(), "insert returns no row")
+        ins.reset()
+    }
+    assert(db.last_insert_rowid() == 10, "rowid")
+    let q: Stmt = db.prepare("select k, v, f from kv where v >= ? order by v")
+    q.bind_int(1, 50)
+    let mut keys: list<string> = []
+    let mut total = 0
+    while q.step() {
+        keys.push(q.column_text(0))
+        total += q.column_int(1)
+        assert(q.column_type(2) == sqlite.FLOAT, "column type")
+    }
+    assert(keys.len() == 2 && keys[0] == "key8" && keys[1] == "key9", "keys ${keys}")
+    assert(total == 64 + 81, "total ${total}")
+    assert(q.column_count() == 3 && q.column_name(1) == "v", "columns")
+}
+
+fn test_nulls_and_large_ints() {
+    let db = fresh()
+    let st: Stmt = db.prepare("insert into kv (k, v) values (?, ?)")
+    st.bind_text(1, "big")
+    st.bind_int(2, 9007199254740993)
+    st.step()
+    st.reset()
+    st.bind_text(1, "none")
+    st.bind_null(2)
+    st.step()
+    let q: Stmt = db.prepare("select v from kv order by k")
+    assert(q.step() && q.column_int(0) == 9007199254740993, "64-bit round trip")
+    assert(q.step() && q.is_null(0), "NULL column")
+    assert(!q.step(), "two rows")
+}
+
+fn test_text_round_trip() {
+    let db = fresh()
+    let st: Stmt = db.prepare("select ? || '!'")
+    st.bind_text(1, "héllo, wörld")
+    assert(st.step(), "row")
+    assert(st.column_text(0) == "héllo, wörld!", "utf-8 text")
+}
+
+fn test_errors_are_vanta_errors() {
+    let db = fresh()
+    let mut caught = ""
+    try {
+        db.exec("select * from missing_table")
+    } catch e {
+        caught = "${e}"
+    }
+    assert(caught.contains("no such table: missing_table"), "got: ${caught}")
+    caught = ""
+    try {
+        db.exec("insert into kv (k) values ('x'); insert into kv (k) values ('x')")
+    } catch e {
+        caught = "${e}"
+    }
+    assert(caught.contains("UNIQUE constraint failed"), "got: ${caught}")
+    caught = ""
+    try {
+        let st: Stmt = db.prepare("select ?")
+        st.bind_int(5, 1)
+    } catch e {
+        caught = "${e}"
+    }
+    assert(caught.contains("bind_int"), "got: ${caught}")
+}
+
+fn test_open_failure() {
+    let mut caught = ""
+    try {
+        let db = sqlite.open("/nonexistent-dir-for-vanta-tests/x.db")
+    } catch e {
+        caught = "${e}"
+    }
+    assert(caught.contains("unable to open"), "got: ${caught}")
+}
+
+fn test_changes() {
+    let db = fresh()
+    db.exec("insert into kv (k, v) values ('a', 1), ('b', 2), ('c', 3)")
+    db.exec("update kv set v = v + 1 where v > 1")
+    assert(db.changes() == 2, "changes")
+}

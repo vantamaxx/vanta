@@ -1554,7 +1554,7 @@ func (t *transpiler) genNamedFunc(m *nativeModule, d *FnDecl) string {
 			return "" // provided by ffi.go as Ext_<name>
 		}
 		if d.Body == nil {
-			t.fail(d.GetSpan(), "extern function '%s' has no default implementation and no ffi.go was found", d.Name)
+			t.fail(d.GetSpan(), "extern function '%s' has no default implementation and no ffi.go was found (C libraries named by @link/@header are linked by --opt: vanta run --opt / vanta build --opt)", d.Name)
 		}
 	}
 	params := t.resolveParams(m, d.Generics, d.Params)

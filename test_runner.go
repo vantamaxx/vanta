@@ -25,6 +25,8 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			mode = "interp"
 		case "--native":
 			mode = "native"
+		case "--opt":
+			mode = "opt"
 		case "--fast":
 			mode = "vm"
 		default:
@@ -69,6 +71,12 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			if fd, ok := st.(*FnDecl); ok && strings.HasPrefix(fd.Name, "test_") && len(fd.Params) == 0 {
 				tests = append(tests, fd.Name)
 			}
+		}
+		if mode == "opt" {
+			p, f := runOptTests(string(data), file, tests, stdout, stderr)
+			passed += p
+			failed += f
+			continue
 		}
 		if mode == "native" {
 			p, f := runNativeTests(prog, file, tests, stdout, stderr)

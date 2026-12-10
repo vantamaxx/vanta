@@ -124,6 +124,8 @@ func (t *VType) String() string {
 		return t.Name
 	case "module":
 		return "module " + t.Name
+	case "cptr":
+		return cptrString(t)
 	}
 	return t.Kind
 }
@@ -155,7 +157,7 @@ func compatible(expected, actual *VType) bool {
 		return true // widening
 	}
 	if actual.Kind == "none" {
-		return expected.Kind == "option" || expected.Kind == "any"
+		return expected.Kind == "option" || expected.Kind == "any" || expected.Kind == "cptr"
 	}
 	if expected.Kind == "option" && actual.Kind == "option" {
 		return compatible(expected.Elem, actual.Elem)
@@ -225,6 +227,8 @@ func compatible(expected, actual *VType) bool {
 		return fnCompatible(expected, actual)
 	case "module":
 		return expected.Name == actual.Name
+	case "cptr":
+		return cptrCompatible(expected, actual)
 	case "typevar":
 		return true
 	default:
@@ -620,6 +624,8 @@ type Checker struct {
 	Headers       []string
 	IncludeDirs   []string
 	Verify        *VerifyInfo
+	externTypes   map[string]bool // opaque C handle types from `extern type Name`
+	externSig     int             // > 0 while resolving an extern fn signature
 }
 
 func appendUniqueStr(dst []string, v string) []string {
@@ -642,6 +648,8 @@ func (c *Checker) recordLinkDirective(d *LinkDirectiveStmt) {
 		c.Headers = appendUniqueStr(c.Headers, d.Value)
 	case "include":
 		c.IncludeDirs = appendUniqueStr(c.IncludeDirs, d.Value)
+	case "type":
+		c.recordExternType(d)
 	}
 }
 
@@ -770,6 +778,7 @@ func init() {
 		"wrapping_sub": fnType([]*VType{tInt, tInt}, tInt),
 		"wrapping_mul": fnType([]*VType{tInt, tInt}, tInt),
 		"float":        fnType([]*VType{tAny}, tFloat),
+		"cptr":         fnType([]*VType{tInt}, &VType{Kind: "cptr"}),
 		"bool":         fnType([]*VType{tAny}, tBool),
 		"type":         fnType([]*VType{tAny}, tString),
 		"abs":          fnType([]*VType{tAny}, tAny),
@@ -1027,6 +1036,9 @@ func (c *Checker) resolveType(te *TypeExpr) *VType {
 		}
 		return &VType{Kind: "fixedarray", Elem: c.resolveType(te.Args[0]), Name: kind, Len: n}
 	case TypNamed:
+		if vt := c.resolveFFIType(te); vt != nil {
+			return vt
+		}
 		switch te.Name {
 		case "int", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64":
 			return tInt
@@ -1159,6 +1171,11 @@ func substTypeVars(t *VType, m map[string]*VType) *VType {
 // preRegisterstructs/fns in a stmt list into scope s (for forward refs)
 func (c *Checker) preRegister(stmts []Stmt, s *scope) {
 	for _, st := range stmts {
+		if d, ok := st.(*LinkDirectiveStmt); ok && d.Kind == "type" {
+			c.recordExternType(d)
+		}
+	}
+	for _, st := range stmts {
 		switch d := st.(type) {
 		case *ImportStmt:
 			c.checkImport(d, s)
@@ -1253,6 +1270,10 @@ func (c *Checker) preRegister(stmts []Stmt, s *scope) {
 func (c *Checker) fnSigOfDecl(d *FnDecl, recvType string) *VType {
 	saved := c.generics
 	c.generics = append(append([]string{}, saved...), d.Generics...)
+	if d.Extern {
+		c.externSig++
+		defer func() { c.externSig-- }()
+	}
 	var params []*VType
 	for _, prm := range d.Params {
 		if prm.Type != nil {
@@ -1710,7 +1731,13 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		}
 		if d.Body != nil || !d.Extern {
 			c.pendingFx = d
+			if d.Extern {
+				c.externSig++
+			}
 			retT := c.checkFnBody(d.Params, d.RetType, d.Generics, d.Body, s, d.GetSpan())
+			if d.Extern {
+				c.externSig--
+			}
 			if d.RetType == nil && ContainsYield(d.Body) {
 				if sy, ok := s.lookup(d.Name); ok && sy.typ != nil && sy.typ.Kind == "fn" {
 					sy.typ = &VType{Kind: "fn", Params: sy.typ.Params, Ret: retT, UserFn: sy.typ.UserFn}
@@ -1967,6 +1994,7 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 				c.ensureFnTables()
 				sub.fnInfos, sub.methodDecls = c.fnInfos, c.methodDecls
 				sub.fnScope = c.fnScope
+				sub.mergeExternTypes(c)
 				scope := sub.builtinScope()
 				sub.preRegister(prog, scope)
 				exports := map[string]*VType{}
@@ -2002,6 +2030,7 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 					}
 					c.drops[k] = v
 				}
+				c.mergeExternTypes(sub)
 				sub.finishOwnership()
 				c.mutDirty = true
 				c.errors = append(c.errors, sub.errors...)
@@ -3868,6 +3897,12 @@ func (c *Checker) fieldTypeOn(ot *VType, name string, span Span) *VType {
 		}
 		c.errBuiltinMember(ot, name, span)
 		return tAny
+	case "cptr":
+		if mt := cptrMethodType(name); mt != nil {
+			return mt
+		}
+		c.errAt(span, "%s has no method '%s' (C pointers have is_null() and addr())", ot, name)
+		return tAny
 	case "any", "typevar":
 		return tAny
 	}
@@ -4362,6 +4397,11 @@ func (c *Checker) checkBuiltinCall(name string, argTypes []*VType, ex *CallExpr,
 		return tInt
 	case "float":
 		return tFloat
+	case "cptr":
+		if len(argTypes) == 1 && !compatible(tInt, argTypes[0]) {
+			c.errAt(ex.GetSpan(), "cptr() takes an int address, got %s", argTypes[0])
+		}
+		return tCPtr
 	case "bool":
 		return tBool
 	case "type":

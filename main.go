@@ -50,6 +50,8 @@ func runMain(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdBench(argv[1:], stdin, stdout, stderr)
 	case "fmt":
 		return cmdFmt(argv[1:], stdout, stderr)
+	case "bindgen":
+		return cmdBindgen(argv[1:], stdout, stderr)
 	case "init":
 		return cmdInit(argv[1:], stdout, stderr)
 	case "get":
@@ -123,6 +125,8 @@ Usage:
   vanta lsp                   start Language Server Protocol (JSON-RPC stdio)
   vanta bench                 run the benchmark suite vs Rust / Python 3 / Node
   vanta fmt [-w] <file.vanta> format source (stdout, or -w to rewrite)
+  vanta bindgen <header.h> [-o out.vt] [--prefix p] [-I dir]...  generate extern
+                              declarations for a C library
   vanta init [dir]            scaffold a new project (vanta.toml + main.vt)
   vanta get <pkg>...          fetch a package (git URL, local path, or bare
                               name via $VANTA_REGISTRY index) into vendor/
@@ -130,7 +134,7 @@ Usage:
   vanta publish [--registry]  publish current package (vanta.toml) to registry
   vanta registry serve        run a self-hosted HTTP package registry server
   vanta doc [-o out.md] [files...]  generate Markdown docs from /// comments
-  vanta test [--interp|--native] [path...]  run *_test.vt test_* functions
+  vanta test [--interp|--native|--opt] [path...]  run *_test.vt test_* functions
   vanta completion <bash|zsh|fish>  generate shell completion scripts
   vanta version [--verbose]
 

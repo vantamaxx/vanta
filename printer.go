@@ -657,6 +657,10 @@ func (p *printer) stmt(st Stmt) {
 		}
 		p.line(s)
 	case *LinkDirectiveStmt:
+		if d.Kind == "type" {
+			p.line("extern type " + d.Value)
+			break
+		}
 		p.line("@" + d.Kind + "(" + strconv.Quote(d.Value) + ")")
 	case *ReturnStmt:
 		if d.Value != nil {

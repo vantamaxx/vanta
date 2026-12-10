@@ -1333,6 +1333,7 @@ type optCodegen struct {
 	inGenerator     bool
 	genStructName   string
 	usesUnicodeCase bool
+	ffi             *optFFIState // C interop (opt_ffi.go)
 }
 
 var cKeywords = map[string]bool{
@@ -1641,6 +1642,8 @@ func (g *optCodegen) cType(t *VType, span Span) string {
 		return "void"
 	case "arena":
 		return "VArena*"
+	case "cptr":
+		return "void*"
 	case "rawbuf":
 		return "VRawBuf"
 	case "array":
@@ -2023,7 +2026,7 @@ func (g *optCodegen) zeroC(t *VType, span Span) string {
 		return "false"
 	case "string":
 		return `v_str_lit("", 0)`
-	case "arena":
+	case "arena", "cptr":
 		return "NULL"
 	case "ref":
 		return "NULL"
@@ -2050,6 +2053,9 @@ func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
 	}
 	if to.Kind == "option" && from.Kind == "none" {
 		return fmt.Sprintf("(%s){.some = false}", g.cType(to, span))
+	}
+	if to.Kind == "cptr" && from.Kind == "none" {
+		return "((void*)0)"
 	}
 	if to.Kind == "option" && from.Kind != "option" {
 		return fmt.Sprintf("(%s){.some = true, .val = %s}", g.cType(to, span), g.convertC(code, from, to.Elem, span))
@@ -2179,6 +2185,11 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			err = optError{fmt.Sprintf("%s: internal compiler error in --opt: %v (please report this; `vanta build --native` may work as a fallback)", file, r)}
 		}
 	}()
+	if flat, ferr := optFlattenImports(prog, file); ferr != nil {
+		return "", "", optError{ferr.Error()}
+	} else {
+		prog = flat
+	}
 	errs, types, patTypes, _, chk := CheckAndCollect(prog, file)
 	if len(errs) > 0 {
 		return "", "", optError{strings.Join(errs, "\n")}
@@ -2213,6 +2224,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		srcFile:       absSrc,
 	}
 	g.pushScope()
+	g.ffiInit(prog)
 
 	// 1. Emit struct and enum type declarations
 	for _, st := range prog {
@@ -2396,6 +2408,10 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		case *FnDecl:
 			if len(d.Generics) > 0 {
 				continue // monomorphized on demand at call sites
+			}
+			if isCExtern(d) {
+				g.emitExternWrapper(d)
+				continue
 			}
 			g.curRequires, g.curEnsures, g.curFnName = d.Requires, d.Ensures, d.Name
 			if d.Memo {
@@ -3290,7 +3306,11 @@ func (g *optCodegen) inferRetType(body []Stmt) *VType {
 	}
 	if len(body) > 0 {
 		if es, ok := body[len(body)-1].(*ExprStmt); ok {
-			return g.typeOf(es.Expr)
+			// a trailing statement with no value (`if c { f() }`, `x += 1`) is
+			// typed any by the checker: the function returns nothing
+			if t := g.typeOf(es.Expr); t == nil || t.Kind != "any" {
+				return t
+			}
 		}
 	}
 	return tVoid
@@ -3581,8 +3601,9 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 			g.defineVar(p.Name, &optVar{cName: boxN, typ: pt, boxed: true})
 		} else {
 			v := &optVar{cName: cn, typ: pt}
-			if isDrop && i == 0 {
-				// do not auto-drop self inside drop()
+			if i == 0 && (isDrop || (p.Name == "self" && strings.Contains(g.curFnName, "."))) {
+				// do not auto-drop self inside drop(), nor in any other method:
+				// a method call does not move the receiver, its owner drops it
 				g.scopes[len(g.scopes)-1][p.Name] = v
 			} else {
 				g.defineVar(p.Name, v)
@@ -5424,7 +5445,7 @@ func (g *optCodegen) genCond(e Expr) string {
 
 func (g *optCodegen) eqExpr(lc, rc string, t *VType, span Span) string {
 	switch t.Kind {
-	case "int", "float", "bool":
+	case "int", "float", "bool", "cptr":
 		return "(" + lc + " == " + rc + ")"
 	case "string":
 		return "v_str_eq(" + lc + ", " + rc + ")"
@@ -5908,6 +5929,9 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			}
 			return "&" + g.genExpr(fe.Obj)
 		}
+		if rt.Kind == "cptr" {
+			return g.genCPtrMethod(fe.Name, recvVal(), len(ex.Args), span)
+		}
 		if rt.Kind == "enumtype" {
 			info := g.enumInfos[rt.Name]
 			vi := enumVariantIndex(info, fe.Name)
@@ -6288,8 +6312,13 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			}
 			return fmt.Sprintf("(S_%s){%s}", name, strings.Join(parts, ", "))
 		}
+		if g.ffiIsExtern(name) {
+			return g.genExternCall(name, ex, span)
+		}
 		// Builtins
 		switch name {
+		case "cptr":
+			return g.genCPtrFromInt(ex, span)
 		case "print":
 			// Evaluate every argument before printing anything, so output produced
 			// while evaluating a later argument cannot interleave with earlier ones.
@@ -6904,6 +6933,8 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 	switch t.Kind {
 	case "ref":
 		g.emitPrintValue(w, "(*("+code+"))", t.Elem, span, quoted)
+	case "cptr":
+		g.emitPrintCPtr(w, code, t)
 	case "int":
 		fmt.Fprintf(w, "    v_print_i64(%s);\n", code)
 	case "float":
@@ -7101,6 +7132,10 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	if err != nil {
 		return err
 	}
+	if prog, err = optFlattenImports(prog, file); err != nil {
+		return err
+	}
+	ffiCFlags, ffiLDFlags := optFFIFlags(prog, file)
 	cSrc, hdrSrc, err := TranspileOptCEx(prog, file, opts)
 	if err != nil {
 		return err
@@ -7130,7 +7165,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		if opts.Debug {
 			args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-c", "-o", outPath, cFile}
 		}
-		out, cerr := exec.Command(cc, args...).CombinedOutput()
+		out, cerr := exec.Command(cc, optCCArgs(args, ffiCFlags, nil, false)...).CombinedOutput()
 		if cerr != nil {
 			return fmt.Errorf("freestanding C compilation failed:\n%s", string(out))
 		}
@@ -7144,7 +7179,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			if opts.Debug {
 				args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-shared", "-fPIC", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
 			}
-			out, cerr := exec.Command(cc, args...).CombinedOutput()
+			out, cerr := exec.Command(cc, optCCArgs(args, ffiCFlags, ffiLDFlags, true)...).CombinedOutput()
 			if cerr != nil {
 				return fmt.Errorf("shared library compilation failed:\n%s", string(out))
 			}
@@ -7154,7 +7189,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			if opts.Debug {
 				args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-fPIC", "-ffp-contract=off", "-c", "-o", objFile, cFile}
 			}
-			out, cerr := exec.Command(cc, args...).CombinedOutput()
+			out, cerr := exec.Command(cc, optCCArgs(args, ffiCFlags, nil, false)...).CombinedOutput()
 			if cerr != nil {
 				return fmt.Errorf("static library compilation failed:\n%s", string(out))
 			}
@@ -7176,7 +7211,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	} else {
 		args = []string{"-O3", "-std=c11", "-fwrapv", optNativeArchFlag(runtime.GOARCH), "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
 	}
-	cmd := exec.Command(cc, args...)
+	cmd := exec.Command(cc, optCCArgs(args, ffiCFlags, ffiLDFlags, true)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		// Retry without native arch flag for portable compilers
@@ -7186,7 +7221,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		} else {
 			fallback = []string{"-O3", "-std=c11", "-fwrapv", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
 		}
-		cmd2 := exec.Command(cc, fallback...)
+		cmd2 := exec.Command(cc, optCCArgs(fallback, ffiCFlags, ffiLDFlags, true)...)
 		out2, err2 := cmd2.CombinedOutput()
 		if err2 != nil {
 			return fmt.Errorf("C compilation failed:\n%s\n%s", string(out), string(out2))

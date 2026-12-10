@@ -572,6 +572,14 @@ func constructStructPositional(stt *StructTypeVal, args []Value, span Span) (Val
 func (vm *VM) callFrame(cl *VMClosure, argc int, self Value, hasSelf bool) {
 	_ = self
 	_ = hasSelf
+	if cl.Fn.ExternNoBody {
+		// every call path (direct, module member, function value) ends here
+		var span Span
+		if len(vm.frames) > 0 {
+			span = vm.spanAt(vm.frame())
+		}
+		panic(rtErr(span, "%s", externNeedsCompiledBackend(cl.Fn.Name)))
+	}
 	slots := len(vm.stack) - argc - 1
 	vm.frames = append(vm.frames, callFrame{Closure: cl, IP: 0, Slots: slots})
 }
@@ -2593,7 +2601,7 @@ func (vm *VM) doCall(argc int, span Span) {
 	switch c := callee.(type) {
 	case *VMClosure:
 		if c.Fn.ExternNoBody {
-			panic(rtErr(span, "extern function '%s' has no default implementation (use a native build with ffi.go)", c.Fn.Name))
+			panic(rtErr(span, "%s", externNeedsCompiledBackend(c.Fn.Name)))
 		}
 		if argc != c.Fn.NumParams {
 			panic(rtErr(span, "function %s expects %d argument(s), got %d", c.Fn.Name, c.Fn.NumParams, argc))

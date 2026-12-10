@@ -87,3 +87,23 @@ let ys = [1, 2, 3].filter(fn(x: int) -> bool => x > 1).map(fn(x: int) -> int => 
 
 ## 6. Standard Library Modules
 `math`, `strings`, `json`, `os`, `io`, `time`, `random`, `re`, `datetime`, `net`, `http`, `crypto`, `url`, `proc`, `array`, `raw`, `arena`, `simd` (`f64x4`, `i64x4`, `dot`, `sum`, `add`, `sub`, `mul`, `scale`, `fma`, `dot_i64`, `add_i64`).
+
+## 7. C Interop (`--opt`)
+```vanta
+@header("sqlite3.h")                  // #include; @include("dir") adds -I
+@link("sqlite3")                      // -lsqlite3 (or a .a/.o path, or raw flags)
+extern type sqlite3                   // opaque handle: none = NULL, h.is_null(), h.addr()
+extern fn sqlite3_open(path: cstr, out: &mut sqlite3) -> i32
+@cname("sqlite3_errmsg") extern fn errmsg(db: sqlite3) -> cstr
+extern fn strdup(s: cstr) -> owned_cstr   // copied, then free()d
+```
+- Bodiless `extern fn` calls C directly under `--opt`. The VM and `--interp` raise `extern function 'f' is implemented in C and needs a compiled backend`. `--native` links only `Ext_<name>` Go functions from a project `ffi.go`.
+- Boundary types:
+  - `i8`..`i64`, `u8`..`u64`, `isize`, `usize`: range-checked `int`. An out-of-range value is a catchable runtime error.
+  - `f32`/`f64` are `float`.
+  - `cstr` is a borrowed `const char*`; `cstr?` lets you pass `none` as `NULL`.
+  - `owned_cstr` is a `char*` result that Vanta frees.
+  - `cptr` is a `void*`; `cptr(n)` makes one from an integer.
+  - `&mut i32` / `&mut Handle` are out-parameters.
+- Outside `extern` signatures, `i32` and the other C integer names mean `int`. `cstr` is an error there.
+- `vanta bindgen header.h [-o out.vt] [--prefix p] [--link lib] [-I dir]` writes these declarations from a header. It skips variadics, `va_list`, by-value structs/unions and macros, with a comment for each. See `docs/bindgen.md` and `packages/sqlite`.

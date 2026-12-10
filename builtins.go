@@ -178,6 +178,9 @@ func builtinValues() map[string]Value {
 			return wrapIntBits(iv, bits, unsigned), nil
 		})
 	}
+	m["cptr"] = bi("cptr", func(ctx *CallCtx, args []Value) (Value, error) {
+		return nil, rtErr(Span{}, "cptr(): C pointers need a compiled backend (vanta run --opt)")
+	})
 	m["float"] = bi("float", func(ctx *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("float", args, 1); err != nil {
 			return nil, err
@@ -979,6 +982,15 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 	// a bare `none` (nil) of type T? supports the same methods as some(..)
 	if recv == nil && optionMethods[name] {
 		recv = &VOption{Some: false}
+	}
+	// a null C pointer (the only C pointer the interpreter and VM can hold)
+	if recv == nil && len(args) == 0 {
+		switch name {
+		case "is_null":
+			return true, true, nil
+		case "addr":
+			return int64(0), true, nil
+		}
 	}
 	switch r := recv.(type) {
 	case *VList:

@@ -198,6 +198,9 @@ func (g *optCodegen) sysTypeOf(e Expr) *VType {
 	case *VarExpr:
 		// variables keep the backend type (the checker only knows option / map)
 		if v := g.lookupVar(ex.Name); v != nil && (optIsRawOpt(v.typ) || optIsSysKind(v.typ)) {
+			if optIsRawOpt(v.typ) && g.chk != nil && g.chk.narrowUses[ex] != nil {
+				return v.typ.Elem // narrowed by the checker (`if m != none`)
+			}
 			return v.typ
 		}
 	case *CallExpr:

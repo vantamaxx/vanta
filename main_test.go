@@ -106,7 +106,7 @@ print(m.get("b"))
 print(m.get("zz"))
 print(m.has("a"))
 print(m["missing"])
-`, "4\n3\n[\"a\", \"b\", \"c\"]\nsome(2)\nnone\ntrue\nnone\n"},
+`, "4\n3\n[\"a\", \"b\", \"c\"]\n2\nnone\ntrue\nnone\n"},
 	{"functions", `
 fn fib(n) { if n < 2 { return n } return fib(n - 1) + fib(n - 2) }
 print(fib(15))
@@ -173,7 +173,7 @@ print(r.is_ok(), r.unwrap())
 let e = err("bad")
 print(e.is_err())
 try { e.unwrap() } catch ex { print("caught: ${ex}") }
-`, "some(5)\n5\n5\n42\n3\ntrue 10\ntrue\ncaught: bad\n"},
+`, "5\n5\n5\n42\n3\ntrue 10\ntrue\ncaught: bad\n"},
 	{"errors_try", `
 fn may_fail(x) { if x < 0 { throw "negative" } return x * 2 }
 print(may_fail(21))
@@ -960,8 +960,8 @@ print(h.next())
 `
 	want := "working\ncleanup b\ncleanup a\ncleanup x\ncaught boom\n0\nsq=0\nsq=1\nsq=4\n0\nnone\n"
 	_ = want
-	// g.next() prints some(0); adjust:
-	want = "working\ncleanup b\ncleanup a\ncleanup x\ncaught boom\nsome(0)\nsq=0\nsq=1\nsq=4\n0\nnone\n"
+	// g.next() is an int? holding 0 (a present option prints as its value)
+	want = "working\ncleanup b\ncleanup a\ncleanup x\ncaught boom\n0\nsq=0\nsq=1\nsq=4\n0\nnone\n"
 	for name, run := range map[string]func(string, string) (string, error){"interp": runInterpSrc, "vm": runVMSrc} {
 		out, err := run(src, "")
 		if err != nil {

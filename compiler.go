@@ -134,6 +134,8 @@ const (
 	OpJumpIfLocalGeLocal
 	OpJumpIfLocalGtLocal
 	OpCallGlobal
+	OpCallOptMethod // like OpCallMethod, for an option method on an option receiver (checker: FieldExpr.OptRecv)
+	OpDynCheck      // arg=const idx of *VType; check/convert a dynamically typed value at a typed boundary
 )
 
 // ---------- Program ----------
@@ -1233,7 +1235,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 		}
 		// tail-call optimization: plain-callee calls in tail position
 		// replace the current frame instead of growing the stack
-		if ce, ok := d.Value.(*CallExpr); ok {
+		if ce, ok := d.Value.(*CallExpr); ok && ce.DynWant() == nil {
 			_, isField := ce.Fn.(*FieldExpr)
 			hasNamed := false
 			for _, n := range ce.ArgNames {
@@ -1259,7 +1261,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 			}
 		}
 		if d.Value != nil && len(c.curEnsures) == 0 && len(c.finallyStack) == 0 && !c.program.HasFixedArrays {
-			if ve, ok := d.Value.(*VarExpr); ok {
+			if ve, ok := d.Value.(*VarExpr); ok && ve.DynWant() == nil {
 				if slot, ok2 := c.resolveLocal(ve.Name, span); ok2 {
 					c.emit(OpReturnLocal, slot, span)
 					return
@@ -1778,6 +1780,13 @@ func (c *Compiler) compileImport(d *ImportStmt, span Span) {
 // ---------- Expressions ----------
 
 func (c *Compiler) compileExpr(e Expr) {
+	c.compileExprInner(e)
+	if t := e.DynWant(); t != nil {
+		c.emit(OpDynCheck, c.makeConstant(t), e.GetSpan())
+	}
+}
+
+func (c *Compiler) compileExprInner(e Expr) {
 	span := e.GetSpan()
 	switch ex := e.(type) {
 	case *IntLit:
@@ -1807,7 +1816,11 @@ func (c *Compiler) compileExpr(e Expr) {
 		c.emit(OpBuildTuple, len(ex.Elems), span)
 	case *TryPropExpr:
 		c.compileExpr(ex.Expr)
-		c.emit(OpTryProp, 0, span)
+		onOpt := 0
+		if ex.OnOption {
+			onOpt = 1
+		}
+		c.emit(OpTryProp, onOpt, span)
 	case *DictLit:
 		for i, k := range ex.Keys {
 			c.compileExpr(k)
@@ -2130,6 +2143,10 @@ func (c *Compiler) compileCall(ex *CallExpr, span Span) {
 		for _, a := range ex.Args {
 			c.compileExpr(a)
 			c.emitClone(a, span)
+		}
+		if fe.OptRecv {
+			c.emit(OpCallOptMethod, c.nameConstant(fe.Name)<<16|len(ex.Args), span)
+			return
 		}
 		c.emit(OpCallMethod, c.nameConstant(fe.Name)<<16|len(ex.Args), span)
 		return

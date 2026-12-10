@@ -55,7 +55,7 @@ func (t *transpiler) genCall(ex *CallExpr, span Span) string {
 			switch name {
 			case "some", "Some":
 				if len(ex.Args) == 1 {
-					return "VOption{Some: true, Val: " + t.genExpr(ex.Args[0]) + "}"
+					return "vOptNorm(" + t.genExpr(ex.Args[0]) + ")"
 				}
 			case "ok", "Ok":
 				if len(ex.Args) == 1 {
@@ -253,7 +253,7 @@ func (t *transpiler) genBuiltinCall(name string, ex *CallExpr, span Span) (strin
 	case "__ret_val":
 		return "(func() any { __t := " + raw(0) + "; if __c, ok := __t.(vCtlRet); ok { return __c.V }; return __t })()", true
 	case "some", "Some":
-		return "VOption{Some: true, Val: " + raw(0) + "}", true
+		return "vOptNorm(" + raw(0) + ")", true
 	case "ok", "Ok":
 		return "VResult{Ok: true, Val: " + raw(0) + "}", true
 	case "err", "Err":
@@ -462,9 +462,12 @@ func (t *transpiler) genMethodCallEx(fe *FieldExpr, ex *CallExpr, span Span) str
 		if recvType != nil && recvType.Kind == "option" {
 			innerT = recvType.Elem
 		}
-		core1 := t.genMethodCallCore(t.assertFor("__t.Val", innerT), innerT, fe.Name, ex, span, fe)
-		core2 := t.genMethodCallCore(t.assertFor("__r", innerT), innerT, fe.Name, ex, span, fe)
-		return "(func() any { __r := any(" + recvCode + "); switch __t := __r.(type) { case nil: return nil; case VOption: if !__t.Some { return nil }; return " + core1 + "; default: return " + core2 + " } })()"
+		if innerT == nil {
+			innerT = tAny
+		}
+		// options are flat: a present receiver is the value itself
+		core := t.genMethodCallCore(t.convert("__r", tAny, innerT), innerT, fe.Name, ex, span, fe)
+		return "(func() any { __r := vOptNorm(any(" + recvCode + ")); if __r == nil { return nil }; return " + core + " })()"
 	}
 	recvCode := t.genExpr(fe.Obj)
 	return t.genMethodCallCore(recvCode, recvType, fe.Name, ex, span, fe)
@@ -482,6 +485,15 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 		if recvType == nil {
 			recvType = tAny
 		}
+	}
+	if recvType.Kind == "option" && optionMethods[name] {
+		// option methods are resolved statically: the receiver is the
+		// present value itself or nil
+		all := []string{"any(" + recvCode + ")", strconv.Quote(name)}
+		for _, a := range ex.Args {
+			all = append(all, t.genExpr(a))
+		}
+		return t.convert("vOptMethod("+strings.Join(all, ", ")+")", tAny, t.typesOf(ex))
 	}
 	if recvType.Kind == "arena" {
 		switch name {

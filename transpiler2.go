@@ -676,6 +676,16 @@ func (t *transpiler) enclosingLoopNeeds() (brk, cont bool) {
 // ---------- Expressions ----------
 
 func (t *transpiler) genExpr(e Expr) string {
+	code := t.genExprInner(e)
+	if w := e.DynWant(); w != nil {
+		if d := nativeDynDesc(w); d != "" {
+			return "vDynCheck(" + code + ", " + strconv.Quote(d) + ")"
+		}
+	}
+	return code
+}
+
+func (t *transpiler) genExprInner(e Expr) string {
 	span := e.GetSpan()
 	switch ex := e.(type) {
 	case *IntLit:
@@ -716,35 +726,24 @@ func (t *transpiler) genExpr(e Expr) string {
 		rv := t.temp()
 		outV := t.temp()
 		t.emit(fmt.Sprintf("var %s %s = %s", outV, t.goType(resT), zeroGo(t, resT)))
-		t.emit(fmt.Sprintf("switch __vr := any(%s).(type) {", code))
-		// VResult case
-		t.emit("case VResult:")
-		t.emit("if !__vr.Ok {")
-		retCodeRes := t.convert("__vr", &VType{Kind: "result", Elem: tAny, Val: tAny}, t.retType)
-		if t.inTryContext() {
-			t.emit("__ctl = vCtlRet{V: " + retCodeRes + "}")
-			t.emitCtlReturn()
-		} else if t.retGo == "" {
-			t.emit("return")
-		} else {
-			t.emit("return " + retCodeRes)
+		t.emit(fmt.Sprintf("switch __vr := vOptNorm(any(%s)).(type) {", code))
+		if !ex.OnOption {
+			// VResult case (an option holding a result is a present option)
+			t.emit("case VResult:")
+			t.emit("if !__vr.Ok {")
+			retCodeRes := t.convert("__vr", &VType{Kind: "result", Elem: tAny, Val: tAny}, t.retType)
+			if t.inTryContext() {
+				t.emit("__ctl = vCtlRet{V: " + retCodeRes + "}")
+				t.emitCtlReturn()
+			} else if t.retGo == "" {
+				t.emit("return")
+			} else {
+				t.emit("return " + retCodeRes)
+			}
+			t.emit("}")
+			t.emit(fmt.Sprintf("%s = %s", outV, t.convert("__vr.Val", tAny, resT)))
 		}
-		t.emit("}")
-		t.emit(fmt.Sprintf("%s = %s", outV, t.convert("__vr.Val", tAny, resT)))
-		// VOption case
-		t.emit("case VOption:")
-		t.emit("if !__vr.Some {")
 		retCodeOpt := zeroGo(t, t.retType)
-		if t.inTryContext() {
-			t.emit("__ctl = vCtlRet{V: " + retCodeOpt + "}")
-			t.emitCtlReturn()
-		} else if t.retGo == "" {
-			t.emit("return")
-		} else {
-			t.emit("return " + retCodeOpt)
-		}
-		t.emit("}")
-		t.emit(fmt.Sprintf("%s = %s", outV, t.convert("__vr.Val", tAny, resT)))
 		// nil case
 		t.emit("case nil:")
 		if t.inTryContext() {
@@ -756,7 +755,8 @@ func (t *transpiler) genExpr(e Expr) string {
 			t.emit("return " + retCodeOpt)
 		}
 		t.emit("default:")
-		t.emit(`vThrowf("operator '?' requires Result or Option, got %s", vTypeName(__vr))`)
+		// a present option is the value it holds
+		t.emit(fmt.Sprintf("%s = %s", outV, t.convert("__vr", tAny, resT)))
 		t.emit("}")
 		_ = rv
 		_ = et
@@ -912,6 +912,12 @@ func (t *transpiler) genExpr(e Expr) string {
 
 func (t *transpiler) genVar(ex *VarExpr, span Span) string {
 	if vi := t.lookupVar(ex.Name); vi != nil {
+		if t.curMod != nil && t.curMod.chk != nil && t.curMod.chk.narrowUses[ex] != nil {
+			// flow-narrowed option: the variable holds the present value
+			if nt := t.typesOf(ex); nt != nil && nt.Kind != "option" && (vi.typ == nil || vi.typ.Kind == "option" || vi.typ.Kind == "any") {
+				return t.convert(vi.goName, tAny, nt)
+			}
+		}
 		return vi.goName
 	}
 	if ex.Name == "args" {

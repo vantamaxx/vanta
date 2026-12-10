@@ -1788,6 +1788,38 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			consts = f.Closure.Fn.Chunk.constVals
 			slots = f.Slots
 			ip = f.IP
+		case OpCallOptMethod:
+			name := consts[int(instr.Arg>>16)].obj.(string)
+			argc := int(instr.Arg & 0xffff)
+			recvIdx := len(vm.stack) - argc - 1
+			recv := unwrapRef(vm.stack[recvIdx].toValue())
+			args := vm.popArgs(recvIdx, argc)
+			f.IP = ip
+			res, oerr := callOptionMethod(recv, name, args, vm.ctx)
+			if oerr != nil {
+				if ve, ok := oerr.(*VantaError); ok && ve.Span.Line == 0 {
+					ve.Span = vm.spanAtIP(f, ip)
+				}
+				panic(oerr)
+			}
+			vm.push(res)
+			f = &vm.frames[len(vm.frames)-1]
+			code = f.Closure.Fn.Chunk.Code
+			consts = f.Closure.Fn.Chunk.constVals
+			slots = f.Slots
+			ip = f.IP
+		case OpDynCheck:
+			want := consts[int(instr.Arg)].obj.(*VType)
+			n := len(vm.stack) - 1
+			cv, derr := dynConvert(vm.stack[n].toValue(), want)
+			if derr != nil {
+				f.IP = ip
+				if ve, ok := derr.(*VantaError); ok && ve.Span.Line == 0 {
+					ve.Span = vm.spanAtIP(f, ip)
+				}
+				panic(derr)
+			}
+			vm.stack[n] = toVMVal(cv)
 		case OpCallStructNames:
 			names := consts[int(instr.Arg)].obj.([]string)
 			f.IP = ip
@@ -2034,7 +2066,12 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				ip += int(instr.Arg)
 			}
 		case OpTryProp:
-			v := vm.popVal().toValue()
+			v := optNorm(vm.popVal().toValue())
+			if instr.Arg == 1 && v != nil {
+				// `?` on an option: a present option is the value it holds
+				vm.push(v)
+				break
+			}
 			switch tv := v.(type) {
 			case *VResult:
 				if tv.Ok {
@@ -2081,8 +2118,8 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				slots = f.Slots
 				ip = f.IP
 			default:
-				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "operator '?' requires Result or Option, got %s", typeNameOf(v)))
+				// a present option is the value it holds
+				vm.push(v)
 			}
 		case OpBuildMap:
 			n := int(instr.Arg)
@@ -2404,10 +2441,9 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				ip += int(instr.Arg)
 			}
 		case OpJumpIfNotSome:
+			// some(p) matches every present value (options are not wrapped)
 			top := vm.stack[len(vm.stack)-1]
-			if top.tag != vtObj {
-				ip += int(instr.Arg)
-			} else if ov, ok := top.obj.(*VOption); !ok || !ov.Some {
+			if top.tag == vtObj && isNoneish(top.obj) {
 				ip += int(instr.Arg)
 			}
 		case OpJumpIfNotOk:
@@ -2443,11 +2479,13 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			vm.pushVal(vmBool(ok))
 		case OpUnwrapSome:
 			v := vm.popVal()
-			if v.tag == vtObj {
-				if ov, ok := v.obj.(*VOption); ok && ov.Some {
-					vm.push(ov.Val)
-					break
-				}
+			if v.tag != vtObj {
+				vm.pushVal(v)
+				break
+			}
+			if nv := optNorm(v.obj); nv != nil {
+				vm.push(nv)
+				break
 			}
 			f.IP = ip
 			panic(rtErr(vm.spanAtIP(f, ip), "internal error: unwrap some on non-some"))
@@ -2729,6 +2767,19 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 	recvIdx := len(vm.stack) - argc - 1
 	recv := unwrapRef(vm.stack[recvIdx].toValue())
 	vm.stack[recvIdx] = toVMVal(recv)
+	// an option method on a present option (the value itself) or on none
+	if optionMethods[name] && !ownsMethod(recv, name, func(tn string) bool { return vm.program.Methods[tn][name] != nil }) {
+		args := vm.popArgs(recvIdx, argc)
+		res, oerr := callOptionMethod(recv, name, args, vm.ctx)
+		if oerr != nil {
+			if ve, ok := oerr.(*VantaError); ok && ve.Span.Line == 0 {
+				ve.Span = span
+			}
+			panic(oerr)
+		}
+		vm.push(res)
+		return
+	}
 	if et, ok := recv.(*EnumTypeVal); ok {
 		args := vm.popArgs(recvIdx, argc)
 		arity, vok := et.VariantArity[name]
@@ -2801,6 +2852,16 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 // callMethodValue calls a method by name on a receiver.
 func (vm *VM) callMethodValue(recv Value, name string, args []Value, span Span) (Value, error) {
 	checkArenaOf(recv, span)
+	if optionMethods[name] && !ownsMethod(recv, name, func(tn string) bool { return vm.program.Methods[tn][name] != nil }) {
+		res, oerr := callOptionMethod(recv, name, args, vm.ctx)
+		if ve, ok := oerr.(*VantaError); ok && ve.Span.Line == 0 {
+			ve.Span = span
+		}
+		if oerr != nil {
+			return nil, oerr
+		}
+		return res, nil
+	}
 	if et, ok := recv.(*EnumTypeVal); ok {
 		arity, vok := et.VariantArity[name]
 		if !vok {
@@ -2869,6 +2930,10 @@ func (vm *VM) callMethodValue(recv Value, name string, args []Value, span Span) 
 func (vm *VM) getField(obj Value, name string, span Span) Value {
 	obj = unwrapRef(obj)
 	checkArenaOf(obj, span)
+	if optionMethods[name] && !ownsMethod(obj, name, func(tn string) bool { return vm.program.Methods[tn][name] != nil }) {
+		// an option method on a present option (bound; called via callMethodValue)
+		return &VBoundMethod{Recv: obj, Name: name}
+	}
 	switch o := obj.(type) {
 	case *VHTTPRequest:
 		switch name {

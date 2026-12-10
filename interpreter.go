@@ -369,6 +369,9 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 		var v Value = nil
 		if d.Value != nil {
 			v = it.evalExpr(d.Value, env)
+			if d.Value.DynWant() != nil {
+				v = dynCheck(d.Value, v, d.GetSpan())
+			}
 		}
 		if d.Type != nil && d.Type.Kind == TypFixedArray {
 			kindName, n := it.fixedTypeInfo(d.Type, env)
@@ -471,7 +474,7 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 	case *LinkDirectiveStmt:
 		return nil
 	case *ReturnStmt:
-		if ce, ok := d.Value.(*CallExpr); ok {
+		if ce, ok := d.Value.(*CallExpr); ok && ce.DynWant() == nil {
 			if p, prepared := it.prepareCall(ce, env); prepared {
 				if fn, self, hasSelf, isTail := p.tailTarget(it); isTail {
 					panic(ctlTailCall{Fn: fn, Args: p.args, Self: self, HasSelf: hasSelf, Span: d.GetSpan()})
@@ -482,6 +485,9 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 		var v Value = nil
 		if d.Value != nil {
 			v = it.evalExpr(d.Value, env)
+			if d.Value.DynWant() != nil {
+				v = dynCheck(d.Value, v, d.GetSpan())
+			}
 		}
 		panic(ctlReturn{Val: cloneFixedValue(v)})
 	case *WhileStmt:
@@ -946,7 +952,13 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 		}
 		return &VTuple{Elems: elems}
 	case *TryPropExpr:
-		v := it.evalExpr(ex.Expr, env)
+		v := optNorm(it.evalExpr(ex.Expr, env))
+		if ex.OnOption {
+			if v == nil {
+				panic(ctlReturn{Val: nil})
+			}
+			return v
+		}
 		switch tv := v.(type) {
 		case *VResult:
 			if tv.Ok {
@@ -961,7 +973,8 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 		case nil:
 			panic(ctlReturn{Val: nil})
 		default:
-			panic(rtErr(ex.GetSpan(), "operator '?' requires Result or Option, got %s", typeNameOf(v)))
+			// a present option is the value it holds
+			return v
 		}
 	case *DictLit:
 		d := newDict()
@@ -1102,14 +1115,8 @@ func (it *Interpreter) evalBinary(ex *BinaryExpr, env *Env) Value {
 		}
 		return truthy(it.evalExpr(ex.Right, env))
 	case "??":
-		lv := it.evalExpr(ex.Left, env)
-		if v, isSome := unwrapOption(lv); isSome {
-			return v
-		}
+		lv := optNorm(it.evalExpr(ex.Left, env))
 		if lv == nil {
-			return it.evalExpr(ex.Right, env)
-		}
-		if ov, ok := lv.(*VOption); ok && !ov.Some {
 			return it.evalExpr(ex.Right, env)
 		}
 		return lv
@@ -1560,6 +1567,15 @@ func (it *Interpreter) evalField(ex *FieldExpr, env *Env) Value {
 		}
 	}
 	checkArenaOf(obj, ex.GetSpan())
+	if optionMethods[ex.Name] && !ex.Optional && !ownsMethod(obj, ex.Name, func(tn string) bool {
+		it.mu.Lock()
+		m := it.Methods[tn][ex.Name]
+		it.mu.Unlock()
+		return m != nil
+	}) {
+		// an option method on a present option (bound; called via CallMethod)
+		return &VBoundMethod{Recv: obj, Name: ex.Name}
+	}
 	switch o := obj.(type) {
 	case *VHTTPRequest:
 		switch ex.Name {
@@ -1659,6 +1675,7 @@ type preparedCall struct {
 	recv        Value
 	method      string
 	hasMethod   bool
+	optRecv     bool // checker: an option method on an option receiver
 	constructed bool // callee already holds the constructed struct value
 	args        []Value
 	span        Span
@@ -1689,20 +1706,20 @@ func (it *Interpreter) prepareCall(ex *CallExpr, env *Env) (*preparedCall, bool)
 			}
 			var sargs []Value
 			for _, a := range ex.Args {
-				sargs = append(sargs, cloneFixedValue(it.evalExpr(a, env)))
+				sargs = append(sargs, cloneFixedValue(it.evalArg(a, env)))
 			}
 			return &preparedCall{callee: constructStruct(stt, ex, sargs, ex.GetSpan()), constructed: true, args: sargs, span: ex.GetSpan(), call: ex}, true
 		}
 		var args []Value
 		for _, a := range ex.Args {
-			args = append(args, cloneFixedValue(it.evalExpr(a, env)))
+			args = append(args, cloneFixedValue(it.evalArg(a, env)))
 		}
-		return &preparedCall{recv: recv, method: fe.Name, hasMethod: true, args: args, span: ex.GetSpan(), call: ex}, true
+		return &preparedCall{recv: recv, method: fe.Name, hasMethod: true, optRecv: fe.OptRecv, args: args, span: ex.GetSpan(), call: ex}, true
 	}
 	callee := it.evalExpr(ex.Fn, env)
 	var args []Value
 	for _, a := range ex.Args {
-		args = append(args, cloneFixedValue(it.evalExpr(a, env)))
+		args = append(args, cloneFixedValue(it.evalArg(a, env)))
 	}
 	if stt, ok := callee.(*StructTypeVal); ok {
 		return &preparedCall{callee: constructStruct(stt, ex, args, ex.GetSpan()), constructed: true, args: args, span: ex.GetSpan(), call: ex}, true
@@ -1718,6 +1735,16 @@ func (it *Interpreter) prepareCall(ex *CallExpr, env *Env) (*preparedCall, bool)
 }
 
 func (it *Interpreter) executePrepared(p *preparedCall) Value {
+	if p.optRecv {
+		v, err := callOptionMethod(p.recv, p.method, p.args, it.ctx)
+		if err != nil {
+			if ve, ok := err.(*VantaError); ok && ve.Span.Line == 0 {
+				ve.Span = p.span
+			}
+			panic(err)
+		}
+		return v
+	}
 	if p.hasMethod {
 		v, err := it.CallMethod(p.recv, p.method, p.args, p.span)
 		if err != nil {
@@ -2122,13 +2149,12 @@ func matchPattern(pat Pattern, v Value, binds map[string]Value) bool {
 		lit := literalValue(pp.Value)
 		return valuesEqual(lit, v)
 	case *PatSome:
-		if ov, ok := v.(*VOption); ok && ov.Some {
-			return matchPattern(pp.Inner, ov.Val, binds)
-		}
+		// some(p) matches every present value (options are not wrapped)
+		v = optNorm(v)
 		if v == nil {
 			return false
 		}
-		return false
+		return matchPattern(pp.Inner, v, binds)
 	case *PatOk:
 		if rv, ok := v.(*VResult); ok && rv.Ok {
 			return matchPattern(pp.Inner, rv.Val, binds)
@@ -2323,6 +2349,22 @@ func (it *Interpreter) CallMethod(recv Value, name string, args []Value, span Sp
 		}
 	}()
 	checkArenaOf(recv, span)
+	// an option method on a present option (the value itself) or on none
+	if optionMethods[name] && !ownsMethod(recv, name, func(tn string) bool {
+		it.mu.Lock()
+		m := it.Methods[tn][name]
+		it.mu.Unlock()
+		return m != nil
+	}) {
+		v, oerr := callOptionMethod(recv, name, args, it.ctx)
+		if ve, ok := oerr.(*VantaError); ok && ve.Span.Line == 0 {
+			ve.Span = span
+		}
+		if oerr != nil {
+			return nil, oerr
+		}
+		return v, nil
+	}
 	// enum variant constructor via Enum.Variant(args...)
 	if et, ok := recv.(*EnumTypeVal); ok {
 		arity, vok := et.VariantArity[name]
@@ -2479,4 +2521,14 @@ func (p *preparedCall) tailTarget(it *Interpreter) (*IFunc, Value, bool, bool) {
 		}
 	}
 	return nil, nil, false, false
+}
+
+// evalArg evaluates a call argument, applying the checker's run-time boundary
+// check for a dynamically typed argument to a typed parameter.
+func (it *Interpreter) evalArg(a Expr, env *Env) Value {
+	v := it.evalExpr(a, env)
+	if a.DynWant() != nil {
+		v = dynCheck(a, v, a.GetSpan())
+	}
+	return v
 }

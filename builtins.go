@@ -357,7 +357,8 @@ func builtinValues() map[string]Value {
 		if err := needArgs("some", args, 1); err != nil {
 			return nil, err
 		}
-		return &VOption{Some: true, Val: args[0]}, nil
+		// options are not wrapped: some(v) is v (and some(none) is none)
+		return optNorm(args[0]), nil
 	})
 	m["Some"] = m["some"]
 	m["ok"] = bi("ok", func(ctx *CallCtx, args []Value) (Value, error) {
@@ -982,9 +983,10 @@ func isBuiltinMethodName(recv Value, name string) bool {
 // callBuiltinMethod handles list/string/map/option/result/fiber methods.
 // it may be nil (VM): fiber join handled for shared VFiber values anyway.
 func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *Interpreter) (Value, bool, error) {
-	// a bare `none` (nil) of type T? supports the same methods as some(..)
+	// a bare `none` (nil) of type T? supports the option methods
 	if recv == nil && optionMethods[name] {
-		recv = &VOption{Some: false}
+		v, err := callOptionMethod(nil, name, args, ctx)
+		return v, true, err
 	}
 	// a null C pointer (the only C pointer the interpreter and VM can hold)
 	if recv == nil && len(args) == 0 {
@@ -1245,9 +1247,9 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, rtErr(Span{}, "unhashable key type %s", typeNameOf(args[0]))
 			}
 			if v, found := r.Get(hk); found {
-				return &VOption{Some: true, Val: v}, true, nil
+				return v, true, nil
 			}
-			return &VOption{Some: false}, true, nil
+			return nil, true, nil
 		case "has":
 			if err := needArgs(name, args, 1); err != nil {
 				return nil, true, err
@@ -1268,36 +1270,9 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			return r.Delete(hk), true, nil
 		}
 	case *VOption:
-		switch name {
-		case "unwrap":
-			if !r.Some {
-				return nil, true, rtErr(Span{}, "called unwrap on none")
-			}
-			return r.Val, true, nil
-		case "unwrap_or":
-			if err := needArgs(name, args, 1); err != nil {
-				return nil, true, err
-			}
-			if !r.Some {
-				return args[0], true, nil
-			}
-			return r.Val, true, nil
-		case "is_some":
-			return r.Some, true, nil
-		case "is_none":
-			return !r.Some, true, nil
-		case "map":
-			if err := needArgs(name, args, 1); err != nil {
-				return nil, true, err
-			}
-			if !r.Some {
-				return &VOption{Some: false}, true, nil
-			}
-			v, err := ctx.Call(args[0], []Value{r.Val})
-			if err != nil {
-				return nil, true, err
-			}
-			return &VOption{Some: true, Val: v}, true, nil
+		if optionMethods[name] {
+			v, err := callOptionMethod(r, name, args, ctx)
+			return v, true, err
 		}
 	case *VResult:
 		switch name {
@@ -1906,7 +1881,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				}
 				return nil, true, nil
 			}
-			return &VOption{Some: true, Val: v}, true, nil
+			return v, true, nil
 		case "close":
 			r.Close()
 			return nil, true, nil

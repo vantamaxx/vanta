@@ -150,7 +150,7 @@ let pair = (42, "vanta")
 print(pair.0, pair.1, pair == (42, "vanta"))
 print(match pair { (42, name) => name, _ => "other" })
 `
-	want := "5 25\nErr(\"div by zero\")\nsome(8) none\n42 vanta true\nvanta\n"
+	want := "5 25\nErr(\"div by zero\")\n8 none\n42 vanta true\nvanta\n"
 	assertAllFourBackends(t, src, want)
 
 	// Enumerate, zip, map.entries across interp, VM, native

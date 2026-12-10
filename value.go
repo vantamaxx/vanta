@@ -1230,23 +1230,10 @@ func valuesEqual(a, b Value) bool {
 	}
 	switch av := a.(type) {
 	case nil:
-		if bv, ok := b.(*VOption); ok {
-			return !bv.Some
-		}
-		return b == nil
+		return optNorm(b) == nil
 	case *VOption:
-		if !av.Some {
-			_, isNone := b.(*VOption)
-			return b == nil || (isNone && !b.(*VOption).Some)
-		}
-		bv, ok := b.(*VOption)
-		if !ok {
-			return false
-		}
-		if !bv.Some {
-			return false
-		}
-		return valuesEqual(av.Val, bv.Val)
+		// legacy wrapper: a present option equals the value it holds
+		return valuesEqual(optNorm(a), optNorm(b))
 	case *VList:
 		bv, ok := b.(*VList)
 		if !ok {
@@ -1554,13 +1541,8 @@ func writeValueStr(sb *strings.Builder, v Value, quoted bool) {
 		}
 		sb.WriteString(")")
 	case *VOption:
-		if !t.Some {
-			sb.WriteString("none")
-		} else {
-			sb.WriteString("some(")
-			writeValueStr(sb, t.Val, true)
-			sb.WriteString(")")
-		}
+		// a present option prints as the value it holds
+		writeValueStr(sb, optNorm(t), quoted)
 	case *VResult:
 		if t.Ok {
 			sb.WriteString("Ok(")
@@ -1726,10 +1708,7 @@ func typeNameOf(v Value) string {
 	case *VStruct:
 		return t.Type.Name
 	case *VOption:
-		if !t.Some {
-			return "none"
-		}
-		return "option"
+		return typeNameOf(optNorm(t))
 	case *VResult:
 		return "result"
 	case *IFunc, *VMClosure, *VBuiltin, *VBoundMethod:

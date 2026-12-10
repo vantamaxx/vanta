@@ -46,11 +46,34 @@ func itoa(i int) string {
 type Expr interface {
 	exprNode()
 	GetSpan() Span
+	// DynWant is the static type a dynamically typed value must be checked
+	// against at run time (nil: no check); see baseExpr.dynWant.
+	DynWant() *VType
 }
 
-type baseExpr struct{ Pos Span }
+type baseExpr struct {
+	Pos Span
+	// dynWant is set by the checker when the expression's static type is
+	// `any` but it flows into a place of a checkable static type (an
+	// annotated let, a typed parameter or return): every backend checks the
+	// value at run time (see option_sema.go).
+	dynWant *VType
+}
 
 func (b *baseExpr) GetSpan() Span { return b.Pos }
+
+// DynWant is the static type the value must be checked against at run time
+// (nil: no check).
+func (b *baseExpr) DynWant() *VType { return b.dynWant }
+
+func (b *baseExpr) setDynWant(t *VType) { b.dynWant = t }
+
+// setDynWant marks e for a run-time type check (see baseExpr.dynWant).
+func setDynWant(e Expr, t *VType) {
+	if d, ok := e.(interface{ setDynWant(*VType) }); ok {
+		d.setDynWant(t)
+	}
+}
 
 type IntLit struct {
 	baseExpr
@@ -87,6 +110,9 @@ type TupleLit struct {
 type TryPropExpr struct {
 	baseExpr
 	Expr Expr
+	// OnOption is set by the checker when Expr has an option type (so a
+	// present result held by an option is not mistaken for a result).
+	OnOption bool
 }
 
 type DictLit struct {
@@ -138,6 +164,11 @@ type FieldExpr struct {
 	Obj      Expr
 	Name     string
 	Optional bool // ?. — yields none if Obj is none
+	// OptRecv is set by the checker when this is an option method
+	// (unwrap, unwrap_or, is_some, is_none, map) called on a receiver of
+	// option type: the untyped backends then never dispatch it to the held
+	// value's own method of the same name.
+	OptRecv bool
 }
 
 type AssignExpr struct {

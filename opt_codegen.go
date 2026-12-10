@@ -1299,6 +1299,7 @@ type optCodegen struct {
 	parDefs    strings.Builder
 	copyDefs   strings.Builder   // generated deep-copy helpers for copy(x)
 	copyFns    map[string]string // C type -> deep-copy helper name
+	optHelpers map[string]string // option equality / lifting helpers (opt_option.go)
 	parSeq     int
 	globals    strings.Builder
 	cur        *strings.Builder
@@ -2104,6 +2105,9 @@ func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
 	}
 	if from.Kind == "int" && to.Kind == "float" {
 		return "((double)(" + code + "))"
+	}
+	if c, ok := g.optLiftConv(code, from, to, span); ok {
+		return c
 	}
 	if to.Kind == "option" && from.Kind == "none" {
 		return fmt.Sprintf("(%s){.some = false}", g.cType(to, span))
@@ -5627,10 +5631,14 @@ func (g *optCodegen) genExpr(e Expr) string {
 		if v.isDirectFn {
 			return g.fnThunk(v, span)
 		}
+		code := v.cName
 		if v.boxed {
-			return fmt.Sprintf("(*(%s))", v.cName)
+			code = fmt.Sprintf("(*(%s))", v.cName)
 		}
-		return v.cName
+		if nc, ok := g.optNarrowedVar(ex, v, code); ok {
+			return nc
+		}
+		return code
 	case *ListLit:
 		lt := g.typeOf(ex)
 		ct := g.cType(lt, span)
@@ -5847,6 +5855,16 @@ func (g *optCodegen) genExprAs(e Expr, want *VType, span Span) string {
 			if len(lit.Elems) == 0 && (want.Kind == "list" || want.Kind == "array") {
 				return g.cType(want, span) + "_new()"
 			}
+			if lt := g.typeOf(lit); want.Kind == "list" && want.Elem != nil && want.Elem.Kind == "option" && lt.Kind == "list" && (lt.Elem == nil || lt.Elem.Kind != "option") {
+				// [1, none, 3] as list<int?>: build the option list directly
+				ct := g.cType(want, span)
+				tmp := g.temp()
+				g.emit(fmt.Sprintf("    %s %s = %s_new();", ct, tmp, ct))
+				for _, el := range lit.Elems {
+					g.emit(fmt.Sprintf("    %s_push(&%s, %s);", ct, tmp, g.genExprAs(el, want.Elem, span)))
+				}
+				return tmp
+			}
 		case *DictLit:
 			if len(lit.Keys) == 0 && want.Kind == "map" {
 				return g.cType(want, span) + "_new()"
@@ -5961,6 +5979,12 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 				mTmp, kTmp := g.temp(), g.temp()
 				kc := g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), mt.Key, span)
 				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s;", mc, mTmp, moc, g.cType(mt.Key, span), kTmp, kc))
+				if mt.Val != nil && mt.Val.Kind == "option" {
+					// map<K, V?>: the default also applies to a stored none
+					oTmp := g.temp()
+					g.emit(fmt.Sprintf("    %s %s = %s_has(%s, %s) ? %s_get(%s, %s, %s) : %s;", g.cType(mt.Val, span), oTmp, mc, mTmp, kTmp, mc, mTmp, kTmp, g.zeroC(mt.Val, span), g.zeroC(mt.Val, span)))
+					return fmt.Sprintf("(%s.some ? %s.val : (%s))", oTmp, oTmp, g.genExprAs(ex.Right, mt.Val.Elem, span))
+				}
 				dc := g.convertC(g.genExpr(ex.Right), rt, mt.Val, span)
 				return fmt.Sprintf("(%s_has(%s, %s) ? %s_get(%s, %s, %s) : (%s))", mc, mTmp, kTmp, mc, mTmp, kTmp, g.zeroC(mt.Val, span), dc)
 			}
@@ -5976,6 +6000,13 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 		optT := lt
 		g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(optT, span), tmp, g.genExpr(ex.Left)))
 		return fmt.Sprintf("(%s.some ? %s.val : %s)", tmp, tmp, g.genExprAs(ex.Right, lt.Elem, span))
+	}
+	if (ex.Op == "==" || ex.Op == "!=") && (lt.Kind == "option" || rt.Kind == "option") && lt.Kind != "none" && rt.Kind != "none" {
+		eq := g.optOptEq(ex.Left, ex.Right, lt, rt, span)
+		if ex.Op == "!=" {
+			return "(!" + eq + ")"
+		}
+		return eq
 	}
 	lc := g.genExpr(ex.Left)
 	rc := g.genExpr(ex.Right)
@@ -6034,6 +6065,9 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 	if rt.Kind == "struct" {
 		return fmt.Sprintf("(%s.%s)", oc, cIdent(ex.Name))
 	}
+	if c, ok := g.optOptionalField(ex, oc, rt, span); ok {
+		return c
+	}
 	g.fail(span, "field access .%s on %s not supported in --opt", ex.Name, rt)
 	return "0"
 }
@@ -6060,6 +6094,9 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			if v := g.lookupVar(ve.Name); v != nil && v.isMod != "" {
 				return g.genModCall(v.isMod, fe.Name, ex, span)
 			}
+		}
+		if c, ok := g.optOptionalCall(ex, fe, span); ok {
+			return c
 		}
 		rt := g.typeOf(fe.Obj)
 		isRefRecv := false
@@ -6546,6 +6583,9 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			}
 			at := g.typeOf(ex.Args[0])
 			ac := g.genExpr(ex.Args[0])
+			if c, ok := g.optOptStr(ac, at, span); ok {
+				return c
+			}
 			switch at.Kind {
 			case "int":
 				return "v_i64_str(" + ac + ")"
@@ -7173,9 +7213,10 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 		fmt.Fprintf(w, "    putchar(')'); }\n")
 	case "option":
 		tmp := g.temp()
-		fmt.Fprintf(w, "    { %s %s = %s; if (!%s.some) { fputs(\"none\", stdout); } else { fputs(\"some(\", stdout); ", g.cType(t, span), tmp, code, tmp)
-		g.emitPrintValue(w, tmp+".val", t.Elem, span, true)
-		fmt.Fprintf(w, "    putchar(')'); } }\n")
+		// a present option prints as the value it holds
+		fmt.Fprintf(w, "    { %s %s = %s; if (!%s.some) { fputs(\"none\", stdout); } else { ", g.cType(t, span), tmp, code, tmp)
+		g.emitPrintValue(w, tmp+".val", t.Elem, span, quoted)
+		fmt.Fprintf(w, "    } }\n")
 	case "result":
 		tmp := g.temp()
 		fmt.Fprintf(w, "    { %s %s = %s; if (%s.ok) { fputs(\"Ok(\", stdout); ", g.cType(t, span), tmp, code, tmp)

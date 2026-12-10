@@ -191,7 +191,7 @@ func main() {
 		mb.WriteString("\tif __fails > 0 { os.Exit(1) }\n}\n")
 		gen.WriteString(mb.String())
 	}
-	return nativePrelude + gen.String(), nil
+	return nativePrelude + nativeOptionPrelude + gen.String(), nil
 }
 
 func (t *transpiler) fail(span Span, format string, args ...interface{}) {
@@ -679,7 +679,7 @@ func (t *transpiler) goType(typ *VType) string {
 	case "map":
 		return "*VDict"
 	case "option":
-		return "VOption"
+		return "any" // flat: the present value or nil (option_sema.go)
 	case "result":
 		return "VResult"
 	case "chan":
@@ -849,7 +849,7 @@ func zeroGo(t *transpiler, typ *VType) string {
 	case "decimal":
 		return "vDecimalZero()"
 	case "option":
-		return "VOption{}"
+		return "nil"
 	case "result":
 		return "VResult{}"
 	case "enum":
@@ -913,9 +913,17 @@ func (t *transpiler) convert(code string, from, to *VType) string {
 	}
 	if from.Kind == "none" {
 		if to.Kind == "option" {
-			return "VOption{}"
+			return "nil"
 		}
 		return code
+	}
+	if to.Kind == "option" {
+		// options are flat: any value is a present option
+		return code
+	}
+	if from.Kind == "option" {
+		// a narrowed option: the Go value is the present value as `any`
+		from = tAny
 	}
 	if from.Kind == "any" {
 		switch to.Kind {
@@ -981,11 +989,6 @@ func (t *transpiler) convert(code string, from, to *VType) string {
 			}
 		}
 		return code
-	}
-	// option<T> -> T? shouldn't pass the checker; fall back to assertion
-	if to.Kind == "option" && from.Kind != "option" {
-		// auto-wrap into VOption at runtime via helper IIFE
-		return "(func() VOption { return VOption{Some: true, Val: " + code + "} })()"
 	}
 	return code
 }

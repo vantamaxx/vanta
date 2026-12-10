@@ -287,7 +287,7 @@ print(g.next())
 print(g.next())
 g.close()
 print(g.next())
-`, "created\nmake 0\nsome(0)\nmake 1\nsome(1)\nnone\n")
+`, "created\nmake 0\n0\nmake 1\n1\nnone\n")
 }
 
 // Bug 6: the interpreter accepts the same moderately deep recursion as

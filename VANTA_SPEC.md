@@ -20,8 +20,17 @@ idiomatic, type-safe, LLVM-optimized Vanta (`.vt` or `.vanta`) in one pass.
 - Exact numerics: `bigint("12345...")`, `decimal("19.99")`
 - Interpolation: `"x=${x}, sum=${a + b}"`
 - Collections: `list<T>` (`[1, 2]`, unannotated `let mut xs = []` infers `T` from `.push(v)`), `map<K, V>` (`{"a": 1}`), `set<T>`, `array<i64|f64|u8>` (`array.f64([])`), `[T; N]` fixed value arrays, `(T1, T2)` tuples (`(1, "a")`, access `.0`, `.1`)
-- Option & Result: `T?`, `some(v)`, `none`, `x ?? default`, `obj?.field`, `ok(v)`, `err(e)`, `expr?` (early-return propagation on `Result` AND `Option`)
+- Option & Result: `T?`, `some(v)`, `none`, `x ?? default`, `obj?.field`, `ok(v)`, `err(e)`, `expr?` (early-return propagation on `Result` AND `Option`); options are specified below
 - Comprehensions & pipes: `[x * x for x in 0..10 if x % 2 == 0] |> map(x => x + 1) |> sum()`
+
+### Options (`T?`) — identical on all four backends
+- `T?` (also written `option<T>`) is `T` plus the single extra value `none`. There is no wrapper: a present option *is* its value. `some(v)` is `v` typed as `T?`; every `T` (and `list<T>`, `map<K, T>`) is accepted where `T?` (`list<T?>`, `map<K, T?>`) is expected.
+- Options do not nest: `T??` is `T?`, `some(none)` is `none`, `some(some(v))` is `some(v)`. So `xs.first()` on a `list<int?>` is `none` both for an empty list and for a leading `none` (check `xs.len()` to tell them apart), and `m.get(k)` on a `map<K, V?>` cannot distinguish a missing key from a stored `none`.
+- A present option prints, interpolates, `str()`s, `type()`s and `json.stringify`s exactly as its value (`print(some(5))` prints `5`); `none` prints `none` (json `null`). `some(1) == 1`, `none == none`, and `none` equals no present value.
+- Patterns: `some(p)` / `Some(p)` matches every value except `none` and matches `p` against it — whether the value came from `some(...)`, a `T?` return, a map lookup, a stdlib call, a channel or json. `none` matches only `none`. A `some(...)` pattern on a scrutinee whose static type is not an option (nor `any`/json) is a compile error.
+- Operations: `o.is_some()`, `o.is_none()`, `o.unwrap()` (catchable `called unwrap on none`), `o.unwrap_or(d)`, `o.map(f)`, `o ?? d`, `o?.field` / `o?.method()` (none when `o` is none; a field of type `F` reads as `F?`), `expr?` (returns `none` from the enclosing function). They are chosen by the static type, so `o.map(f)` on a `list<int>?` is the option's `map`, never the list's.
+- Flow narrowing: a local variable or parameter `x: T?` has type `T` (no unwrap needed) inside `if x != none { ... }` (also `none != x`, `x.is_some()`, the right operand of `x != none && ...`, and conditions combined with `&&`), in the `else` of `if x == none { ... } else { ... }` (and of `||`-combined `== none` tests), in the body of `while x != none { ... }`, and in the rest of the block after `if x == none { return }` (any branch that always `return`s, `throw`s, `break`s or `continue`s). Narrowing is dropped for a variable that is assigned or `&mut`-borrowed inside the region, or that any function or closure assigns from outside its own body. There is no `if let` / `while let`.
+- Dynamic boundaries: a value whose static type is `any` (json values, `any` parameters) flowing into an annotated `let`, a typed parameter or a typed return is checked at run time against `int`, `float` (an int is widened), `bool`, `string`, `T?` (json `null` is `none`), `list<T>` and `map<string, T>` (element-wise), failing with the catchable error `expected int value, got string` on every backend. Statically typed code is never checked.
 
 ## 3. Functions, Contracts, Memoization, Generics
 ```vanta

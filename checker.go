@@ -45,7 +45,13 @@ var (
 )
 
 func listOf(e *VType) *VType   { return &VType{Kind: "list", Elem: e} }
-func optionOf(e *VType) *VType { return &VType{Kind: "option", Elem: e} }
+// optionOf is T?. Options do not nest: (T?)? is T? (see option_sema.go).
+func optionOf(e *VType) *VType {
+	if e != nil && (e.Kind == "option" || e.Kind == "none") {
+		return e // options are flat: T?? is T?, some(none) is none
+	}
+	return &VType{Kind: "option", Elem: e}
+}
 func chanOf(e *VType) *VType   { return &VType{Kind: "chan", Elem: e} }
 func mapOf(k, v *VType) *VType { return &VType{Kind: "map", Key: k, Val: v} }
 func resultOf(ok, err *VType) *VType {
@@ -671,6 +677,14 @@ type Checker struct {
 	sbCount       int
 	repassDepth   int
 	repassed      bool
+	// option flow narrowing (option_sema.go): variables currently known to
+	// be present, uses of narrowed variables (-> the variable's option type),
+	// and names some function or closure assigns from outside its body
+	narrowed    map[*sym]*VType
+	narrowUses  map[Expr]*VType
+	capAssigned map[string]bool
+	keepOption  Expr // receiver of an option method: not narrowed
+	optCalls    map[*CallExpr]bool // o?.m() calls on an option receiver
 	fnScope       map[*FnDecl]*scope
 	modScope      map[*VType]*scope // imported file module -> its top-level scope
 	callResolved  bool              // the call being processed resolved to a checked body
@@ -1600,6 +1614,12 @@ func (c *Checker) checkStmtSeq(stmts []Stmt, s *scope, allowNLL bool, wantVal bo
 		lastIdx, pinned = computeBlockLastUses(stmts)
 	}
 	var last *VType = tVoid
+	var restores []func()
+	defer func() {
+		for j := len(restores) - 1; j >= 0; j-- {
+			restores[j]()
+		}
+	}()
 	for i, st := range stmts {
 		if !wantVal || i < len(stmts)-1 {
 			if es, ok := st.(*ExprStmt); ok {
@@ -1610,6 +1630,9 @@ func (c *Checker) checkStmtSeq(stmts []Stmt, s *scope, allowNLL bool, wantVal bo
 			}
 		}
 		last = c.checkStmt(st, s)
+		if facts := c.guardFacts(st, s); len(facts) > 0 && i+1 < len(stmts) {
+			restores = append(restores, c.narrowIn(facts, stmts[i+1:]))
+		}
 		if allowNLL {
 			if ls, ok := st.(*LetStmt); ok && !pinned[ls] {
 				if li, has := lastIdx[ls]; has && li > i {
@@ -1633,6 +1656,7 @@ func (c *Checker) checkStmtSeq(stmts []Stmt, s *scope, allowNLL bool, wantVal bo
 
 func (c *Checker) checkStmts(stmts []Stmt, s *scope, top bool) *VType {
 	if top {
+		c.collectCapturedAssigns(stmts)
 		c.preRegister(stmts, s)
 	}
 	return c.checkStmtSeq(stmts, s, true, false)
@@ -1684,6 +1708,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 					c.errAt(d.GetSpan(), "type mismatch: cannot assign %s to '%s' of type %s", rt, d.Name, vt)
 				} else {
 					c.checkMixedAgainst(vt, d.Value, d.GetSpan(), "'"+d.Name+"'")
+					c.noteDynBoundary(d.Value, rt, vt)
 				}
 			} else {
 				vt = et
@@ -1898,6 +1923,8 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			}
 			if exp != nil && exp.Kind != "any" && !c.compatibleT(exp, vt) {
 				c.errAt(d.GetSpan(), "return type mismatch: expected %s, got %s", exp, vt)
+			} else if exp != nil && d.Value != nil {
+				c.noteDynBoundary(d.Value, vt, exp)
 			}
 		}
 		return tVoid
@@ -1909,8 +1936,11 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		c.loopDepth++
 		snapW := c.snapFreed()
 		lf := c.enterLoop(s)
+		wFacts, _ := c.condFacts(d.Cond, s)
+		restoreW := c.narrowIn(wFacts, d.Body, d.Cond)
 		c.checkBlockBodyVoid(d.Body, s)
 		c.aliasLoopRepass(lf, func() { c.checkBlockBodyVoid(d.Body, s) })
+		restoreW()
 		c.exitLoop(lf)
 		c.freedArenas = unionFreed(snapW, c.freedArenas)
 		c.loopDepth--
@@ -2706,6 +2736,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			}
 			return tAny
 		case "option":
+			ex.OnOption = true
 			if et.Elem != nil {
 				return et.Elem
 			}
@@ -2758,6 +2789,9 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			// generic type param referenced as value: treat as any
 			if sy.typ.Kind == "typevar" {
 				return tAny
+			}
+			if nt := c.narrowedType(ex, sy); nt != nil {
+				return nt
 			}
 			return sy.typ
 		}
@@ -2862,7 +2896,14 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		}
 		return tAny
 	case *CallExpr:
-		return c.checkCall(ex, s)
+		t := c.checkCall(ex, s)
+		if fe, ok := ex.Fn.(*FieldExpr); ok && fe.Optional && c.optCalls[ex] {
+			// o?.m(): none when o is none
+			if t != nil && t.Kind != "any" && t.Kind != "typevar" && t.Kind != "void" {
+				return optionOf(t)
+			}
+		}
+		return t
 	case *IndexExpr:
 		ot := c.checkExpr(ex.Obj, s)
 		if ot.Kind == "ref" {
@@ -2920,7 +2961,10 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		}
 		snapF := c.snapFreed()
 		movedBefore := c.snapMoved()
+		factsT, factsF := c.condFacts(ex.Cond, s)
+		restoreT := c.narrowIn(factsT, ex.Then)
 		tt := c.checkBlockBodyWantVal(ex.Then, s, wantVal)
+		restoreT()
 		thenFreed := c.snapFreed()
 		thenMoved := c.moved
 		c.freedArenas = snapF
@@ -2929,7 +2973,9 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		hasElse := ex.Else != nil
 		if hasElse {
 			c.moved = unionMoved(movedBefore, nil)
+			restoreF := c.narrowIn(factsF, ex.Else)
 			et = c.checkBlockBodyWantVal(ex.Else, s, wantVal)
+			restoreF()
 		}
 		// merge move state: a branch that never falls through contributes nothing
 		thenDiv, elseDiv := stmtsDiverge(ex.Then), hasElse && stmtsDiverge(ex.Else)
@@ -3162,7 +3208,19 @@ func (c *Checker) checkBinary(ex *BinaryExpr, s *scope) *VType {
 		return unify(lt, rt)
 	}
 	lt := c.checkExpr(ex.Left, s)
-	rt := c.checkExpr(ex.Right, s)
+	var rt *VType
+	if ex.Op == "&&" || ex.Op == "||" {
+		ft, ff := c.condFacts(ex.Left, s)
+		facts := ft
+		if ex.Op == "||" {
+			facts = ff
+		}
+		restore := c.narrowIn(facts, nil, ex.Right)
+		rt = c.checkExpr(ex.Right, s)
+		restore()
+	} else {
+		rt = c.checkExpr(ex.Right, s)
+	}
 	if c.refinedType(ex.Left, lt).Kind == "void" || c.refinedType(ex.Right, rt).Kind == "void" {
 		switch ex.Op {
 		case "+", "-", "*", "/", "%", "**", "<", "<=", ">", ">=":
@@ -3315,6 +3373,7 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 			c.errAt(ex.GetSpan(), "cannot assign to builtin '%s'", tgt.Name)
 			return vt
 		}
+		c.dropNarrowing(sy)
 		if !sy.mutable {
 			c.errAt(ex.GetSpan(), "cannot assign to immutable '%s' (declare it with 'let mut')", tgt.Name)
 			return vt
@@ -3794,6 +3853,7 @@ func (c *Checker) checkField(ex *FieldExpr, s *scope) *VType {
 			}
 		}
 	}
+	c.keepOptionRecv(ex)
 	ot := c.checkExpr(ex.Obj, s)
 	c.fieldReadSym, c.fieldReadPath = prevSym, prevPath
 	if ex.Optional {
@@ -3803,6 +3863,10 @@ func (c *Checker) checkField(ex *FieldExpr, s *scope) *VType {
 			if inner == nil {
 				return tAny
 			}
+			// o?.f is none when o is none: a field of type T reads as T?
+			if inner.Kind != "fn" && inner.Kind != "any" && inner.Kind != "typevar" && inner.Kind != "void" {
+				return optionOf(inner)
+			}
 			return inner
 		}
 		if ot.Kind == "any" {
@@ -3811,6 +3875,7 @@ func (c *Checker) checkField(ex *FieldExpr, s *scope) *VType {
 		// ?. on non-option: still allowed, type = field type
 		return c.fieldTypeOn(ot, ex.Name, ex.GetSpan())
 	}
+	c.noteOptionMethod(ex, ot)
 	return c.fieldTypeOn(ot, ex.Name, ex.GetSpan())
 }
 
@@ -4109,7 +4174,16 @@ normalCall:
 	var calleeT *VType
 	var methodDecl *FnDecl
 	if fe, ok := ex.Fn.(*FieldExpr); ok {
+		c.keepOptionRecv(fe)
 		recvType = c.checkExpr(fe.Obj, s)
+		if fe.Optional && recvType.Kind == "option" && recvType.Elem != nil {
+			// o?.m(...) calls T's method on a present o
+			recvType = recvType.Elem
+			if c.optCalls == nil {
+				c.optCalls = map[*CallExpr]bool{}
+			}
+			c.optCalls[ex] = true
+		}
 		if recvType.Kind == "ref" && !recvType.Mutable {
 			switch fe.Name {
 			case "push", "pop", "sort", "delete", "set", "insert", "remove", "clear", "add":
@@ -4144,6 +4218,9 @@ normalCall:
 			}
 		}
 		isMethod = true
+		if !fe.Optional {
+			c.noteOptionMethod(fe, unwrappedRecv)
+		}
 		calleeT = c.fieldTypeOn(recvType, fe.Name, fe.GetSpan())
 		// methodTypeOn includes self as first param for struct/enum methods; drop it for arg checking
 		if (unwrappedRecv.Kind == "struct" || unwrappedRecv.Kind == "enum") && calleeT != nil && calleeT.Kind == "fn" && len(calleeT.Params) > 0 {
@@ -4386,6 +4463,8 @@ normalCall:
 					at = c.refinedType(ex.Args[i], at)
 					if pt.Kind != "any" && pt.Kind != "typevar" && !c.compatibleT(pt, at) {
 						c.errAt(ex.Args[i].GetSpan(), "argument %d: expected %s, got %s", i+1, pt, at)
+					} else if calleeT.UserFn {
+						c.noteDynBoundary(ex.Args[i], at, pt)
 					}
 				}
 			}
@@ -4976,6 +5055,8 @@ func (c *Checker) bindPattern(pat Pattern, scrut *VType, s *scope) {
 		var inner *VType = tAny
 		if scrut.Kind == "option" {
 			inner = scrut.Elem
+		} else if scrut.Kind != "any" && scrut.Kind != "typevar" && scrut.Kind != "none" && scrut.Kind != "json" {
+			c.errAt(pp.GetSpan(), "some(...) pattern cannot match a value of non-option type %s", scrut)
 		}
 		c.bindPattern(pp.Inner, inner, s)
 	case *PatOk:

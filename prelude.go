@@ -654,10 +654,7 @@ func vTypeName(v any) string {
 	case *VDict:
 		return "map"
 	case VOption:
-		if !t.Some {
-			return "none"
-		}
-		return "option"
+		return vTypeName(vOptNorm(t))
 	case VResult:
 		return "result"
 	case *VRawPtr:
@@ -776,13 +773,7 @@ func vWriteStr(sb *strings.Builder, v any, quoted bool) {
 		}
 		sb.WriteString("}")
 	case VOption:
-		if !t.Some {
-			sb.WriteString("none")
-		} else {
-			sb.WriteString("some(")
-			vWriteStr(sb, t.Val, true)
-			sb.WriteString(")")
-		}
+		vWriteStr(sb, vOptNorm(t), quoted)
 	case VResult:
 		if t.Ok {
 			sb.WriteString("Ok(")
@@ -2097,9 +2088,9 @@ func vCallMethod(recv any, name string, args ...any) any {
 			return out
 		case "get":
 			if v, ok := r.M[args[0]]; ok {
-				return VOption{Some: true, Val: v}
+				return v
 			}
-			return VOption{Some: false}
+			return nil
 		case "has":
 			_, found := r.M[args[0]]
 			return found
@@ -2483,7 +2474,7 @@ func vCallMethod(recv any, name string, args ...any) any {
 			if !ok {
 				return nil
 			}
-			return VOption{Some: true, Val: val}
+			return val
 		case "close":
 			r.Close()
 			return nil
@@ -2540,25 +2531,13 @@ func vCallMethod(recv any, name string, args ...any) any {
 		}
 	case VOption:
 		switch name {
-		case "unwrap":
-			if !r.Some {
-				vThrowf("called unwrap on none")
-			}
-			return r.Val
-		case "unwrap_or":
-			if !r.Some {
-				return args[0]
-			}
-			return r.Val
-		case "is_some":
-			return r.Some
-		case "is_none":
-			return !r.Some
-		case "map":
-			if !r.Some {
-				return VOption{Some: false}
-			}
-			return VOption{Some: true, Val: vCall1(args[0], r.Val)}
+		case "unwrap", "unwrap_or", "is_some", "is_none", "map":
+			return vOptMethod(r, name, args...)
+		}
+	case nil:
+		switch name {
+		case "unwrap", "unwrap_or", "is_some", "is_none", "map":
+			return vOptMethod(nil, name, args...)
 		}
 	case VResult:
 		switch name {
@@ -2665,11 +2644,8 @@ func vFiberJoin(f *VFiber) any {
 	return f.result
 }
 
-func vIsSome(v any) bool {
-	o, ok := v.(VOption)
-	return ok && o.Some
-}
-func vUnwrapSome(v any) any { return v.(VOption).Val }
+func vIsSome(v any) bool    { return vOptNorm(v) != nil }
+func vUnwrapSome(v any) any { return vOptNorm(v) }
 func vIsOk(v any) bool {
 	r, ok := v.(VResult)
 	return ok && r.Ok

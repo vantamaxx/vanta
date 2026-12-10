@@ -1333,6 +1333,7 @@ type optCodegen struct {
 	inGenerator     bool
 	genStructName   string
 	usesUnicodeCase bool
+	gen             *optGenState // monomorphized generics (opt_generics.go)
 }
 
 var cKeywords = map[string]bool{
@@ -1402,6 +1403,7 @@ func (g *optCodegen) popScope() {
 }
 
 func (g *optCodegen) defineVar(name string, v *optVar) {
+	v.typ = g.genLower(v.typ)
 	g.scopes[len(g.scopes)-1][name] = v
 	if v.typ != nil && v.typ.Kind == "struct" && g.structDrops[v.typ.Name] {
 		g.dropScopes[len(g.dropScopes)-1] = append(g.dropScopes[len(g.dropScopes)-1], name)
@@ -1420,9 +1422,9 @@ func (g *optCodegen) lookupVar(name string) *optVar {
 func (g *optCodegen) typeOf(e Expr) *VType {
 	res := g.typeOfRaw(e)
 	if len(g.monoSubst) > 0 && res != nil {
-		return substTypeVars(res, g.monoSubst)
+		res = substTypeVars(res, g.monoSubst)
 	}
-	return res
+	return g.genRefine(e, res)
 }
 
 func (g *optCodegen) typeOfRaw(e Expr) *VType {
@@ -1482,6 +1484,9 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 			}
 		}
 		if fe, ok2 := ce.Fn.(*FieldExpr); ok2 {
+			if mr := g.genMethodRetType(ce); mr != nil {
+				return mr
+			}
 			if fe.Name == "map" && len(ce.Args) == 1 {
 				ot := g.typeOf(fe.Obj)
 				if ot.Kind == "ref" {
@@ -1628,6 +1633,12 @@ func (g *optCodegen) cType(t *VType, span Span) string {
 	if t == nil {
 		g.fail(span, "missing static type (annotate or use --native)")
 	}
+	if g.gen != nil && (t.Kind == "struct" || t.Kind == "enum" || t.Kind == "typevar") {
+		t = g.genLower(t)
+		if t.Kind == "typevar" || (t.Kind == "struct" && g.gen.structs[t.Name] != nil) || (t.Kind == "enum" && g.gen.enums[t.Name] != nil) {
+			g.fail(span, "cannot determine the concrete type of %s in --opt (annotate it)", t)
+		}
+	}
 	switch t.Kind {
 	case "int":
 		return "int64_t"
@@ -1672,6 +1683,9 @@ func (g *optCodegen) cType(t *VType, span Span) string {
 			}
 			name := fmt.Sprintf("VVec_T%d", len(g.emittedVecs)+1)
 			g.emittedVecs[ec] = name
+			if g.genVecOfIncomplete(name, ec, g.genLower(t.Elem)) {
+				return name
+			}
 			fmt.Fprintf(&g.typeDecls, "DEFINE_VVEC(%s, %s)\n", name, ec)
 			return name
 		}
@@ -1910,6 +1924,7 @@ func (g *optCodegen) optMapOf(e Expr) *VType {
 // (the implementation of copy(x)); helpers are generated on demand, one per
 // C type.
 func (g *optCodegen) copyFn(t *VType, span Span) string {
+	t = g.genLower(t)
 	ct := g.cType(t, span)
 	if g.copyFns == nil {
 		g.copyFns = map[string]string{}
@@ -2061,6 +2076,7 @@ type optBuildOpts struct {
 	Debug        bool
 	Lib          bool
 	Freestanding bool
+	MonoReport   *[]string // when set, receives the generic instantiations (opt_generics.go)
 }
 
 const optFreestandingHeader = `#include <stdint.h>
@@ -2213,13 +2229,14 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		srcFile:       absSrc,
 	}
 	g.pushScope()
+	g.genInit()
 
 	// 1. Emit struct and enum type declarations
 	for _, st := range prog {
 		switch d := st.(type) {
 		case *StructDecl:
 			if len(d.Generics) > 0 {
-				g.fail(d.GetSpan(), "generic structs are not yet supported in --opt (use --native)")
+				continue // monomorphized per instance (opt_generics.go)
 			}
 			info := g.structInfos[d.Name]
 			for _, fname := range info.fieldOrder {
@@ -2244,6 +2261,9 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			}
 			fmt.Fprintf(&g.fnDefs, "    putchar(')');\n}\n")
 		case *EnumDecl:
+			if len(d.Generics) > 0 {
+				continue // monomorphized per instance (opt_generics.go)
+			}
 			info := g.enumInfos[d.Name]
 			for _, vname := range info.variantOrder {
 				for _, ft := range info.variants[vname] {
@@ -2345,7 +2365,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				}
 			}
 			if d.RetType == nil {
-				sig.Ret = g.inferRetType(d.Body)
+				sig.Ret = g.genInferRet(d.Body)
 			}
 			g.fnSigs[d.Name] = sig
 			g.defineVar(d.Name, &optVar{cName: "fn_" + d.Name, typ: sig, isDirectFn: true})
@@ -2359,10 +2379,16 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			}
 			fmt.Fprintf(&g.fnDecls, "static %s fn_%s(%s);\n", retC, d.Name, strings.Join(ps, ", "))
 		case *ImplDecl:
+			if g.genSkipImpl(d) {
+				continue
+			}
 			for _, m := range d.Methods {
+				if len(m.Generics) > 0 {
+					continue
+				}
 				sig := chk.fnSigOfDecl(m, d.TypeName)
 				if m.RetType == nil {
-					sig.Ret = g.inferRetType(m.Body)
+					sig.Ret = g.genInferRet(m.Body)
 				}
 				var selfT *VType
 				if _, isE := g.enumInfos[d.TypeName]; isE {
@@ -2405,6 +2431,9 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			}
 			g.curRequires, g.curEnsures, g.curFnName = nil, nil, ""
 		case *ImplDecl:
+			if g.genSkipImpl(d) {
+				continue
+			}
 			isEnum := g.enumInfos[d.TypeName] != nil
 			pfx := "S_"
 			var selfT *VType = &VType{Kind: "struct", Name: d.TypeName}
@@ -2413,9 +2442,12 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				selfT = &VType{Kind: "enum", Name: d.TypeName}
 			}
 			for _, m := range d.Methods {
+				if len(m.Generics) > 0 {
+					continue
+				}
 				sig := chk.fnSigOfDecl(m, d.TypeName)
 				if m.RetType == nil {
-					sig.Ret = g.inferRetType(m.Body)
+					sig.Ret = g.genInferRet(m.Body)
 				}
 				sig.Params[0] = selfT
 				if g.selfByRef[d.TypeName+"."+m.Name] {
@@ -2471,6 +2503,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 	g.tryFrames, g.loopTryBase = savedFrames, savedLoops
 	g.boxLocals = savedBox
 	g.popScope()
+	g.genFinish()
 
 	var out strings.Builder
 	if opts.Freestanding {
@@ -3749,7 +3782,7 @@ func (g *optCodegen) genLambda(ex *FnExpr, span Span) string {
 	for i, prm := range ex.Params {
 		var pt *VType
 		if prm.Type != nil {
-			pt = g.chk.resolveType(prm.Type)
+			pt = g.genResolveType(prm.Type)
 		} else if ft != nil && ft.Kind == "fn" && i < len(ft.Params) {
 			pt = ft.Params[i]
 		}
@@ -3760,7 +3793,7 @@ func (g *optCodegen) genLambda(ex *FnExpr, span Span) string {
 	}
 	var retT *VType
 	if ex.RetType != nil {
-		retT = g.chk.resolveType(ex.RetType)
+		retT = g.genResolveType(ex.RetType)
 	} else if ft != nil && ft.Kind == "fn" && ft.Ret != nil && ft.Ret.Kind != "any" {
 		retT = ft.Ret
 	} else {
@@ -4099,7 +4132,7 @@ func (g *optCodegen) genStmt(st Stmt) {
 	case *LetStmt:
 		var vt *VType
 		if d.Type != nil {
-			vt = g.chk.resolveType(d.Type)
+			vt = g.genResolveType(d.Type)
 		} else if d.Value != nil {
 			vt = g.typeOf(d.Value)
 		} else {
@@ -4200,7 +4233,7 @@ func (g *optCodegen) genStmt(st Stmt) {
 			}
 		}
 		if d.RetType == nil {
-			sig.Ret = g.inferRetType(d.Body)
+			sig.Ret = g.genInferRet(d.Body)
 		}
 		fnC := g.cType(sig, span)
 		free, _ := optFreeVarsAndBoxes(d.Params, d.Body, map[string]bool{})
@@ -5423,6 +5456,7 @@ func (g *optCodegen) genCond(e Expr) string {
 }
 
 func (g *optCodegen) eqExpr(lc, rc string, t *VType, span Span) string {
+	t = g.genEqType(t, span)
 	switch t.Kind {
 	case "int", "float", "bool":
 		return "(" + lc + " == " + rc + ")"
@@ -5678,6 +5712,7 @@ func (g *optCodegen) genExpr(e Expr) string {
 // genExprAs generates e converted to the expected type want. Empty list / map
 // literals carry no element type of their own and take it from want.
 func (g *optCodegen) genExprAs(e Expr, want *VType, span Span) string {
+	g.genSetWant(e, want)
 	if want != nil {
 		switch lit := e.(type) {
 		case *ListLit:
@@ -5852,6 +5887,7 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 	}
 	rt := g.typeOf(ex.Obj)
 	if rt.Kind == "enumtype" {
+		rt = &VType{Kind: "enumtype", Name: g.genEnumInstName(ex, rt.Name)}
 		info := g.enumInfos[rt.Name]
 		vi := enumVariantIndex(info, ex.Name)
 		return fmt.Sprintf("(E_%s){.tag = %d}", rt.Name, vi)
@@ -5909,6 +5945,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			return "&" + g.genExpr(fe.Obj)
 		}
 		if rt.Kind == "enumtype" {
+			rt = &VType{Kind: "enumtype", Name: g.genEnumInstName(ex, rt.Name)}
 			info := g.enumInfos[rt.Name]
 			vi := enumVariantIndex(info, fe.Name)
 			fts := info.variants[fe.Name]
@@ -5921,7 +5958,11 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			}
 			return fmt.Sprintf("(E_%s){.tag = %d, .u = {.v%d = {%s}}}", rt.Name, vi, vi, strings.Join(parts, ", "))
 		}
+		if code, ok := g.genGenericMethodCall(rt, fe, ex, span, recvVal, recvPtr, isRefRecv); ok {
+			return code
+		}
 		if rt.Kind == "enum" {
+			g.genPrepareMethod(rt, fe.Name, span)
 			info := g.enumInfos[rt.Name]
 			sig := info.methods[fe.Name]
 			args := []string{recvVal()}
@@ -5935,6 +5976,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			return fmt.Sprintf("E_%s_%s(%s)", rt.Name, fe.Name, strings.Join(args, ", "))
 		}
 		if rt.Kind == "struct" {
+			g.genPrepareMethod(rt, fe.Name, span)
 			info := g.structInfos[rt.Name]
 			if sig := info.methods[fe.Name]; sig != nil {
 				args := []string{""}
@@ -6249,6 +6291,9 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 	if ve, ok := ex.Fn.(*VarExpr); ok {
 		name := ve.Name
 		// Struct construction
+		if g.lookupVar(name) == nil {
+			name = g.genStructCtorName(ex, name)
+		}
 		if info, isS := g.structInfos[name]; isS {
 			vals := map[string]string{}
 			hasNamed := false
@@ -6678,39 +6723,26 @@ func (g *optCodegen) inferGenericSubst(gd *FnDecl, ex *CallExpr) map[string]*VTy
 	g.chk.generics = gd.Generics
 	sig := g.chk.fnSigOfDecl(gd, "")
 	g.chk.generics = savedGen
-	var matchT func(paramT, argT *VType)
-	matchT = func(paramT, argT *VType) {
-		if paramT == nil || argT == nil {
-			return
-		}
-		if paramT.Kind == "typevar" {
-			if _, ok := subst[paramT.Name]; !ok && argT.Kind != "any" && argT.Kind != "typevar" {
-				subst[paramT.Name] = argT
-			}
-			return
-		}
-		if paramT.Kind == "list" && argT.Kind == "list" {
-			matchT(paramT.Elem, argT.Elem)
-		} else if paramT.Kind == "option" && argT.Kind == "option" {
-			matchT(paramT.Elem, argT.Elem)
+	for i, pt := range sig.Params {
+		if i < len(ex.Args) {
+			g.genBind(pt, g.typeOf(ex.Args[i]), subst)
 		}
 	}
 	for i, pt := range sig.Params {
 		if i < len(ex.Args) {
-			matchT(pt, g.typeOf(ex.Args[i]))
+			g.genBindLambda(pt, ex.Args[i], subst)
 		}
+	}
+	if w := g.gen.want[ex]; w != nil {
+		g.genBind(sig.Ret, w, subst)
 	}
 	for _, gn := range gd.Generics {
 		if _, ok := subst[gn]; !ok {
-			subst[gn] = tInt
+			g.genUnboundTypeParam(gd, sig, gn, ex)
+			subst[gn] = tInt // not in the signature: no value of it ever exists
 		}
 	}
 	return subst
-}
-
-func mangleCType(ct string) string {
-	r := strings.NewReplacer("*", "ptr", " ", "_")
-	return r.Replace(ct)
 }
 
 func (g *optCodegen) genMonoCall(gd *FnDecl, ex *CallExpr, span Span) string {
@@ -6720,15 +6752,17 @@ func (g *optCodegen) genMonoCall(gd *FnDecl, ex *CallExpr, span Span) string {
 	rawSig := g.chk.fnSigOfDecl(gd, "")
 	g.chk.generics = savedGen
 
-	concreteSig := &VType{Kind: "fn", Ret: substTypeVars(rawSig.Ret, subst)}
+	concreteSig := &VType{Kind: "fn", Ret: g.genLower(substTypeVars(rawSig.Ret, subst))}
 	for _, pt := range rawSig.Params {
-		concreteSig.Params = append(concreteSig.Params, substTypeVars(pt, subst))
+		concreteSig.Params = append(concreteSig.Params, g.genLower(substTypeVars(pt, subst)))
 	}
-	var suffixParts []string
-	for _, gn := range gd.Generics {
-		suffixParts = append(suffixParts, mangleCType(g.cType(subst[gn], span)))
+	if gd.RetType == nil {
+		savedSubst := g.monoSubst
+		g.monoSubst = subst
+		concreteSig.Ret = g.genInferRet(gd.Body)
+		g.monoSubst = savedSubst
 	}
-	mangled := "fn_" + gd.Name + "__" + strings.Join(suffixParts, "_")
+	mangled := g.genFnName(gd, subst)
 
 	if !g.monoDone[mangled] {
 		g.monoDone[mangled] = true
@@ -6746,10 +6780,14 @@ func (g *optCodegen) genMonoCall(gd *FnDecl, ex *CallExpr, span Span) string {
 		savedReq, savedEns, savedFnN := g.curRequires, g.curEnsures, g.curFnName
 		savedScopes, savedDrops := g.scopes, g.dropScopes
 		g.monoSubst = subst
+		g.chk.generics = gd.Generics
+		savedWant := g.genEnterCtx()
 		g.curRequires, g.curEnsures, g.curFnName = gd.Requires, gd.Ensures, gd.Name
 		g.scopes = []map[string]*optVar{savedScopes[0]}
 		g.dropScopes = [][]string{nil}
 		g.emitFnDef(mangled, gd.Params, concreteSig, gd.Body, gd.GetSpan(), false)
+		g.genLeaveCtx(savedWant)
+		g.chk.generics = savedGen
 		g.scopes, g.dropScopes = savedScopes, savedDrops
 		g.curRequires, g.curEnsures, g.curFnName = savedReq, savedEns, savedFnN
 		g.monoSubst = savedSubst
@@ -6901,6 +6939,7 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 	if t == nil {
 		return
 	}
+	t = g.genPrintType(t)
 	switch t.Kind {
 	case "ref":
 		g.emitPrintValue(w, "(*("+code+"))", t.Elem, span, quoted)
@@ -7071,7 +7110,7 @@ func (g *optCodegen) genPatCheck(pat Pattern, cur string, curT *VType, span Span
 		}
 		return conds
 	case *PatEnum:
-		info := g.enumInfos[pp.EnumName]
+		info := g.enumInfos[g.genPatEnumName(pp.EnumName, curT)]
 		vi := enumVariantIndex(info, pp.Variant)
 		fts := info.variants[pp.Variant]
 		conds := []string{fmt.Sprintf("(%s.tag == %d)", cur, vi)}

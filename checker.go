@@ -1180,6 +1180,9 @@ func (c *Checker) preRegister(stmts []Stmt, s *scope) {
 				c.enums = map[string]*enumInfo{}
 			}
 			info := &enumInfo{name: d.Name, generics: d.Generics, variants: map[string][]*VType{}, methods: map[string]*VType{}}
+			// registered before its variants are resolved, so a recursive
+			// variant (Node(list<Tree<T>>)) refers to this enum
+			c.enums[d.Name] = info
 			saved := c.generics
 			c.generics = append([]string{}, d.Generics...)
 			for _, v := range d.Variants {
@@ -1733,7 +1736,13 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 				m.Params[0].Type = &TypeExpr{Kind: TypNamed, Name: d.TypeName, Pos: m.Params[0].Pos}
 			}
 			c.pendingFx = m
-			retT := c.checkFnBody(m.Params, m.RetType, m.Generics, m.Body, s, m.GetSpan())
+			// the impl's type parameters (impl Box<T>) are in scope in the
+			// method bodies, as they are in the method signatures
+			gens := m.Generics
+			if implGens := c.implGenerics(d); len(implGens) > 0 {
+				gens = append(append([]string{}, implGens...), m.Generics...)
+			}
+			retT := c.checkFnBody(m.Params, m.RetType, gens, m.Body, s, m.GetSpan())
 			if m.RetType == nil && ContainsYield(m.Body) {
 				if einfo, isEnum := c.enums[d.TypeName]; isEnum {
 					if sig := einfo.methods[m.Name]; sig != nil {
@@ -3796,6 +3805,12 @@ func (c *Checker) fieldTypeOn(ot *VType, name string, span Span) *VType {
 								m[g] = ot.TypeArgs[i]
 							}
 						}
+						// substitute the declared field type: StructFields may
+						// already be in terms of another instantiation's
+						// parameters (Pair<B, A> inside impl Pair<A, B>)
+						if dt, ok2 := info.fields[name]; ok2 {
+							ft = dt
+						}
 						return substTypeVars(ft, m)
 					}
 				}
@@ -4121,6 +4136,45 @@ normalCall:
 			}
 		}
 	}
+	// A generic function taking a callback (fn apply<T, U>(xs: list<T>,
+	// f: fn(T) -> U)): bind the type parameters from the other arguments
+	// first, then type an untyped lambda (x => x * 2) with them.
+	if calleeT != nil && calleeT.Kind == "fn" && !calleeT.Variadic && len(calleeT.Params) == len(ex.Args) && hasTypeVar(calleeT) {
+		hasLambda := false
+		for _, a := range ex.Args {
+			if _, isFn := a.(*FnExpr); isFn {
+				hasLambda = true
+			}
+		}
+		if hasLambda {
+			binds := map[string]*VType{}
+			for i, a := range ex.Args {
+				if _, isFn := a.(*FnExpr); isFn {
+					continue
+				}
+				checkWithHints(i, nil)
+				bindTypeVars(calleeT.Params[i], c.refinedType(a, argTypes[i]), binds)
+			}
+			for i, a := range ex.Args {
+				fx, isFn := a.(*FnExpr)
+				pt := calleeT.Params[i]
+				if !isFn || pt == nil || pt.Kind != "fn" || len(pt.Params) != len(fx.Params) {
+					continue
+				}
+				hints := make([]*VType, len(pt.Params))
+				known := true
+				for j, p := range pt.Params {
+					hints[j] = substTypeVarsDeep(p, binds)
+					if hasTypeVar(hints[j]) || !isConcrete(hints[j]) {
+						known = false
+					}
+				}
+				if known {
+					checkWithHints(i, hints)
+				}
+			}
+		}
+	}
 	for i := range ex.Args {
 		checkWithHints(i, nil)
 	}
@@ -4241,6 +4295,15 @@ normalCall:
 				conc := substTypeVarsDeep(calleeT.Ret, binds)
 				c.noteRefined(ex, conc)
 				if calleeT.Ret != nil && calleeT.Ret.Kind == "enum" {
+					return conc
+				}
+				if calleeT.Ret != nil && hasTypeVar(calleeT.Ret) && !hasTypeVar(conc) && isConcrete(conc) {
+					// the result is fully determined by the arguments: give
+					// it its concrete type (T -> int, Pair<A, B> ->
+					// Pair<int, string> with typed fields and methods)
+					if conc.Kind == "struct" && len(conc.TypeArgs) > 0 {
+						return c.withStructFields(conc)
+					}
 					return conc
 				}
 			}
@@ -6200,6 +6263,19 @@ func bindTypeVars(pt, at *VType, m map[string]*VType) (string, *VType, *VType) {
 				}
 			}
 		}
+	case "fn":
+		// fn(T) -> U against a concrete function value: bind through the
+		// parameter and result types (a closure passed to a generic function)
+		if at.Kind == "fn" && len(at.Params) == len(pt.Params) {
+			for i := range pt.Params {
+				if tv, a, b := bindTypeVars(pt.Params[i], at.Params[i], m); tv != "" {
+					return tv, a, b
+				}
+			}
+			if at.Ret != nil && at.Ret.Kind != "void" {
+				return bindTypeVars(pt.Ret, at.Ret, m)
+			}
+		}
 	case "struct", "enum":
 		if at.Kind == pt.Kind && at.Name == pt.Name && len(pt.TypeArgs) == len(at.TypeArgs) {
 			for i := range pt.TypeArgs {
@@ -7391,4 +7467,39 @@ func (c *Checker) scanParamMut(info *fnInfo) bool {
 		}
 	})
 	return changed
+}
+
+// withStructFields returns a generic struct instance type whose StructFields
+// are substituted with its TypeArgs.
+func (c *Checker) withStructFields(t *VType) *VType {
+	info := c.structs[t.Name]
+	if info == nil || len(info.generics) != len(t.TypeArgs) {
+		return t
+	}
+	m := map[string]*VType{}
+	for i, g := range info.generics {
+		m[g] = t.TypeArgs[i]
+	}
+	nt := *t
+	nt.StructFields = make(map[string]*VType, len(info.fields))
+	for k, ft := range info.fields {
+		nt.StructFields[k] = substTypeVars(ft, m)
+	}
+	nt.FieldOrder = info.fieldOrder
+	return &nt
+}
+
+// implGenerics returns the type parameter names of an impl block: its own
+// (impl Box<T>) or, when it declares none, those of the generic type.
+func (c *Checker) implGenerics(d *ImplDecl) []string {
+	if len(d.Generics) > 0 {
+		return d.Generics
+	}
+	if info := c.structs[d.TypeName]; info != nil && len(info.generics) > 0 {
+		return info.generics
+	}
+	if info := c.enums[d.TypeName]; info != nil && len(info.generics) > 0 {
+		return info.generics
+	}
+	return nil
 }

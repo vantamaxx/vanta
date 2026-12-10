@@ -391,6 +391,11 @@ func vIterator(v any) func() (any, bool) {
 	switch c := v.(type) {
 	case *VGenerator:
 		return func() (any, bool) { return pGenNext(c) }
+	case chan any:
+		return func() (any, bool) {
+			x, ok := <-c
+			return x, ok
+		}
 	case *VList:
 		i := 0
 		return func() (any, bool) {
@@ -1847,11 +1852,56 @@ func vSortedList(l any) any {
 	return out
 }
 
-// vCallMethod dispatches builtin methods (list/string/map/option/result/fiber).
+// vMakeChan creates a channel with the given buffer capacity.
+func vMakeChan(capacity int64) chan any {
+	if capacity < 0 {
+		vThrowf("chan capacity must be >= 0")
+	}
+	return make(chan any, capacity)
+}
+
+// vChanSend sends on a channel; sending on a closed channel is a catchable error.
+func vChanSend(c chan any, v any) {
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				vThrowf("send on closed channel")
+			}
+		}()
+		c <- v
+	}()
+}
+
+// vChanRecv implements a receive (<-ch): receiving from a closed, drained channel is a catchable error.
+func vChanRecv(c chan any) any {
+	v, ok := <-c
+	if !ok {
+		vThrowf("receive from closed channel")
+	}
+	return v
+}
+
+func vChanClose(c chan any) {
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				vThrowf("close of closed channel")
+			}
+		}()
+		close(c)
+	}()
+}
+
+// vCallMethod dispatches builtin methods (list/string/map/option/result/fiber/chan).
 func vCallMethod(recv any, name string, args ...any) any {
 	recv = vUnwrapRef(recv)
 	pCheckArenaOf(recv)
 	switch r := recv.(type) {
+	case chan any:
+		if name == "close" && len(args) == 0 {
+			vChanClose(r)
+			return nil
+		}
 	case *VList:
 		switch name {
 		case "push", "append":

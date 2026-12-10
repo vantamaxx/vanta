@@ -327,6 +327,49 @@ type VModule struct {
 
 type VChan struct{ Ch chan Value }
 
+// Send delivers v on the channel, blocking until there is room. Sending on a
+// closed channel is a catchable runtime error (Go panics instead).
+func (c *VChan) Send(v Value, span Span) {
+	if err := func() (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = rtErr(span, "send on closed channel")
+			}
+		}()
+		c.Ch <- v
+		return nil
+	}(); err != nil {
+		panic(err)
+	}
+}
+
+// Recv takes the next value; ok is false once the channel is closed and drained.
+func (c *VChan) Recv() (Value, bool) {
+	v, ok := <-c.Ch
+	return v, ok
+}
+
+// RecvOrErr is `<-ch`: receiving from a closed, drained channel is a
+// catchable runtime error.
+func (c *VChan) RecvOrErr(span Span) Value {
+	v, ok := <-c.Ch
+	if !ok {
+		panic(rtErr(span, "receive from closed channel"))
+	}
+	return v
+}
+
+// Close closes the channel; closing it twice is a catchable runtime error.
+func (c *VChan) Close(span Span) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = rtErr(span, "close of closed channel")
+		}
+	}()
+	close(c.Ch)
+	return nil
+}
+
 type VFiber struct {
 	done   chan struct{}
 	result Value

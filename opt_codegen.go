@@ -47,6 +47,15 @@ const optRuntimeHeader = `#if defined(__APPLE__)
 #include <unistd.h>
 #include <setjmp.h>
 
+// One print statement writes its whole line at once when fibers run in parallel.
+#ifdef VRT_FIBERS
+#define VRT_PRINT_LOCK() flockfile(stdout)
+#define VRT_PRINT_UNLOCK() funlockfile(stdout)
+#else
+#define VRT_PRINT_LOCK() ((void)0)
+#define VRT_PRINT_UNLOCK() ((void)0)
+#endif
+
 // ---- Strings (value slice: zero-copy pass & O(1) byte len) ----
 typedef struct {
     const char* data;
@@ -257,7 +266,11 @@ typedef struct {
     bool freed;
 } VArena;
 
+#ifdef VRT_FIBERS
+static _Thread_local VArena v_str_arena = {NULL, false}; // one arena per worker thread
+#else
 static VArena v_str_arena = {NULL, false};
+#endif
 
 static inline void* v_arena_alloc_raw(VArena* a, size_t n) {
     if (a->freed) vrt_rt_error("use of freed arena");
@@ -1335,6 +1348,7 @@ type optCodegen struct {
 	usesUnicodeCase bool
 	ffi             *optFFIState // C interop (opt_ffi.go)
 	gen             *optGenState // monomorphized generics (opt_generics.go)
+	usesFibers      bool         // spawn / chan / fiber: run main on the fiber scheduler (opt_fiber.go)
 }
 
 var cKeywords = map[string]bool{
@@ -1841,6 +1855,8 @@ static inline %s %s_next(%s* g) {
 }
 `, name, ec, name, name, name, name, name, name, name, ec, optC, name, name, optC, name, optC, ec, optC, name, optC)
 		return name + "*"
+	case "chan", "fiber":
+		return g.fiberCType(t, span)
 	case "tuple":
 		var elems []string
 		for _, p := range t.Params {
@@ -2525,9 +2541,15 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 	if opts.Freestanding {
 		out.WriteString(optFreestandingHeader)
 	} else {
+		if g.usesFibers {
+			out.WriteString(optFiberPrologue)
+		}
 		out.WriteString(optRuntimeHeader)
 		if g.usesUnicodeCase {
 			out.WriteString(emitUnicodeCaseRuntime())
+		}
+		if g.usesFibers {
+			out.WriteString(optFiberRuntime)
 		}
 	}
 	out.WriteString("\n// ---- User types ----\n")
@@ -2587,6 +2609,8 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			}
 		}
 		hdr.WriteString("\n#ifdef __cplusplus\n}\n#endif\n#endif\n")
+	} else if g.usesFibers {
+		out.WriteString(optFiberMain(mainBody.String()))
 	} else {
 		out.WriteString("\nint main(int argc, char** argv) {\n    (void)argc; (void)argv;\n")
 		out.WriteString(mainBody.String())
@@ -2620,6 +2644,10 @@ func (g *optCodegen) inferParamFromCalls(fnName string, idx int) *VType {
 			walkE(ex.Right)
 		case *UnaryExpr:
 			walkE(ex.Expr)
+		case *RecvExpr:
+			walkE(ex.Ch)
+		case *SpawnExpr:
+			walkS(ex.Body)
 		case *FieldExpr:
 			walkE(ex.Obj)
 		case *IndexExpr:
@@ -2789,6 +2817,10 @@ func optCollectCaptureInfo(params []Param, stmts []Stmt) (map[string]bool, map[s
 		switch ex := e.(type) {
 		case *FnExpr:
 			walkS(ex.Body)
+		case *SpawnExpr:
+			walkS(ex.Body)
+		case *RecvExpr:
+			walkE(ex.Ch)
 		case *ListLit:
 			for _, el := range ex.Elems {
 				walkE(el)
@@ -2978,6 +3010,16 @@ func optFreeVarsAndBoxes(params []Param, body []Stmt, mutated map[string]bool) (
 					free[k] = true
 				}
 			}
+		case *SpawnExpr:
+			subFree, _ := optFreeVarsAndBoxes(nil, ex.Body, mutated)
+			for k := range subFree {
+				innerCap[k] = true
+				if !isBound(k) {
+					free[k] = true
+				}
+			}
+		case *RecvExpr:
+			walkE(ex.Ch)
 		case *ListLit:
 			for _, el := range ex.Elems {
 				walkE(el)
@@ -4146,6 +4188,10 @@ func (g *optCodegen) genStmt(st Stmt) {
 			g.genIfStmt(ie)
 			return
 		}
+		if se, ok := d.Expr.(*SpawnExpr); ok {
+			g.emit("    " + g.genSpawn(se, true) + ";")
+			return
+		}
 		code := g.genExpr(d.Expr)
 		if code != "" {
 			g.emit("    " + code + ";")
@@ -4480,6 +4526,10 @@ func (g *optCodegen) genStmt(st Stmt) {
 		}
 		// Map key iteration: for k in m
 		itT := g.typeOf(d.Iter)
+		if itT.Kind == "chan" {
+			g.genChanFor(d, span)
+			return
+		}
 		if itT.Kind == "map" {
 			// Iterate a sorted snapshot of the keys: deterministic, and the body
 			// may insert into / delete from the map without invalidating the loop.
@@ -4803,6 +4853,8 @@ func optWalkExprs(stmts []Stmt, visit func(Expr)) {
 			walkE(ex.Right)
 		case *UnaryExpr:
 			walkE(ex.Expr)
+		case *RecvExpr:
+			walkE(ex.Ch)
 		case *CallExpr:
 			walkE(ex.Fn)
 			for _, a := range ex.Args {
@@ -5035,6 +5087,10 @@ func (g *optCodegen) collectOptCaptures(stmts []Stmt, loopVar string) []string {
 			}
 		case *TryPropExpr:
 			walkE(ex.Expr)
+		case *RecvExpr:
+			walkE(ex.Ch)
+		case *SpawnExpr:
+			walkS(ex.Body)
 		}
 	}
 	walkS = func(list []Stmt) {
@@ -5693,6 +5749,10 @@ func (g *optCodegen) genExpr(e Expr) string {
 		return tmp
 	case *MatchExpr:
 		return g.genMatch(ex, span)
+	case *SpawnExpr:
+		return g.genSpawn(ex, false)
+	case *RecvExpr:
+		return g.genRecv(ex, span)
 	case *TryPropExpr:
 		et := g.typeOf(ex.Expr)
 		resT := g.typeOf(ex)
@@ -5781,6 +5841,9 @@ func (g *optCodegen) genStmtsAssign(stmts []Stmt, target string, targetT *VType)
 }
 
 func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
+	if ex.Op == "<-" {
+		return g.genSend(ex, span)
+	}
 	lt := g.typeOf(ex.Left)
 	rt := g.typeOf(ex.Right)
 	if ex.Op == "==" || ex.Op == "!=" {
@@ -5938,6 +6001,9 @@ func enumVariantIndex(info *enumInfo, name string) int {
 }
 
 func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
+	if ve, ok := ex.Fn.(*VarExpr); ok && ve.Name == "__make_chan" {
+		return g.genMakeChan(ex, span)
+	}
 	// Method / module / enum variant constructor calls
 	if fe, ok := ex.Fn.(*FieldExpr); ok {
 		if ve, ok2 := fe.Obj.(*VarExpr); ok2 {
@@ -5967,6 +6033,9 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 		}
 		if rt.Kind == "cptr" {
 			return g.genCPtrMethod(fe.Name, recvVal(), len(ex.Args), span)
+		}
+		if rt.Kind == "chan" || rt.Kind == "fiber" {
+			return g.genFiberMethod(rt, recvVal(), fe.Name, ex, span)
 		}
 		if rt.Kind == "enumtype" {
 			rt = &VType{Kind: "enumtype", Name: g.genEnumInstName(ex, rt.Name)}
@@ -6382,12 +6451,14 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				}
 				codes[i] = g.genExpr(a)
 				argTypes[i] = g.typeOf(a)
-				if at := argTypes[i]; len(ex.Args) > 1 && !optPure(a) && codes[i] != "" && at != nil && at.Kind != "void" && at.Kind != "none" && at.Kind != "any" {
+				// (a lone argument too: a fiber must not park while it holds stdout)
+				if at := argTypes[i]; !optPure(a) && codes[i] != "" && at != nil && at.Kind != "void" && at.Kind != "none" && at.Kind != "any" {
 					tmp := g.temp()
 					g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(at, span), tmp, codes[i]))
 					codes[i] = tmp
 				}
 			}
+			g.emit("    VRT_PRINT_LOCK();")
 			for i := range ex.Args {
 				if i > 0 {
 					g.emit("    putchar(' ');")
@@ -6401,6 +6472,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				}
 			}
 			g.emit("    putchar('\\n');")
+			g.emit("    VRT_PRINT_UNLOCK();")
 			return ""
 		case "__vanta_str", "str":
 			if _, mt := g.optMapIndexExpr(ex.Args[0]); mt != nil && (mt.Val == nil || mt.Val.Kind != "option") {
@@ -7021,6 +7093,8 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 		fmt.Fprintf(w, "    } putchar('}'); free(%s); }\n", ord)
 	case "none":
 		fmt.Fprintf(w, "    fputs(\"none\", stdout);\n")
+	case "chan", "fiber":
+		fmt.Fprintf(w, "    fputs(\"<%s>\", stdout);\n", t.Kind)
 	case "array":
 		if t.Name == "f64" {
 			fmt.Fprintf(w, "    v_print_vec_f64(%s);\n", code)
@@ -7249,6 +7323,9 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
 	} else {
 		args = []string{"-O3", "-std=c11", "-fwrapv", optNativeArchFlag(runtime.GOARCH), "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
+	}
+	if os.Getenv("VANTA_OPT_TSAN") != "" {
+		args = optTSanArgs(outPath, cFile)
 	}
 	cmd := exec.Command(cc, optCCArgs(args, ffiCFlags, ffiLDFlags, true)...)
 	out, err := cmd.CombinedOutput()

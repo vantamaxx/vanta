@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -24,10 +26,10 @@ type benchCase struct {
 
 var benchCases = []benchCase{
 	{
-		name: "fib(28) naive recursion",
+		name: "fib(35) naive recursion",
 		vanta: `
 fn fib(n: int) -> int { if n < 2 { return n } return fib(n - 1) + fib(n - 2) }
-print(fib(28))
+print(fib(35))
 `,
 		python: `
 import sys
@@ -35,22 +37,22 @@ sys.setrecursionlimit(10000)
 def fib(n):
     if n < 2: return n
     return fib(n-1) + fib(n-2)
-print(fib(28))
+print(fib(35))
 `,
 		js: `
 function fib(n) { return n < 2 ? n : fib(n-1) + fib(n-2); }
-console.log(fib(28));
+console.log(fib(35));
 `,
 		rust: `
 fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
-fn main() { println!("{}", fib(28)); }
+fn main() { println!("{}", fib(35)); }
 `,
 	},
 	{
-		name: "sieve of Eratosthenes to 200000",
+		name: "sieve of Eratosthenes to 5M",
 		vanta: `
-let n = 200000
-let is_prime = []
+let n = 5000000
+let mut is_prime = []
 for i in 0..=n { is_prime.push(true) }
 is_prime[0] = false
 is_prime[1] = false
@@ -67,7 +69,7 @@ for p in is_prime { if p { count += 1 } }
 print(count)
 `,
 		python: `
-n = 200000
+n = 5000000
 is_prime = bytearray([1]) * (n + 1)
 is_prime[0:2] = b"\x00\x00"
 i = 2
@@ -79,7 +81,7 @@ print(sum(is_prime))
 `,
 		rust: `
 fn main() {
-    let n = 200000usize;
+    let n = 5000000usize;
     let mut is_prime = vec![true; n + 1];
     is_prime[0] = false;
     is_prime[1] = false;
@@ -95,7 +97,7 @@ fn main() {
 }
 `,
 		js: `
-const n = 200000;
+const n = 5000000;
 const isPrime = new Array(n + 1).fill(true);
 isPrime[0] = isPrime[1] = false;
 for (let i = 2; i * i <= n; i++) {
@@ -107,72 +109,72 @@ console.log(count);
 `,
 	},
 	{
-		name: "numeric loop 20M iterations",
+		name: "numeric loop 50M iterations",
 		vanta: `
 let mut s = 0
-for i in 0..20000000 { s += i % 97 }
+for i in 0..50000000 { s += i % 97 }
 print(s)
 `,
 		python: `
 s = 0
-for i in range(20000000):
+for i in range(50000000):
     s += i % 97
 print(s)
 `,
 		js: `
 let s = 0;
-for (let i = 0; i < 20000000; i++) s += i % 97;
+for (let i = 0; i < 50000000; i++) s += i % 97;
 console.log(s);
 `,
 		rust: `
 fn main() {
     let mut s: i64 = 0;
-    for i in 0..20000000i64 { s += i % 97; }
+    for i in 0..50000000i64 { s += i % 97; }
     println!("{}", s);
 }
 `,
 	},
 	{
-		name: "string building 300k items + join",
+		name: "string building 1.5M items + join",
 		vanta: `
-let parts = []
-for i in 0..300000 { parts.push("item${i}") }
+let mut parts = []
+for i in 0..1500000 { parts.push("item${i}") }
 let joined = parts.join(",")
 print(joined.len())
 `,
 		python: `
-parts = [f"item{i}" for i in range(300000)]
+parts = [f"item{i}" for i in range(1500000)]
 joined = ",".join(parts)
 print(len(joined))
 `,
 		rust: `
 fn main() {
     let mut parts: Vec<String> = Vec::new();
-    for i in 0..300000 { parts.push(format!("item{}", i)); }
+    for i in 0..1500000 { parts.push(format!("item{}", i)); }
     println!("{}", parts.join(",").len());
 }
 `,
 		js: `
 const parts = [];
-for (let i = 0; i < 300000; i++) parts.push("item" + i);
+for (let i = 0; i < 1500000; i++) parts.push("item" + i);
 const joined = parts.join(",");
 console.log(joined.length);
 `,
 	},
 	{
-		name: "SIMD dot product 2M floats x 20",
+		name: "SIMD dot product 2M floats x 40",
 		vanta: `
 import "array"
 import "simd"
 let n = 2000000
-let a = array.f64([])
-let b = array.f64([])
+let mut a = array.f64([])
+let mut b = array.f64([])
 for i in 0..n {
     a.push(float(i % 100) * 0.5)
     b.push(float((i + 7) % 100) * 0.25)
 }
 let mut acc = 0.0
-for _ in 0..20 {
+for _ in 0..40 {
     acc += simd.dot(a, b)
 }
 print(int(acc))
@@ -182,7 +184,7 @@ n = 2000000
 a = [(i % 100) * 0.5 for i in range(n)]
 b = [((i + 7) % 100) * 0.25 for i in range(n)]
 acc = 0.0
-for _ in range(20):
+for _ in range(40):
     acc += sum(x * y for x, y in zip(a, b))
 print(int(acc))
 `,
@@ -196,10 +198,17 @@ fn main() {
         b.push((((i + 7) % 100) as f64) * 0.25);
     }
     let mut acc = 0.0f64;
-    for _ in 0..20 {
-        let mut s = 0.0f64;
-        for i in 0..n { s += a[i] * b[i]; }
-        acc += s;
+    for _ in 0..40 {
+        // four independent accumulators so LLVM can vectorise, the same
+        // shape as Vanta's simd.dot
+        let mut s = [0.0f64; 4];
+        for (x, y) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            s[0] += x[0] * y[0];
+            s[1] += x[1] * y[1];
+            s[2] += x[2] * y[2];
+            s[3] += x[3] * y[3];
+        }
+        acc += s[0] + s[1] + s[2] + s[3];
     }
     println!("{}", acc as i64);
 }
@@ -213,7 +222,7 @@ for (let i = 0; i < n; i++) {
     b[i] = ((i + 7) % 100) * 0.25;
 }
 let acc = 0;
-for (let r = 0; r < 20; r++) {
+for (let r = 0; r < 40; r++) {
     let s = 0;
     for (let i = 0; i < n; i++) s += a[i] * b[i];
     acc += s;
@@ -222,7 +231,7 @@ console.log(Math.trunc(acc));
 `,
 	},
 	{
-		name: "Mandelbrot 1000x600 (par for vs seq)",
+		name: "Mandelbrot 1200x720 (all cores)",
 		vanta: `
 import "array"
 fn mandel(cx: float, cy: float) -> int {
@@ -237,9 +246,9 @@ fn mandel(cx: float, cy: float) -> int {
     }
     return it
 }
-let w = 1000
-let h = 600
-let out = array.i64([])
+let w = 1200
+let h = 720
+let mut out = array.i64([])
 for _ in 0..(w * h) { out.push(0) }
 par for py in 0..h {
     let cy = -1.17 + (float(py) / float(h)) * 2.34
@@ -258,7 +267,7 @@ def mandel(cx, cy):
         zx, zy = zx*zx - zy*zy + cx, 2.0*zx*zy + cy
         it += 1
     return it
-w, h = 1000, 600
+w, h = 1200, 720
 total = 0
 for py in range(h):
     cy = -1.17 + (py / h) * 2.34
@@ -279,15 +288,25 @@ fn mandel(cx: f64, cy: f64) -> i64 {
     it
 }
 fn main() {
-    let (w, h) = (1000usize, 600usize);
+    let (w, h) = (1200usize, 720usize);
     let mut out = vec![0i64; w * h];
-    for py in 0..h {
-        let cy = -1.17 + (py as f64 / h as f64) * 2.34;
-        for px in 0..w {
-            let cx = -2.07 + (px as f64 / w as f64) * 2.74;
-            out[py * w + px] = mandel(cx, cy);
+    // one band of rows per core, the same work split as Vanta's par for
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let band = (h + threads - 1) / threads;
+    std::thread::scope(|sc| {
+        for (t, rows) in out.chunks_mut(band * w).enumerate() {
+            sc.spawn(move || {
+                for (r, row) in rows.chunks_mut(w).enumerate() {
+                    let py = t * band + r;
+                    let cy = -1.17 + (py as f64 / h as f64) * 2.34;
+                    for px in 0..w {
+                        let cx = -2.07 + (px as f64 / w as f64) * 2.74;
+                        row[px] = mandel(cx, cy);
+                    }
+                }
+            });
         }
-    }
+    });
     let total: i64 = out.iter().sum();
     println!("{}", total);
 }
@@ -303,7 +322,7 @@ function mandel(cx, cy) {
     }
     return it;
 }
-const w = 1000, h = 600;
+const w = 1200, h = 720;
 const out = new Int32Array(w * h);
 for (let py = 0; py < h; py++) {
     const cy = -1.17 + (py / h) * 2.34;
@@ -320,6 +339,40 @@ console.log(total);
 }
 
 func cmdBench(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	runs := 5
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "-runs" || args[i] == "--runs":
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "vanta bench: -runs requires an integer")
+				return 1
+			}
+			i++
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n < 1 {
+				fmt.Fprintln(stderr, "vanta bench: -runs must be >= 1")
+				return 1
+			}
+			runs = n
+		case strings.HasPrefix(args[i], "-runs="):
+			n, err := strconv.Atoi(strings.TrimPrefix(args[i], "-runs="))
+			if err != nil || n < 1 {
+				fmt.Fprintln(stderr, "vanta bench: -runs must be >= 1")
+				return 1
+			}
+			runs = n
+		case strings.HasPrefix(args[i], "--runs="):
+			n, err := strconv.Atoi(strings.TrimPrefix(args[i], "--runs="))
+			if err != nil || n < 1 {
+				fmt.Fprintln(stderr, "vanta bench: -runs must be >= 1")
+				return 1
+			}
+			runs = n
+		default:
+			fmt.Fprintf(stderr, "vanta bench: unknown flag %q\n", args[i])
+			return 1
+		}
+	}
 	self, err := os.Executable()
 	if err != nil {
 		fmt.Fprintln(stderr, "vanta bench:", err)
@@ -335,34 +388,63 @@ func cmdBench(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	node, _ := exec.LookPath("node")
 
 	type result struct {
-		label string
-		secs  float64
-		out   string
-		ok    bool
+		label   string
+		secs    float64
+		out     string
+		ok      bool
+		timeout bool
 	}
+	const perRunTimeout = 30 * time.Second
 	run := func(label string, argv ...string) result {
-		// One unmeasured warmup for freshly compiled native binaries avoids
+		// One unmeasured warmup for every runtime avoids cold cache /
 		// macOS AMFI first-launch signature verification skewing results.
-		if label == "vanta-opt" || label == "rust" || label == "vanta-nat" {
-			wctx, wcancel := context.WithTimeout(context.Background(), 30*time.Second)
-			wcmd := exec.CommandContext(wctx, argv[0], argv[1:]...)
-			wcmd.Stdin = strings.NewReader("")
-			_ = wcmd.Run()
-			wcancel()
+		wctx, wcancel := context.WithTimeout(context.Background(), perRunTimeout)
+		wcmd := exec.CommandContext(wctx, argv[0], argv[1:]...)
+		wcmd.Stdin = strings.NewReader("")
+		werr := wcmd.Run()
+		wdl := wctx.Err()
+		wcancel()
+		if wdl == context.DeadlineExceeded {
+			return result{label: label, timeout: true, out: ">30s"}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-		cmd.Stdin = strings.NewReader("")
-		start := time.Now()
-		out, err := cmd.Output()
-		secs := time.Since(start).Seconds()
-		if err != nil {
-			return result{label: label, ok: false, out: fmt.Sprintf("error: %v", err)}
+		if werr != nil {
+			return result{label: label, ok: false, out: fmt.Sprintf("error: %v", werr)}
 		}
-		return result{label: label, secs: secs, out: strings.TrimSpace(string(out)), ok: true}
+
+		samples := make([]float64, 0, runs)
+		var lastOut string
+		for r := 0; r < runs; r++ {
+			ctx, cancel := context.WithTimeout(context.Background(), perRunTimeout)
+			cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+			cmd.Stdin = strings.NewReader("")
+			start := time.Now()
+			out, err := cmd.Output()
+			secs := time.Since(start).Seconds()
+			dl := ctx.Err()
+			cancel()
+			if dl == context.DeadlineExceeded {
+				return result{label: label, timeout: true, out: ">30s"}
+			}
+			if err != nil {
+				return result{label: label, ok: false, out: fmt.Sprintf("error: %v", err)}
+			}
+			trimmed := strings.TrimSpace(string(out))
+			if r == 0 {
+				lastOut = trimmed
+			} else if trimmed != lastOut {
+				return result{label: label, ok: false, out: fmt.Sprintf("inconsistent output across runs: %q vs %q", lastOut, trimmed)}
+			}
+			samples = append(samples, secs)
+		}
+		sort.Float64s(samples)
+		med := samples[len(samples)/2]
+		if len(samples)%2 == 0 {
+			med = 0.5 * (samples[len(samples)/2-1] + samples[len(samples)/2])
+		}
+		return result{label: label, secs: med, out: lastOut, ok: true}
 	}
 
+	fmt.Fprintf(stdout, "vanta bench: median of %d runs (+1 warmup)\n", runs)
 	fmt.Fprintf(stdout, "%-38s %9s %9s %9s %9s %9s %9s %9s\n", "benchmark", "vanta-opt", "rust", "vanta-nat", "vanta-vm", "interp", "node", "python3")
 	fmt.Fprintln(stdout, strings.Repeat("-", 108))
 	for _, tc := range benchCases {
@@ -404,6 +486,8 @@ func cmdBench(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		for _, r := range results {
 			if r.ok {
 				fmt.Fprintf(stdout, " %8.3fs", r.secs)
+			} else if r.timeout {
+				fmt.Fprintf(stdout, " %9s", ">30s")
 			} else {
 				fmt.Fprintf(stdout, " %9s", "n/a")
 			}
@@ -433,7 +517,7 @@ func cmdBench(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 		}
 		for _, r := range results {
-			if !r.ok && r.out != "not found" {
+			if !r.ok && !r.timeout && r.out != "not found" {
 				fmt.Fprintf(stdout, "  %s failed: %s\n", r.label, r.out)
 			}
 		}
@@ -497,7 +581,7 @@ func buildRustForBench(src, dir string) string {
 		return ""
 	}
 	bin := filepath.Join(sub, "prog")
-	cmd := exec.Command(rustc, "-O", "-o", bin, rsFile)
+	cmd := exec.Command(rustc, "-O", "-C", "target-cpu=native", "-o", bin, rsFile)
 	if err := cmd.Run(); err != nil {
 		return ""
 	}

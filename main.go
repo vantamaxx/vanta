@@ -572,23 +572,12 @@ func cmdFmt(args []string, stdout, stderr io.Writer) int {
 			rc = 1
 			continue
 		}
-		prog, err := ParseSource(string(data), file)
+		formatted, err := FormatSource(string(data), file)
 		if err != nil {
 			fmt.Fprintln(stderr, err.Error())
 			rc = 1
 			continue
 		}
-		// The formatter prints from the AST, which carries no comments, so its
-		// output drops every comment in the file. Never write that back.
-		if secSourceHasComments(string(data)) {
-			if write {
-				fmt.Fprintf(stderr, "vanta fmt: %s: refusing to rewrite: the file contains comments, which the formatter cannot preserve yet (file left unchanged)\n", file)
-				rc = 1
-				continue
-			}
-			fmt.Fprintf(stderr, "vanta fmt: warning: %s contains comments, which the formatter cannot preserve yet; they are missing from the output below\n", file)
-		}
-		formatted := FormatProgram(prog)
 		if write {
 			if err := os.WriteFile(file, []byte(formatted), 0644); err != nil {
 				fmt.Fprintln(stderr, "vanta fmt:", err)

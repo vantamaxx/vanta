@@ -4,6 +4,66 @@ All notable changes to the Vanta programming language are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **`let` is deeply immutable.** Modifying a list, map, set, array or struct
+  held by a non-`mut` binding (element or field assignment, mutating methods,
+  `&mut` of a part, self-mutating user methods) is a compile error. Declare
+  the binding with `let mut`.
+- **`par for` rejects data races.** A loop body can no longer mutate state
+  declared outside the loop, directly or through closures and functions the
+  checker can resolve. The shared writes allowed are `out[i]` and row-major
+  `out[i * w + j]` slots owned by the current iteration.
+- **`&mut T` is move-only**, with implicit reborrowing for call arguments and
+  method receivers, so two live mutable references to one value can no longer
+  be made by copying, indexing, slicing or pushing in a loop.
+- **Drop values cannot be moved out of** list or map elements, struct fields,
+  tuple elements, dereferences or closures. User methods that modify `self`
+  count as mutating methods: rejected through `&T`, on immutable bindings,
+  while borrowed, and on shared variables in `par for`.
+- **Ownership rules no longer depend on type annotations.** Untyped
+  functions are re-checked at each call site with the argument types passed;
+  move-only values that flow where the checker cannot follow are rejected
+  with a request for an annotation.
+- **Lists, maps, sets and structs are values on every backend.** Using a
+  variable after a value it shares was modified in place through another
+  name, or after it was passed by value to a function that modifies its
+  parameter, is a compile error. Share deliberately with `&mut`.
+- **`par for` checks reads as well as writes:** a container written by slot
+  may only be read at the same slot (or via `len`) inside the loop body.
+- **Benchmarks scaled & median-of-5:** `vanta bench` now measures larger compute-bound workloads (`fib(35)`, sieve to 5M, 50M numeric loop, 1.5M strings, SIMD dot `2M x 40`, Mandelbrot `1200x720`), runs 1 warmup + 5 timed runs per runtime (`-runs N`), and reports medians instead of best-of-10 small runs. README table and SVG charts updated accordingly.
+- **Checked `int64` arithmetic by default:** `+`, `-`, `*`, `-x`, `abs`, `MinInt64 / -1`, `MinInt64 % -1`, `**`, bit shifts outside `0..63`, `int(float)`/`int(string)` out-of-range, `math.floor`/`ceil`/`round`, and inclusive `..=INT64_MAX` loops now check overflow consistently across all four backends (catching cleanly via `try/catch`).
+
+### Added
+- `copy(x)`: deep copy of any value, on all four backends.
+- `wrapping_add`, `wrapping_sub`, `wrapping_mul` builtins across all four backends (plus fixed-width constructors `int8`..`uint64` in `--opt`) for explicit two's-complement wrapping arithmetic.
+- **Accelerated & parallel bytecode VM (`--fast`):** unboxed `vmVal` scalar stack (zero GC write barriers on scalar pushes/locals), range & local/global-call super-instructions, lock-free reads for immutable globals under concurrency, and multi-core `par for` workers across CPU cores.
+- **Non-lexical lifetimes (NLL) & disjoint struct field borrows:** borrows release after their last use so subsequent mutations succeed, and disjoint field borrows (`&mut p.x`, `&mut p.y`) are allowed concurrently while overlapping field borrows remain rejected.
+- **`vanta.lock` SHA256 verification & HTTP registry bundles:** `vanta.lock` records and enforces deterministic SHA256 content digests (`vanta get --update` refreshes them), `vanta registry serve` serves content-hashed HTTP package bundles (`GET /packages/<name>/<version>`), and remote HTTP registries reject local/`file://` VCS paths.
+
+### Fixed
+- **Checked `.unwrap()` in `--opt`:** calling `.unwrap()` on `none` or `err(...)` now fails with a catchable runtime error across all four backends instead of returning a bogus integer under `--opt`.
+- **`--opt` recursion stack overflow guard:** recursive C11 functions track call depth (`VRT_MAX_CALL_DEPTH`, 4MB pthread stacks for generators/workers) and fail cleanly with a catchable `"stack overflow"` error (including `--opt --freestanding`) instead of segfaulting.
+- **`--native` runtime arena checks:** `arena.alloc` attaches the owning arena to all heap values (`*VStruct`, `*VList`, `*VDict`, `*VArray`, `*VSet`, `*VRawBuf`), enforcing `"use after arena free"` checks across field reads/writes, method calls, iteration, formatting, and copies; `copy(x)` detaches the arena tag.
+- **x86 host CPU tuning flag (`--opt`):** emit `-mcpu=native` on ARM/ARM64 and `-march=native` on x86 (`amd64`/`386`) instead of `-mcpu=native` everywhere.
+- **Ownership & concurrency safety:** `spawn` blocks now reject outer-variable mutations (direct or via helpers), `&T`/`&mut T` captures, and post-spawn aggregate mutations; cross-function channel sends track moved/shared values; runtime-selected function values (`if c { f } else { g }`) propagate possible argument mutations conservatively.
+- **Static type checker holes closed:** incompatible `if` branch types are rejected (`T` + `none` widens to `T?`); direct field access on `T?` without `?.` is rejected; unknown builtin methods emit diagnostics with typo hints; generic struct fields resolve instantiated field types; non-exhaustive `int`/`float`/`string` `match` without `_` is rejected at check time; callback parameter types infer from receiver element types.
+- **Backend parity & deterministic iteration:**
+  - `for k in m` iterates maps in deterministic sorted key order on all four backends.
+  - `--native` now supports dynamic struct field lookups on `any`/filtered closures (`vFieldGetter`, `vReflectArg` in `vCall1`/`vCall2`) and executes drops cleanly across `throw` unwinds and function returns without premature drops.
+  - VM (`--fast`) now executes local and unwinding `drop()` calls properly before `catch`, preserves LIFO order, and keeps captured open upvalues thread-safe across child VMs (`VMUpvalue`).
+  - `--opt` (C11/Clang) now supports slices, `defer` (outside freestanding), UTF-8 rune loops, capturing/mutating closures, nested recursive functions, lambdas stored in lists, untyped `[]`, Unicode `.upper()`/`.lower()`, pthread generators (`yield`/`.next()`/`.close()`), and `none`/runtime-checked missing map key semantics.
+- **Comment-preserving formatter:** `vanta fmt` and `vanta lsp` formatting now preserve line, block, doc, inline, and interpolation comments idempotently instead of rejecting commented files.
+- **Thread-safe containers & synchronized `http.listen`:** `VList`, `VDict`, and `VSet` synchronize access in the VM/interpreter, and `http.listen` serializes handlers per server with `srv.close()` draining in-flight requests cleanly on interpreter, VM, and `--native`.
+- `--opt`: methods that modify `self` now modify the receiver; a struct
+  whose field's container type first appears in that struct now compiles.
+- `--native`: self-modifying methods through a `&mut` receiver now build,
+  and `w.p.bump()` modifies `w.p` in place.
+- Checker: no longer rejects results of functions without a declared return
+  type, two distinct `&mut` fields passed together, or a callee that only
+  aliases its parameter locally.
+
 ## [1.1.0] - 2026-12-09
 
 ### Added

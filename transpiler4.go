@@ -91,14 +91,17 @@ func (t *transpiler) genMatchAssign(ex *MatchExpr, res string, rt *VType) {
 			}
 			t.emit("if " + cond + " {")
 			t.emit(matched + " = true")
+			t.pushScope()
 			if isStmtFormExpr(arm.Body) {
 				t.genValueAssignStmt(arm.Body, res, rt)
 			} else if t.exprIsVoid(arm.Body) {
 				t.emit(t.genExpr(arm.Body))
 			} else {
 				code := t.genExpr(arm.Body)
+				t.markMovedGo(arm.Body)
 				t.emit(res + " = " + t.convert(code, t.typesOf(arm.Body), rt))
 			}
+			t.popScope()
 			t.emit("}")
 			if altIdx > 0 {
 				t.emit("}")
@@ -127,8 +130,13 @@ func (t *transpiler) genMatch(ex *MatchExpr, span Span) string {
 	savedW := t.w
 	var sb strings.Builder
 	t.w = &sb
+	savedMatchDrops := t.enterDropClosure()
 	t.genMatchAssign(ex, res, rt)
+	matchDropName, matchDropUsed := t.leaveDropClosure(savedMatchDrops)
 	t.w = savedW
+	if matchDropUsed {
+		fmt.Fprintf(&b, "var %s []func()\ndefer pRunDrops(&%s)\n", matchDropName, matchDropName)
+	}
 	b.WriteString(sb.String())
 	b.WriteString("return " + res + " })()")
 	return b.String()
@@ -536,6 +544,9 @@ func (t *transpiler) genTargetLoad(target Expr, span Span) (string, *VType) {
 		}
 		objCode = t.structRecv(objCode, rt)
 		if rt != nil && rt.Kind == "struct" {
+			if t.usesArena {
+				objCode = "pArenaTouch(" + objCode + ")"
+			}
 			gi := t.structInfoFor(rt.Name, t.curMod.idx)
 			if gi != nil {
 				if idx, ok := gi.fieldIdx[tgt.Name]; ok {
@@ -564,7 +575,7 @@ func (t *transpiler) genAssignStore(target Expr, valCode string, valType *VType,
 		}
 		t.fail(span, "invalid assignment target")
 	case *IndexExpr:
-		if isVarExpr(tgt.Obj) {
+		if !t.usesArena && isVarExpr(tgt.Obj) {
 			if ot := t.typesOf(tgt.Obj); ot != nil && ot.Kind == "array" {
 				oc := t.genExpr(tgt.Obj)
 				ic := t.genExpr(tgt.Index)
@@ -599,14 +610,22 @@ func (t *transpiler) genAssignStore(target Expr, valCode string, valType *VType,
 					f := gi.fields[idx]
 					if isRef {
 						tmp := t.temp()
-						t.emit(fmt.Sprintf("%s := %s; %s.%s = %s; vStoreRef(%s, %s)", tmp, objCode, tmp, f.goName, t.convert(valCode, valType, f.typ), rawObj, tmp))
+						check := ""
+						if t.usesArena {
+							check = fmt.Sprintf("pCheckArena(%s._arena); ", tmp)
+						}
+						t.emit(fmt.Sprintf("%s := %s; %s%s.%s = %s; vStoreRef(%s, %s)", tmp, objCode, check, tmp, f.goName, t.convert(valCode, valType, f.typ), rawObj, tmp))
 						return
 					}
 					if !t.isAddressableExpr(tgt.Obj) {
 						// the struct lives inside a container (list/map
 						// element, ...): update a copy and store it back
 						tmp := t.temp()
-						t.emit(fmt.Sprintf("%s := %s", tmp, t.structRecv(objCode, rt)))
+						recv := t.structRecv(objCode, rt)
+						if t.usesArena {
+							recv = "pArenaTouch(" + recv + ")"
+						}
+						t.emit(fmt.Sprintf("%s := %s", tmp, recv))
 						t.emit(fmt.Sprintf("%s.%s = %s", tmp, f.goName, t.convert(valCode, valType, f.typ)))
 						switch tgt.Obj.(type) {
 						case *IndexExpr, *FieldExpr:
@@ -616,7 +635,8 @@ func (t *transpiler) genAssignStore(target Expr, valCode string, valType *VType,
 						}
 						return
 					}
-					t.emit(objCode + "." + f.goName + " = " + t.convert(valCode, valType, f.typ))
+					addrObj := t.addrPlaceCode(tgt.Obj, span)
+					t.emit(addrObj + "." + f.goName + " = " + t.convert(valCode, valType, f.typ))
 					return
 				}
 			}
@@ -625,4 +645,39 @@ func (t *transpiler) genAssignStore(target Expr, valCode string, valType *VType,
 	default:
 		t.fail(span, "invalid assignment target")
 	}
+}
+
+// addrPlaceCode renders an addressable variable/struct-field lvalue without
+// wrapping subexpressions in value calls, emitting runtime arena checks at each
+// struct hop when the program imports arena.
+func (t *transpiler) addrPlaceCode(e Expr, span Span) string {
+	switch ex := e.(type) {
+	case *VarExpr:
+		code := t.genVar(ex, span)
+		if t.usesArena {
+			if vt := t.effectiveRecvType(ex, t.typesOf(ex)); vt != nil && vt.Kind == "struct" {
+				t.emit("pCheckArena(" + code + "._arena)")
+			}
+		}
+		return code
+	case *FieldExpr:
+		base := t.addrPlaceCode(ex.Obj, span)
+		rt := t.effectiveRecvType(ex.Obj, t.typesOf(ex.Obj))
+		fieldGo := goFieldName(ex.Name)
+		if rt != nil && rt.Kind == "struct" {
+			if gi := t.structInfoFor(rt.Name, t.curMod.idx); gi != nil {
+				if idx, ok := gi.fieldIdx[ex.Name]; ok {
+					fieldGo = gi.fields[idx].goName
+				}
+			}
+		}
+		res := base + "." + fieldGo
+		if t.usesArena {
+			if ft := t.typesOf(ex); ft != nil && ft.Kind == "struct" {
+				t.emit("pCheckArena(" + res + "._arena)")
+			}
+		}
+		return res
+	}
+	return t.genExpr(e)
 }

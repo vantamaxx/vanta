@@ -22,6 +22,19 @@ type moduleRef struct {
 	idx    int    // module index for file modules, -1 for stdlib
 }
 
+type dropSlotInfo struct {
+	slotVar   string
+	dropStack string
+	owner     int
+}
+
+type dropScopeFrame struct {
+	dropStackName string
+	dropStackUsed bool
+	dropScopes    [][]dropSlotInfo
+	loopDropBases []int
+}
+
 type varInfo struct {
 	movedAway bool
 	genNames  []string
@@ -29,6 +42,9 @@ type varInfo struct {
 	typ       *VType
 	mut       bool
 	mod       *moduleRef // non-nil for module aliases
+	dropStack string
+	dropSlot  string
+	dropOwner int
 }
 
 type structFieldInfo struct {
@@ -72,6 +88,7 @@ type enumGoInfo struct {
 
 type transpiler struct {
 	hasFFI    bool
+	usesArena bool
 	mods      []*nativeModule
 	modByPath map[string]int
 	structs   map[string]*structGoInfo // key "idx:Name"
@@ -79,24 +96,29 @@ type transpiler struct {
 	pending   []int                    // module indices awaiting generation
 
 	// generation state
-	w           *strings.Builder
-	curMod      *nativeModule
-	scopes      []map[string]*varInfo
-	constructs  []string // "fn" | "try" | "loop"
-	matchDepth  int
-	retType     *VType
-	retGo       string
-	selfStruct  *structGoInfo
-	ctlRetVal   string
-	iifeDepth   int
-	genCtx      []string
-	dropScopes  [][]string
-	inGen       bool
-	tmpN        int
-	decls       strings.Builder
-	curRequires []Expr
-	curEnsures  []Expr
-	curFnName   string
+	w             *strings.Builder
+	curMod        *nativeModule
+	scopes        []map[string]*varInfo
+	constructs    []string // "fn" | "try" | "loop"
+	matchDepth    int
+	retType       *VType
+	retGo         string
+	selfStruct    *structGoInfo
+	ctlRetVal     string
+	iifeDepth     int
+	genCtx        []string
+	dropScopes    [][]dropSlotInfo
+	loopDropBases []int
+	dropStackName string
+	dropStackUsed bool
+	topFnSeq      int
+	curTopFn      int
+	inGen         bool
+	tmpN          int
+	decls         strings.Builder
+	curRequires   []Expr
+	curEnsures    []Expr
+	curFnName     string
 }
 
 func TranspileProgram(prog []Stmt, file string) (string, error) {
@@ -226,6 +248,9 @@ func (t *transpiler) ensureModuleFile(path, fromDir string) (int, error) {
 func (t *transpiler) prescanImports(m *nativeModule) {
 	for _, st := range m.prog {
 		if imp, ok := st.(*ImportStmt); ok {
+			if imp.Path == "arena" {
+				t.usesArena = true
+			}
 			if stdlibNames[imp.Path] {
 				continue
 			}
@@ -468,6 +493,46 @@ func (t *transpiler) temp() string {
 
 // ---------- scopes ----------
 
+func (t *transpiler) enterDropClosure() dropScopeFrame {
+	saved := dropScopeFrame{
+		dropStackName: t.dropStackName,
+		dropStackUsed: t.dropStackUsed,
+		dropScopes:    t.dropScopes,
+		loopDropBases: t.loopDropBases,
+	}
+	t.tmpN++
+	t.dropStackName = fmt.Sprintf("__vdrops_%d", t.tmpN)
+	t.dropStackUsed = false
+	t.dropScopes = [][]dropSlotInfo{nil}
+	t.loopDropBases = nil
+	return saved
+}
+
+func (t *transpiler) leaveDropClosure(saved dropScopeFrame) (string, bool) {
+	name, used := t.dropStackName, t.dropStackUsed
+	t.dropStackName = saved.dropStackName
+	t.dropStackUsed = saved.dropStackUsed
+	t.dropScopes = saved.dropScopes
+	t.loopDropBases = saved.loopDropBases
+	return name, used
+}
+
+func (t *transpiler) enterLoop() {
+	t.constructs = append(t.constructs, "loop")
+	if len(t.dropScopes) > 0 {
+		t.loopDropBases = append(t.loopDropBases, len(t.dropScopes)-1)
+	}
+}
+
+func (t *transpiler) leaveLoop() {
+	if len(t.constructs) > 0 && t.constructs[len(t.constructs)-1] == "loop" {
+		t.constructs = t.constructs[:len(t.constructs)-1]
+	}
+	if len(t.loopDropBases) > 0 {
+		t.loopDropBases = t.loopDropBases[:len(t.loopDropBases)-1]
+	}
+}
+
 func (t *transpiler) pushScope() {
 	t.scopes = append(t.scopes, map[string]*varInfo{})
 	t.dropScopes = append(t.dropScopes, nil)
@@ -476,18 +541,23 @@ func (t *transpiler) popScope() {
 	if len(t.dropScopes) > 0 {
 		top := t.dropScopes[len(t.dropScopes)-1]
 		t.dropScopes[len(t.dropScopes)-1] = nil
-		t.emitDropCalls(top)
+		if len(t.dropScopes) > 1 && len(top) > 0 && top[0].dropStack == t.dropStackName {
+			t.emit(fmt.Sprintf("pRunDropsTo(&%s, %s)", t.dropStackName, top[0].slotVar))
+		}
 		t.dropScopes = t.dropScopes[:len(t.dropScopes)-1]
 	}
 	t.scopes = t.scopes[:len(t.scopes)-1]
 }
 
 // markMovedGo records that a drop-typed variable's value was moved out by
-// expression e (whole-var move positions only).
+// expression e (whole-var move positions only) and disarms its runtime drop slot.
 func (t *transpiler) markMovedGo(e Expr) {
 	if ve, ok := e.(*VarExpr); ok {
 		if vi := t.lookupVar(ve.Name); vi != nil {
 			vi.movedAway = true
+			if vi.dropSlot != "" && vi.dropStack != "" && vi.dropOwner == t.curTopFn {
+				t.emit(fmt.Sprintf("if %s < len(%s) { %s[%s] = nil }", vi.dropSlot, vi.dropStack, vi.dropStack, vi.dropSlot))
+			}
 		}
 	}
 }
@@ -506,31 +576,39 @@ func (t *transpiler) isDropGoType(typ *VType) bool {
 }
 
 func (t *transpiler) registerDropVar(name string, typ *VType) {
-	if !t.isDropGoType(typ) || len(t.dropScopes) == 0 {
+	if !t.isDropGoType(typ) || len(t.dropScopes) == 0 || t.dropStackName == "" {
 		return
 	}
-	top := len(t.dropScopes) - 1
-	t.dropScopes[top] = append(t.dropScopes[top], name)
-}
-
-// emitDropCalls emits drop() calls for the named vars (reverse order,
-// skipping moved-away values).
-func (t *transpiler) emitDropCalls(names []string) {
-	for i := len(names) - 1; i >= 0; i-- {
-		vi := t.lookupVar(names[i])
-		if vi == nil || vi.movedAway {
-			continue
-		}
-		t.emit(vi.goName + "." + goFieldName("drop") + "()")
+	vi := t.lookupVar(name)
+	if vi == nil {
+		return
 	}
+	t.dropStackUsed = true
+	slotVar := t.temp()
+	t.emit(fmt.Sprintf("%s := len(%s)", slotVar, t.dropStackName))
+	t.emit("_ = " + slotVar)
+	t.emit(fmt.Sprintf("%s = append(%s, func() { %s.%s() })", t.dropStackName, t.dropStackName, vi.goName, goFieldName("drop")))
+	vi.dropStack = t.dropStackName
+	vi.dropSlot = slotVar
+	vi.dropOwner = t.curTopFn
+	top := len(t.dropScopes) - 1
+	t.dropScopes[top] = append(t.dropScopes[top], dropSlotInfo{slotVar: slotVar, dropStack: t.dropStackName, owner: t.curTopFn})
 }
 
-// emitAllScopeDrops emits drops for all enclosing scopes (innermost first)
-// and clears them so scope-exit emission does not repeat them.
-func (t *transpiler) emitAllScopeDrops() {
-	for i := len(t.dropScopes) - 1; i >= 0; i-- {
-		t.emitDropCalls(t.dropScopes[i])
-		t.dropScopes[i] = nil
+// emitLoopScopeDrops emits runtime drops for loop-local variables declared so
+// far in the innermost enclosing loop before a break or continue.
+func (t *transpiler) emitLoopScopeDrops() {
+	if len(t.loopDropBases) == 0 || t.dropStackName == "" {
+		return
+	}
+	base := t.loopDropBases[len(t.loopDropBases)-1]
+	for i := base; i < len(t.dropScopes); i++ {
+		for _, info := range t.dropScopes[i] {
+			if info.dropStack == t.dropStackName {
+				t.emit(fmt.Sprintf("pRunDropsTo(&%s, %s)", t.dropStackName, info.slotVar))
+				return
+			}
+		}
 	}
 }
 
@@ -626,6 +704,9 @@ func (t *transpiler) goType(typ *VType) string {
 	case "arena":
 		return "*VArena"
 	case "array":
+		if t.usesArena {
+			return "*VArray"
+		}
 		switch typ.Name {
 		case "i64":
 			return "[]int64"
@@ -740,6 +821,13 @@ func zeroGo(t *transpiler, typ *VType) string {
 		}
 		return "pFixedZeros(\"" + k + "\", " + itoa(typ.Len) + ")"
 	case "array":
+		k := typ.Name
+		if k == "" {
+			k = "i64"
+		}
+		if t.usesArena {
+			return "pArrayEmpty(\"" + k + "\")"
+		}
 		switch typ.Name {
 		case "i64":
 			return "[]int64{}"
@@ -747,10 +835,6 @@ func zeroGo(t *transpiler, typ *VType) string {
 			return "[]float64{}"
 		case "u8":
 			return "[]byte{}"
-		}
-		k := typ.Name
-		if k == "" {
-			k = "i64"
 		}
 		return "pArrayEmpty(\"" + k + "\")"
 	case "bigint":
@@ -785,7 +869,7 @@ func (t *transpiler) convert(code string, from, to *VType) string {
 	if from == nil {
 		from = tAny
 	}
-	if to.Kind == "array" {
+	if to.Kind == "array" && !t.usesArena {
 		switch to.Name {
 		case "i64":
 			return "pArrayInts(" + code + ")"
@@ -846,10 +930,14 @@ func (t *transpiler) convert(code string, from, to *VType) string {
 		}
 		return "float64(" + code + ")"
 	}
-	if from.Kind == to.Kind {
-		if strings.HasPrefix(code, "pArenaAlloc(") {
-			return "*(" + code + ")"
+	if to.Kind == "array" && t.usesArena && from.Kind != "array" {
+		kind := to.Name
+		if kind == "" {
+			kind = "i64"
 		}
+		return "vAssert[*VArray](pArrayOf(" + fmt.Sprintf("%q", kind) + ", " + code + "))"
+	}
+	if from.Kind == to.Kind {
 		if isAnyReturningCall(code) {
 			switch to.Kind {
 			case "int":
@@ -931,9 +1019,14 @@ func (t *transpiler) genModuleDecls(m *nativeModule) string {
 		out.WriteString("_arena *VArena\n}\n")
 		out.WriteString(fmt.Sprintf("func (s %s) arenaPtr() *VArena { return s._arena }\n", recvT))
 		out.WriteString(fmt.Sprintf("func (s *%s) setArena(a *VArena) { s._arena = a }\n", recvT))
+		out.WriteString(fmt.Sprintf("func (s %s) withArena(a *VArena) any { s._arena = a; return s }\n", recvT))
 		// String() in Vanta format
 		var sb strings.Builder
-		sb.WriteString(fmt.Sprintf("func (s %s) String() string { return %q", recvT, sd.Name+"("))
+		if t.usesArena {
+			sb.WriteString(fmt.Sprintf("func (s %s) String() string { pCheckArena(s._arena); return %q", recvT, sd.Name+"("))
+		} else {
+			sb.WriteString(fmt.Sprintf("func (s %s) String() string { return %q", recvT, sd.Name+"("))
+		}
 		for i, f := range gi.fields {
 			if i > 0 {
 				sb.WriteString(` + ", "`)
@@ -942,12 +1035,31 @@ func (t *transpiler) genModuleDecls(m *nativeModule) string {
 		}
 		sb.WriteString(` + ")" }` + "\n")
 		out.WriteString(sb.String())
+		arenaGuard := ""
+		if t.usesArena {
+			arenaGuard = "pCheckArena(s._arena); "
+		}
+		if len(gi.fields) == 0 {
+			out.WriteString(fmt.Sprintf("func (s %s) vGetField(name string) (any, bool) { %sreturn nil, false }\n", recvT, arenaGuard))
+		} else {
+			var fb strings.Builder
+			fb.WriteString(fmt.Sprintf("func (s %s) vGetField(name string) (any, bool) {\n%sswitch name {\n", recvT, arenaGuard))
+			for _, f := range gi.fields {
+				fb.WriteString(fmt.Sprintf("case %q: return s.%s, true\n", f.vanta, f.goName))
+			}
+			fb.WriteString("}\nreturn nil, false\n}\n")
+			out.WriteString(fb.String())
+		}
 		if len(gi.fields) > 0 {
 			var eb strings.Builder
+			eqGuard := ""
+			if t.usesArena {
+				eqGuard = "pCheckArena(a._arena); pCheckArena(b._arena); "
+			}
 			if len(gi.generics) > 0 {
-				eb.WriteString(fmt.Sprintf("func pEq%s[%s](a, b %s) bool { return ", gi.goName, genericParamsDecl(gi.generics), recvT))
+				eb.WriteString(fmt.Sprintf("func pEq%s[%s](a, b %s) bool { %sreturn ", gi.goName, genericParamsDecl(gi.generics), recvT, eqGuard))
 			} else {
-				eb.WriteString(fmt.Sprintf("func pEq%s(a, b %s) bool { return ", gi.goName, gi.goName))
+				eb.WriteString(fmt.Sprintf("func pEq%s(a, b %s) bool { %sreturn ", gi.goName, gi.goName, eqGuard))
 			}
 			for i, f := range gi.fields {
 				if i > 0 {
@@ -1022,11 +1134,13 @@ func (t *transpiler) genInitFunc(m *nativeModule) string {
 	saved := t.w
 	t.w = &b
 	t.curMod = m
+	savedTopFn := t.curTopFn
+	t.topFnSeq++
+	t.curTopFn = t.topFnSeq
+	defer func() { t.curTopFn = savedTopFn }()
 	// retain outer scopes so closures can capture outer variables;
 	// drop scopes reset: drops are function-local
-	savedDropScopes := t.dropScopes
-	t.dropScopes = [][]string{nil}
-	defer func() { t.dropScopes = savedDropScopes }()
+	savedDrops := t.enterDropClosure()
 	newScopes := make([]map[string]*varInfo, len(t.scopes)+1)
 	copy(newScopes, t.scopes)
 	newScopes[len(t.scopes)] = map[string]*varInfo{}
@@ -1044,15 +1158,11 @@ func (t *transpiler) genInitFunc(m *nativeModule) string {
 		case *LetStmt:
 			vi := m.globals[d.Name]
 			t.emit(vi.goName + " = " + zeroGo(t, vi.typ))
-			t.registerDropVar(d.Name, vi.typ)
 			if d.Value != nil {
 				t.emit(vi.goName + " = " + t.convert(t.genExpr(d.Value), m.types[d.Value], vi.typ))
-				if ve, ok := d.Value.(*VarExpr); ok && ve.Name != d.Name {
-					if src := t.lookupVar(ve.Name); src != nil {
-						src.movedAway = true
-					}
-				}
+				t.markMovedGo(d.Value)
 			}
+			t.registerDropVar(d.Name, vi.typ)
 		case *LetTupleStmt:
 			tmp := t.temp()
 			t.emit(tmp + " := any(" + t.genExpr(d.Value) + ")")
@@ -1072,8 +1182,13 @@ func (t *transpiler) genInitFunc(m *nativeModule) string {
 		}
 	}
 	t.popScope()
+	dropName, dropUsed := t.leaveDropClosure(savedDrops)
 	t.w = saved
-	return fmt.Sprintf("func pModInitBody%d() {\n%s}\n", m.idx, b.String())
+	bodyStr := b.String()
+	if dropUsed {
+		bodyStr = fmt.Sprintf("var %s []func()\ndefer pRunDrops(&%s)\n", dropName, dropName) + bodyStr
+	}
+	return fmt.Sprintf("func pModInitBody%d() {\n%s}\n", m.idx, bodyStr)
 }
 
 // importInitCall returns the statement that runs a module init once.
@@ -1261,9 +1376,7 @@ func (t *transpiler) genFunctionLike(m *nativeModule, params []fnParam, body []S
 	savedRet, savedRetGo := t.retType, t.retGo
 	savedMatch := t.matchDepth
 	// drop scopes are function-local even though scopes are retained
-	savedDropScopes := t.dropScopes
-	t.dropScopes = [][]string{nil}
-	defer func() { t.dropScopes = savedDropScopes }()
+	savedDrops := t.enterDropClosure()
 	// retain outer scopes so closures can capture outer variables
 	newScopes := make([]map[string]*varInfo, len(t.scopes)+1)
 	copy(newScopes, t.scopes)
@@ -1299,7 +1412,11 @@ func (t *transpiler) genFunctionLike(m *nativeModule, params []fnParam, body []S
 	t.genTailValue(body, retType, effRetGo)
 	t.inGen = savedInGen
 	t.popScope()
+	dropName, dropUsed := t.leaveDropClosure(savedDrops)
 	bodyStr := b.String()
+	if dropUsed {
+		bodyStr = fmt.Sprintf("var %s []func()\ndefer pRunDrops(&%s)\n", dropName, dropName) + bodyStr
+	}
 	if isGen {
 		// The body runs on its own goroutine but strictly alternates with
 		// its consumer (see awaitResume/pGenYield in the prelude).
@@ -1335,9 +1452,6 @@ func (t *transpiler) genTailValue(stmts []Stmt, retType *VType, retGo string) {
 		return
 	}
 	t.genStmt(last)
-	if _, isRet := last.(*ReturnStmt); !isRet {
-		t.emitAllScopeDrops()
-	}
 	if retGo != "" {
 		// fallthrough return (last stmt was ReturnStmt: unreachable, harmless)
 		if _, isRet := last.(*ReturnStmt); !isRet {
@@ -1357,7 +1471,6 @@ func (t *transpiler) genReturnValue(e Expr) {
 		t.emit("var " + tmp + " " + t.goType(rt) + " = " + zeroGo(t, rt))
 		t.genValueAssignStmt(e, tmp, rt)
 		t.markMovedGo(e)
-		t.emitAllScopeDrops()
 		if t.inTryContext() {
 			t.emit("__ctl = vCtlRet{V: " + tmp + "}")
 			t.emitCtlReturn()
@@ -1369,7 +1482,6 @@ func (t *transpiler) genReturnValue(e Expr) {
 	code := t.genExpr(e)
 	from := t.typesOf(e)
 	t.markMovedGo(e)
-	t.emitAllScopeDrops()
 	conv := t.convert(code, from, t.retType)
 	if len(t.curEnsures) > 0 {
 		conv = t.emitGoEnsures(conv, t.retType)
@@ -1456,7 +1568,11 @@ func (t *transpiler) genNamedFunc(m *nativeModule, d *FnDecl) string {
 	}
 	savedReq, savedEns, savedFnN := t.curRequires, t.curEnsures, t.curFnName
 	t.curRequires, t.curEnsures, t.curFnName = d.Requires, d.Ensures, d.Name
+	savedTopFn := t.curTopFn
+	t.topFnSeq++
+	t.curTopFn = t.topFnSeq
 	body := t.genFunctionLike(m, params, d.Body, retType)
+	t.curTopFn = savedTopFn
 	t.curRequires, t.curEnsures, t.curFnName = savedReq, savedEns, savedFnN
 	var ps []string
 	for _, p := range params {
@@ -1520,7 +1636,11 @@ func (t *transpiler) genMethod(m *nativeModule, typeName string, gi *structGoInf
 	}
 	savedReq, savedEns, savedFnN := t.curRequires, t.curEnsures, t.curFnName
 	t.curRequires, t.curEnsures, t.curFnName = meth.Requires, meth.Ensures, typeName+"."+meth.Name
+	savedTopFn := t.curTopFn
+	t.topFnSeq++
+	t.curTopFn = t.topFnSeq
 	body := t.genFunctionLike(m, params, meth.Body, retType)
+	t.curTopFn = savedTopFn
 	t.curRequires, t.curEnsures, t.curFnName = savedReq, savedEns, savedFnN
 	var ps []string
 	for _, p := range recvParams {
@@ -1536,6 +1656,9 @@ func (t *transpiler) genMethod(m *nativeModule, typeName string, gi *structGoInf
 	}
 	if gi.pointer[meth.Name] {
 		recvType = "*" + recvType
+	}
+	if t.usesArena {
+		body = "pCheckArena(self._arena)\n" + body
 	}
 	return fmt.Sprintf("func (self %s) %s(%s)%s {\n%s}\n", recvType, goFieldName(meth.Name), strings.Join(ps, ", "), retGo, body)
 }
@@ -1553,7 +1676,11 @@ func (t *transpiler) genEnumMethod(m *nativeModule, ei *enumGoInfo, meth *FnDecl
 	retType := t.resolveRet(m, meth.Generics, meth.RetType, inferred)
 	savedReq, savedEns, savedFnN := t.curRequires, t.curEnsures, t.curFnName
 	t.curRequires, t.curEnsures, t.curFnName = meth.Requires, meth.Ensures, ei.simple+"."+meth.Name
+	savedTopFn := t.curTopFn
+	t.topFnSeq++
+	t.curTopFn = t.topFnSeq
 	body := t.genFunctionLike(m, params, meth.Body, retType)
+	t.curTopFn = savedTopFn
 	t.curRequires, t.curEnsures, t.curFnName = savedReq, savedEns, savedFnN
 	var ps []string
 	for _, p := range recvParams {

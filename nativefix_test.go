@@ -74,17 +74,21 @@ print(f(2))
 print(f(3))
 `, "inner fin 0\n0\ninner fin 1\n10\ninner fin 2\n20\ninner fin 3\nouter caught c\n30\n"},
 
-	{"const_int_overflow_wraps", `
+	{"const_int_overflow_checked", `
 print(1 << 63)
-print(1 << 64, 1 << 62, -8 >> 1, 7 >> 1)
-print(9223372036854775807 + 1, -9223372036854775807 - 2, 9223372036854775807 * 2)
+print(1 << 62, -8 >> 1, 7 >> 1)
+print(wrapping_add(9223372036854775807, 1), wrapping_sub(-9223372036854775807 - 1, 1), wrapping_mul(9223372036854775807, 2))
+try { print(9223372036854775807 + 1) } catch e { print("ovf", e) }
+try { print(-9223372036854775807 - 2) } catch e { print("ovf", e) }
+try { print(9223372036854775807 * 2) } catch e { print("ovf", e) }
 let x = 4611686018427387904
-print(x + x, x * 4, -x - x - 1)
+print(wrapping_add(x, x), wrapping_mul(x, 4), -x - x)
 print(-7 / 2, -7 % 2, 7 / -2, 7 % -2, 0 % 5)
 print(~0, ~5, 5 & 3, 5 | 3, 5 ^ 3)
-`, "-9223372036854775808\n0 4611686018427387904 -4 3\n" +
+`, "-9223372036854775808\n4611686018427387904 -4 3\n" +
 		"-9223372036854775808 9223372036854775807 -2\n" +
-		"-9223372036854775808 0 9223372036854775807\n" +
+		"ovf integer overflow\novf integer overflow\novf integer overflow\n" +
+		"-9223372036854775808 0 -9223372036854775808\n" +
 		"-3 -1 -3 1 0\n-1 -6 1 7 6\n"},
 
 	{"const_float_div_and_mod", `
@@ -109,21 +113,21 @@ struct V { x: float }
 struct P { x: int, y: int }
 struct W { p: P, name: string }
 impl P { fn sum(self) -> int { return self.x + self.y } }
-let l = [V(x: 0.0)]
+let mut l = [V(x: 0.0)]
 l[0].x = 9.0
 print(l[0].x)
-let ps = [P(x: 1, y: 2), P(x: 3, y: 4)]
+let mut ps = [P(x: 1, y: 2), P(x: 3, y: 4)]
 ps[0].x = 9
 ps[1].y += 5
 print(ps[0].x, ps[1].y)
-let ws = [W(p: P(x: 1, y: 1), name: "a")]
+let mut ws = [W(p: P(x: 1, y: 1), name: "a")]
 ws[0].p.x = 7
 ws[0].name = "b"
 print(ws[0].p.x, ws[0].name)
-let d = {"k": P(x: 5, y: 6)}
+let mut d = {"k": P(x: 5, y: 6)}
 d["k"].x = 50
 print(d["k"].x)
-let grid = [[P(x: 1, y: 1)], [P(x: 2, y: 2)]]
+let mut grid = [[P(x: 1, y: 1)], [P(x: 2, y: 2)]]
 grid[1][0].y = 8
 print(grid[1][0].y)
 `, "9\n9 9\n7 b\n50\n8\n"},
@@ -135,7 +139,7 @@ impl A {
     fn bump(self) { self.v += 1 }
     fn bumpget(self) -> int { self.v += 10; return self.v }
 }
-let l = [A(v: 1)]
+let mut l = [A(v: 1)]
 print(l[0].get())
 l[0].bump()
 print(l[0].v)
@@ -174,7 +178,7 @@ each("hé")
 `, "h\né\nc✓a 3\nitem 1\nitem 2\nitem h\nitem é\n"},
 
 	{"coalesce_in_arithmetic", `
-let c: map<int, int> = {}
+let mut c: map<int, int> = {}
 c[1] = (c[1] ?? 0) + 5
 c[1] = (c[1] ?? 0) + 5
 print(c[1])
@@ -203,7 +207,8 @@ print(outer(4))
 
 	{"catchable_arithmetic_errors", `
 fn sh(a: int, b: int) -> int { return a << b }
-print(sh(1, 64), sh(1, 65))
+try { print(sh(1, 64)) } catch e { print("caught", e) }
+try { print(1 >> 64) } catch e { print("caught", e) }
 try { print(sh(1, -1)) } catch e { print("caught", e) }
 try { print(1 >> -1) } catch e { print("caught", e) }
 fn d(a: int, b: int) -> int { return a / b }
@@ -213,10 +218,12 @@ try { print(m(1, 0)) } catch e { print("caught", e) }
 let mut q = 10
 try { q /= 0 } catch e { print("caught", e) }
 try { q <<= -2 } catch e { print("caught", e) }
+try { q <<= 64 } catch e { print("caught", e) }
 print(q)
-`, "0 0\ncaught negative shift count\ncaught negative shift count\n" +
+`, "caught shift count out of range\ncaught shift count out of range\n" +
+		"caught negative shift count\ncaught negative shift count\n" +
 		"caught division by zero\ncaught modulo by zero\n" +
-		"caught division by zero\ncaught negative shift count\n10\n"},
+		"caught division by zero\ncaught negative shift count\ncaught shift count out of range\n10\n"},
 
 	{"generator_yield_in_try_finally", `
 fn gg() { for i in 0..2 { try { yield i } finally { print("fin", i) } } }
@@ -389,5 +396,96 @@ try {
 	}
 	if nativeOut != want {
 		t.Fatalf("native: got %q want %q", nativeOut, want)
+	}
+}
+
+func TestNativeDynamicStructFieldsAndFilter(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not available")
+	}
+	src := `
+struct Item { name: string, price: int }
+fn get_name(v: any) -> string { return v.name }
+fn main() {
+    let items = [
+        Item(name: "pen", price: 3),
+        Item(name: "book", price: 15),
+        Item(name: "lamp", price: 42),
+    ]
+    let expensive = items.filter(fn(it) => it.price >= 15)
+    let names = expensive.map(fn(it) => it.name)
+    print(names)
+    print(get_name(items[0]), get_name(expensive[1]))
+}
+main()
+`
+	interpOut, err := runInterpSrc(src, "")
+	if err != nil {
+		t.Fatalf("interp: %v", err)
+	}
+	nativeOut, err := runNativeSrc(src, "")
+	if err != nil {
+		t.Fatalf("native error: %v\noutput: %s", err, nativeOut)
+	}
+	if nativeOut != interpOut {
+		t.Fatalf("native != interp:\n got: %q\nwant: %q", nativeOut, interpOut)
+	}
+}
+
+func TestNativeThrowSafeDrops(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not available")
+	}
+	src := `
+struct Res { id: int }
+impl Res {
+    fn drop(self) { print("drop", self.id) }
+}
+fn inner_throw() {
+    let r2 = Res(id: 2)
+    throw "inner_boom"
+}
+fn outer_throw() {
+    let r1 = Res(id: 1)
+    inner_throw()
+}
+fn move_ret() -> Res {
+    let r = Res(id: 9)
+    return r
+}
+fn main() {
+    try {
+        let r0 = Res(id: 0)
+        throw "local_boom"
+    } catch e {
+        print("catch1", e)
+    }
+    try {
+        outer_throw()
+    } catch e {
+        print("catch2", e)
+    }
+    let kept = move_ret()
+    print("before_end", kept.id)
+}
+main()
+`
+	interpOut, err := runInterpSrc(src, "")
+	if err != nil {
+		t.Fatalf("interp: %v", err)
+	}
+	vmOut, err := runVMSrc(src, "")
+	if err != nil {
+		t.Fatalf("vm: %v", err)
+	}
+	nativeOut, err := runNativeSrc(src, "")
+	if err != nil {
+		t.Fatalf("native error: %v\noutput: %s", err, nativeOut)
+	}
+	if vmOut != interpOut {
+		t.Fatalf("vm != interp:\n got: %q\nwant: %q", vmOut, interpOut)
+	}
+	if nativeOut != interpOut {
+		t.Fatalf("native != interp:\n got: %q\nwant: %q", nativeOut, interpOut)
 	}
 }

@@ -5,10 +5,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,8 +52,10 @@ func cmdGet(args []string, stdout, stderr io.Writer) int {
 		name := packageBaseName(spec)
 		fetchSpec := spec
 		subdir := ""
+		resolvedVer := ""
+		registrySHA := ""
 		if isBareSpec(spec) {
-			vcs, pkgName, sub, rerr := resolveBareSpec(spec)
+			vcs, pkgName, sub, ver, sha, rerr := resolveBareSpecEx(spec)
 			if rerr != nil {
 				fmt.Fprintf(stderr, "vanta get %s: %v\n", spec, rerr)
 				rc = 1
@@ -59,6 +64,8 @@ func cmdGet(args []string, stdout, stderr io.Writer) int {
 			name = pkgName
 			fetchSpec = vcs
 			subdir = sub
+			resolvedVer = ver
+			registrySHA = sha
 		}
 		if name == "" || name == "." {
 			fmt.Fprintf(stderr, "vanta get: cannot determine package name from %q\n", spec)
@@ -77,37 +84,50 @@ func cmdGet(args []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		dest := filepath.Join(cwd, "vendor", name)
+		expectedLockSHA := ""
 		if !update {
 			if locked, ok := lockLookup(cwd, name); ok {
 				_, wantVer := splitBareSpec(spec)
 				if wantVer == "" || locked.Version == wantVer || locked.Version == "" {
 					if _, serr := os.Stat(dest); serr == nil {
+						if locked.SHA256 != "" {
+							gotSHA, herr := hashPackageTree(dest)
+							if herr != nil {
+								fmt.Fprintf(stderr, "vanta get %s: hashing vendor/%s: %v\n", spec, name, herr)
+								rc = 1
+								continue
+							}
+							if gotSHA != locked.SHA256 {
+								fmt.Fprintf(stderr, "vanta get %s: checksum mismatch in vendor/%s (vanta.lock has %s, disk has %s); pass --update to refresh\n", spec, name, locked.SHA256, gotSHA)
+								rc = 1
+								continue
+							}
+						}
 						fmt.Fprintf(stdout, "using locked %s from vendor/\n", name)
 						continue
+					}
+					if locked.SHA256 != "" {
+						if registrySHA != "" && subdir == "" && registrySHA != locked.SHA256 {
+							fmt.Fprintf(stderr, "vanta get %s: registry checksum %s does not match vanta.lock %s; pass --update to refresh\n", spec, registrySHA, locked.SHA256)
+							rc = 1
+							continue
+						}
+						expectedLockSHA = locked.SHA256
 					}
 				}
 			}
 		}
-		if err := secInstallPackage(fetchSpec, dest, subdir, stderr); err != nil {
+		actualSHA, err := secInstallPackageVerified(fetchSpec, dest, subdir, registrySHA, expectedLockSHA, stderr)
+		if err != nil {
 			fmt.Fprintf(stderr, "vanta get %s: %v\n", spec, err)
 			rc = 1
 			continue
 		}
 		ver := ""
 		if isBareSpec(spec) {
-			_, v := splitBareSpec(spec)
-			ver = v
-			if ver == "" {
-				// resolved latest is recorded by resolveBareSpec caller side;
-				// store the bare spec's effective version via index lookup
-				if idx, ierr := loadRegistryIndex(); ierr == nil {
-					if pkg, ok := idx.Packages[name]; ok {
-						ver = pkg.Latest
-					}
-				}
-			}
+			ver = resolvedVer
 		}
-		if err := recordLock(cwd, name, lockEntry{Source: fetchSpec, Version: ver, Dir: subdir}); err != nil {
+		if err := recordLock(cwd, name, lockEntry{Source: fetchSpec, Version: ver, Dir: subdir, SHA256: actualSHA}); err != nil {
 			fmt.Fprintf(stderr, "vanta get: recording lock: %v\n", err)
 			rc = 1
 			continue
@@ -173,16 +193,21 @@ func secResolvePath(p string) (string, error) {
 // `vanta get ./vendor/foo`) can remove user files, and a failed fetch leaves
 // any previously vendored copy untouched.
 func secInstallPackage(spec, dest, subdir string, stderr io.Writer) error {
+	_, err := secInstallPackageVerified(spec, dest, subdir, "", "", stderr)
+	return err
+}
+
+func secInstallPackageVerified(spec, dest, subdir, expectedPreSHA, expectedPostSHA string, stderr io.Writer) (string, error) {
 	if err := secValidSubdir(subdir); err != nil {
-		return err
+		return "", err
 	}
 	vendorDir := filepath.Dir(dest)
 	if err := os.MkdirAll(vendorDir, 0755); err != nil {
-		return err
+		return "", err
 	}
 	realVendor, err := secResolvePath(vendorDir)
 	if err != nil {
-		return err
+		return "", err
 	}
 	realDest := filepath.Join(realVendor, filepath.Base(dest))
 
@@ -190,7 +215,7 @@ func secInstallPackage(spec, dest, subdir string, stderr io.Writer) error {
 	if st, serr := os.Stat(spec); serr == nil && st.IsDir() {
 		localSrc, err = secResolvePath(spec)
 		if err != nil {
-			return err
+			return "", err
 		}
 		overlap := secPathContains(localSrc, realDest) || secPathContains(realDest, localSrc)
 		if !overlap {
@@ -202,13 +227,13 @@ func secInstallPackage(spec, dest, subdir string, stderr io.Writer) error {
 			}
 		}
 		if overlap {
-			return fmt.Errorf("refusing to fetch %s into %s: source and destination overlap", localSrc, realDest)
+			return "", fmt.Errorf("refusing to fetch %s into %s: source and destination overlap", localSrc, realDest)
 		}
 	}
 
 	tmp, err := os.MkdirTemp(realVendor, ".vanta-get-*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer os.RemoveAll(tmp)
 
@@ -217,17 +242,26 @@ func secInstallPackage(spec, dest, subdir string, stderr io.Writer) error {
 	if localSrc != "" {
 		raw = localSrc // copied (never modified) in step 2
 	} else if err := fetchPackage(spec, raw, stderr); err != nil {
-		return err
+		return "", err
 	}
 
 	// 2. Copy to a clean tree: regular files and directories only, so no
 	// symlink from the fetched source can redirect later writes.
 	stage := filepath.Join(tmp, "pkg")
 	if err := copyTree(raw, stage); err != nil {
-		return err
+		return "", err
 	}
 	if err := os.MkdirAll(stage, 0755); err != nil {
-		return err
+		return "", err
+	}
+	if expectedPreSHA != "" {
+		preSHA, herr := hashPackageTree(stage)
+		if herr != nil {
+			return "", herr
+		}
+		if preSHA != expectedPreSHA {
+			return "", fmt.Errorf("checksum mismatch for %s: expected %s, got %s", spec, expectedPreSHA, preSHA)
+		}
 	}
 
 	// 3. Promote the registry-declared subdirectory to the package root.
@@ -236,20 +270,28 @@ func secInstallPackage(spec, dest, subdir string, stderr io.Writer) error {
 		if st, serr := os.Lstat(inner); serr == nil {
 			realStage, err := filepath.EvalSymlinks(stage)
 			if err != nil {
-				return err
+				return "", err
 			}
 			realInner, err := filepath.EvalSymlinks(inner)
 			if err != nil {
-				return err
+				return "", err
 			}
 			if !st.IsDir() || realInner == realStage || !secPathContains(realStage, realInner) {
-				return fmt.Errorf("package subdirectory %q is not a directory inside the fetched package", subdir)
+				return "", fmt.Errorf("package subdirectory %q is not a directory inside the fetched package", subdir)
 			}
 			if err := copyTree(realInner, realStage); err != nil {
-				return fmt.Errorf("promoting %s: %v", subdir, err)
+				return "", fmt.Errorf("promoting %s: %v", subdir, err)
 			}
 			os.RemoveAll(realInner) // inside tmp, verified above
 		}
+	}
+
+	actualSHA, err := hashPackageTree(stage)
+	if err != nil {
+		return "", err
+	}
+	if expectedPostSHA != "" && actualSHA != expectedPostSHA {
+		return "", fmt.Errorf("checksum mismatch against vanta.lock: expected %s, got %s; pass --update to refresh", expectedPostSHA, actualSHA)
 	}
 
 	// 4. Swap into place. A previous copy is moved into the temp dir first so
@@ -258,7 +300,7 @@ func secInstallPackage(spec, dest, subdir string, stderr io.Writer) error {
 	hadOld := false
 	if _, serr := os.Lstat(realDest); serr == nil {
 		if err := os.Rename(realDest, old); err != nil {
-			return err
+			return "", err
 		}
 		hadOld = true
 	}
@@ -266,9 +308,9 @@ func secInstallPackage(spec, dest, subdir string, stderr io.Writer) error {
 		if hadOld {
 			os.Rename(old, realDest)
 		}
-		return err
+		return "", err
 	}
-	return nil
+	return actualSHA, nil
 }
 
 // secValidateGitSource checks a clone source before it is handed to git.
@@ -340,6 +382,9 @@ func fetchPackage(spec, dest string, stderr io.Writer) error {
 	if strings.HasPrefix(spec, "-") {
 		return fmt.Errorf("invalid package source %q", spec)
 	}
+	if strings.HasPrefix(spec, "vanta-bundle+") {
+		return fetchBundlePackage(strings.TrimPrefix(spec, "vanta-bundle+"), dest)
+	}
 	// local directory?
 	if st, err := os.Stat(spec); err == nil && st.IsDir() {
 		src, err := secResolvePath(spec)
@@ -403,6 +448,96 @@ func copyTree(src, dest string) error {
 	})
 }
 
+func fetchBundlePackage(bundleURL, dest string) error {
+	if !strings.HasPrefix(bundleURL, "http://") && !strings.HasPrefix(bundleURL, "https://") {
+		return fmt.Errorf("invalid package bundle URL %q", bundleURL)
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Get(bundleURL)
+	if err != nil {
+		return fmt.Errorf("fetching package bundle: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("fetching package bundle: %s returned HTTP %d", bundleURL, resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, secRegistryMaxBody+1))
+	if err != nil {
+		return fmt.Errorf("fetching package bundle: %v", err)
+	}
+	if len(data) > secRegistryMaxBody {
+		return fmt.Errorf("fetching package bundle: response exceeds %d MiB", secRegistryMaxBody>>20)
+	}
+	var payload publishPayload
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return fmt.Errorf("parsing package bundle: %v", err)
+	}
+	if len(payload.Files) == 0 {
+		return fmt.Errorf("package bundle %q contains no files", bundleURL)
+	}
+	cleaned, err := secValidateBundleFiles(payload.Files)
+	if err != nil {
+		return fmt.Errorf("invalid package bundle: %v", err)
+	}
+	if err := os.MkdirAll(dest, 0755); err != nil {
+		return err
+	}
+	for clean, content := range cleaned {
+		dst := filepath.Join(dest, clean)
+		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(dst, []byte(content), 0644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// hashPackageTree returns a deterministic "sha256:<hex>" digest over all
+// regular files under dir (excluding .git), ordered by normalized slash path.
+func hashPackageTree(dir string) (string, error) {
+	type treeEntry struct {
+		rel  string
+		path string
+	}
+	var entries []treeEntry
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Name() == ".git" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		entries = append(entries, treeEntry{rel: filepath.ToSlash(rel), path: path})
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].rel < entries[j].rel })
+	h := sha256.New()
+	for _, e := range entries {
+		data, err := os.ReadFile(e.path)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00", e.rel, len(data))
+		h.Write(data)
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // recordRequirement upserts `name = "spec"` under [requires] in vanta.toml.
 func recordRequirement(cwd, tomlName, name, spec string) error {
 	path := filepath.Join(cwd, tomlName)
@@ -456,6 +591,7 @@ type lockEntry struct {
 	Source  string `json:"source"`
 	Version string `json:"version,omitempty"`
 	Dir     string `json:"dir,omitempty"`
+	SHA256  string `json:"sha256,omitempty"`
 }
 
 func lockPath(cwd string) string { return filepath.Join(cwd, "vanta.lock") }

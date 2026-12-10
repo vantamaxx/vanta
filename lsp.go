@@ -603,13 +603,10 @@ func (s *lspServer) handleFormatting(uri string) []lspTextEdit {
 	if doc == nil || doc.prog == nil {
 		return []lspTextEdit{}
 	}
-	// The formatter prints from the AST, which carries no comments. Until it
-	// can preserve them, formatting a commented file would delete every
-	// comment, so offer no edits instead.
-	if secSourceHasComments(doc.text) {
+	formatted, err := FormatSource(doc.text, uri)
+	if err != nil {
 		return []lspTextEdit{}
 	}
-	formatted := FormatProgram(doc.prog)
 	lines := strings.Split(doc.text, "\n")
 	endLine := len(lines)
 	return []lspTextEdit{
@@ -628,66 +625,5 @@ func (s *lspServer) handleFormatting(uri string) []lspTextEdit {
 // comment markers inside "..." strings, ${...} interpolations' nested strings
 // and `raw` strings are not mistaken for comments.
 func secSourceHasComments(src string) bool {
-	i, n := 0, len(src)
-	for i < n {
-		c := src[i]
-		switch {
-		case c == '/' && i+1 < n && (src[i+1] == '/' || src[i+1] == '*'):
-			return true
-		case c == '`':
-			i++
-			for i < n && src[i] != '`' {
-				i++
-			}
-			i++
-		case c == '"':
-			i++
-			for i < n && src[i] != '"' && src[i] != '\n' {
-				if src[i] == '\\' {
-					i += 2
-					continue
-				}
-				if src[i] == '$' && i+1 < n && src[i+1] == '{' {
-					// interpolation: skip to the matching brace, stepping
-					// over nested string literals exactly as the lexer does
-					i += 2
-					depth := 1
-					for i < n && depth > 0 {
-						switch src[i] {
-						case '{':
-							depth++
-							i++
-						case '}':
-							depth--
-							i++
-						case '"':
-							i++
-							for i < n && src[i] != '"' {
-								if src[i] == '\\' {
-									i++
-								}
-								i++
-							}
-							i++
-						case '/':
-							if i+1 < n && (src[i+1] == '/' || src[i+1] == '*') {
-								return true // comment inside an interpolated expression
-							}
-							i++
-						default:
-							i++
-						}
-					}
-					continue
-				}
-				i++
-			}
-			if i < n && src[i] == '"' {
-				i++
-			}
-		default:
-			i++
-		}
-	}
-	return false
+	return len(extractComments(src)) > 0
 }

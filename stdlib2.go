@@ -140,7 +140,7 @@ func urlModule() map[string]Value {
 			return nil, err
 		}
 		vals := url.Values{}
-		for k, v := range d.M {
+		for k, v := range d.Snapshot() {
 			ks, ok := k.(string)
 			if !ok {
 				return nil, rtErr(Span{}, "encode_query: keys must be strings")
@@ -205,8 +205,9 @@ func procModule() map[string]Value {
 		if err != nil {
 			return nil, err
 		}
-		argv := make([]string, len(l.Elems))
-		for i, e := range l.Elems {
+		elems := l.Snapshot()
+		argv := make([]string, len(elems))
+		for i, e := range elems {
 			s, err := needString(e, "proc.run argv element")
 			if err != nil {
 				return nil, err
@@ -337,8 +338,9 @@ func simdF64Slice(v Value, fn string) ([]float64, error) {
 		return out, nil
 	case *VList:
 		checkArenaOf(t, Span{})
-		out := make([]float64, len(t.Elems))
-		for i, e := range t.Elems {
+		elems := t.Snapshot()
+		out := make([]float64, len(elems))
+		for i, e := range elems {
 			f, ok := toFloat(e)
 			if !ok {
 				return nil, rtErr(Span{}, "simd.%s: non-numeric element %s", fn, typeNameOf(e))
@@ -364,8 +366,9 @@ func simdI64Slice(v Value, fn string) ([]int64, error) {
 		return out, nil
 	case *VList:
 		checkArenaOf(t, Span{})
-		out := make([]int64, len(t.Elems))
-		for i, e := range t.Elems {
+		elems := t.Snapshot()
+		out := make([]int64, len(elems))
+		for i, e := range elems {
 			n, ok := toInt(e)
 			if !ok {
 				return nil, rtErr(Span{}, "simd.%s: non-int element %s", fn, typeNameOf(e))

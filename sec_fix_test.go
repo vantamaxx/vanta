@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -678,7 +679,7 @@ func TestSecLSPRobustness(t *testing.T) {
 	}
 }
 
-// 11. The formatter cannot preserve comments yet, so it must not delete them.
+// 11. The formatter preserves comments cleanly across CLI and LSP formatting.
 func TestSecFmtNeverDeletesComments(t *testing.T) {
 	hasComments := []string{
 		"// hi\nlet x = 1\n",
@@ -724,47 +725,68 @@ func TestSecFmtNeverDeletesComments(t *testing.T) {
 	os.WriteFile(plain, []byte(psrc), 0644)
 
 	var out, errBuf bytes.Buffer
-	if rc := cmdFmt([]string{"-w", commented}, &out, &errBuf); rc == 0 {
-		t.Fatalf("fmt -w on a commented file returned 0")
-	}
-	if !strings.Contains(errBuf.String(), "comments") || !strings.Contains(errBuf.String(), "commented.vt") {
-		t.Fatalf("unhelpful error: %q", errBuf.String())
-	}
-	if data, _ := os.ReadFile(commented); string(data) != csrc {
-		t.Fatalf("fmt -w modified a commented file:\n%s", data)
-	}
-
-	// stdout mode still prints, but warns on stderr
-	out.Reset()
-	errBuf.Reset()
 	if rc := cmdFmt([]string{commented}, &out, &errBuf); rc != 0 {
-		t.Fatalf("fmt (stdout) rc=%d: %s", rc, errBuf.String())
+		t.Fatalf("fmt (stdout) on commented file failed rc=%d: %s", rc, errBuf.String())
 	}
-	if !strings.Contains(errBuf.String(), "warning") || !strings.Contains(out.String(), "print(x)") {
-		t.Fatalf("expected warning + output; stderr=%q stdout=%q", errBuf.String(), out.String())
+	for _, wantC := range []string{"// Important licence header", "// why x is 1", "/* block */", "let x = 1"} {
+		if !strings.Contains(out.String(), wantC) {
+			t.Fatalf("fmt (stdout) missing %q in:\n%s", wantC, out.String())
+		}
 	}
 
-	// comment-free files (even with // inside strings) are formatted in place;
-	// one bad file does not stop the others
 	out.Reset()
 	errBuf.Reset()
-	if rc := cmdFmt([]string{"-w", commented, plain}, &out, &errBuf); rc == 0 {
-		t.Fatalf("mixed fmt -w should report failure")
+	if rc := cmdFmt([]string{"-w", commented, plain}, &out, &errBuf); rc != 0 {
+		t.Fatalf("fmt -w failed rc=%d: %s", rc, errBuf.String())
 	}
+	cdata, _ := os.ReadFile(commented)
+	for _, wantC := range []string{"// Important licence header", "// why x is 1", "/* block */", "let x = 1", "print(x)"} {
+		if !strings.Contains(string(cdata), wantC) {
+			t.Fatalf("fmt -w lost %q in:\n%s", wantC, cdata)
+		}
+	}
+	if _, err := ParseSource(string(cdata), commented); err != nil {
+		t.Fatalf("formatted commented file does not re-parse: %v", err)
+	}
+	again, err := FormatSource(string(cdata), commented)
+	if err != nil || again != string(cdata) {
+		t.Fatalf("FormatSource not idempotent:\nfirst:\n%s\nsecond:\n%s\nerr:%v", cdata, again, err)
+	}
+
+	// inline and interpolation comments also stay intact and re-parse
+	for _, src := range []string{
+		"/* block */ let   x = 1\n",
+		"let x = 1\nlet s = \"${x /* inner */}\"\n",
+	} {
+		outFmt, err := FormatSource(src, "inline.vt")
+		if err != nil {
+			t.Fatalf("FormatSource(%q): %v", src, err)
+		}
+		if _, err := ParseSource(outFmt, "inline.vt"); err != nil {
+			t.Fatalf("reparse %q -> %q: %v", src, outFmt, err)
+		}
+		if !commentsPreserved(extractComments(src), extractComments(outFmt)) {
+			t.Fatalf("comments not preserved in %q -> %q", src, outFmt)
+		}
+	}
+
 	data, _ := os.ReadFile(plain)
 	if string(data) == psrc || !strings.Contains(string(data), "http://example.com//x") {
 		t.Fatalf("comment-free file was not formatted correctly: %q", data)
 	}
-	if data, _ := os.ReadFile(commented); string(data) != csrc {
-		t.Fatalf("commented file modified in mixed run")
-	}
 
-	// LSP formatting returns no edits for a commented document
+	// LSP formatting preserves comments cleanly too
 	var lout bytes.Buffer
 	s := &lspServer{out: &lout, docs: map[string]*lspDocState{}}
 	s.analyzeDoc("file:///c.vt", csrc)
-	if edits := s.handleFormatting("file:///c.vt"); len(edits) != 0 {
-		t.Fatalf("LSP formatting would delete comments: %+v", edits)
+	edits := s.handleFormatting("file:///c.vt")
+	if len(edits) != 1 {
+		t.Fatalf("LSP formatting of commented doc returned %d edits", len(edits))
+	}
+	for _, wantC := range []string{"// Important licence header", "// why x is 1", "/* block */"} {
+		if !strings.Contains(edits[0].NewText, wantC) {
+			t.Fatalf("LSP formatting dropped %q:\n%s", wantC, edits[0].NewText)
+		}
 	}
 	s.analyzeDoc("file:///p.vt", psrc)
 	if edits := s.handleFormatting("file:///p.vt"); len(edits) != 1 {
@@ -826,5 +848,209 @@ func TestSecHTTPModuleLimits(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 || gotBody != "hello" {
 		t.Fatalf("normal request: status %d body %q", resp.StatusCode, gotBody)
+	}
+}
+
+// 13. vanta.lock records SHA256 digests and catches tampering both on disk and in upstream re-fetches.
+func TestSecLockfileSHA256TamperDetection(t *testing.T) {
+	root := t.TempDir()
+	srcPkg := filepath.Join(root, "pkgsrc", "securelib")
+	os.MkdirAll(srcPkg, 0755)
+	os.WriteFile(filepath.Join(srcPkg, "lib.vt"), []byte("fn ver() -> int { return 1 }\n"), 0644)
+
+	app := filepath.Join(root, "app")
+	os.MkdirAll(app, 0755)
+	t.Chdir(app)
+
+	var out, errBuf bytes.Buffer
+	if rc := cmdGet([]string{srcPkg}, &out, &errBuf); rc != 0 {
+		t.Fatalf("initial get failed rc=%d: %s", rc, errBuf.String())
+	}
+	if sha := readLock(app)["securelib"].SHA256; !strings.HasPrefix(sha, "sha256:") {
+		t.Fatalf("vanta.lock missing sha256 digest: got %q", sha)
+	}
+
+	// Tamper cached vendor/ file -> rerun without --update must fail
+	os.WriteFile(filepath.Join(app, "vendor", "securelib", "lib.vt"), []byte("fn ver() -> int { return 666 }\n"), 0644)
+	out.Reset()
+	errBuf.Reset()
+	if rc := cmdGet([]string{srcPkg}, &out, &errBuf); rc == 0 || !strings.Contains(errBuf.String(), "checksum mismatch") {
+		t.Fatalf("expected checksum mismatch on tampered vendor/: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+
+	// Delete vendor/ and tamper upstream -> re-fetch without --update must reject before installing
+	os.RemoveAll(filepath.Join(app, "vendor"))
+	os.WriteFile(filepath.Join(srcPkg, "lib.vt"), []byte("fn ver() -> int { return 777 }\n"), 0644)
+	out.Reset()
+	errBuf.Reset()
+	if rc := cmdGet([]string{srcPkg}, &out, &errBuf); rc == 0 || !strings.Contains(errBuf.String(), "checksum mismatch") {
+		t.Fatalf("expected checksum mismatch on altered upstream: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(app, "vendor", "securelib")); err == nil {
+		t.Fatalf("tampered upstream was installed despite checksum mismatch")
+	}
+
+	// Passing --update refreshes the lockfile and installs cleanly
+	out.Reset()
+	errBuf.Reset()
+	if rc := cmdGet([]string{"--update", srcPkg}, &out, &errBuf); rc != 0 {
+		t.Fatalf("--update failed rc=%d: %s", rc, errBuf.String())
+	}
+	if data, err := os.ReadFile(filepath.Join(app, "vendor", "securelib", "lib.vt")); err != nil || !strings.Contains(string(data), "777") {
+		t.Fatalf("updated package missing expected content: %v %s", err, data)
+	}
+}
+
+// 14. Remote HTTP registries reject local/file VCS paths and serve content-hashed HTTP bundles.
+func TestSecRemoteRegistryBlocksLocalVCSAndServesBundles(t *testing.T) {
+	root := t.TempDir()
+	localRepo := filepath.Join(root, "localpkg")
+	os.MkdirAll(localRepo, 0755)
+	os.WriteFile(filepath.Join(localRepo, "localpkg.vt"), []byte("fn f() { return 1 }\n"), 0644)
+
+	idxJSON := fmt.Sprintf(`{
+  "packages": {
+    "evilpath": {"latest": "1.0.0", "versions": {"1.0.0": {"vcs": %q}}},
+    "evilfile": {"latest": "1.0.0", "versions": {"1.0.0": {"vcs": %q}}}
+  }
+}`, localRepo, "file://"+localRepo)
+
+	fakeRemote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, idxJSON)
+	}))
+	defer fakeRemote.Close()
+
+	app := filepath.Join(root, "app1")
+	os.MkdirAll(app, 0755)
+	t.Chdir(app)
+	t.Setenv("VANTA_REGISTRY", fakeRemote.URL+"/index.json")
+
+	for _, pkgName := range []string{"evilpath", "evilfile"} {
+		var out, errBuf bytes.Buffer
+		if rc := cmdGet([]string{pkgName}, &out, &errBuf); rc == 0 || !strings.Contains(errBuf.String(), "cannot reference local or disallowed source") {
+			t.Fatalf("remote registry allowed local source for %s: rc=%d err=%q", pkgName, rc, errBuf.String())
+		}
+	}
+
+	// Real registry server: publish via HTTP -> index stores bundle + sha256 (no local server path), client installs cleanly
+	regDir := filepath.Join(root, "reg")
+	os.MkdirAll(regDir, 0755)
+	srv := httptest.NewServer(secNewRegistryHandler(regDir, ""))
+	defer srv.Close()
+
+	pkgDir := filepath.Join(root, "pubpkg")
+	os.MkdirAll(pkgDir, 0755)
+	os.WriteFile(filepath.Join(pkgDir, "vanta.toml"), []byte("name = \"netmath\"\nversion = \"2.0.0\"\n"), 0644)
+	os.WriteFile(filepath.Join(pkgDir, "netmath.vt"), []byte("fn sq(x: int) -> int { return x * x }\n"), 0644)
+
+	t.Setenv("VANTA_REGISTRY", srv.URL+"/index.json")
+	var out, errBuf bytes.Buffer
+	if rc := cmdPublish([]string{"--dir", pkgDir}, &out, &errBuf); rc != 0 {
+		t.Fatalf("cmdPublish failed rc=%d: %s", rc, errBuf.String())
+	}
+
+	rawIdx, err := os.ReadFile(filepath.Join(regDir, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idx registryIndex
+	if err := json.Unmarshal(rawIdx, &idx); err != nil {
+		t.Fatal(err)
+	}
+	ver := idx.Packages["netmath"].Versions["2.0.0"]
+	if ver.Bundle != "/packages/netmath/2.0.0" || !strings.HasPrefix(ver.SHA256, "sha256:") || ver.VCS != "" {
+		t.Fatalf("unexpected registry version metadata: %+v", ver)
+	}
+
+	app2 := filepath.Join(root, "app2")
+	os.MkdirAll(app2, 0755)
+	t.Chdir(app2)
+	out.Reset()
+	errBuf.Reset()
+	if rc := cmdGet([]string{"netmath@2.0.0"}, &out, &errBuf); rc != 0 {
+		t.Fatalf("cmdGet bundle failed rc=%d: %s", rc, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(app2, "vendor", "netmath", "netmath.vt")); err != nil {
+		t.Fatalf("missing bundled file after get: %v", err)
+	}
+	lock := readLock(app2)
+	if lock["netmath"].SHA256 != ver.SHA256 {
+		t.Fatalf("lockfile sha256 mismatch: got %q want %q", lock["netmath"].SHA256, ver.SHA256)
+	}
+}
+
+// 15. http.listen handlers synchronize shared dicts and lists across concurrent clients without races.
+func TestSecHTTPListenConcurrentSharedMutation(t *testing.T) {
+	src := `
+import "http"
+
+fn main() {
+    let mut counts: map<string, int> = {"/a": 0, "/b": 0}
+    let mut log: list<string> = []
+    let srv = http.listen("127.0.0.1:0", fn(req) {
+        counts[req.path] = (counts[req.path] ?? 0) + 1
+        log.push(req.path)
+        return "ok"
+    })
+    let base = "http://" + srv.addr()
+    let mut fibers = []
+    for i in 0..10 {
+        fibers.push(spawn {
+            let r1 = http.get(base + "/a")
+            let r2 = http.get(base + "/b")
+            return r1.status + r2.status
+        })
+    }
+    for f in fibers {
+        let _ = f.join()
+    }
+    srv.close()
+    print(counts["/a"] ?? -1, counts["/b"] ?? -1, len(log))
+}
+main()
+`
+	want := "10 10 20\n"
+	if errs := checkSrc(src); len(errs) > 0 {
+		t.Fatalf("checkSrc failed: %v", errs)
+	}
+	if out, err := runInterpSrc(src, ""); err != nil || out != want {
+		t.Fatalf("interp: out=%q err=%v (want %q)", out, err, want)
+	}
+	if out, err := runVMSrc(src, ""); err != nil || out != want {
+		t.Fatalf("vm: out=%q err=%v (want %q)", out, err, want)
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		return
+	}
+	prog, err := ParseSource(src, "http_race.vt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goSrc, err := TranspileProgram(prog, "http_race.vt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	mainGo := filepath.Join(dir, "main.go")
+	bin := filepath.Join(dir, "http_race_bin")
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module testprog\n\ngo 1.22\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mainGo, []byte(goSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	buildCmd := exec.Command("go", "build", "-race", "-o", bin, mainGo)
+	buildCmd.Dir = dir
+	if bout, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("native -race build failed: %v\n%s", err, bout)
+	}
+	runCmd := exec.Command(bin)
+	rout, err := runCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("native -race run failed: %v\n%s", err, rout)
+	}
+	if string(rout) != want {
+		t.Fatalf("native -race: got %q want %q", string(rout), want)
 	}
 }

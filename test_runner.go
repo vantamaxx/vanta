@@ -156,7 +156,7 @@ func runSingleTest(prog []Stmt, file, name, mode string) (bool, string) {
 	var outBuf, errBuf bytes.Buffer
 	ctx := &CallCtx{Out: &outBuf, ErrOut: &errBuf, In: strings.NewReader(""), LineReader: &lineReader{r: strings.NewReader("")}}
 	vm := NewVM(compiled, ctx)
-	vm.push(&VMClosure{Fn: compiled.Script})
+	vm.pushVal(vmObj(&VMClosure{Fn: compiled.Script}))
 	vm.callFrame(&VMClosure{Fn: compiled.Script}, 0, nil, false)
 	if _, err := vm.runUntil(0); err != nil {
 		return false, formatErr(err)
@@ -165,7 +165,7 @@ func runSingleTest(prog []Stmt, file, name, mode string) (bool, string) {
 	if !ok || idx >= len(vm.globals) {
 		return false, fmt.Sprintf("test function %s not found", name)
 	}
-	fn := vm.globals[idx]
+	fn := vm.getGlobal(idx)
 	if _, err := vm.CallValue(fn, nil, Span{}); err != nil {
 		return false, formatErr(err)
 	}

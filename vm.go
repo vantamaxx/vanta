@@ -6,21 +6,92 @@ package main
 import (
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 )
 
 type Instr struct {
-	Op  Opcode
-	Arg int
+	Op   Opcode
+	Arg  int32
+	Arg2 int32
+	Arg3 int32
 }
 
 type Chunk struct {
 	Code      []Instr
 	Constants []Value
+	constVals []vmVal
 	Lines     []int
+}
+
+type vmTag uint8
+
+const (
+	vtObj vmTag = iota
+	vtInt
+	vtFloat
+	vtBool
+)
+
+// vmVal stores scalar primitives unboxed to eliminate heap allocations and GC
+// write barriers inside hot VM dispatch loops.
+type vmVal struct {
+	obj Value
+	num uint64
+	tag vmTag
+}
+
+func vmInt(i int64) vmVal     { return vmVal{num: uint64(i), tag: vtInt} }
+func vmFloat(f float64) vmVal { return vmVal{num: math.Float64bits(f), tag: vtFloat} }
+func vmBool(b bool) vmVal {
+	if b {
+		return vmVal{num: 1, tag: vtBool}
+	}
+	return vmVal{tag: vtBool}
+}
+func vmObj(v Value) vmVal { return vmVal{obj: v, tag: vtObj} }
+
+func toVMVal(v Value) vmVal {
+	switch x := v.(type) {
+	case int64:
+		return vmInt(x)
+	case float64:
+		return vmFloat(x)
+	case bool:
+		return vmBool(x)
+	default:
+		return vmVal{obj: v, tag: vtObj}
+	}
+}
+
+func (v vmVal) toValue() Value {
+	switch v.tag {
+	case vtInt:
+		return int64(v.num)
+	case vtFloat:
+		return math.Float64frombits(v.num)
+	case vtBool:
+		return v.num != 0
+	default:
+		return v.obj
+	}
+}
+
+func vmTruthy(v vmVal) bool {
+	switch v.tag {
+	case vtBool:
+		return v.num != 0
+	case vtInt:
+		return int64(v.num) != 0
+	case vtFloat:
+		return math.Float64frombits(v.num) != 0
+	default:
+		return truthy(v.obj)
+	}
 }
 
 // VMFunction is a compiled function prototype.
@@ -45,9 +116,12 @@ type VMClosure struct {
 // VMUpvalue references a stack slot by absolute index while "open";
 // on close the value is copied into Closed and Index set to -1.
 type VMUpvalue struct {
-	Index  int
-	Closed Value
-	Next   *VMUpvalue
+	mu        sync.Mutex
+	Index     int
+	slot      *vmVal
+	Closed    vmVal
+	immutable bool
+	Next      *VMUpvalue
 }
 
 type callFrame struct {
@@ -71,23 +145,46 @@ type vmHandler struct {
 type VM struct {
 	program      *Program
 	frames       []callFrame
-	stack        []Value
-	globals      []Value
+	stack        []vmVal
+	globals      []vmVal
+	fastClosures []*VMClosure
 	openUpvalues *VMUpvalue
 	handlers     []vmHandler
 	ctx          *CallCtx
 	executedMods map[int]bool
 	depth        int
 	gen          *VGenerator   // non-nil in a generator's child VM
-	mu           *sync.RWMutex // non-nil only when the program uses spawn
+	mu           *sync.RWMutex // non-nil when program uses spawn or par for
 	dropped      map[*VStruct]bool
 	hasDrops     bool
+	isChild      bool
 	droppedMu    *sync.Mutex
 	memoMu       sync.Mutex
 	memoCaches   map[*VMFunction]map[string]Value
 }
 
-func (vm *VM) getGlobal(i int) Value {
+func vmFastClosure(v vmVal) *VMClosure {
+	if v.tag == vtObj {
+		if cl, ok := v.obj.(*VMClosure); ok && !cl.Fn.IsGenerator && !cl.Fn.Memo && !cl.Fn.ExternNoBody {
+			return cl
+		}
+	}
+	return nil
+}
+
+func storeScalar(dst *vmVal, src vmVal) {
+	if src.tag != vtObj {
+		dst.num = src.num
+		if dst.tag != src.tag {
+			dst.obj = nil
+			dst.tag = src.tag
+		}
+		return
+	}
+	*dst = src
+}
+
+func (vm *VM) getGlobalVal(i int) vmVal {
 	if vm.mu != nil {
 		vm.mu.RLock()
 		defer vm.mu.RUnlock()
@@ -95,25 +192,39 @@ func (vm *VM) getGlobal(i int) Value {
 	return vm.globals[i]
 }
 
-func (vm *VM) setGlobal(i int, v Value) {
+func (vm *VM) setGlobalVal(i int, v vmVal) {
+	fc := vmFastClosure(v)
 	if vm.mu != nil {
 		vm.mu.Lock()
 		defer vm.mu.Unlock()
 	}
 	vm.globals[i] = v
+	vm.fastClosures[i] = fc
 }
 
-// newChildVM creates a VM for a spawned fiber sharing program/globals/ctx.
+func (vm *VM) getGlobal(i int) Value {
+	return vm.getGlobalVal(i).toValue()
+}
+
+func (vm *VM) setGlobal(i int, v Value) {
+	vm.setGlobalVal(i, toVMVal(v))
+}
+
+// newChildVM creates a VM for a spawned fiber or parallel worker sharing program/globals/ctx.
 func (vm *VM) newChildVM() *VM {
 	childCtx := *vm.ctx
 	child := &VM{
 		program:      vm.program,
 		dropped:      vm.dropped,
 		droppedMu:    vm.droppedMu,
-		stack:        make([]Value, 0, 1<<14),
+		hasDrops:     vm.hasDrops,
+		isChild:      true,
+		frames:       make([]callFrame, 0, 32),
+		stack:        make([]vmVal, 0, 512),
 		globals:      vm.globals,
+		fastClosures: vm.fastClosures,
 		ctx:          &childCtx,
-		executedMods: map[int]bool{},
+		executedMods: make(map[int]bool, len(vm.executedMods)),
 		mu:           vm.mu,
 	}
 	for k, v := range vm.executedMods {
@@ -130,12 +241,14 @@ func NewVM(p *Program, ctx *CallCtx) *VM {
 		dropped:      map[*VStruct]bool{},
 		droppedMu:    &sync.Mutex{},
 		program:      p,
-		stack:        make([]Value, 0, 1<<16),
-		globals:      make([]Value, len(p.Globals)),
+		frames:       make([]callFrame, 0, 64),
+		stack:        make([]vmVal, 0, 2048),
+		globals:      make([]vmVal, len(p.Globals)),
+		fastClosures: make([]*VMClosure, len(p.Globals)),
 		ctx:          ctx,
 		executedMods: map[int]bool{},
 	}
-	if p.HasSpawn {
+	if p.HasSpawn || p.HasParFor || p.HasConcurrency {
 		vm.mu = &sync.RWMutex{}
 	}
 	for _, ms := range p.Methods {
@@ -147,12 +260,12 @@ func NewVM(p *Program, ctx *CallCtx) *VM {
 	bvs := builtinValues()
 	for i, name := range p.Globals {
 		if v, ok := bvs[name]; ok {
-			vm.globals[i] = v
+			vm.globals[i] = toVMVal(v)
 		}
 	}
 	if idx, ok := p.globalIdx["args"]; ok {
 		if idx < len(vm.globals) {
-			vm.globals[idx] = strList(ctx.Args)
+			vm.globals[idx] = vmObj(strList(ctx.Args))
 		}
 	}
 	ctx.Call = func(fn Value, a []Value) (Value, error) {
@@ -164,22 +277,84 @@ func NewVM(p *Program, ctx *CallCtx) *VM {
 	return vm
 }
 
-func (vm *VM) push(v Value) {
+func (vm *VM) pushVal(v vmVal) {
+	n := len(vm.stack)
+	if n < cap(vm.stack) {
+		vm.stack = vm.stack[:n+1]
+		dst := &vm.stack[n]
+		if v.tag != vtObj {
+			dst.num = v.num
+			if dst.tag != v.tag {
+				dst.obj = nil
+				dst.tag = v.tag
+			}
+			return
+		}
+		*dst = v
+		return
+	}
+	vm.growAndPushVal(v)
+}
+
+func (vm *VM) pushInt(i int64) {
+	n := len(vm.stack)
+	if n < cap(vm.stack) {
+		vm.stack = vm.stack[:n+1]
+		s := &vm.stack[n]
+		s.num = uint64(i)
+		if s.tag != vtInt {
+			s.obj = nil
+			s.tag = vtInt
+		}
+		return
+	}
+	vm.growAndPushVal(vmInt(i))
+}
+
+func (vm *VM) pushFloat(f float64) {
+	n := len(vm.stack)
+	if n < cap(vm.stack) {
+		vm.stack = vm.stack[:n+1]
+		s := &vm.stack[n]
+		s.num = math.Float64bits(f)
+		if s.tag != vtFloat {
+			s.obj = nil
+			s.tag = vtFloat
+		}
+		return
+	}
+	vm.growAndPushVal(vmFloat(f))
+}
+
+func (vm *VM) growAndPushVal(v vmVal) {
 	if len(vm.stack) >= 1<<24 {
 		panic(rtErr(Span{}, "stack overflow"))
 	}
 	vm.stack = append(vm.stack, v)
+	if vm.openUpvalues != nil {
+		for uv := vm.openUpvalues; uv != nil; uv = uv.Next {
+			if uv.Index >= 0 && uv.Index < len(vm.stack) {
+				uv.mu.Lock()
+				uv.slot = &vm.stack[uv.Index]
+				uv.mu.Unlock()
+			}
+		}
+	}
 }
 
-func (vm *VM) pop() Value {
-	// Note: no nil-ing here — slots above len are overwritten by later
-	// pushes; avoiding the write barrier keeps the dispatch loop fast.
+func (vm *VM) popVal() vmVal {
 	v := vm.stack[len(vm.stack)-1]
 	vm.stack = vm.stack[:len(vm.stack)-1]
 	return v
 }
 
-func (vm *VM) peek(n int) Value { return vm.stack[len(vm.stack)-n-1] }
+func (vm *VM) peekVal(n int) vmVal { return vm.stack[len(vm.stack)-n-1] }
+
+func (vm *VM) push(v Value) { vm.pushVal(toVMVal(v)) }
+
+func (vm *VM) pop() Value { return vm.popVal().toValue() }
+
+func (vm *VM) peek(n int) Value { return vm.peekVal(n).toValue() }
 
 func (vm *VM) frame() *callFrame { return &vm.frames[len(vm.frames)-1] }
 
@@ -204,7 +379,7 @@ func (vm *VM) captureUpvalue(index int) *VMUpvalue {
 	if cur != nil && cur.Index == index {
 		return cur
 	}
-	uv := &VMUpvalue{Index: index}
+	uv := &VMUpvalue{Index: index, slot: &vm.stack[index]}
 	uv.Next = cur
 	if prev == nil {
 		vm.openUpvalues = uv
@@ -216,10 +391,13 @@ func (vm *VM) captureUpvalue(index int) *VMUpvalue {
 
 func (vm *VM) closeUpvalues(lastIndex int) {
 	for vm.openUpvalues != nil && vm.openUpvalues.Index >= lastIndex {
-		idx := vm.openUpvalues.Index
-		vm.openUpvalues.Closed = vm.stack[idx]
-		vm.openUpvalues.Index = -1
-		vm.openUpvalues = vm.openUpvalues.Next
+		uv := vm.openUpvalues
+		uv.mu.Lock()
+		uv.Closed = vm.stack[uv.Index]
+		uv.slot = nil
+		uv.Index = -1
+		uv.mu.Unlock()
+		vm.openUpvalues = uv.Next
 	}
 }
 
@@ -258,7 +436,7 @@ func RunCompiledProgram(p *Program, stdin io.Reader, stdout, stderr io.Writer, p
 			}
 		}
 	}()
-	vm.push(&VMClosure{Fn: p.Script})
+	vm.pushVal(vmObj(&VMClosure{Fn: p.Script}))
 	vm.callFrame(&VMClosure{Fn: p.Script}, 0, nil, false)
 	_, err2 := vm.runUntil(0)
 	if err2 != nil {
@@ -380,8 +558,8 @@ func (vm *VM) runUntil(stopFrames int) (Value, error) {
 			if vm.resumeHandler(thrown, stopFrames) {
 				continue
 			}
-			// uncaught: run all live frame defers (innermost first) before failing
-			toRun := vm.collectFrameDefers(0)
+			// uncaught: run all unwinding frame defers (innermost first) before failing
+			toRun := vm.collectFrameDefers(stopFrames, nil)
 			if derr := vm.runDeferEntries(toRun, Span{}); derr != nil {
 				if ve, ok := derr.(*VantaError); ok {
 					return nil, ve
@@ -414,24 +592,36 @@ func (vm *VM) globalsSnapshot() []Value {
 		defer vm.mu.RUnlock()
 	}
 	out := make([]Value, len(vm.globals))
-	copy(out, vm.globals)
+	for i, gv := range vm.globals {
+		out[i] = gv.toValue()
+	}
 	return out
 }
 
-func (vm *VM) vmReachable(sv *VStruct, extraRoots []Value) bool {
+func (vm *VM) vmReachable(sv *VStruct, extraRoots []Value, maxFrame int, topLimit int) bool {
 	for _, g := range vm.globalsSnapshot() {
 		if valueReferences(g, sv) {
 			return true
 		}
 	}
-	for i := range vm.frames {
+	for i := 0; i < maxFrame && i < len(vm.frames); i++ {
 		fr := &vm.frames[i]
-		n := fr.Closure.Fn.Locals
-		for slot := fr.Slots; slot < fr.Slots+n && slot < len(vm.stack); slot++ {
+		end := fr.Slots + fr.Closure.Fn.Locals
+		if end > len(vm.stack) {
+			end = len(vm.stack)
+		}
+		if i == maxFrame-1 && topLimit >= 0 && end > topLimit {
+			end = topLimit
+		}
+		for slot := fr.Slots; slot < end; slot++ {
 			if slot < 0 {
 				continue
 			}
-			if valueReferences(vm.stack[slot], sv) {
+			v := vm.stack[slot]
+			if v.tag != vtObj {
+				continue
+			}
+			if valueReferences(v.obj, sv) {
 				return true
 			}
 		}
@@ -444,58 +634,61 @@ func (vm *VM) vmReachable(sv *VStruct, extraRoots []Value) bool {
 	return false
 }
 
-func (vm *VM) dropCandidates(frame callFrame) []deferEntry {
-	return vm.dropCandidatesRes(frame, nil)
+func (vm *VM) tryAppendDrop(out []deferEntry, v Value, roots []Value, maxFrame, topLimit int) []deferEntry {
+	sv, ok := v.(*VStruct)
+	if !ok {
+		return out
+	}
+	proto := vm.program.Methods[sv.Type.Name]["drop"]
+	if proto == nil {
+		return out
+	}
+	if vm.vmReachable(sv, roots, maxFrame, topLimit) {
+		return out
+	}
+	vm.droppedMu.Lock()
+	if vm.dropped == nil {
+		vm.dropped = map[*VStruct]bool{}
+	}
+	if vm.dropped[sv] {
+		vm.droppedMu.Unlock()
+		return out
+	}
+	vm.dropped[sv] = true
+	vm.droppedMu.Unlock()
+	return append(out, deferEntry{callee: &VBoundMethod{Recv: sv, Name: "drop", VMFn: proto}})
 }
 
-func (vm *VM) dropCandidatesRes(frame callFrame, res Value) []deferEntry {
+func (vm *VM) dropCandidates(frame callFrame, extraRoots []Value, maxFrame int) []deferEntry {
+	return vm.dropCandidatesRes(frame, extraRoots, maxFrame)
+}
+
+func (vm *VM) dropCandidatesRes(frame callFrame, roots []Value, maxFrame int) []deferEntry {
 	if !vm.hasDrops {
 		return nil
 	}
 	var out []deferEntry
 	n := frame.Closure.Fn.Locals
-	for slot := frame.Slots + n - 1; slot > frame.Slots; slot-- {
+	// Appended in declaration order; runDeferEntries iterates backwards (LIFO).
+	for slot := frame.Slots + 1; slot < frame.Slots+n; slot++ {
 		if slot < 0 || slot >= len(vm.stack) {
 			continue
 		}
-		sv, ok := vm.stack[slot].(*VStruct)
-		if !ok {
+		v := vm.stack[slot]
+		if v.tag != vtObj {
 			continue
 		}
-		proto := vm.program.Methods[sv.Type.Name]["drop"]
-		if proto == nil {
-			continue
-		}
-		roots := []Value{}
-		if res != nil {
-			roots = append(roots, res)
-		}
-		if vm.vmReachable(sv, roots) {
-			continue
-		}
-		vm.droppedMu.Lock()
-		if vm.dropped == nil {
-			vm.dropped = map[*VStruct]bool{}
-		}
-		if vm.dropped[sv] {
-			vm.droppedMu.Unlock()
-			continue
-		}
-		vm.dropped[sv] = true
-		vm.droppedMu.Unlock()
-		out = append(out, deferEntry{callee: &VBoundMethod{Recv: sv, Name: "drop", VMFn: proto}})
+		out = vm.tryAppendDrop(out, v.obj, roots, maxFrame, -1)
 	}
 	return out
 }
 
-func (vm *VM) collectFrameDefers(fromFrame int) []deferEntry {
+func (vm *VM) collectFrameDefers(fromFrame int, extraRoots []Value) []deferEntry {
+	// Appended outer-to-inner; runDeferEntries iterates backwards so innermost runs first (LIFO).
 	var out []deferEntry
-	for i := len(vm.frames) - 1; i >= fromFrame; i-- {
-		defs := vm.frames[i].Defers
-		for j := len(defs) - 1; j >= 0; j-- {
-			out = append(out, defs[j])
-		}
-		out = append(out, vm.dropCandidates(vm.frames[i])...)
+	for i := fromFrame; i < len(vm.frames); i++ {
+		out = append(out, vm.dropCandidates(vm.frames[i], extraRoots, fromFrame)...)
+		out = append(out, vm.frames[i].Defers...)
 	}
 	return out
 }
@@ -508,7 +701,25 @@ func (vm *VM) resumeHandler(thrown *VantaError, stopFrames int) bool {
 	if h.frameCount <= stopFrames {
 		return false // handler belongs to an outer VM loop invocation
 	}
-	toRun := vm.collectFrameDefers(h.frameCount)
+	roots := []Value{thrown.Val}
+	var toRun []deferEntry
+	if vm.hasDrops && h.frameCount > 0 && h.frameCount-1 < len(vm.frames) {
+		topSlot := len(vm.stack)
+		if h.frameCount < len(vm.frames) {
+			topSlot = vm.frames[h.frameCount].Slots
+		}
+		for slot := h.stackTop; slot < topSlot; slot++ {
+			if slot < 0 || slot >= len(vm.stack) {
+				continue
+			}
+			v := vm.stack[slot]
+			if v.tag != vtObj {
+				continue
+			}
+			toRun = vm.tryAppendDrop(toRun, v.obj, roots, h.frameCount, h.stackTop)
+		}
+	}
+	toRun = append(toRun, vm.collectFrameDefers(h.frameCount, roots)...)
 	vm.handlers = vm.handlers[:len(vm.handlers)-1]
 	// close upvalues above handler stack top
 	vm.closeUpvalues(h.stackTop)
@@ -522,6 +733,127 @@ func (vm *VM) resumeHandler(thrown *VantaError, stopFrames int) bool {
 	vm.frame().IP = h.catchIP
 	vm.push(thrown.Val)
 	return true
+}
+
+// spanAtIP builds an error span for a cached frame and ip.
+func (vm *VM) spanAtIP(f *callFrame, ip int) Span {
+	line := 0
+	idx := ip - 1
+	if idx >= 0 && idx < len(f.Closure.Fn.Chunk.Lines) {
+		line = f.Closure.Fn.Chunk.Lines[idx]
+	}
+	return Span{File: f.Closure.Fn.Span.File, Line: line, Col: 1}
+}
+
+func chunkHasNoUpvalWrite(code []Instr) bool {
+	for _, ins := range code {
+		if ins.Op == OpSetUpvalue || ins.Op == OpMakeUpvalRef || ins.Op == OpClosure {
+			return false
+		}
+	}
+	return true
+}
+
+func (vm *VM) execParFor(cl *VMClosure, lo, hi int64, incl bool, span Span) {
+	if (!incl && lo >= hi) || (incl && lo > hi) {
+		return
+	}
+	if incl && hi == math.MaxInt64 {
+		panic(rtErr(span, "integer overflow"))
+	}
+	end := hi
+	if incl {
+		end = hi + 1
+	}
+	total := uint64(end) - uint64(lo)
+	nworkers := runtime.NumCPU()
+	if nworkers < 1 {
+		nworkers = 1
+	}
+	if total < uint64(nworkers) {
+		nworkers = int(total)
+	}
+	workerClosures := make([]*VMClosure, nworkers)
+	if len(cl.Upvalues) > 0 && chunkHasNoUpvalWrite(cl.Fn.Chunk.Code) {
+		vals := make([]vmVal, len(cl.Upvalues))
+		for i, uv := range cl.Upvalues {
+			uv.mu.Lock()
+			if uv.slot != nil {
+				vals[i] = *uv.slot
+			} else {
+				vals[i] = uv.Closed
+			}
+			uv.mu.Unlock()
+		}
+		for w := 0; w < nworkers; w++ {
+			uvs := make([]*VMUpvalue, len(vals))
+			for i, v := range vals {
+				uvs[i] = &VMUpvalue{Index: -1, Closed: v, immutable: true}
+			}
+			workerClosures[w] = &VMClosure{Fn: cl.Fn, Upvalues: uvs}
+		}
+	} else {
+		for w := 0; w < nworkers; w++ {
+			workerClosures[w] = cl
+		}
+	}
+	children := make([]*VM, nworkers)
+	for w := 0; w < nworkers; w++ {
+		children[w] = vm.newChildVM()
+	}
+	baseChunk := total / uint64(nworkers)
+	rem := total % uint64(nworkers)
+	minU64 := func(a, b uint64) uint64 {
+		if a < b {
+			return a
+		}
+		return b
+	}
+	var firstErr error
+	var errMu sync.Mutex
+	setErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+	var wg sync.WaitGroup
+	for w := 0; w < nworkers; w++ {
+		startOff := baseChunk*uint64(w) + minU64(uint64(w), rem)
+		endOff := baseChunk*uint64(w+1) + minU64(uint64(w+1), rem)
+		subLo := int64(uint64(lo) + startOff)
+		subHi := int64(uint64(lo) + endOff)
+		wg.Add(1)
+		go func(child *VM, wcl *VMClosure, sLo, sHi int64) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					switch e := r.(type) {
+					case *VantaError:
+						setErr(e)
+					case ctlExit:
+						setErr(&exitError{code: e.Code})
+					case *exitError:
+						setErr(e)
+					default:
+						setErr(child.internalError(r))
+					}
+				}
+			}()
+			child.pushVal(vmObj(wcl))
+			child.pushVal(vmInt(sLo))
+			child.pushVal(vmInt(sHi))
+			child.callFrame(wcl, 2, nil, false)
+			if _, err := child.runUntil(0); err != nil {
+				setErr(err)
+			}
+		}(children[w], workerClosures[w], subLo, subHi)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		panic(firstErr)
+	}
 }
 
 // dispatch executes until frames drop to stopFrames (completed) or a
@@ -541,28 +873,32 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			panic(r)
 		}
 	}()
+	noConc := !vm.program.HasConcurrency
+	f := &vm.frames[len(vm.frames)-1]
+	code := f.Closure.Fn.Chunk.Code
+	consts := f.Closure.Fn.Chunk.constVals
+	slots := f.Slots
+	ip := f.IP
 	for {
-		f := vm.frame()
-		instr := f.Closure.Fn.Chunk.Code[f.IP]
-		f.IP++
-		span := vm.spanAt(f)
+		instr := code[ip]
+		ip++
 		switch instr.Op {
 		case OpConstant:
-			vm.push(f.Closure.Fn.Chunk.Constants[instr.Arg])
+			vm.pushVal(consts[int(instr.Arg)])
 		case OpNil:
-			vm.push(nil)
+			vm.pushVal(vmVal{})
 		case OpTrue:
-			vm.push(true)
+			vm.pushVal(vmBool(true))
 		case OpFalse:
-			vm.push(false)
+			vm.pushVal(vmBool(false))
 		case OpPop:
-			vm.pop()
+			vm.stack = vm.stack[:len(vm.stack)-1]
 		case OpDup:
-			vm.push(vm.peek(0))
+			vm.pushVal(vm.stack[len(vm.stack)-1])
 		case OpPick:
-			vm.push(vm.stack[len(vm.stack)-1-instr.Arg])
+			vm.pushVal(vm.stack[len(vm.stack)-1-int(instr.Arg)])
 		case OpSlide:
-			n := instr.Arg
+			n := int(instr.Arg)
 			if n > 0 {
 				top := vm.stack[len(vm.stack)-1]
 				newLen := len(vm.stack) - n
@@ -570,225 +906,873 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				vm.stack = vm.stack[:newLen]
 			}
 		case OpGetLocal:
-			vm.push(vm.stack[f.Slots+instr.Arg])
+			vm.pushVal(vm.stack[slots+int(instr.Arg)])
 		case OpSetLocal:
-			vm.stack[f.Slots+instr.Arg] = vm.peek(0)
+			storeScalar(&vm.stack[slots+int(instr.Arg)], vm.stack[len(vm.stack)-1])
+		case OpSetLocalPop:
+			storeScalar(&vm.stack[slots+int(instr.Arg)], vm.stack[len(vm.stack)-1])
+			vm.stack = vm.stack[:len(vm.stack)-1]
 		case OpGetGlobal:
-			vm.push(vm.getGlobal(instr.Arg))
-		case OpSetGlobal:
-			vm.setGlobal(instr.Arg, vm.peek(0))
-		case OpDefineGlobal:
-			vm.setGlobal(instr.Arg, vm.pop())
-		case OpGetUpvalue:
-			uv := f.Closure.Upvalues[instr.Arg]
-			if uv.Index >= 0 {
-				vm.push(vm.stack[uv.Index])
+			idx := int(instr.Arg)
+			if noConc || (!vm.program.HasSpawn && idx < len(vm.program.MutableGlobals) && !vm.program.MutableGlobals[idx]) {
+				vm.pushVal(vm.globals[idx])
 			} else {
-				vm.push(uv.Closed)
+				vm.pushVal(vm.getGlobalVal(idx))
 			}
-		case OpSetUpvalue:
-			uv := f.Closure.Upvalues[instr.Arg]
-			v := vm.peek(0)
-			if uv.Index >= 0 {
-				vm.stack[uv.Index] = v
+		case OpSetGlobal:
+			idx := int(instr.Arg)
+			v := vm.stack[len(vm.stack)-1]
+			if noConc {
+				vm.globals[idx] = v
+				vm.fastClosures[idx] = vmFastClosure(v)
 			} else {
-				uv.Closed = v
+				vm.setGlobalVal(idx, v)
+			}
+		case OpDefineGlobal:
+			idx := int(instr.Arg)
+			v := vm.popVal()
+			if noConc {
+				vm.globals[idx] = v
+				vm.fastClosures[idx] = vmFastClosure(v)
+			} else {
+				vm.setGlobalVal(idx, v)
+			}
+		case OpGetUpvalue:
+			uv := f.Closure.Upvalues[int(instr.Arg)]
+			var uvVal vmVal
+			if noConc || uv.immutable {
+				if uv.slot != nil {
+					uvVal = *uv.slot
+				} else {
+					uvVal = uv.Closed
+				}
+			} else {
+				uv.mu.Lock()
+				if uv.slot != nil {
+					uvVal = *uv.slot
+				} else {
+					uvVal = uv.Closed
+				}
+				uv.mu.Unlock()
+			}
+			vm.pushVal(uvVal)
+		case OpSetUpvalue:
+			uv := f.Closure.Upvalues[int(instr.Arg)]
+			v := vm.stack[len(vm.stack)-1]
+			if noConc {
+				if uv.slot != nil {
+					*uv.slot = v
+				} else {
+					uv.Closed = v
+				}
+			} else {
+				uv.mu.Lock()
+				if uv.slot != nil {
+					*uv.slot = v
+				} else {
+					uv.Closed = v
+				}
+				uv.mu.Unlock()
 			}
 		case OpCloseUpvalue:
-			vm.closeUpvalues(f.Slots + instr.Arg)
-			vm.pop()
+			vm.closeUpvalues(slots + int(instr.Arg))
+			vm.stack = vm.stack[:len(vm.stack)-1]
 		case OpCloseKeep:
-			vm.closeUpvalues(f.Slots + instr.Arg)
+			vm.closeUpvalues(slots + int(instr.Arg))
 		case OpJumpIfRet:
-			if _, ok := vm.peek(0).(*VReturnSignal); ok {
-				f.IP += instr.Arg
-			}
-		case OpUnwrapRet:
-			v := vm.pop()
-			if sig, ok := v.(*VReturnSignal); ok {
-				vm.push(sig.Val)
-			} else {
-				vm.push(v)
-			}
-		case OpSwap:
-			a := vm.pop()
-			b := vm.pop()
-			vm.push(a)
-			vm.push(b)
-		case OpEqual:
-			b := vm.pop()
-			a := vm.pop()
-			vm.push(valuesEqual(a, b))
-		case OpGreater, OpLess, OpGreaterEq, OpLessEq:
-			b := vm.pop()
-			a := vm.pop()
-			cmp, ok := compareVals(a, b)
-			if !ok {
-				panic(rtErr(span, "cannot compare %s with %s", typeNameOf(a), typeNameOf(b)))
-			}
-			switch instr.Op {
-			case OpGreater:
-				vm.push(cmp > 0)
-			case OpLess:
-				vm.push(cmp < 0)
-			case OpGreaterEq:
-				vm.push(cmp >= 0)
-			case OpLessEq:
-				vm.push(cmp <= 0)
-			}
-		case OpAdd, OpSubtract, OpMultiply, OpDivide, OpModulo, OpPower:
-			b := vm.pop()
-			a := vm.pop()
-			if ai, aok := a.(int64); aok {
-				if bi, bok := b.(int64); bok && instr.Op != OpPower {
-					switch instr.Op {
-					case OpAdd:
-						vm.push(ai + bi)
-					case OpSubtract:
-						vm.push(ai - bi)
-					case OpMultiply:
-						vm.push(ai * bi)
-					case OpDivide:
-						if bi == 0 {
-							panic(rtErr(span, "division by zero"))
-						}
-						vm.push(ai / bi)
-					case OpModulo:
-						if bi == 0 {
-							panic(rtErr(span, "modulo by zero"))
-						}
-						vm.push(ai % bi)
-					}
-					break
+			v := vm.stack[len(vm.stack)-1]
+			if v.tag == vtObj {
+				if _, ok := v.obj.(*VReturnSignal); ok {
+					ip += int(instr.Arg)
 				}
 			}
-			vm.push(vm.binaryOp(instr.Op, a, b, span))
+		case OpUnwrapRet:
+			n := len(vm.stack) - 1
+			v := vm.stack[n]
+			if v.tag == vtObj {
+				if sig, ok := v.obj.(*VReturnSignal); ok {
+					vm.stack[n] = toVMVal(sig.Val)
+				}
+			}
+		case OpSwap:
+			n := len(vm.stack)
+			vm.stack[n-1], vm.stack[n-2] = vm.stack[n-2], vm.stack[n-1]
+		case OpEqual:
+			n := len(vm.stack)
+			b := vm.stack[n-1]
+			a := vm.stack[n-2]
+			vm.stack = vm.stack[:n-1]
+			var eq bool
+			switch {
+			case a.tag == vtInt && b.tag == vtInt:
+				eq = int64(a.num) == int64(b.num)
+			case a.tag == vtBool && b.tag == vtBool:
+				eq = a.num == b.num
+			case a.tag == vtFloat && b.tag == vtFloat:
+				eq = math.Float64frombits(a.num) == math.Float64frombits(b.num)
+			case a.tag == vtInt && b.tag == vtFloat:
+				eq = float64(int64(a.num)) == math.Float64frombits(b.num)
+			case a.tag == vtFloat && b.tag == vtInt:
+				eq = math.Float64frombits(a.num) == float64(int64(b.num))
+			default:
+				eq = valuesEqual(a.toValue(), b.toValue())
+			}
+			vm.stack[n-2] = vmBool(eq)
+		case OpGreater, OpLess, OpGreaterEq, OpLessEq:
+			n := len(vm.stack)
+			b := vm.stack[n-1]
+			a := vm.stack[n-2]
+			vm.stack = vm.stack[:n-1]
+			var res bool
+			if a.tag == vtInt && b.tag == vtInt {
+				ai, bi := int64(a.num), int64(b.num)
+				switch instr.Op {
+				case OpLess:
+					res = ai < bi
+				case OpGreater:
+					res = ai > bi
+				case OpLessEq:
+					res = ai <= bi
+				case OpGreaterEq:
+					res = ai >= bi
+				}
+			} else if (a.tag == vtFloat || a.tag == vtInt) && (b.tag == vtFloat || b.tag == vtInt) {
+				var af, bf float64
+				if a.tag == vtFloat {
+					af = math.Float64frombits(a.num)
+				} else {
+					af = float64(int64(a.num))
+				}
+				if b.tag == vtFloat {
+					bf = math.Float64frombits(b.num)
+				} else {
+					bf = float64(int64(b.num))
+				}
+				switch instr.Op {
+				case OpLess:
+					res = af < bf
+				case OpGreater:
+					res = af > bf
+				case OpLessEq:
+					res = !(af > bf)
+				case OpGreaterEq:
+					res = !(af < bf)
+				}
+			} else {
+				av, bv := a.toValue(), b.toValue()
+				cmp, ok := compareVals(av, bv)
+				if !ok {
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "cannot compare %s with %s", typeNameOf(av), typeNameOf(bv)))
+				}
+				switch instr.Op {
+				case OpGreater:
+					res = cmp > 0
+				case OpLess:
+					res = cmp < 0
+				case OpGreaterEq:
+					res = cmp >= 0
+				case OpLessEq:
+					res = cmp <= 0
+				}
+			}
+			vm.stack[n-2] = vmBool(res)
+		case OpAdd, OpSubtract, OpMultiply, OpDivide, OpModulo, OpPower:
+			n := len(vm.stack)
+			b := vm.stack[n-1]
+			a := vm.stack[n-2]
+			vm.stack = vm.stack[:n-1]
+			if a.tag == vtInt && b.tag == vtInt {
+				ai, bi := int64(a.num), int64(b.num)
+				switch instr.Op {
+				case OpAdd:
+					r, ok := checkedAdd64(ai, bi)
+					if !ok {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+					}
+					vm.stack[n-2].num = uint64(r)
+				case OpSubtract:
+					r, ok := checkedSub64(ai, bi)
+					if !ok {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+					}
+					vm.stack[n-2].num = uint64(r)
+				case OpMultiply:
+					r, ok := checkedMul64(ai, bi)
+					if !ok {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+					}
+					vm.stack[n-2].num = uint64(r)
+				case OpDivide:
+					if bi == 0 {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "division by zero"))
+					}
+					if ai == math.MinInt64 && bi == -1 {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+					}
+					vm.stack[n-2].num = uint64(ai / bi)
+				case OpModulo:
+					if bi == 0 {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "modulo by zero"))
+					}
+					if ai == math.MinInt64 && bi == -1 {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+					}
+					vm.stack[n-2].num = uint64(ai % bi)
+				case OpPower:
+					if bi < 0 {
+						vm.stack[n-2] = vmFloat(math.Pow(float64(ai), float64(bi)))
+					} else {
+						r, ok := checkedPow64(ai, bi)
+						if !ok {
+							f.IP = ip
+							panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+						}
+						vm.stack[n-2].num = uint64(r)
+					}
+				}
+				break
+			}
+			if (a.tag == vtFloat || a.tag == vtInt) && (b.tag == vtFloat || b.tag == vtInt) {
+				var af, bf float64
+				if a.tag == vtFloat {
+					af = math.Float64frombits(a.num)
+				} else {
+					af = float64(int64(a.num))
+				}
+				if b.tag == vtFloat {
+					bf = math.Float64frombits(b.num)
+				} else {
+					bf = float64(int64(b.num))
+				}
+				var fr float64
+				switch instr.Op {
+				case OpAdd:
+					fr = af + bf
+				case OpSubtract:
+					fr = af - bf
+				case OpMultiply:
+					fr = af * bf
+				case OpDivide:
+					fr = af / bf
+				case OpModulo:
+					fr = math.Mod(af, bf)
+				case OpPower:
+					fr = math.Pow(af, bf)
+				}
+				vm.stack[n-2] = vmFloat(fr)
+				break
+			}
+			f.IP = ip
+			vm.stack[n-2] = toVMVal(vm.binaryOp(instr.Op, a.toValue(), b.toValue(), vm.spanAtIP(f, ip)))
+		case OpLocalAddConst:
+			cur := vm.stack[slots+int(instr.Arg)]
+			delta := int64(instr.Arg2)
+			if cur.tag == vtInt {
+				r, ok := checkedAdd64(int64(cur.num), delta)
+				if !ok {
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+				}
+				vm.pushInt(r)
+			} else if cur.tag == vtFloat {
+				vm.pushFloat(math.Float64frombits(cur.num) + float64(delta))
+			} else {
+				f.IP = ip
+				if instr.Arg3 != 0 {
+					vm.push(vm.binaryOp(OpSubtract, cur.toValue(), -delta, vm.spanAtIP(f, ip)))
+				} else {
+					vm.push(vm.binaryOp(OpAdd, cur.toValue(), delta, vm.spanAtIP(f, ip)))
+				}
+			}
+		case OpAddLocalConst:
+			slot := int(instr.Arg)
+			delta := int64(instr.Arg2)
+			cur := vm.stack[slots+slot]
+			var nextVal vmVal
+			if cur.tag == vtInt {
+				r, ok := checkedAdd64(int64(cur.num), delta)
+				if !ok {
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+				}
+				nextVal = vmInt(r)
+			} else {
+				f.IP = ip
+				nextVal = toVMVal(vm.binaryOp(OpAdd, cur.toValue(), delta, vm.spanAtIP(f, ip)))
+			}
+			vm.stack[slots+slot] = nextVal
+			if instr.Arg3 == 0 {
+				vm.pushVal(nextVal)
+			}
+		case OpAddLocal:
+			rhs := vm.popVal()
+			slot := int(instr.Arg)
+			cur := vm.stack[slots+slot]
+			var nextVal vmVal
+			if cur.tag == vtInt && rhs.tag == vtInt {
+				r, ok := checkedAdd64(int64(cur.num), int64(rhs.num))
+				if !ok {
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+				}
+				nextVal = vmInt(r)
+			} else if cur.tag == vtFloat && rhs.tag == vtFloat {
+				nextVal = vmFloat(math.Float64frombits(cur.num) + math.Float64frombits(rhs.num))
+			} else {
+				f.IP = ip
+				nextVal = toVMVal(vm.binaryOp(OpAdd, cur.toValue(), rhs.toValue(), vm.spanAtIP(f, ip)))
+			}
+			vm.stack[slots+slot] = nextVal
+			if instr.Arg2 == 0 {
+				vm.pushVal(nextVal)
+			}
 		case OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr:
-			b := vm.pop()
-			a := vm.pop()
+			n := len(vm.stack)
+			b := vm.stack[n-1]
+			a := vm.stack[n-2]
+			vm.stack = vm.stack[:n-1]
+			if a.tag == vtInt && b.tag == vtInt {
+				ai, bi := int64(a.num), int64(b.num)
+				switch instr.Op {
+				case OpBitAnd:
+					vm.stack[n-2].num = uint64(ai & bi)
+				case OpBitOr:
+					vm.stack[n-2].num = uint64(ai | bi)
+				case OpBitXor:
+					vm.stack[n-2].num = uint64(ai ^ bi)
+				case OpShl:
+					if bi < 0 {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "negative shift count"))
+					}
+					if bi >= 64 {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "shift count out of range"))
+					}
+					vm.stack[n-2].num = uint64(ai << uint(bi))
+				case OpShr:
+					if bi < 0 {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "negative shift count"))
+					}
+					if bi >= 64 {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "shift count out of range"))
+					}
+					vm.stack[n-2].num = uint64(ai >> uint(bi))
+				}
+				break
+			}
+			f.IP = ip
 			opStr := map[Opcode]string{OpBitAnd: "&", OpBitOr: "|", OpBitXor: "^", OpShl: "<<", OpShr: ">>"}[instr.Op]
-			vm.push(must(bitBinary(opStr, a, b, span)))
+			vm.stack[n-2] = toVMVal(must(bitBinary(opStr, a.toValue(), b.toValue(), vm.spanAtIP(f, ip))))
 		case OpBitNot:
-			vm.push(must(bitNot(vm.pop(), span)))
+			n := len(vm.stack) - 1
+			v := vm.stack[n]
+			if v.tag == vtInt {
+				vm.stack[n].num = uint64(^int64(v.num))
+			} else {
+				f.IP = ip
+				vm.stack[n] = toVMVal(must(bitNot(v.toValue(), vm.spanAtIP(f, ip))))
+			}
 		case OpMakeLocalRef:
-			slot := instr.Arg >> 1
+			slot := int(instr.Arg >> 1)
 			isMut := (instr.Arg & 1) == 1
-			absSlot := f.Slots + slot
-			vm.push(&VRef{
+			absSlot := slots + slot
+			vm.pushVal(vmObj(&VRef{
 				Mut: isMut,
-				Get: func() Value { return vm.stack[absSlot] },
-				Set: func(nv Value) { vm.stack[absSlot] = nv },
-			})
+				Get: func() Value { return vm.stack[absSlot].toValue() },
+				Set: func(nv Value) { vm.stack[absSlot] = toVMVal(nv) },
+			}))
 		case OpMakeUpvalRef:
-			idx := instr.Arg >> 1
+			idx := int(instr.Arg >> 1)
 			isMut := (instr.Arg & 1) == 1
 			uv := f.Closure.Upvalues[idx]
-			vm.push(&VRef{
+			vm.pushVal(vmObj(&VRef{
 				Mut: isMut,
 				Get: func() Value {
-					if uv.Index >= 0 {
-						return vm.stack[uv.Index]
+					uv.mu.Lock()
+					defer uv.mu.Unlock()
+					if uv.slot != nil {
+						return uv.slot.toValue()
 					}
-					return uv.Closed
+					return uv.Closed.toValue()
 				},
 				Set: func(nv Value) {
-					if uv.Index >= 0 {
-						vm.stack[uv.Index] = nv
+					v := toVMVal(nv)
+					uv.mu.Lock()
+					if uv.slot != nil {
+						*uv.slot = v
 					} else {
-						uv.Closed = nv
+						uv.Closed = v
 					}
+					uv.mu.Unlock()
 				},
-			})
+			}))
 		case OpMakeGlobalRef:
-			gidx := instr.Arg >> 1
+			gidx := int(instr.Arg >> 1)
 			isMut := (instr.Arg & 1) == 1
-			vm.push(&VRef{
+			vm.pushVal(vmObj(&VRef{
 				Mut: isMut,
 				Get: func() Value { return vm.getGlobal(gidx) },
 				Set: func(nv Value) { vm.setGlobal(gidx, nv) },
-			})
+			}))
 		case OpMakeCellRef:
 			isMut := (instr.Arg & 1) == 1
 			cell := vm.pop()
-			vm.push(&VRef{
+			vm.pushVal(vmObj(&VRef{
 				Mut: isMut,
 				Get: func() Value { return cell },
 				Set: func(nv Value) { cell = nv },
-			})
+			}))
 		case OpDeref:
-			v := vm.pop()
-			ref, ok := v.(*VRef)
-			if !ok {
-				panic(rtErr(span, "cannot dereference %s", typeNameOf(v)))
+			v := vm.popVal()
+			if v.tag == vtObj {
+				if ref, ok := v.obj.(*VRef); ok {
+					vm.push(ref.Get())
+					break
+				}
 			}
-			vm.push(ref.Get())
+			f.IP = ip
+			panic(rtErr(vm.spanAtIP(f, ip), "cannot dereference %s", typeNameOf(v.toValue())))
 		case OpStoreRef:
-			val := vm.pop()
-			rv := vm.pop()
-			ref, ok := rv.(*VRef)
-			if !ok {
-				panic(rtErr(span, "cannot dereference %s", typeNameOf(rv)))
+			val := vm.popVal()
+			rv := vm.popVal()
+			var ref *VRef
+			if rv.tag == vtObj {
+				ref, _ = rv.obj.(*VRef)
+			}
+			if ref == nil {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "cannot dereference %s", typeNameOf(rv.toValue())))
 			}
 			if !ref.Mut {
-				panic(rtErr(span, "cannot assign through immutable reference"))
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "cannot assign through immutable reference"))
 			}
-			ref.Set(val)
-			vm.push(val)
+			ref.Set(val.toValue())
+			vm.pushVal(val)
 		case OpNot:
-			vm.push(!truthy(vm.pop()))
+			n := len(vm.stack) - 1
+			vm.stack[n] = vmBool(!vmTruthy(vm.stack[n]))
 		case OpNegate:
-			v := vm.pop()
-			switch n := v.(type) {
-			case int64:
-				vm.push(-n)
-			case float64:
-				vm.push(-n)
-			case *VBigInt:
-				vm.push(&VBigInt{I: new(big.Int).Neg(n.I)})
-			case *VDecimal:
-				vm.push(&VDecimal{R: new(big.Rat).Neg(n.R)})
+			n := len(vm.stack) - 1
+			v := vm.stack[n]
+			switch v.tag {
+			case vtInt:
+				iv := int64(v.num)
+				if iv == math.MinInt64 {
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+				}
+				vm.stack[n].num = uint64(-iv)
+			case vtFloat:
+				vm.stack[n] = vmFloat(-math.Float64frombits(v.num))
 			default:
-				panic(rtErr(span, "cannot negate %s", typeNameOf(v)))
+				ov := v.toValue()
+				switch nv := ov.(type) {
+				case *VBigInt:
+					vm.stack[n] = vmObj(&VBigInt{I: new(big.Int).Neg(nv.I)})
+				case *VDecimal:
+					vm.stack[n] = vmObj(&VDecimal{R: new(big.Rat).Neg(nv.R)})
+				default:
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "cannot negate %s", typeNameOf(ov)))
+				}
 			}
 		case OpToBool:
-			vm.push(truthy(vm.pop()))
+			n := len(vm.stack) - 1
+			vm.stack[n] = vmBool(vmTruthy(vm.stack[n]))
 		case OpJump:
-			f.IP += instr.Arg
+			ip += int(instr.Arg)
 		case OpJumpIfFalse:
-			if !truthy(vm.pop()) {
-				f.IP += instr.Arg
+			v := vm.popVal()
+			if !vmTruthy(v) {
+				ip += int(instr.Arg)
 			}
 		case OpJumpIfTrue:
-			if truthy(vm.pop()) {
-				f.IP += instr.Arg
+			v := vm.popVal()
+			if vmTruthy(v) {
+				ip += int(instr.Arg)
+			}
+		case OpJumpIfLocalGeConst:
+			lv := vm.stack[slots+int(instr.Arg)]
+			rhs := int64(instr.Arg2)
+			if lv.tag == vtInt {
+				if int64(lv.num) >= rhs {
+					ip += int(instr.Arg3)
+				}
+			} else if lv.tag == vtFloat {
+				if !(math.Float64frombits(lv.num) < float64(rhs)) {
+					ip += int(instr.Arg3)
+				}
+			} else {
+				av := lv.toValue()
+				cmp, ok := compareVals(av, rhs)
+				if !ok {
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "cannot compare %s with int", typeNameOf(av)))
+				}
+				if cmp >= 0 {
+					ip += int(instr.Arg3)
+				}
+			}
+		case OpJumpIfLocalGtConst:
+			lv := vm.stack[slots+int(instr.Arg)]
+			rhs := int64(instr.Arg2)
+			if lv.tag == vtInt {
+				if int64(lv.num) > rhs {
+					ip += int(instr.Arg3)
+				}
+			} else if lv.tag == vtFloat {
+				if math.Float64frombits(lv.num) > float64(rhs) {
+					ip += int(instr.Arg3)
+				}
+			} else {
+				av := lv.toValue()
+				cmp, ok := compareVals(av, rhs)
+				if !ok {
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "cannot compare %s with int", typeNameOf(av)))
+				}
+				if cmp > 0 {
+					ip += int(instr.Arg3)
+				}
+			}
+		case OpJumpIfLocalGeLocal:
+			lv := vm.stack[slots+int(instr.Arg)]
+			rv := vm.stack[slots+int(instr.Arg2)]
+			if lv.tag == vtInt && rv.tag == vtInt {
+				if int64(lv.num) >= int64(rv.num) {
+					ip += int(instr.Arg3)
+				}
+			} else if (lv.tag == vtFloat || lv.tag == vtInt) && (rv.tag == vtFloat || rv.tag == vtInt) {
+				var af, bf float64
+				if lv.tag == vtFloat {
+					af = math.Float64frombits(lv.num)
+				} else {
+					af = float64(int64(lv.num))
+				}
+				if rv.tag == vtFloat {
+					bf = math.Float64frombits(rv.num)
+				} else {
+					bf = float64(int64(rv.num))
+				}
+				if !(af < bf) {
+					ip += int(instr.Arg3)
+				}
+			} else {
+				av, bv := lv.toValue(), rv.toValue()
+				cmp, ok := compareVals(av, bv)
+				if !ok {
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "cannot compare %s with %s", typeNameOf(av), typeNameOf(bv)))
+				}
+				if cmp >= 0 {
+					ip += int(instr.Arg3)
+				}
+			}
+		case OpJumpIfLocalGtLocal:
+			lv := vm.stack[slots+int(instr.Arg)]
+			rv := vm.stack[slots+int(instr.Arg2)]
+			if lv.tag == vtInt && rv.tag == vtInt {
+				if int64(lv.num) > int64(rv.num) {
+					ip += int(instr.Arg3)
+				}
+			} else if (lv.tag == vtFloat || lv.tag == vtInt) && (rv.tag == vtFloat || rv.tag == vtInt) {
+				var af, bf float64
+				if lv.tag == vtFloat {
+					af = math.Float64frombits(lv.num)
+				} else {
+					af = float64(int64(lv.num))
+				}
+				if rv.tag == vtFloat {
+					bf = math.Float64frombits(rv.num)
+				} else {
+					bf = float64(int64(rv.num))
+				}
+				if af > bf {
+					ip += int(instr.Arg3)
+				}
+			} else {
+				av, bv := lv.toValue(), rv.toValue()
+				cmp, ok := compareVals(av, bv)
+				if !ok {
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "cannot compare %s with %s", typeNameOf(av), typeNameOf(bv)))
+				}
+				if cmp > 0 {
+					ip += int(instr.Arg3)
+				}
 			}
 		case OpLoop:
-			f.IP -= instr.Arg
+			ip -= int(instr.Arg)
+		case OpForRangeInit:
+			loV := vm.stack[slots+int(instr.Arg)]
+			hiV := vm.stack[slots+int(instr.Arg2)]
+			if loV.tag != vtInt || hiV.tag != vtInt {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "range bounds must be int"))
+			}
+			if int64(loV.num) >= int64(hiV.num) {
+				ip += int(instr.Arg3)
+			}
+		case OpForRangeInitIncl:
+			loV := vm.stack[slots+int(instr.Arg)]
+			hiV := vm.stack[slots+int(instr.Arg2)]
+			if loV.tag != vtInt || hiV.tag != vtInt {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "range bounds must be int"))
+			}
+			if int64(loV.num) > int64(hiV.num) {
+				ip += int(instr.Arg3)
+			}
+		case OpForRangeStep:
+			curV := vm.stack[slots+int(instr.Arg)]
+			hiV := vm.stack[slots+int(instr.Arg2)]
+			if curV.tag == vtInt && hiV.tag == vtInt {
+				cur := int64(curV.num)
+				hi := int64(hiV.num)
+				if cur < hi && cur+1 < hi {
+					vm.stack[slots+int(instr.Arg)].num = uint64(cur + 1)
+					ip -= int(instr.Arg3)
+				}
+			}
+		case OpForRangeStepIncl:
+			curV := vm.stack[slots+int(instr.Arg)]
+			hiV := vm.stack[slots+int(instr.Arg2)]
+			if curV.tag == vtInt && hiV.tag == vtInt {
+				cur := int64(curV.num)
+				hi := int64(hiV.num)
+				if cur < hi {
+					vm.stack[slots+int(instr.Arg)].num = uint64(cur + 1)
+					ip -= int(instr.Arg3)
+				}
+			}
+		case OpParFor:
+			clVal := vm.popVal()
+			hiVal := vm.popVal()
+			loVal := vm.popVal()
+			var cl *VMClosure
+			if clVal.tag == vtObj {
+				cl, _ = clVal.obj.(*VMClosure)
+			}
+			if cl == nil {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "internal error: par for worker is not closure"))
+			}
+			if loVal.tag != vtInt || hiVal.tag != vtInt {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "range bounds must be int"))
+			}
+			f.IP = ip
+			vm.execParFor(cl, int64(loVal.num), int64(hiVal.num), instr.Arg != 0, vm.spanAtIP(f, ip))
+			f = &vm.frames[len(vm.frames)-1]
+			code = f.Closure.Fn.Chunk.Code
+			consts = f.Closure.Fn.Chunk.constVals
+			slots = f.Slots
+			ip = f.IP
+		case OpCallGlobal:
+			gidx := int(instr.Arg)
+			argc := int(instr.Arg2)
+			if noConc || (!vm.program.HasSpawn && gidx < len(vm.program.MutableGlobals) && !vm.program.MutableGlobals[gidx]) {
+				if cl := vm.fastClosures[gidx]; cl != nil && cl.Fn.NumParams == argc {
+					if len(vm.frames) >= 1<<20 {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "stack overflow"))
+					}
+					n := len(vm.stack)
+					base := n - argc
+					if n < cap(vm.stack) {
+						vm.stack = vm.stack[:n+1]
+					} else {
+						vm.growAndPushVal(vmVal{})
+					}
+					switch argc {
+					case 0:
+					case 1:
+						storeScalar(&vm.stack[base+1], vm.stack[base])
+					case 2:
+						storeScalar(&vm.stack[base+2], vm.stack[base+1])
+						storeScalar(&vm.stack[base+1], vm.stack[base])
+					default:
+						copy(vm.stack[base+1:n+1], vm.stack[base:n])
+					}
+					if vm.stack[base].tag == vtObj {
+						vm.stack[base] = vmVal{}
+					}
+					f.IP = ip
+					fn := len(vm.frames)
+					if fn < cap(vm.frames) {
+						vm.frames = vm.frames[:fn+1]
+						nf := &vm.frames[fn]
+						nf.Closure = cl
+						nf.IP = 0
+						nf.Slots = base
+						nf.Defers = nil
+					} else {
+						vm.frames = append(vm.frames, callFrame{Closure: cl, IP: 0, Slots: base})
+					}
+					f = &vm.frames[fn]
+					code = cl.Fn.Chunk.Code
+					consts = cl.Fn.Chunk.constVals
+					slots = base
+					ip = 0
+					break
+				}
+				if argc == 1 {
+					gv := vm.globals[gidx]
+					if gv.tag == vtObj {
+						if b, ok := gv.obj.(*VBuiltin); ok {
+							if vm.fastBuiltin1(b, &vm.stack[len(vm.stack)-1], vm.stack[len(vm.stack)-1], f, ip, noConc) {
+								break
+							}
+						}
+					}
+				}
+			}
+			callee := vm.getGlobalVal(gidx)
+			vm.insertAt(len(vm.stack)-argc, callee)
+			f.IP = ip
+			vm.doCall(argc, vm.spanAtIP(f, ip))
+			f = &vm.frames[len(vm.frames)-1]
+			code = f.Closure.Fn.Chunk.Code
+			consts = f.Closure.Fn.Chunk.constVals
+			slots = f.Slots
+			ip = f.IP
 		case OpCall:
-			vm.doCall(instr.Arg, span)
+			argc := int(instr.Arg)
+			calleeIdx := len(vm.stack) - argc - 1
+			callee := vm.stack[calleeIdx]
+			if callee.tag == vtObj {
+				if c, ok := callee.obj.(*VMClosure); ok {
+					if !c.Fn.IsGenerator && !c.Fn.Memo && !c.Fn.ExternNoBody && argc == c.Fn.NumParams {
+						if len(vm.frames) >= 1<<20 {
+							f.IP = ip
+							panic(rtErr(vm.spanAtIP(f, ip), "stack overflow"))
+						}
+						f.IP = ip
+						fn := len(vm.frames)
+						if fn < cap(vm.frames) {
+							vm.frames = vm.frames[:fn+1]
+							nf := &vm.frames[fn]
+							nf.Closure = c
+							nf.IP = 0
+							nf.Slots = calleeIdx
+							nf.Defers = nil
+						} else {
+							vm.frames = append(vm.frames, callFrame{Closure: c, IP: 0, Slots: calleeIdx})
+						}
+						f = &vm.frames[fn]
+						code = c.Fn.Chunk.Code
+						consts = c.Fn.Chunk.constVals
+						slots = calleeIdx
+						ip = 0
+						break
+					}
+				} else if b, ok := callee.obj.(*VBuiltin); ok && argc == 1 {
+					if vm.fastBuiltin1(b, &vm.stack[calleeIdx], vm.stack[calleeIdx+1], f, ip, noConc) {
+						vm.stack = vm.stack[:calleeIdx+1]
+						break
+					}
+				}
+			}
+			f.IP = ip
+			vm.doCall(argc, vm.spanAtIP(f, ip))
+			f = &vm.frames[len(vm.frames)-1]
+			code = f.Closure.Fn.Chunk.Code
+			consts = f.Closure.Fn.Chunk.constVals
+			slots = f.Slots
+			ip = f.IP
 		case OpCallMethod:
-			name := f.Closure.Fn.Chunk.Constants[instr.Arg>>16].(string)
-			vm.doCallMethod(name, instr.Arg&0xffff, span)
+			name := consts[int(instr.Arg>>16)].obj.(string)
+			argc := int(instr.Arg & 0xffff)
+			recvIdx := len(vm.stack) - argc - 1
+			recvV := vm.stack[recvIdx]
+			if recvV.tag == vtObj {
+				if lst, ok := recvV.obj.(*VList); ok && noConc && lst.arena == nil {
+					if argc == 1 && (name == "push" || name == "append") {
+						lst.Elems = append(lst.Elems, vm.stack[recvIdx+1].toValue())
+						vm.stack = vm.stack[:recvIdx+1]
+						break
+					}
+					if argc == 0 && name == "len" {
+						vm.stack[recvIdx] = vmInt(int64(len(lst.Elems)))
+						break
+					}
+				} else if arr, ok := recvV.obj.(*VArray); ok && arr.arena == nil {
+					if argc == 0 && name == "len" {
+						vm.stack[recvIdx] = vmInt(int64(arr.Len()))
+						break
+					}
+					if argc == 1 && name == "push" && arr.Fixed == 0 {
+						argV := vm.stack[recvIdx+1]
+						if arr.Kind == "i64" && argV.tag == vtInt {
+							arr.I = append(arr.I, int64(argV.num))
+							vm.stack = vm.stack[:recvIdx+1]
+							break
+						}
+						if arr.Kind == "f64" {
+							if argV.tag == vtFloat {
+								arr.F = append(arr.F, math.Float64frombits(argV.num))
+								vm.stack = vm.stack[:recvIdx+1]
+								break
+							}
+							if argV.tag == vtInt {
+								arr.F = append(arr.F, float64(int64(argV.num)))
+								vm.stack = vm.stack[:recvIdx+1]
+								break
+							}
+						}
+						if arr.Kind == "u8" && argV.tag == vtInt {
+							arr.I = append(arr.I, wrapIntBits(int64(argV.num), 8, true))
+							vm.stack = vm.stack[:recvIdx+1]
+							break
+						}
+					}
+				}
+			}
+			f.IP = ip
+			vm.doCallMethod(name, argc, vm.spanAtIP(f, ip))
+			f = &vm.frames[len(vm.frames)-1]
+			code = f.Closure.Fn.Chunk.Code
+			consts = f.Closure.Fn.Chunk.constVals
+			slots = f.Slots
+			ip = f.IP
 		case OpCallStructNames:
-			names := f.Closure.Fn.Chunk.Constants[instr.Arg].([]string)
-			vm.doCallStructNames(names, span)
+			names := consts[int(instr.Arg)].obj.([]string)
+			f.IP = ip
+			vm.doCallStructNames(names, vm.spanAtIP(f, ip))
 		case OpClosure:
-			proto := f.Closure.Fn.Chunk.Constants[instr.Arg].(*VMFunction)
+			proto := consts[int(instr.Arg)].obj.(*VMFunction)
 			cl := &VMClosure{Fn: proto, Upvalues: make([]*VMUpvalue, proto.UpvalCnt)}
-			vm.push(cl)
+			vm.pushVal(vmObj(cl))
 			for i := 0; i < proto.UpvalCnt; i++ {
-				desc := f.Closure.Fn.Chunk.Code[f.IP]
-				f.IP++
+				desc := code[ip]
+				ip++
 				if desc.Op == OpUpvalLocal {
-					cl.Upvalues[i] = vm.captureUpvalue(f.Slots + desc.Arg)
+					cl.Upvalues[i] = vm.captureUpvalue(slots + int(desc.Arg))
 				} else {
-					cl.Upvalues[i] = f.Closure.Upvalues[desc.Arg]
+					cl.Upvalues[i] = f.Closure.Upvalues[int(desc.Arg)]
 				}
 			}
 		case OpSpawn:
-			cl, ok := vm.pop().(*VMClosure)
-			if !ok {
-				panic(rtErr(span, "internal error: spawn of non-function"))
+			cv := vm.popVal()
+			var cl *VMClosure
+			if cv.tag == vtObj {
+				cl, _ = cv.obj.(*VMClosure)
+			}
+			if cl == nil {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "internal error: spawn of non-function"))
 			}
 			fiber := &VFiber{done: make(chan struct{})}
 			child := vm.newChildVM()
@@ -807,7 +1791,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 						}
 					}
 				}()
-				child.push(cl)
+				child.pushVal(vmObj(cl))
 				child.callFrame(cl, 0, nil, false)
 				res, err := child.runUntil(0)
 				if err != nil {
@@ -816,346 +1800,649 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					fiber.result = res
 				}
 			}()
-			vm.push(fiber)
+			vm.pushVal(vmObj(fiber))
 		case OpMakeIter:
 			coll := vm.pop()
-			vm.push(makeVMIterator(coll, span))
+			f.IP = ip
+			vm.pushVal(vmObj(makeVMIterator(coll, vm.spanAtIP(f, ip))))
 		case OpIterNext:
-			it := vm.pop().(*vmIterator)
+			it := vm.popVal().obj.(*vmIterator)
+			f.IP = ip
 			vm.push(it.next())
 		case OpYield:
 			v := vm.pop()
 			if vm.gen == nil {
-				panic(rtErr(span, "'yield' outside a generator function"))
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "'yield' outside a generator function"))
 			}
+			f.IP = ip
 			vm.gen.yield(v)
 		case OpClone:
-			v := vm.pop()
-			if arr, ok := v.(*VArray); ok && arr.Fixed > 0 {
-				vm.push(arr.Clone())
-			} else {
-				vm.push(v)
+			top := &vm.stack[len(vm.stack)-1]
+			if top.tag == vtObj {
+				if arr, ok := top.obj.(*VArray); ok && arr.Fixed > 0 {
+					top.obj = arr.Clone()
+				}
 			}
 		case OpToFixedArray:
 			v := vm.pop()
-			kindStr := []string{"i64", "f64", "u8"}[instr.Arg&3]
-			n := instr.Arg >> 2
-			arr, err := toFixedArrayValue(v, kindStr, n, span)
+			kindStr := []string{"i64", "f64", "u8"}[int(instr.Arg)&3]
+			n := int(instr.Arg >> 2)
+			f.IP = ip
+			arr, err := toFixedArrayValue(v, kindStr, n, vm.spanAtIP(f, ip))
 			if err != nil {
 				panic(err)
 			}
-			vm.push(arr)
+			vm.pushVal(vmObj(arr))
 		case OpDropPop:
-			v := vm.pop()
-			if sv, ok := v.(*VStruct); ok {
-				if proto := vm.program.Methods[sv.Type.Name]["drop"]; proto != nil {
-					vm.droppedMu.Lock()
-					if vm.dropped == nil {
-						vm.dropped = map[*VStruct]bool{}
-					}
-					already := vm.dropped[sv]
-					vm.droppedMu.Unlock()
-					if !already && !vm.vmReachable(sv, nil) {
+			v := vm.popVal()
+			if v.tag == vtObj {
+				if sv, ok := v.obj.(*VStruct); ok {
+					if proto := vm.program.Methods[sv.Type.Name]["drop"]; proto != nil {
 						vm.droppedMu.Lock()
-						vm.dropped[sv] = true
+						if vm.dropped == nil {
+							vm.dropped = map[*VStruct]bool{}
+						}
+						already := vm.dropped[sv]
 						vm.droppedMu.Unlock()
-						bound := &VBoundMethod{Recv: sv, Name: "drop", VMFn: proto}
-						if _, err := vm.CallValue(bound, nil, span); err != nil {
-							panic(err)
+						if !already && !vm.vmReachable(sv, nil, len(vm.frames), -1) {
+							vm.droppedMu.Lock()
+							vm.dropped[sv] = true
+							vm.droppedMu.Unlock()
+							f.IP = ip
+							bound := &VBoundMethod{Recv: sv, Name: "drop", VMFn: proto}
+							if _, err := vm.CallValue(bound, nil, vm.spanAtIP(f, ip)); err != nil {
+								panic(err)
+							}
+							f = &vm.frames[len(vm.frames)-1]
+							code = f.Closure.Fn.Chunk.Code
+							consts = f.Closure.Fn.Chunk.constVals
+							slots = f.Slots
+							ip = f.IP
 						}
 					}
 				}
 			}
 		case OpDeferPush:
-			argc := instr.Arg
+			argc := int(instr.Arg)
 			calleeIdx := len(vm.stack) - argc - 1
 			args := make([]Value, argc)
-			copy(args, vm.stack[calleeIdx+1:calleeIdx+1+argc])
-			entry := deferEntry{callee: vm.stack[calleeIdx], args: args}
-			vm.stack = vm.stack[:calleeIdx]
-			vm.frames[len(vm.frames)-1].Defers = append(vm.frames[len(vm.frames)-1].Defers, entry)
-		case OpReturn:
-			r2, comp2 := vm.doReturnSequence(stopFrames, span)
-			if comp2 {
-				return r2, nil, true
+			for i := 0; i < argc; i++ {
+				args[i] = vm.stack[calleeIdx+1+i].toValue()
 			}
-		case OpTailCall:
-			if len(f.Defers) > 0 {
-				// pending defers must run after the callee returns: make an
-				// ordinary call and fall through to the OpReturn that the
-				// compiler emits right after every OpTailCall
-				vm.doCall(instr.Arg, span)
+			entry := deferEntry{callee: vm.stack[calleeIdx].toValue(), args: args}
+			vm.stack = vm.stack[:calleeIdx]
+			f.Defers = append(f.Defers, entry)
+		case OpReturnLocal:
+			res := vm.stack[slots+int(instr.Arg)]
+			if len(f.Defers) == 0 && !vm.hasDrops && (vm.openUpvalues == nil || vm.openUpvalues.Index < slots) && len(vm.frames)-1 > stopFrames {
+				vm.frames = vm.frames[:len(vm.frames)-1]
+				vm.stack = vm.stack[:slots+1]
+				storeScalar(&vm.stack[slots], res)
+				f = &vm.frames[len(vm.frames)-1]
+				code = f.Closure.Fn.Chunk.Code
+				consts = f.Closure.Fn.Chunk.constVals
+				slots = f.Slots
+				ip = f.IP
 				break
 			}
-			r2, comp2 := vm.doTailCall(instr.Arg, stopFrames, span)
+			vm.pushVal(res)
+			f.IP = ip
+			r2, comp2 := vm.doReturnSequence(stopFrames, vm.spanAtIP(f, ip))
 			if comp2 {
 				return r2, nil, true
 			}
+			f = &vm.frames[len(vm.frames)-1]
+			code = f.Closure.Fn.Chunk.Code
+			consts = f.Closure.Fn.Chunk.constVals
+			slots = f.Slots
+			ip = f.IP
+		case OpReturn:
+			if len(f.Defers) == 0 && !vm.hasDrops && (vm.openUpvalues == nil || vm.openUpvalues.Index < slots) && len(vm.frames)-1 > stopFrames {
+				res := vm.stack[len(vm.stack)-1]
+				vm.frames = vm.frames[:len(vm.frames)-1]
+				vm.stack = vm.stack[:slots+1]
+				storeScalar(&vm.stack[slots], res)
+				f = &vm.frames[len(vm.frames)-1]
+				code = f.Closure.Fn.Chunk.Code
+				consts = f.Closure.Fn.Chunk.constVals
+				slots = f.Slots
+				ip = f.IP
+				break
+			}
+			f.IP = ip
+			r2, comp2 := vm.doReturnSequence(stopFrames, vm.spanAtIP(f, ip))
+			if comp2 {
+				return r2, nil, true
+			}
+			f = &vm.frames[len(vm.frames)-1]
+			code = f.Closure.Fn.Chunk.Code
+			consts = f.Closure.Fn.Chunk.constVals
+			slots = f.Slots
+			ip = f.IP
+		case OpTailCall:
+			f.IP = ip
+			if len(f.Defers) > 0 {
+				vm.doCall(int(instr.Arg), vm.spanAtIP(f, ip))
+				f = &vm.frames[len(vm.frames)-1]
+				code = f.Closure.Fn.Chunk.Code
+				consts = f.Closure.Fn.Chunk.constVals
+				slots = f.Slots
+				ip = f.IP
+				break
+			}
+			r2, comp2 := vm.doTailCall(int(instr.Arg), stopFrames, vm.spanAtIP(f, ip))
+			if comp2 {
+				return r2, nil, true
+			}
+			f = &vm.frames[len(vm.frames)-1]
+			code = f.Closure.Fn.Chunk.Code
+			consts = f.Closure.Fn.Chunk.constVals
+			slots = f.Slots
+			ip = f.IP
 		case OpBuildList:
-			n := instr.Arg
+			n := int(instr.Arg)
 			l := &VList{}
 			if n > 0 {
-				l.Elems = append(l.Elems, vm.stack[len(vm.stack)-n:]...)
-				vm.stack = vm.stack[:len(vm.stack)-n]
+				base := len(vm.stack) - n
+				l.Elems = make([]Value, n)
+				for i := 0; i < n; i++ {
+					l.Elems[i] = vm.stack[base+i].toValue()
+				}
+				vm.stack = vm.stack[:base]
 			}
-			vm.push(l)
+			vm.pushVal(vmObj(l))
 		case OpBuildTuple:
-			n := instr.Arg
+			n := int(instr.Arg)
 			t := &VTuple{}
 			if n > 0 {
-				t.Elems = append(t.Elems, vm.stack[len(vm.stack)-n:]...)
-				vm.stack = vm.stack[:len(vm.stack)-n]
+				base := len(vm.stack) - n
+				t.Elems = make([]Value, n)
+				for i := 0; i < n; i++ {
+					t.Elems[i] = vm.stack[base+i].toValue()
+				}
+				vm.stack = vm.stack[:base]
 			}
-			vm.push(t)
+			vm.pushVal(vmObj(t))
 		case OpTupleElem:
-			obj := vm.pop()
+			obj := vm.popVal().toValue()
+			idx := int(instr.Arg)
 			switch tv := obj.(type) {
 			case *VTuple:
-				if instr.Arg < 0 || instr.Arg >= len(tv.Elems) {
-					panic(rtErr(span, "tuple index %d out of range", instr.Arg))
+				if idx < 0 || idx >= len(tv.Elems) {
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "tuple index %d out of range", idx))
 				}
-				vm.push(tv.Elems[instr.Arg])
+				vm.push(tv.Elems[idx])
 			case *VList:
-				if instr.Arg < 0 || instr.Arg >= len(tv.Elems) {
-					panic(rtErr(span, "destructuring index %d out of range", instr.Arg))
+				v, _, ok := tv.GetNonNeg(idx)
+				if !ok {
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "destructuring index %d out of range", idx))
 				}
-				vm.push(tv.Elems[instr.Arg])
+				vm.push(v)
 			default:
-				panic(rtErr(span, "cannot destructure %s", typeNameOf(obj)))
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "cannot destructure %s", typeNameOf(obj)))
 			}
 		case OpJumpIfNotTuple:
-			if _, ok := vm.peek(0).(*VTuple); !ok {
-				f.IP += instr.Arg
+			top := vm.stack[len(vm.stack)-1]
+			if top.tag != vtObj {
+				ip += int(instr.Arg)
+			} else if _, ok := top.obj.(*VTuple); !ok {
+				ip += int(instr.Arg)
 			}
 		case OpTryProp:
-			v := vm.pop()
+			v := vm.popVal().toValue()
 			switch tv := v.(type) {
 			case *VResult:
 				if tv.Ok {
 					vm.push(tv.Val)
 				} else {
-					vm.push(tv)
-					r2, comp2 := vm.doReturnSequence(stopFrames, span)
+					vm.pushVal(vmObj(tv))
+					f.IP = ip
+					r2, comp2 := vm.doReturnSequence(stopFrames, vm.spanAtIP(f, ip))
 					if comp2 {
 						return r2, nil, true
 					}
+					f = &vm.frames[len(vm.frames)-1]
+					code = f.Closure.Fn.Chunk.Code
+					consts = f.Closure.Fn.Chunk.constVals
+					slots = f.Slots
+					ip = f.IP
 				}
 			case *VOption:
 				if tv.Some {
 					vm.push(tv.Val)
 				} else {
-					vm.push(nil)
-					r2, comp2 := vm.doReturnSequence(stopFrames, span)
+					vm.pushVal(vmVal{})
+					f.IP = ip
+					r2, comp2 := vm.doReturnSequence(stopFrames, vm.spanAtIP(f, ip))
 					if comp2 {
 						return r2, nil, true
 					}
+					f = &vm.frames[len(vm.frames)-1]
+					code = f.Closure.Fn.Chunk.Code
+					consts = f.Closure.Fn.Chunk.constVals
+					slots = f.Slots
+					ip = f.IP
 				}
 			case nil:
-				vm.push(nil)
-				r2, comp2 := vm.doReturnSequence(stopFrames, span)
+				vm.pushVal(vmVal{})
+				f.IP = ip
+				r2, comp2 := vm.doReturnSequence(stopFrames, vm.spanAtIP(f, ip))
 				if comp2 {
 					return r2, nil, true
 				}
+				f = &vm.frames[len(vm.frames)-1]
+				code = f.Closure.Fn.Chunk.Code
+				consts = f.Closure.Fn.Chunk.constVals
+				slots = f.Slots
+				ip = f.IP
 			default:
-				panic(rtErr(span, "operator '?' requires Result or Option, got %s", typeNameOf(v)))
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "operator '?' requires Result or Option, got %s", typeNameOf(v)))
 			}
 		case OpBuildMap:
-			n := instr.Arg
+			n := int(instr.Arg)
 			d := newDict()
 			if n > 0 {
 				base := len(vm.stack) - 2*n
 				for i := 0; i < n; i++ {
-					kv := vm.stack[base+2*i]
-					vv := vm.stack[base+2*i+1]
+					kv := vm.stack[base+2*i].toValue()
+					vv := vm.stack[base+2*i+1].toValue()
 					hk, ok := hashKey(kv)
 					if !ok {
-						panic(rtErr(span, "unhashable dict key type %s", typeNameOf(kv)))
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "unhashable dict key type %s", typeNameOf(kv)))
 					}
 					d.M[hk] = vv
 				}
 				vm.stack = vm.stack[:base]
 			}
-			vm.push(d)
+			vm.pushVal(vmObj(d))
 		case OpIndex:
-			idx := vm.pop()
-			obj := vm.pop()
-			vm.push(indexValue(obj, idx, span))
+			n := len(vm.stack)
+			idxV := vm.stack[n-1]
+			objV := vm.stack[n-2]
+			if objV.tag == vtObj && idxV.tag == vtInt {
+				if arr, ok := objV.obj.(*VArray); ok {
+					if arr.arena != nil && arr.arena.Freed {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+					}
+					i := int64(idxV.num)
+					al := int64(arr.Len())
+					if i < 0 {
+						i += al
+					}
+					if i < 0 || i >= al {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "array index out of range (len %d)", al))
+					}
+					vm.stack = vm.stack[:n-1]
+					if arr.Kind == "f64" {
+						vm.stack[n-2] = vmFloat(arr.F[i])
+					} else {
+						vm.stack[n-2] = vmInt(arr.I[i])
+					}
+					break
+				}
+				if lst, ok := objV.obj.(*VList); ok && noConc && lst.arena == nil {
+					i := int64(idxV.num)
+					nl := int64(len(lst.Elems))
+					if i < 0 {
+						i += nl
+					}
+					if i < 0 || i >= nl {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "list index out of range (len %d)", nl))
+					}
+					vm.stack = vm.stack[:n-1]
+					vm.stack[n-2] = toVMVal(lst.Elems[i])
+					break
+				}
+			}
+			vm.stack = vm.stack[:n-2]
+			f.IP = ip
+			vm.push(indexValue(objV.toValue(), idxV.toValue(), vm.spanAtIP(f, ip)))
 		case OpSetIndex:
-			val := vm.pop()
-			idx := vm.pop()
-			obj := vm.pop()
-			setIndexValue(obj, idx, val, span)
-			vm.push(val)
+			n := len(vm.stack)
+			valV := vm.stack[n-1]
+			idxV := vm.stack[n-2]
+			objV := vm.stack[n-3]
+			if objV.tag == vtObj && idxV.tag == vtInt {
+				if arr, ok := objV.obj.(*VArray); ok {
+					if arr.arena != nil && arr.arena.Freed {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+					}
+					i := int64(idxV.num)
+					al := int64(arr.Len())
+					if i < 0 {
+						i += al
+					}
+					if i < 0 || i >= al {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "array index out of range (len %d)", al))
+					}
+					if arr.Kind == "f64" {
+						if valV.tag == vtFloat {
+							arr.F[i] = math.Float64frombits(valV.num)
+							vm.stack = vm.stack[:n-2]
+							vm.stack[n-3] = valV
+							break
+						}
+						if valV.tag == vtInt {
+							arr.F[i] = float64(int64(valV.num))
+							vm.stack = vm.stack[:n-2]
+							vm.stack[n-3] = valV
+							break
+						}
+					} else if valV.tag == vtInt {
+						iv := int64(valV.num)
+						if arr.Kind == "u8" {
+							iv = wrapIntBits(iv, 8, true)
+						}
+						arr.I[i] = iv
+						vm.stack = vm.stack[:n-2]
+						vm.stack[n-3] = valV
+						break
+					}
+				} else if lst, ok := objV.obj.(*VList); ok && noConc && lst.arena == nil {
+					i := int64(idxV.num)
+					nl := int64(len(lst.Elems))
+					if i < 0 {
+						i += nl
+					}
+					if i < 0 || i >= nl {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "list index out of range (len %d)", nl))
+					}
+					lst.Elems[i] = valV.toValue()
+					vm.stack = vm.stack[:n-2]
+					vm.stack[n-3] = valV
+					break
+				}
+			}
+			vm.stack = vm.stack[:n-3]
+			f.IP = ip
+			setIndexValue(objV.toValue(), idxV.toValue(), valV.toValue(), vm.spanAtIP(f, ip))
+			vm.pushVal(valV)
 		case OpGetField:
-			name := f.Closure.Fn.Chunk.Constants[instr.Arg].(string)
+			name := consts[int(instr.Arg)].obj.(string)
 			obj := vm.pop()
-			vm.push(vm.getField(obj, name, span))
+			f.IP = ip
+			vm.push(vm.getField(obj, name, vm.spanAtIP(f, ip)))
 		case OpSetField:
-			name := f.Closure.Fn.Chunk.Constants[instr.Arg].(string)
+			name := consts[int(instr.Arg)].obj.(string)
 			val := vm.pop()
 			obj := vm.pop()
-			setFieldValue(obj, name, val, span)
+			f.IP = ip
+			setFieldValue(obj, name, val, vm.spanAtIP(f, ip))
 			vm.push(val)
 		case OpGetFieldIdx:
-			obj := vm.pop()
-			checkArenaOf(obj, span)
-			sv, ok := obj.(*VStruct)
-			if !ok {
-				panic(rtErr(span, "field access on non-struct %s", typeNameOf(obj)))
+			objV := vm.popVal()
+			var sv *VStruct
+			if objV.tag == vtObj {
+				sv, _ = objV.obj.(*VStruct)
 			}
-			if instr.Arg < 0 || instr.Arg >= len(sv.Fields) {
-				panic(rtErr(span, "struct field index out of range"))
+			if sv == nil {
+				ov := objV.toValue()
+				f.IP = ip
+				checkArenaOf(ov, vm.spanAtIP(f, ip))
+				panic(rtErr(vm.spanAtIP(f, ip), "field access on non-struct %s", typeNameOf(ov)))
 			}
-			vm.push(sv.Fields[instr.Arg])
+			if sv.arena != nil && sv.arena.Freed {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+			}
+			idx := int(instr.Arg)
+			if idx < 0 || idx >= len(sv.Fields) {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "struct field index out of range"))
+			}
+			vm.push(sv.Fields[idx])
 		case OpSlice:
 			hi := vm.pop()
 			lo := vm.pop()
 			obj := vm.pop()
-			vm.push(sliceValue(obj, lo, hi, span))
+			f.IP = ip
+			vm.push(sliceValue(obj, lo, hi, vm.spanAtIP(f, ip)))
 		case OpLen:
-			v := vm.pop()
-			switch t := v.(type) {
-			case string:
-				vm.push(int64(len([]rune(t))))
-			case *VList:
-				vm.push(int64(len(t.Elems)))
-			case *VTuple:
-				vm.push(int64(len(t.Elems)))
-			case *VDict:
-				vm.push(int64(len(t.M)))
-			default:
-				panic(rtErr(span, "len expects string, list, or map, got %s", typeNameOf(v)))
+			n := len(vm.stack) - 1
+			v := vm.stack[n]
+			if v.tag == vtObj {
+				switch t := v.obj.(type) {
+				case string:
+					vm.stack[n] = vmInt(int64(len([]rune(t))))
+				case *VList:
+					if t.arena != nil && t.arena.Freed {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+					}
+					if noConc {
+						vm.stack[n] = vmInt(int64(len(t.Elems)))
+					} else {
+						vm.stack[n] = vmInt(int64(t.Len()))
+					}
+				case *VTuple:
+					vm.stack[n] = vmInt(int64(len(t.Elems)))
+				case *VDict:
+					if t.arena != nil && t.arena.Freed {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+					}
+					vm.stack[n] = vmInt(int64(t.Len()))
+				case *VArray:
+					if t.arena != nil && t.arena.Freed {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+					}
+					vm.stack[n] = vmInt(int64(t.Len()))
+				case *VRawBuf:
+					if t.arena != nil && t.arena.Freed {
+						f.IP = ip
+						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+					}
+					vm.stack[n] = vmInt(int64(len(t.B)))
+				default:
+					f.IP = ip
+					panic(rtErr(vm.spanAtIP(f, ip), "len expects string, list, or map, got %s", typeNameOf(v.obj)))
+				}
+			} else {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "len expects string, list, or map, got %s", typeNameOf(v.toValue())))
 			}
 		case OpIn:
 			b := vm.pop()
 			a := vm.pop()
-			vm.push(containsValue(b, a, span))
+			f.IP = ip
+			vm.push(containsValue(b, a, vm.spanAtIP(f, ip)))
 		case OpSend:
 			v := vm.pop()
 			chv := vm.pop()
 			ch, ok := chv.(*VChan)
 			if !ok {
-				panic(rtErr(span, "send requires a channel, got %s", typeNameOf(chv)))
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "send requires a channel, got %s", typeNameOf(chv)))
 			}
 			ch.Ch <- v
-			vm.push(nil)
+			vm.pushVal(vmVal{})
 		case OpRecv:
 			chv := vm.pop()
 			ch, ok := chv.(*VChan)
 			if !ok {
-				panic(rtErr(span, "<- requires a channel, got %s", typeNameOf(chv)))
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "<- requires a channel, got %s", typeNameOf(chv)))
 			}
 			vm.push(<-ch.Ch)
 		case OpImportStd:
-			name := f.Closure.Fn.Chunk.Constants[instr.Arg].(string)
-			vm.push(makeStdlibModule(name, vm.ctx))
+			name := consts[int(instr.Arg)].obj.(string)
+			vm.pushVal(vmObj(makeStdlibModule(name, vm.ctx)))
 		case OpImportModule:
-			modIdx := instr.Arg
+			modIdx := int(instr.Arg)
 			proto := vm.program.Modules[modIdx].Proto
 			if vm.executedMods[modIdx] {
-				vm.push(nil) // placeholder consumed by OpFinishImport
+				vm.pushVal(vmVal{}) // placeholder consumed by OpFinishImport
 			} else {
 				vm.executedMods[modIdx] = true
+				f.IP = ip
 				cl := &VMClosure{Fn: proto}
-				vm.push(cl)
+				vm.pushVal(vmObj(cl))
 				vm.callFrame(cl, 0, nil, false)
+				f = &vm.frames[len(vm.frames)-1]
+				code = f.Closure.Fn.Chunk.Code
+				consts = f.Closure.Fn.Chunk.constVals
+				slots = f.Slots
+				ip = f.IP
 			}
 		case OpFinishImport:
-			vm.pop() // module script result (nil)
-			info := vm.program.Modules[instr.Arg]
+			vm.stack = vm.stack[:len(vm.stack)-1] // module script result (nil)
+			info := vm.program.Modules[int(instr.Arg)]
 			members := map[string]Value{}
 			for _, e := range info.Exports {
 				members[e.Name] = vm.getGlobal(e.Idx)
 			}
-			vm.push(&VModule{Name: info.Name, Members: members})
+			vm.pushVal(vmObj(&VModule{Name: info.Name, Members: members}))
 		case OpStructType:
-			vm.push(f.Closure.Fn.Chunk.Constants[instr.Arg].(*StructTypeVal))
+			vm.pushVal(consts[int(instr.Arg)])
 		case OpEnumType:
-			vm.push(f.Closure.Fn.Chunk.Constants[instr.Arg].(*EnumTypeVal))
+			vm.pushVal(consts[int(instr.Arg)])
 		case OpIsEnum:
-			key := f.Closure.Fn.Chunk.Constants[instr.Arg].(string)
-			ev, ok := vm.peek(0).(*VEnumVal)
-			vm.push(ok && (ev.EnumName+"."+ev.Variant) == key)
+			key := consts[int(instr.Arg)].obj.(string)
+			top := vm.stack[len(vm.stack)-1]
+			ok := false
+			if top.tag == vtObj {
+				if ev, eok := top.obj.(*VEnumVal); eok && (ev.EnumName+"."+ev.Variant) == key {
+					ok = true
+				}
+			}
+			vm.pushVal(vmBool(ok))
 		case OpEnumFieldIdx:
-			obj := vm.pop()
-			ev, ok := obj.(*VEnumVal)
-			if !ok {
-				panic(rtErr(span, "enum field access on non-enum %s", typeNameOf(obj)))
+			objV := vm.popVal()
+			var ev *VEnumVal
+			if objV.tag == vtObj {
+				ev, _ = objV.obj.(*VEnumVal)
 			}
-			if instr.Arg < 0 || instr.Arg >= len(ev.Fields) {
-				panic(rtErr(span, "enum field index out of range"))
+			if ev == nil {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "enum field access on non-enum %s", typeNameOf(objV.toValue())))
 			}
-			vm.push(ev.Fields[instr.Arg])
+			idx := int(instr.Arg)
+			if idx < 0 || idx >= len(ev.Fields) {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "enum field index out of range"))
+			}
+			vm.push(ev.Fields[idx])
 		case OpPushHandler:
 			vm.handlers = append(vm.handlers, vmHandler{
 				frameCount: len(vm.frames),
 				stackTop:   len(vm.stack),
-				catchIP:    instr.Arg,
+				catchIP:    int(instr.Arg),
 			})
 		case OpPopHandler:
+			if len(vm.handlers) == 0 {
+				f.IP = ip
+				panic("empty handler stack")
+			}
 			vm.handlers = vm.handlers[:len(vm.handlers)-1]
 		case OpThrow:
-			panic(throwErr(span, vm.pop()))
+			v := vm.pop()
+			f.IP = ip
+			panic(throwErr(vm.spanAtIP(f, ip), v))
 		case OpRethrow:
-			panic(throwErr(span, vm.pop()))
+			v := vm.pop()
+			f.IP = ip
+			panic(throwErr(vm.spanAtIP(f, ip), v))
 		case OpJumpIfNone:
-			if isNoneish(vm.peek(0)) {
-				f.IP += instr.Arg
+			top := vm.stack[len(vm.stack)-1]
+			if top.tag == vtObj && isNoneish(top.obj) {
+				ip += int(instr.Arg)
 			}
 		case OpJumpIfNotSome:
-			if ov, ok := vm.peek(0).(*VOption); !ok || !ov.Some {
-				f.IP += instr.Arg
+			top := vm.stack[len(vm.stack)-1]
+			if top.tag != vtObj {
+				ip += int(instr.Arg)
+			} else if ov, ok := top.obj.(*VOption); !ok || !ov.Some {
+				ip += int(instr.Arg)
 			}
 		case OpJumpIfNotOk:
-			if rv, ok := vm.peek(0).(*VResult); !ok || !rv.Ok {
-				f.IP += instr.Arg
+			top := vm.stack[len(vm.stack)-1]
+			if top.tag != vtObj {
+				ip += int(instr.Arg)
+			} else if rv, ok := top.obj.(*VResult); !ok || !rv.Ok {
+				ip += int(instr.Arg)
 			}
 		case OpJumpIfNotErr:
-			if rv, ok := vm.peek(0).(*VResult); !ok || rv.Ok {
-				f.IP += instr.Arg
+			top := vm.stack[len(vm.stack)-1]
+			if top.tag != vtObj {
+				ip += int(instr.Arg)
+			} else if rv, ok := top.obj.(*VResult); !ok || rv.Ok {
+				ip += int(instr.Arg)
 			}
 		case OpJumpIfNotList:
-			if _, ok := vm.peek(0).(*VList); !ok {
-				f.IP += instr.Arg
+			top := vm.stack[len(vm.stack)-1]
+			if top.tag != vtObj {
+				ip += int(instr.Arg)
+			} else if _, ok := top.obj.(*VList); !ok {
+				ip += int(instr.Arg)
 			}
 		case OpJumpIfNotStructName: // OpIsStructName: peek, push bool (path value remains below)
-			name := f.Closure.Fn.Chunk.Constants[instr.Arg].(string)
-			sv, ok := vm.peek(0).(*VStruct)
-			vm.push(ok && sv.Type.Name == name)
-		case OpUnwrapSome:
-			v := vm.pop()
-			if ov, ok := v.(*VOption); ok && ov.Some {
-				vm.push(ov.Val)
-			} else {
-				panic(rtErr(span, "internal error: unwrap some on non-some"))
-			}
-		case OpUnwrapOk:
-			v := vm.pop()
-			if rv, ok := v.(*VResult); ok && rv.Ok {
-				vm.push(rv.Val)
-			} else {
-				panic(rtErr(span, "internal error: unwrap ok on non-ok"))
-			}
-		case OpUnwrapErr:
-			v := vm.pop()
-			if rv, ok := v.(*VResult); ok && !rv.Ok {
-				vm.push(rv.Val)
-			} else {
-				panic(rtErr(span, "internal error: unwrap err on non-err"))
-			}
-		case OpUnwrapOpt:
-			v := vm.pop()
-			if ov, ok := v.(*VOption); ok {
-				if ov.Some {
-					vm.push(ov.Val)
-				} else {
-					vm.push(nil)
+			name := consts[int(instr.Arg)].obj.(string)
+			top := vm.stack[len(vm.stack)-1]
+			ok := false
+			if top.tag == vtObj {
+				if sv, sok := top.obj.(*VStruct); sok && sv.Type.Name == name {
+					ok = true
 				}
-			} else {
-				vm.push(v)
+			}
+			vm.pushVal(vmBool(ok))
+		case OpUnwrapSome:
+			v := vm.popVal()
+			if v.tag == vtObj {
+				if ov, ok := v.obj.(*VOption); ok && ov.Some {
+					vm.push(ov.Val)
+					break
+				}
+			}
+			f.IP = ip
+			panic(rtErr(vm.spanAtIP(f, ip), "internal error: unwrap some on non-some"))
+		case OpUnwrapOk:
+			v := vm.popVal()
+			if v.tag == vtObj {
+				if rv, ok := v.obj.(*VResult); ok && rv.Ok {
+					vm.push(rv.Val)
+					break
+				}
+			}
+			f.IP = ip
+			panic(rtErr(vm.spanAtIP(f, ip), "internal error: unwrap ok on non-ok"))
+		case OpUnwrapErr:
+			v := vm.popVal()
+			if v.tag == vtObj {
+				if rv, ok := v.obj.(*VResult); ok && !rv.Ok {
+					vm.push(rv.Val)
+					break
+				}
+			}
+			f.IP = ip
+			panic(rtErr(vm.spanAtIP(f, ip), "internal error: unwrap err on non-err"))
+		case OpUnwrapOpt:
+			n := len(vm.stack) - 1
+			v := vm.stack[n]
+			if v.tag == vtObj {
+				if ov, ok := v.obj.(*VOption); ok {
+					if ov.Some {
+						vm.stack[n] = toVMVal(ov.Val)
+					} else {
+						vm.stack[n] = vmVal{}
+					}
+				}
 			}
 		default:
-			panic(rtErr(span, "internal error: unknown opcode %d", instr.Op))
+			f.IP = ip
+			panic(rtErr(vm.spanAtIP(f, ip), "internal error: unknown opcode %d", instr.Op))
 		}
 	}
 }
@@ -1166,6 +2453,73 @@ func isNoneish(v Value) bool {
 	}
 	if ov, ok := v.(*VOption); ok && !ov.Some {
 		return true
+	}
+	return false
+}
+
+func (vm *VM) fastBuiltin1(b *VBuiltin, dst *vmVal, arg vmVal, f *callFrame, ip int, noConc bool) bool {
+	switch b.Name {
+	case "float":
+		switch arg.tag {
+		case vtFloat:
+			storeScalar(dst, arg)
+			return true
+		case vtInt:
+			storeScalar(dst, vmFloat(float64(int64(arg.num))))
+			return true
+		case vtBool:
+			if arg.num != 0 {
+				storeScalar(dst, vmFloat(1.0))
+			} else {
+				storeScalar(dst, vmFloat(0.0))
+			}
+			return true
+		}
+	case "int":
+		switch arg.tag {
+		case vtInt:
+			storeScalar(dst, arg)
+			return true
+		case vtFloat:
+			iv, err := floatToIntChecked(math.Float64frombits(arg.num), Span{})
+			if err != nil {
+				f.IP = ip
+				panic(err)
+			}
+			storeScalar(dst, vmInt(iv))
+			return true
+		case vtBool:
+			storeScalar(dst, vmInt(int64(arg.num)))
+			return true
+		}
+	case "abs":
+		switch arg.tag {
+		case vtInt:
+			n := int64(arg.num)
+			if n == math.MinInt64 {
+				f.IP = ip
+				panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+			}
+			if n < 0 {
+				n = -n
+			}
+			storeScalar(dst, vmInt(n))
+			return true
+		case vtFloat:
+			storeScalar(dst, vmFloat(math.Abs(math.Float64frombits(arg.num))))
+			return true
+		}
+	case "len":
+		if arg.tag == vtObj {
+			if arr, ok := arg.obj.(*VArray); ok && arr.arena == nil {
+				storeScalar(dst, vmInt(int64(arr.Len())))
+				return true
+			}
+			if lst, ok := arg.obj.(*VList); ok && noConc && lst.arena == nil {
+				storeScalar(dst, vmInt(int64(len(lst.Elems))))
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -1182,8 +2536,8 @@ func (vm *VM) binaryOp(op Opcode, a, b Value, span Span) Value {
 		if al, ok := a.(*VList); ok {
 			if bl, ok := b.(*VList); ok {
 				out := &VList{}
-				out.Elems = append(out.Elems, al.Elems...)
-				out.Elems = append(out.Elems, bl.Elems...)
+				out.Elems = append(out.Elems, al.Snapshot()...)
+				out.Elems = append(out.Elems, bl.Snapshot()...)
 				return out
 			}
 		}
@@ -1205,7 +2559,7 @@ func (vm *VM) binaryOp(op Opcode, a, b Value, span Span) Value {
 // doCall handles OpCall: stack [..., callee, args...], argc args.
 func (vm *VM) doCall(argc int, span Span) {
 	calleeIdx := len(vm.stack) - argc - 1
-	callee := vm.stack[calleeIdx]
+	callee := vm.stack[calleeIdx].toValue()
 	switch c := callee.(type) {
 	case *VMClosure:
 		if c.Fn.ExternNoBody {
@@ -1216,7 +2570,7 @@ func (vm *VM) doCall(argc int, span Span) {
 		}
 		if c.Fn.IsGenerator {
 			args := vm.popArgs(calleeIdx, argc)
-			vm.push(vm.makeGenerator(c, args))
+			vm.pushVal(vmObj(vm.makeGenerator(c, args)))
 			return
 		}
 		if c.Fn.Memo {
@@ -1238,7 +2592,7 @@ func (vm *VM) doCall(argc int, span Span) {
 			}
 			vm.memoMu.Unlock()
 			stop := len(vm.frames)
-			vm.push(c)
+			vm.pushVal(vmObj(c))
 			for _, a := range args {
 				vm.push(a)
 			}
@@ -1253,9 +2607,17 @@ func (vm *VM) doCall(argc int, span Span) {
 			vm.push(res)
 			return
 		}
+		if len(vm.frames) >= 1<<20 {
+			panic(rtErr(span, "stack overflow"))
+		}
 		vm.callFrame(c, argc, nil, false)
 	case *VBuiltin:
-		args := vm.popArgs(calleeIdx, argc)
+		var args []Value
+		if argc > 0 {
+			args = vm.popArgs(calleeIdx, argc)
+		} else {
+			vm.stack = vm.stack[:calleeIdx]
+		}
 		v, err := c.Fn(vm.ctx, args)
 		if err != nil {
 			panic(err)
@@ -1267,12 +2629,20 @@ func (vm *VM) doCall(argc int, span Span) {
 				panic(rtErr(span, "method %s expects %d argument(s), got %d", c.VMFn.Name, c.VMFn.NumParams-1, argc))
 			}
 			// transform [bound, args...] -> [nil(slot0), recv(self), args...]
-			vm.stack[calleeIdx] = nil
-			vm.insertAt(calleeIdx+1, c.Recv)
+			vm.stack[calleeIdx] = vmVal{}
+			vm.insertAt(calleeIdx+1, toVMVal(c.Recv))
+			if len(vm.frames) >= 1<<20 {
+				panic(rtErr(span, "stack overflow"))
+			}
 			cl := &VMClosure{Fn: c.VMFn}
 			vm.callFrame(cl, argc+1, nil, false)
 		} else {
-			args := vm.popArgs(calleeIdx, argc)
+			var args []Value
+			if argc > 0 {
+				args = vm.popArgs(calleeIdx, argc)
+			} else {
+				vm.stack = vm.stack[:calleeIdx]
+			}
 			v, err := vm.callMethodValue(c.Recv, c.Name, args, span)
 			if err != nil {
 				panic(err)
@@ -1285,13 +2655,13 @@ func (vm *VM) doCall(argc int, span Span) {
 		if err != nil {
 			panic(err)
 		}
-		vm.push(v)
+		vm.pushVal(vmObj(v))
 	case *VEnumCtor:
 		args := vm.popArgs(calleeIdx, argc)
 		if len(args) != c.Arity {
 			panic(rtErr(span, "variant %s.%s expects %d argument(s), got %d", c.EnumName, c.Variant, c.Arity, len(args)))
 		}
-		vm.push(&VEnumVal{EnumName: c.EnumName, Variant: c.Variant, Fields: args})
+		vm.pushVal(vmObj(&VEnumVal{EnumName: c.EnumName, Variant: c.Variant, Fields: args}))
 	default:
 		panic(rtErr(span, "cannot call %s", typeNameOf(callee)))
 	}
@@ -1300,13 +2670,15 @@ func (vm *VM) doCall(argc int, span Span) {
 // popArgs removes callee+args starting at calleeIdx, returns args copy.
 func (vm *VM) popArgs(calleeIdx, argc int) []Value {
 	args := make([]Value, argc)
-	copy(args, vm.stack[calleeIdx+1:calleeIdx+1+argc])
+	for i := 0; i < argc; i++ {
+		args[i] = vm.stack[calleeIdx+1+i].toValue()
+	}
 	vm.stack = vm.stack[:calleeIdx]
 	return args
 }
 
-func (vm *VM) insertAt(idx int, v Value) {
-	vm.stack = append(vm.stack, nil)
+func (vm *VM) insertAt(idx int, v vmVal) {
+	vm.pushVal(vmVal{})
 	copy(vm.stack[idx+1:], vm.stack[idx:len(vm.stack)-1])
 	vm.stack[idx] = v
 }
@@ -1315,8 +2687,8 @@ func (vm *VM) insertAt(idx int, v Value) {
 // The instruction packs (nameConstIdx << 16) | argc.
 func (vm *VM) doCallMethod(name string, argc int, span Span) {
 	recvIdx := len(vm.stack) - argc - 1
-	recv := unwrapRef(vm.stack[recvIdx])
-	vm.stack[recvIdx] = recv
+	recv := unwrapRef(vm.stack[recvIdx].toValue())
+	vm.stack[recvIdx] = toVMVal(recv)
 	if et, ok := recv.(*EnumTypeVal); ok {
 		args := vm.popArgs(recvIdx, argc)
 		arity, vok := et.VariantArity[name]
@@ -1326,7 +2698,7 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 		if len(args) != arity {
 			panic(rtErr(span, "variant %s.%s expects %d argument(s), got %d", et.Name, name, arity, len(args)))
 		}
-		vm.push(&VEnumVal{EnumName: et.Name, Variant: name, Fields: args})
+		vm.pushVal(vmObj(&VEnumVal{EnumName: et.Name, Variant: name, Fields: args}))
 		return
 	}
 	if ev, ok := recv.(*VEnumVal); ok {
@@ -1334,7 +2706,10 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 			if argc+1 != proto.NumParams {
 				panic(rtErr(span, "method %s expects %d argument(s), got %d", name, proto.NumParams-1, argc))
 			}
-			vm.insertAt(recvIdx, nil)
+			vm.insertAt(recvIdx, vmVal{})
+			if len(vm.frames) >= 1<<20 {
+				panic(rtErr(span, "stack overflow"))
+			}
 			cl := &VMClosure{Fn: proto}
 			vm.callFrame(cl, argc+1, nil, false)
 			return
@@ -1346,13 +2721,21 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 			if argc+1 != proto.NumParams {
 				panic(rtErr(span, "method %s expects %d argument(s), got %d", name, proto.NumParams-1, argc))
 			}
-			vm.insertAt(recvIdx, nil)
+			vm.insertAt(recvIdx, vmVal{})
+			if len(vm.frames) >= 1<<20 {
+				panic(rtErr(span, "stack overflow"))
+			}
 			cl := &VMClosure{Fn: proto}
 			vm.callFrame(cl, argc+1, nil, false)
 			return
 		}
 		if idx, ok := sv.Type.FieldIdx[name]; ok {
-			args := vm.popArgs(recvIdx, argc)
+			var args []Value
+			if argc > 0 {
+				args = vm.popArgs(recvIdx, argc)
+			} else {
+				vm.stack = vm.stack[:recvIdx]
+			}
 			v, err := vm.CallValue(sv.Fields[idx], args, span)
 			if err != nil {
 				panic(err)
@@ -1362,9 +2745,12 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 		}
 		panic(rtErr(span, "struct %s has no method or field '%s'", sv.Type.Name, name))
 	}
-	args := make([]Value, argc)
-	copy(args, vm.stack[recvIdx+1:recvIdx+1+argc])
-	vm.stack = vm.stack[:recvIdx]
+	var args []Value
+	if argc > 0 {
+		args = vm.popArgs(recvIdx, argc)
+	} else {
+		vm.stack = vm.stack[:recvIdx]
+	}
 	v, err := vm.callMethodValue(recv, name, args, span)
 	if err != nil {
 		panic(err)
@@ -1533,14 +2919,12 @@ func (vm *VM) getField(obj Value, name string, span Span) Value {
 func (vm *VM) doCallStructNames(names []string, span Span) {
 	argc := len(names)
 	calleeIdx := len(vm.stack) - argc - 1
-	callee := vm.stack[calleeIdx]
+	callee := vm.stack[calleeIdx].toValue()
 	stt, ok := callee.(*StructTypeVal)
 	if !ok {
 		panic(rtErr(span, "named arguments require a struct type, got %s", typeNameOf(callee)))
 	}
-	args := make([]Value, argc)
-	copy(args, vm.stack[calleeIdx+1:calleeIdx+1+argc])
-	vm.stack = vm.stack[:calleeIdx]
+	args := vm.popArgs(calleeIdx, argc)
 	fields := make([]Value, len(stt.Fields))
 	filled := make([]bool, len(stt.Fields))
 	posIdx := 0
@@ -1616,11 +3000,7 @@ func makeVMIterator(coll Value, span Span) *vmIterator {
 	case string:
 		return &vmIterator{runes: []rune(c)}
 	case *VDict:
-		keys := make([]interface{}, 0, len(c.M))
-		for k := range c.M {
-			keys = append(keys, k)
-		}
-		return &vmIterator{keys: keys}
+		return &vmIterator{keys: c.sortedKeys()}
 	case *VGenerator:
 		return &vmIterator{gen: c}
 	}
@@ -1642,8 +3022,8 @@ func (it *vmIterator) next() Value {
 		return &VOption{Some: true, Val: v}
 	}
 	if it.list != nil {
-		if it.idx < len(it.list.Elems) {
-			v := it.list.Elems[it.idx]
+		v, _, ok := it.list.GetNonNeg(it.idx)
+		if ok {
 			it.idx++
 			return &VOption{Some: true, Val: v}
 		}
@@ -1707,20 +3087,31 @@ func (vm *VM) makeGenerator(cl *VMClosure, args []Value) Value {
 // doReturnSequence executes OpReturn semantics (defers, drops, frame pop).
 // Returns (result, completed).
 func (vm *VM) doReturnSequence(stopFrames int, span Span) (Value, bool) {
-	res := vm.pop()
+	resVal := vm.popVal()
 	frameCopy := vm.frames[len(vm.frames)-1]
-	dropEntries := vm.dropCandidatesRes(frameCopy, res)
+	var dropEntries []deferEntry
+	if vm.hasDrops {
+		var retRoots []Value
+		if resVal.tag == vtObj && resVal.obj != nil {
+			retRoots = []Value{resVal.obj}
+		}
+		dropEntries = vm.dropCandidatesRes(frameCopy, retRoots, len(vm.frames)-1)
+	}
 	vm.closeUpvalues(frameCopy.Slots)
 	vm.frames = vm.frames[:len(vm.frames)-1]
 	vm.stack = vm.stack[:frameCopy.Slots]
-	if derr := vm.runDeferEntries(frameCopy.Defers, span); derr != nil {
-		panic(derr)
+	if len(frameCopy.Defers) > 0 {
+		if derr := vm.runDeferEntries(frameCopy.Defers, span); derr != nil {
+			panic(derr)
+		}
 	}
-	if derr := vm.runDeferEntries(dropEntries, span); derr != nil {
-		panic(derr)
+	if len(dropEntries) > 0 {
+		if derr := vm.runDeferEntries(dropEntries, span); derr != nil {
+			panic(derr)
+		}
 	}
 	if len(vm.frames) == stopFrames {
-		if stopFrames == 0 {
+		if stopFrames == 0 && !vm.isChild && vm.hasDrops {
 			var gentries []deferEntry
 			for _, g := range vm.globalsSnapshot() {
 				if sv, ok := g.(*VStruct); ok {
@@ -1741,9 +3132,9 @@ func (vm *VM) doReturnSequence(stopFrames int, span Span) (Value, bool) {
 				panic(derr)
 			}
 		}
-		return res, true
+		return resVal.toValue(), true
 	}
-	vm.push(res)
+	vm.pushVal(resVal)
 	return nil, false
 }
 
@@ -1751,9 +3142,12 @@ func (vm *VM) doReturnSequence(stopFrames int, span Span) (Value, bool) {
 // callees (running defers/drops first), else falls back to call+return.
 func (vm *VM) doTailCall(argc int, stopFrames int, span Span) (Value, bool) {
 	calleeIdx := len(vm.stack) - argc - 1
-	callee := vm.stack[calleeIdx]
+	callee := vm.stack[calleeIdx].toValue()
 	var cl *VMClosure
-	var args []Value
+	var rawArgs []vmVal
+	var dropArgs []Value
+	var recvObj Value
+	hasBound := false
 	eligible := false
 	switch c := callee.(type) {
 	case *VMClosure:
@@ -1764,6 +3158,8 @@ func (vm *VM) doTailCall(argc int, stopFrames int, span Span) (Value, bool) {
 	case *VBoundMethod:
 		if c.VMFn != nil && !c.VMFn.IsGenerator && argc+1 == c.VMFn.NumParams {
 			cl = &VMClosure{Fn: c.VMFn}
+			recvObj = c.Recv
+			hasBound = true
 			eligible = true
 		}
 	}
@@ -1771,53 +3167,66 @@ func (vm *VM) doTailCall(argc int, stopFrames int, span Span) (Value, bool) {
 		vm.doCall(argc, span)
 		return vm.doReturnSequence(stopFrames, span)
 	}
-	// eligible: save args (+recv for bound methods)
-	rawArgs := make([]Value, argc)
+	rawArgs = make([]vmVal, argc)
 	copy(rawArgs, vm.stack[calleeIdx+1:calleeIdx+1+argc])
-	if bm, isBound := callee.(*VBoundMethod); isBound {
-		args = append([]Value{bm.Recv}, rawArgs...)
-	} else {
-		args = rawArgs
-	}
 	frameCopy := vm.frames[len(vm.frames)-1]
-	roots := append([]Value{}, args...)
-	dropEntries := vm.dropCandidatesRes(frameCopy, nil)
-	_ = roots
-	// collect drops excluding values passed along (args are roots)
-	filtered := dropEntries[:0]
-	for _, de := range dropEntries {
-		keep := false
-		if bm, ok := de.callee.(*VBoundMethod); ok {
-			for _, a := range args {
-				if valueReferences(a, bm.Recv) {
-					keep = true
-					break
-				}
+	var filtered []deferEntry
+	if vm.hasDrops {
+		if hasBound {
+			dropArgs = make([]Value, argc+1)
+			dropArgs[0] = recvObj
+			for i, a := range rawArgs {
+				dropArgs[i+1] = a.toValue()
 			}
-			if keep {
-				// passed along to the tail call: unmark so it drops later
-				vm.droppedMu.Lock()
-				delete(vm.dropped, bm.Recv.(*VStruct))
-				vm.droppedMu.Unlock()
+		} else {
+			dropArgs = make([]Value, argc)
+			for i, a := range rawArgs {
+				dropArgs[i] = a.toValue()
 			}
 		}
-		if !keep {
-			filtered = append(filtered, de)
+		dropEntries := vm.dropCandidatesRes(frameCopy, nil, len(vm.frames)-1)
+		filtered = dropEntries[:0]
+		for _, de := range dropEntries {
+			keep := false
+			if bm, ok := de.callee.(*VBoundMethod); ok {
+				for _, a := range dropArgs {
+					if valueReferences(a, bm.Recv) {
+						keep = true
+						break
+					}
+				}
+				if keep {
+					// passed along to the tail call: unmark so it drops later
+					vm.droppedMu.Lock()
+					delete(vm.dropped, bm.Recv.(*VStruct))
+					vm.droppedMu.Unlock()
+				}
+			}
+			if !keep {
+				filtered = append(filtered, de)
+			}
 		}
 	}
 	vm.closeUpvalues(frameCopy.Slots)
 	vm.frames = vm.frames[:len(vm.frames)-1]
 	vm.stack = vm.stack[:frameCopy.Slots]
-	if derr := vm.runDeferEntries(frameCopy.Defers, span); derr != nil {
-		panic(derr)
+	if len(frameCopy.Defers) > 0 {
+		if derr := vm.runDeferEntries(frameCopy.Defers, span); derr != nil {
+			panic(derr)
+		}
 	}
-	if derr := vm.runDeferEntries(filtered, span); derr != nil {
-		panic(derr)
+	if len(filtered) > 0 {
+		if derr := vm.runDeferEntries(filtered, span); derr != nil {
+			panic(derr)
+		}
 	}
 	// push callee + args into the vacated frame base and replace the frame
-	vm.push(cl)
-	for _, a := range args {
-		vm.push(a)
+	vm.pushVal(vmObj(cl))
+	if hasBound {
+		vm.pushVal(toVMVal(recvObj))
+	}
+	for _, a := range rawArgs {
+		vm.pushVal(a)
 	}
 	vm.frames = append(vm.frames, callFrame{Closure: cl, IP: 0, Slots: frameCopy.Slots})
 	return nil, false

@@ -17,6 +17,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -256,12 +257,76 @@ func pCatchVal(r any) (any, bool) {
 // expressions; they evaluate at run time with wrapping int64 semantics.
 func nxI(v int64) int64     { return v }
 func nxF(v float64) float64 { return v }
+func nxAdd(a, b int64) int64 {
+	r := a + b
+	if ((a ^ r) & (b ^ r)) < 0 {
+		panic(pThrowVal("integer overflow"))
+	}
+	return r
+}
+func nxSub(a, b int64) int64 {
+	r := a - b
+	if ((a ^ b) & (a ^ r)) < 0 {
+		panic(pThrowVal("integer overflow"))
+	}
+	return r
+}
+func nxMul(a, b int64) int64 {
+	if int64(int32(a)) == a && int64(int32(b)) == b {
+		return a * b
+	}
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if (a == math.MinInt64 && b == -1) || (a == -1 && b == math.MinInt64) {
+		panic(pThrowVal("integer overflow"))
+	}
+	r := a * b
+	if r/a != b {
+		panic(pThrowVal("integer overflow"))
+	}
+	return r
+}
+func nxNeg(a int64) int64 {
+	if a == math.MinInt64 {
+		panic(pThrowVal("integer overflow"))
+	}
+	return -a
+}
+func nxPow(base, exp int64) int64 {
+	if exp == 0 || base == 1 {
+		return 1
+	}
+	if base == -1 {
+		if exp&1 == 0 {
+			return 1
+		}
+		return -1
+	}
+	if base == 0 {
+		return 0
+	}
+	res := int64(1)
+	for exp > 0 {
+		if exp&1 != 0 {
+			res = nxMul(res, base)
+		}
+		exp >>= 1
+		if exp > 0 {
+			base = nxMul(base, base)
+		}
+	}
+	return res
+}
+func pWrapAdd(a, b int64) int64 { return a + b }
+func pWrapSub(a, b int64) int64 { return a - b }
+func pWrapMul(a, b int64) int64 { return a * b }
 func nxDiv(a, b int64) int64 {
 	if b == 0 {
 		panic(pThrowVal("division by zero"))
 	}
-	if b == -1 {
-		return -a
+	if a == math.MinInt64 && b == -1 {
+		panic(pThrowVal("integer overflow"))
 	}
 	return a / b
 }
@@ -269,8 +334,8 @@ func nxMod(a, b int64) int64 {
 	if b == 0 {
 		panic(pThrowVal("modulo by zero"))
 	}
-	if b == -1 {
-		return 0
+	if a == math.MinInt64 && b == -1 {
+		panic(pThrowVal("integer overflow"))
 	}
 	return a % b
 }
@@ -280,11 +345,17 @@ func nxShl(a, b int64) int64 {
 	if b < 0 {
 		panic(pThrowVal("negative shift count"))
 	}
+	if b >= 64 {
+		panic(pThrowVal("shift count out of range"))
+	}
 	return a << uint64(b)
 }
 func nxShr(a, b int64) int64 {
 	if b < 0 {
 		panic(pThrowVal("negative shift count"))
+	}
+	if b >= 64 {
+		panic(pThrowVal("shift count out of range"))
 	}
 	return a >> uint64(b)
 }
@@ -295,6 +366,7 @@ func vPush(l any, v any) any {
 	if !ok {
 		vThrowf("push list must be a list, got %s", vTypeName(l))
 	}
+	pCheckArena(lst.arena)
 	lst.Elems = append(lst.Elems, v)
 	return l
 }
@@ -305,6 +377,7 @@ func vIterKeys(v any) []any {
 	if !ok {
 		vThrowf("cannot iterate over %s", vTypeName(v))
 	}
+	pCheckArena(d.arena)
 	return vSortedKeys(d)
 }
 
@@ -313,6 +386,7 @@ func vIterKeys(v any) []any {
 // generator values).
 func vIterator(v any) func() (any, bool) {
 	v = vUnwrapRef(v)
+	pCheckArenaOf(v)
 	var items []any
 	switch c := v.(type) {
 	case *VGenerator:
@@ -408,6 +482,112 @@ func pParRange(lo, hi int64, incl bool, fn func(a, b int64)) {
 func pDbg[T any](v T) T {
 	fmt.Fprintf(os.Stderr, "[dbg] %s\n", vStr(v))
 	return v
+}
+
+// pCopy implements copy(x): an independent deep copy of a value.
+func pCopy[T any](v T) T {
+	out, _ := pCopyAny(any(v)).(T)
+	return out
+}
+
+func pCopyAny(v any) any {
+	pCheckArenaOf(v)
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case *VList:
+		if x == nil {
+			return x
+		}
+		out := &VList{Elems: make([]any, len(x.Elems))}
+		for i, e := range x.Elems {
+			out.Elems[i] = pCopyAny(e)
+		}
+		return out
+	case *VTuple:
+		if x == nil {
+			return x
+		}
+		out := &VTuple{Elems: make([]any, len(x.Elems))}
+		for i, e := range x.Elems {
+			out.Elems[i] = pCopyAny(e)
+		}
+		return out
+	case *VDict:
+		if x == nil {
+			return x
+		}
+		out := vNewDict()
+		for k, e := range x.M {
+			out.M[k] = pCopyAny(e)
+		}
+		return out
+	case *VSet:
+		if x == nil {
+			return x
+		}
+		out := vNewSet()
+		for _, k := range x.Order {
+			out.add(k)
+		}
+		return out
+	case VOption:
+		if x.Some {
+			return VOption{Some: true, Val: pCopyAny(x.Val)}
+		}
+		return x
+	case VResult:
+		return VResult{Ok: x.Ok, Val: pCopyAny(x.Val)}
+	case *VArray:
+		if x == nil {
+			return x
+		}
+		return &VArray{Kind: x.Kind, Fixed: x.Fixed, I: append([]int64(nil), x.I...), F: append([]float64(nil), x.F...)}
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() != reflect.Struct {
+		return v
+	}
+	// user struct or enum value: copy every exported field recursively
+	out := reflect.New(rv.Type()).Elem()
+	out.Set(rv)
+	for i := 0; i < out.NumField(); i++ {
+		f := out.Field(i)
+		if !f.CanSet() {
+			continue
+		}
+		switch f.Kind() {
+		case reflect.Slice:
+			if f.IsNil() {
+				continue
+			}
+			ns := reflect.MakeSlice(f.Type(), f.Len(), f.Len())
+			for j := 0; j < f.Len(); j++ {
+				pCopySet(ns.Index(j), f.Index(j))
+			}
+			f.Set(ns)
+		case reflect.Ptr, reflect.Struct, reflect.Interface:
+			pCopySet(f, f)
+		}
+	}
+	res := out.Interface()
+	if w, ok := res.(interface{ withArena(*VArena) any }); ok {
+		return w.withArena(nil)
+	}
+	return res
+}
+
+func pCopySet(dst, src reflect.Value) {
+	if !src.IsValid() || !src.CanInterface() {
+		return
+	}
+	if (src.Kind() == reflect.Ptr || src.Kind() == reflect.Interface) && src.IsNil() {
+		return
+	}
+	cp := reflect.ValueOf(pCopyAny(src.Interface()))
+	if cp.IsValid() && cp.Type().AssignableTo(dst.Type()) {
+		dst.Set(cp)
+	}
 }
 
 func vNewList(elems ...any) *VList { return &VList{Elems: elems} }
@@ -525,6 +705,7 @@ func vStr(v any) string {
 }
 
 func vWriteStr(sb *strings.Builder, v any, quoted bool) {
+	pCheckArenaOf(v)
 	switch t := v.(type) {
 	case nil:
 		sb.WriteString("none")
@@ -709,7 +890,7 @@ func vAsInt64(v any) int64 {
 	case int64:
 		return n
 	case float64:
-		return int64(n)
+		return pF2I(n)
 	}
 	vThrowf("expected int, got %s", vTypeName(v))
 	return 0
@@ -734,6 +915,8 @@ func vAsBool(v any) bool {
 }
 
 func vEqual(a, b any) bool {
+	pCheckArenaOf(a)
+	pCheckArenaOf(b)
 	_, aBig := a.(*VBigInt)
 	_, aDec := a.(*VDecimal)
 	_, bBig := b.(*VBigInt)
@@ -959,30 +1142,20 @@ func vNumOp(op string, a, b any) any {
 		if bi, ok := b.(int64); ok {
 			switch op {
 			case "+":
-				return ai + bi
+				return nxAdd(ai, bi)
 			case "-":
-				return ai - bi
+				return nxSub(ai, bi)
 			case "*":
-				return ai * bi
+				return nxMul(ai, bi)
 			case "/":
-				if bi == 0 {
-					vThrowf("division by zero")
-				}
-				return ai / bi
+				return nxDiv(ai, bi)
 			case "%":
-				if bi == 0 {
-					vThrowf("modulo by zero")
-				}
-				return ai % bi
+				return nxMod(ai, bi)
 			case "**":
 				if bi < 0 {
 					return math.Pow(float64(ai), float64(bi))
 				}
-				r := int64(1)
-				for i := int64(0); i < bi; i++ {
-					r *= ai
-				}
-				return r
+				return nxPow(ai, bi)
 			}
 		}
 	}
@@ -1203,6 +1376,7 @@ func vSetIndex(c, i, v any) any {
 }
 
 func vLen(v any) int64 {
+	pCheckArenaOf(v)
 	switch t := v.(type) {
 	case string:
 		return int64(len([]rune(t)))
@@ -1213,6 +1387,8 @@ func vLen(v any) int64 {
 	case *VRef:
 		return vLen(t.Get())
 	case *VDict:
+		return int64(len(t.M))
+	case *VSet:
 		return int64(len(t.M))
 	case *VRawBuf:
 		pCheckArena(t.arena)
@@ -1231,6 +1407,7 @@ func vLen(v any) int64 {
 }
 
 func vSortedKeys(d *VDict) []any {
+	pCheckArena(d.arena)
 	keys := make([]any, 0, len(d.M))
 	for k := range d.M {
 		keys = append(keys, k)
@@ -1307,13 +1484,22 @@ func vPInt(v any) any {
 		}
 		return int64(0)
 	case *VBigInt:
+		if !t.I.IsInt64() {
+			vThrowf("integer overflow")
+		}
 		return t.I.Int64()
 	case *VDecimal:
-		return new(big.Int).Quo(t.R.Num(), t.R.Denom()).Int64()
+		q := new(big.Int).Quo(t.R.Num(), t.R.Denom())
+		if !q.IsInt64() {
+			vThrowf("integer overflow")
+		}
+		return q.Int64()
 	case string:
 		s := strings.TrimSpace(t)
 		if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
 			return iv
+		} else if errors.Is(err, strconv.ErrRange) {
+			vThrowf("integer overflow")
 		}
 		if fv, err := strconv.ParseFloat(s, 64); err == nil {
 			return pF2I(fv)
@@ -1348,6 +1534,9 @@ func vPFloat(v any) any {
 func vAbs(v any) any {
 	switch t := v.(type) {
 	case int64:
+		if t == math.MinInt64 {
+			vThrowf("integer overflow")
+		}
 		if t < 0 {
 			return -t
 		}
@@ -1390,6 +1579,52 @@ func vMinMax(isMin bool, args ...any) any {
 	return best
 }
 
+func vReflectArg(v any, target reflect.Type) (reflect.Value, bool) {
+	if target.Kind() == reflect.Interface && target.NumMethod() == 0 {
+		if v == nil {
+			return reflect.Zero(target), true
+		}
+		return reflect.ValueOf(v), true
+	}
+	if v == nil {
+		return reflect.Zero(target), true
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Type().AssignableTo(target) {
+		return rv, true
+	}
+	v = vUnwrapRef(v)
+	if v == nil {
+		return reflect.Zero(target), true
+	}
+	rv = reflect.ValueOf(v)
+	if rv.Type().AssignableTo(target) {
+		return rv, true
+	}
+	if rv.Kind() == reflect.Ptr && !rv.IsNil() && rv.Elem().Type().AssignableTo(target) {
+		return rv.Elem(), true
+	}
+	if target.Kind() == reflect.Ptr && rv.Type().AssignableTo(target.Elem()) {
+		pv := reflect.New(target.Elem())
+		pv.Elem().Set(rv)
+		return pv, true
+	}
+	switch target.Kind() {
+	case reflect.Int64:
+		return reflect.ValueOf(vAsInt64(v)), true
+	case reflect.Float64:
+		return reflect.ValueOf(vAsFloat64(v)), true
+	case reflect.String:
+		return reflect.ValueOf(vAsString(v)), true
+	case reflect.Bool:
+		return reflect.ValueOf(vAsBool(v)), true
+	}
+	if rv.Type().ConvertibleTo(target) {
+		return rv.Convert(target), true
+	}
+	return reflect.Value{}, false
+}
+
 func vCall1(fn any, a any) any {
 	switch f := fn.(type) {
 	case func(any) any:
@@ -1427,6 +1662,24 @@ func vCall1(fn any, a any) any {
 	case func() any:
 		return f()
 	}
+	if rv := reflect.ValueOf(fn); rv.IsValid() && rv.Kind() == reflect.Func {
+		ft := rv.Type()
+		if ft.NumIn() == 1 {
+			if arg, ok := vReflectArg(a, ft.In(0)); ok {
+				res := rv.Call([]reflect.Value{arg})
+				if len(res) == 0 {
+					return nil
+				}
+				return res[0].Interface()
+			}
+		} else if ft.NumIn() == 0 {
+			res := rv.Call(nil)
+			if len(res) == 0 {
+				return nil
+			}
+			return res[0].Interface()
+		}
+	}
 	vThrowf("cannot call %s", vTypeName(fn))
 	return nil
 }
@@ -1441,6 +1694,18 @@ func vCall2(fn any, a, b any) any {
 		return f(vAsFloat64(a), vAsFloat64(b))
 	case func(string, string) any:
 		return f(vAsString(a), vAsString(b))
+	}
+	if rv := reflect.ValueOf(fn); rv.IsValid() && rv.Kind() == reflect.Func && rv.Type().NumIn() == 2 {
+		ft := rv.Type()
+		arg0, ok0 := vReflectArg(a, ft.In(0))
+		arg1, ok1 := vReflectArg(b, ft.In(1))
+		if ok0 && ok1 {
+			res := rv.Call([]reflect.Value{arg0, arg1})
+			if len(res) == 0 {
+				return nil
+			}
+			return res[0].Interface()
+		}
 	}
 	vThrowf("cannot call %s", vTypeName(fn))
 	return nil
@@ -1475,6 +1740,7 @@ func vRangeList(args []any, inclusive bool) *VList {
 }
 
 func vContains(c, item any) bool {
+	pCheckArenaOf(c)
 	switch t := c.(type) {
 	case *VList:
 		for _, e := range t.Elems {
@@ -1533,6 +1799,7 @@ func vMapList(l any, fn any) any {
 	if !ok {
 		vThrowf("map list must be a list, got %s", vTypeName(l))
 	}
+	pCheckArena(lst.arena)
 	out := &VList{}
 	for _, e := range lst.Elems {
 		out.Elems = append(out.Elems, vCall1(fn, e))
@@ -1545,6 +1812,7 @@ func vFilterList(l any, fn any) any {
 	if !ok {
 		vThrowf("filter list must be a list, got %s", vTypeName(l))
 	}
+	pCheckArena(lst.arena)
 	out := &VList{}
 	for _, e := range lst.Elems {
 		if vTruthy(vCall1(fn, e)) {
@@ -1559,6 +1827,7 @@ func vReduceList(l any, fn any, init any) any {
 	if !ok {
 		vThrowf("reduce list must be a list, got %s", vTypeName(l))
 	}
+	pCheckArena(lst.arena)
 	acc := init
 	for _, e := range lst.Elems {
 		acc = vCall2(fn, acc, e)
@@ -1571,6 +1840,7 @@ func vSortedList(l any) any {
 	if !ok {
 		vThrowf("sorted expects a list, got %s", vTypeName(l))
 	}
+	pCheckArena(lst.arena)
 	out := &VList{}
 	out.Elems = append(out.Elems, lst.Elems...)
 	sort.SliceStable(out.Elems, func(i, j int) bool { return vCompare(out.Elems[i], out.Elems[j]) < 0 })
@@ -2048,6 +2318,9 @@ func vCallMethod(recv any, name string, args ...any) any {
 	case *VBigInt:
 		switch name {
 		case "to_int":
+			if !r.I.IsInt64() {
+				vThrowf("integer overflow")
+			}
 			return r.I.Int64()
 		case "abs":
 			return &VBigInt{I: new(big.Int).Abs(r.I)}
@@ -2055,7 +2328,11 @@ func vCallMethod(recv any, name string, args ...any) any {
 	case *VDecimal:
 		switch name {
 		case "to_int":
-			return new(big.Int).Quo(r.R.Num(), r.R.Denom()).Int64()
+			q := new(big.Int).Quo(r.R.Num(), r.R.Denom())
+			if !q.IsInt64() {
+				vThrowf("integer overflow")
+			}
+			return q.Int64()
 		case "abs":
 			return &VDecimal{R: new(big.Rat).Abs(r.R)}
 		}
@@ -2146,6 +2423,9 @@ func vCallMethod(recv any, name string, args ...any) any {
 			return r.Addr
 		case "close":
 			r.Srv.Close()
+			if r.wg != nil {
+				r.wg.Wait()
+			}
 			return nil
 		}
 	case VOption:
@@ -2304,15 +2584,15 @@ func pMathFloor(v any) any   { return pF2I(math.Floor(vAsFloat64(v))) }
 func pMathCeil(v any) any    { return pF2I(math.Ceil(vAsFloat64(v))) }
 func pMathRound(v any) any   { return pF2I(math.Round(vAsFloat64(v))) }
 
-// pF2I: float -> int64, truncating, saturating, NaN -> 0 (same on every platform).
+// pF2I: checked float -> int64 conversion (errors on NaN, Inf, and out-of-range).
 func pF2I(f float64) int64 {
 	switch {
 	case f != f:
-		return 0
-	case f >= 9223372036854775808.0:
-		return math.MaxInt64
-	case f <= -9223372036854775808.0:
-		return math.MinInt64
+		vThrowf("cannot convert NaN to int")
+	case math.IsInf(f, 0):
+		vThrowf("cannot convert inf to int")
+	case f >= 9223372036854775808.0 || f < -9223372036854775808.0:
+		vThrowf("integer overflow")
 	}
 	return int64(f)
 }
@@ -2532,7 +2812,7 @@ func pRandomShuffle(v any) any {
 func vNeg(v any) any {
 	switch n := v.(type) {
 	case int64:
-		return -n
+		return nxNeg(n)
 	case float64:
 		return -n
 	case *VBigInt:
@@ -2558,6 +2838,7 @@ func vSumList(v any) any {
 	if !ok {
 		vThrowf("sum expects a list, got %s", vTypeName(v))
 	}
+	pCheckArena(lst.arena)
 	var total any = int64(0)
 	for _, e := range lst.Elems {
 		total = vNumOp("+", total, e)
@@ -2570,6 +2851,7 @@ func vKeysOf(v any) any {
 	if !ok {
 		vThrowf("keys expects a map, got %s", vTypeName(v))
 	}
+	pCheckArena(d.arena)
 	out := vNewList()
 	for _, k := range vSortedKeys(d) {
 		out.Elems = append(out.Elems, k)
@@ -2582,6 +2864,7 @@ func vValuesOf(v any) any {
 	if !ok {
 		vThrowf("values expects a map, got %s", vTypeName(v))
 	}
+	pCheckArena(d.arena)
 	out := vNewList()
 	for _, k := range vSortedKeys(d) {
 		out.Elems = append(out.Elems, d.M[k])
@@ -2594,6 +2877,7 @@ func vJoinList(l any, sep any) any {
 	if !ok {
 		vThrowf("join expects a list, got %s", vTypeName(l))
 	}
+	pCheckArena(lst.arena)
 	parts := make([]string, len(lst.Elems))
 	for i, e := range lst.Elems {
 		parts[i] = vStr(e)
@@ -2661,15 +2945,9 @@ func vBitOp(op string, a, b any) any {
 	case "^":
 		return ai ^ bi
 	case "<<":
-		if bi < 0 {
-			vThrowf("negative shift count")
-		}
-		return ai << uint(bi)
+		return nxShl(ai, bi)
 	case ">>":
-		if bi < 0 {
-			vThrowf("negative shift count")
-		}
-		return ai >> uint(bi)
+		return nxShr(ai, bi)
 	}
 	vThrowf("unknown bitwise operator %s", op)
 	return nil
@@ -2684,7 +2962,7 @@ func vBitNot(v any) any {
 }
 
 func pWrapInt(x any, bits int64, unsigned bool) int64 {
-	iv := vAsInt64(x)
+	iv := vPInt(x).(int64)
 	// vAsInt64 via string conversion fallback: mirror int() semantics
 	switch bits {
 	case 8:
@@ -2753,7 +3031,25 @@ func pDTParse(s, f any) any {
 	return &VDatetime{T: tm}
 }
 
+type vFieldGetter interface {
+	vGetField(string) (any, bool)
+}
+
+func pRunDropsTo(s *[]func(), mark int) {
+	for len(*s) > mark {
+		fn := (*s)[len(*s)-1]
+		*s = (*s)[:len(*s)-1]
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+func pRunDrops(s *[]func()) { pRunDropsTo(s, 0) }
+
 func vGetProp(v any, name string) any {
+	v = vUnwrapRef(v)
+	pCheckArenaOf(v)
 	if rq, ok := v.(*VHTTPRequest); ok {
 		switch name {
 		case "method":
@@ -2790,6 +3086,16 @@ func vGetProp(v any, name string) any {
 			return int64(dt.T.Minute())
 		case "second":
 			return int64(dt.T.Second())
+		}
+	}
+	if fg, ok := v.(vFieldGetter); ok {
+		if val, found := fg.vGetField(name); found {
+			return val
+		}
+	}
+	if tp, ok := v.(*VTuple); ok {
+		if idx, err := strconv.Atoi(name); err == nil && idx >= 0 && idx < len(tp.Elems) {
+			return tp.Elems[idx]
 		}
 	}
 	vThrowf("%s has no field '%s'", vTypeName(v), name)
@@ -2839,6 +3145,7 @@ type VConn struct {
 type VHTTPServer struct {
 	Srv  *http.Server
 	Addr string
+	wg   *sync.WaitGroup
 }
 type VHTTPRequest struct {
 	Method  string
@@ -2867,10 +3174,19 @@ func pNetDial(addr any) any {
 	return &VConn{C: c, R: bufio.NewReader(c)}
 }
 func pHTTPListen(addr any, handler func(any) any) any {
+	var handlerMu sync.Mutex
+	var wg sync.WaitGroup
 	mux := http.NewServeMux()
-	srv := &http.Server{Addr: vAsString(addr), Handler: mux}
+	srv := &http.Server{Addr: vAsString(addr), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
-		bodyBytes, _ := io.ReadAll(req.Body)
+		bodyBytes, rerr := io.ReadAll(http.MaxBytesReader(w, req.Body, 64<<20))
+		if rerr != nil {
+			var tooBig *http.MaxBytesError
+			if errors.As(rerr, &tooBig) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
 		hdrs := vNewDict()
 		for k, vs := range req.Header {
 			if len(vs) > 0 {
@@ -2878,14 +3194,66 @@ func pHTTPListen(addr any, handler func(any) any) any {
 			}
 		}
 		vreq := &VHTTPRequest{Method: req.Method, Path: req.URL.Path, Headers: hdrs, Body: string(bodyBytes)}
-		respVal := handler(vreq)
-		pWriteHTTPResponse(w, respVal)
+		wg.Add(1)
+		defer wg.Done()
+		var status int
+		var body string
+		var respHeaders map[string]string
+		var rawResp any
+		var thrown string
+		func() {
+			handlerMu.Lock()
+			defer handlerMu.Unlock()
+			defer func() {
+				if r := recover(); r != nil {
+					if ve, ok := r.(VThrow); ok {
+						thrown = vStr(ve.Val)
+					} else {
+						thrown = fmt.Sprint(r)
+					}
+				}
+			}()
+			respVal := handler(vreq)
+			if r, ok := respVal.(*VHTTPResponse); ok {
+				status = int(r.Status)
+				body = r.Body
+				if r.Headers != nil && len(r.Headers.M) > 0 {
+					respHeaders = make(map[string]string, len(r.Headers.M))
+					for k, v := range r.Headers.M {
+						if ks, ok := k.(string); ok {
+							if vs, ok := v.(string); ok {
+								respHeaders[ks] = vs
+							}
+						}
+					}
+				}
+			} else {
+				rawResp = respVal
+			}
+		}()
+		if thrown != "" {
+			w.WriteHeader(500)
+			fmt.Fprint(w, thrown)
+			return
+		}
+		if respHeaders != nil || body != "" || status != 0 {
+			for k, v := range respHeaders {
+				w.Header().Set(k, v)
+			}
+			if status == 0 {
+				status = 200
+			}
+			w.WriteHeader(status)
+			fmt.Fprint(w, body)
+			return
+		}
+		pWriteHTTPResponse(w, rawResp)
 	})
 	l, err := net.Listen("tcp", vAsString(addr))
 	if err != nil {
 		vThrowf("http.listen: %v", err)
 	}
-	hs := &VHTTPServer{Srv: srv, Addr: l.Addr().String()}
+	hs := &VHTTPServer{Srv: srv, Addr: l.Addr().String(), wg: &wg}
 	go srv.Serve(l)
 	return hs
 }
@@ -3315,6 +3683,12 @@ func (a *VArray) arenaPtr() *VArena  { return a.arena }
 func (s *VSet) arenaPtr() *VArena    { return s.arena }
 func (r *VRawBuf) arenaPtr() *VArena { return r.arena }
 
+func (l *VList) setArena(a *VArena)   { l.arena = a }
+func (d *VDict) setArena(a *VArena)   { d.arena = a }
+func (a *VArray) setArena(ar *VArena) { a.arena = ar }
+func (s *VSet) setArena(a *VArena)    { s.arena = a }
+func (r *VRawBuf) setArena(a *VArena) { r.arena = a }
+
 func pCheckArenaOf(v any) {
 	if h, ok := v.(interface{ arenaPtr() *VArena }); ok {
 		pCheckArena(h.arenaPtr())
@@ -3334,18 +3708,20 @@ func pArenaFree(a *VArena) any {
 	return nil
 }
 
-// pArenaAlloc stores v in arena a and returns a pointer to the stored copy
-// (poisoned after free via the arenaPtr check).
-func pArenaAlloc[T any](a *VArena, v T) *T {
+// pArenaAlloc stores v in arena a and returns it poisoned after free via the arenaPtr check.
+func pArenaAlloc[T any](a *VArena, v T) T {
 	if a.Freed {
 		vThrowf("allocation from freed arena")
 	}
-	p := &v
-	if h, ok := any(p).(interface{ setArena(*VArena) }); ok {
+	if h, ok := any(v).(interface{ setArena(*VArena) }); ok {
 		h.setArena(a)
+	} else if h, ok := any(&v).(interface{ setArena(*VArena) }); ok {
+		h.setArena(a)
+	} else if w, ok := any(v).(interface{ withArena(*VArena) any }); ok {
+		v = w.withArena(a).(T)
 	}
 	a.items = append(a.items, v)
-	return p
+	return v
 }
 
 func pCheckArena(a *VArena) {
@@ -3586,6 +3962,7 @@ func pAssertNe(a, b, msg any) any {
 
 // Typed slice helpers (native array<i64/f64/u8> locals are real Go slices).
 func pArrayInts(v any) []int64 {
+	pCheckArenaOf(v)
 	switch t := v.(type) {
 	case []int64:
 		return t
@@ -3615,6 +3992,7 @@ func pArrayInts(v any) []int64 {
 	return nil
 }
 func pArrayFloats(v any) []float64 {
+	pCheckArenaOf(v)
 	switch t := v.(type) {
 	case []float64:
 		return t
@@ -3638,6 +4016,7 @@ func pArrayFloats(v any) []float64 {
 	return nil
 }
 func pArrayBytes(v any) []byte {
+	pCheckArenaOf(v)
 	switch t := v.(type) {
 	case []byte:
 		return t
@@ -3730,7 +4109,7 @@ func pSliceU8(s []byte, lo, hi any) []byte {
 func pSumI64(s []int64) int64 {
 	t := int64(0)
 	for _, x := range s {
-		t += x
+		t = nxAdd(t, x)
 	}
 	return t
 }
@@ -3828,6 +4207,7 @@ func pRawPtr(v any, off any) *VRawPtr {
 	if !ok {
 		vThrowf("raw.ptr expects a bytes buffer, got %s", vTypeName(v))
 	}
+	pCheckArena(buf.arena)
 	o := vAsInt64(off)
 	if o < 0 || o > int64(len(buf.B)) {
 		vThrowf("raw.ptr offset out of range (len %d)", len(buf.B))
@@ -3930,6 +4310,7 @@ func pDecimalBinary(op string, a, b any) any {
 }
 
 func pSimdF64Slice(v any) []float64 {
+	pCheckArenaOf(v)
 	switch t := v.(type) {
 	case []float64:
 		return t

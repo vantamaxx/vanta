@@ -231,7 +231,7 @@ func TestRichDiagnosticsAndInference(t *testing.T) {
 	}
 
 	// Usage-based empty list type inference via .push()
-	listSrc := "let xs = []\nfor i in 0..5 { xs.push(i * 2) }\nprint(xs.sum())\n"
+	listSrc := "let mut xs = []\nfor i in 0..5 { xs.push(i * 2) }\nprint(xs.sum())\n"
 	assertAllFourBackends(t, listSrc, "20\n")
 }
 
@@ -342,7 +342,7 @@ print(fib(80), paths(20, 20))
 	// 3. Multi-core `par for` across all 4 backends
 	parSrc := `
 import "array"
-let out = array.i64([])
+let mut out = array.i64([])
 for _ in 0..200 { out.push(0) }
 par for i in 0..200 {
     out[i] = i * i
@@ -396,7 +396,7 @@ let r2 = random.randint(1, 10)
 let xs = [5, 1, 4, 2, 3]
 xs.sort()
 
-let buf = array.i64([])
+let mut buf = array.i64([])
 for _ in 0..128 { buf.push(0) }
 for w in 0..8 {
     par for i in 0..128 {

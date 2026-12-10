@@ -14,11 +14,12 @@ idiomatic, type-safe, LLVM-optimized Vanta (`.vt` or `.vanta`) in one pass.
 - `vanta registry serve [--dir ./reg --port 8787]` / `vanta publish` / `vanta search` / `vanta get pkg@ver`
 
 ## 2. Syntax & Core Types
-- Bindings: `let x = 1` (immutable), `let mut y = 2` (mutable), `const N = 10`
-- Primitives: `int` (i64), `float` (f64), `bool`, `string`, `none`, `void`
+- Bindings: `let x = 1` (immutable), `let mut y = 2` (mutable), `const N = 10`. Immutability is deep for the binding's own value: a `let` list, map, set, array or struct cannot be reassigned *or* modified in place (`xs[0] = 9`, `xs.push(4)`, `p.x = 2`, `p.inner.y = 3`, `&mut p.x`, and methods that modify `self` all need `let mut`). A `let r = &mut x` binding may still be written through (the reference is the capability), and by-value function parameters are mutable.
+- Value semantics: lists, maps, sets and structs (and tuples, options, results and enum values that contain them) are **values**. `let b = a`, passing `a` to a function, returning it, storing it in a container or field, reading an element into a variable and binding a loop/pattern variable all behave as if the value were copied. The backends do not copy (they share storage in different ways), so the checker makes sharing unobservable instead: once two places share a value and it is modified in place through one of them, any later use of the other is a compile error (`use of 'a' after the value it shares with 'b' was modified`) until that variable is assigned again. Consequences: a function that modifies a by-value parameter cannot change what the caller sees (the caller's variable cannot be used after such a call: `use of 'xs' after it was passed by value to 'f'`); to modify the caller's value take `&mut T` and pass `&mut x`; to keep both, make one independent with `copy(x)` (a deep copy, available on all four backends). Sharing that is never followed by a modification, or whose other side is never used again (a move), is free. The exceptions are reference types, which are one shared storage on every backend: typed arrays (`array<T>`: element writes through any handle are seen by all, and a function may write into an array argument only if the caller's binding is `let mut`), raw buffers, channels, arenas and function values. A method that modifies `self` modifies the receiver in place on every backend. A function value that modifies a by-value parameter in place cannot be stored, returned or handed to a built-in higher-order method (declare the parameter `&mut T`).
+- Primitives: `int` (checked signed i64 with catchable errors on overflow, `MinInt64 / -1`, shifts outside `0..63`, and out-of-range float/string `int(...)`; explicit wrapping via `wrapping_add`/`wrapping_sub`/`wrapping_mul` and fixed-width constructors `int8`..`uint64`), `float` (f64), `bool`, `string`, `none`, `void`
 - Exact numerics: `bigint("12345...")`, `decimal("19.99")`
 - Interpolation: `"x=${x}, sum=${a + b}"`
-- Collections: `list<T>` (`[1, 2]`, unannotated `let xs = []` infers `T` from `.push(v)`), `map<K, V>` (`{"a": 1}`), `set<T>`, `array<i64|f64|u8>` (`array.f64([])`), `[T; N]` fixed value arrays, `(T1, T2)` tuples (`(1, "a")`, access `.0`, `.1`)
+- Collections: `list<T>` (`[1, 2]`, unannotated `let mut xs = []` infers `T` from `.push(v)`), `map<K, V>` (`{"a": 1}`), `set<T>`, `array<i64|f64|u8>` (`array.f64([])`), `[T; N]` fixed value arrays, `(T1, T2)` tuples (`(1, "a")`, access `.0`, `.1`)
 - Option & Result: `T?`, `some(v)`, `none`, `x ?? default`, `obj?.field`, `ok(v)`, `err(e)`, `expr?` (early-return propagation on `Result` AND `Option`)
 - Comprehensions & pipes: `[x * x for x in 0..10 if x % 2 == 0] |> map(x => x + 1) |> sum()`
 
@@ -67,15 +68,22 @@ fn apply(f: fn(int) -> int, x: int) -> int { return f(x) }
 let ys = [1, 2, 3].filter(fn(x: int) -> bool => x > 1).map(fn(x: int) -> int => x * 10)
 
 // Deterministic RAII destruction: structs with `fn drop(self)` enforce move semantics
-// Arenas: `import "arena"` -> `let a = arena.new(); let b = a.alloc(raw.alloc(64)); a.free()`
+// Ownership rules do not depend on annotations: a call to a function with unannotated
+// parameters is re-checked with the types of its arguments, and what the body would do
+// to a `&mut`, a destructor-owning value, an immutable binding or shared `par for` state
+// is reported at the call (`in this call to 'dup': use of moved value 'p'`). A move-only
+// or destructor-owning value cannot flow where the checker cannot follow it (an `any`
+// container, a function value with unannotated parameters, an unannotated return type).
+// Arenas: `import "arena"` -> `let a = arena.new(); let b = a.alloc(raw.alloc(64)); a.free()` (static lifetime check + runtime use-after-free checks across structs, containers, and raw buffers in all backends including `--native`)
 ```
 
 ## 5. Control Flow, Parallelism, Concurrency, Debugging
 - Loops: `for i in 0..n` (exclusive), `for i in 0..=n` (inclusive), `for (i, x) in enumerate(xs)`, `for (k, v) in m.entries()`, `while cond { ... }`
-- Multi-core data parallelism: `par for i in 0..n { out[i] = work(i) }` (POSIX `pthread` workers under `--opt`, goroutines under `--native`/`--interp`)
+- Multi-core data parallelism: `par for i in 0..n { out[i] = work(i) }` (POSIX `pthread` workers under `--opt`, goroutines under `--native`/VM/`--interp`)
+  - Sharing rule: the body may not modify state declared outside it, except by writing the slot that belongs to its own iteration (`out[i]`, or the row-major `out[i * w + j]`). A container the body writes this way may only be *read* at the slot expression(s) it writes (plus `len(out)`): reading another index, iterating it or passing it whole is rejected, because another iteration may be writing that slot. A function value called in the body must have a known identity (a named function, a `let`-bound closure, or a parameter whose argument is one of those at every call site).
 - Fibers & channels: `let ch = chan[int](4); spawn { ch <- 42 }; let v = <-ch`
 - Debugging: `dbg(expr)` prints `[dbg] <val>` to stderr and returns `expr` with its exact type
-- Cleanup & errors: `defer close()`, `try { throw "e" } catch e { ... } finally { ... }`
+- Cleanup & errors: `defer close()`, `try { throw "e" } catch e { ... } finally { ... }`; `.unwrap()` on `none` or `err` and runaway recursion (`"stack overflow"`) fail with catchable errors across all four backends including `--opt`
 
 ## 6. Standard Library Modules
 `math`, `strings`, `json`, `os`, `io`, `time`, `random`, `re`, `datetime`, `net`, `http`, `crypto`, `url`, `proc`, `array`, `raw`, `arena`, `simd` (`f64x4`, `i64x4`, `dot`, `sum`, `add`, `sub`, `mul`, `scale`, `fma`, `dot_i64`, `add_i64`).

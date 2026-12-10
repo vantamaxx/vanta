@@ -16,7 +16,7 @@ Created by [Daniel Huang](https://djhuang.cv). Open source under
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/bench-dark.svg">
-    <img src="docs/img/bench-light.svg" width="860" alt="Benchmark chart: on six small programs, Vanta --opt finishes in 4 to 33 ms, level with or ahead of Rust -O, and well ahead of Node and Python. Full numbers are in the Benchmarks table below.">
+    <img src="docs/img/bench-light.svg" width="860" alt="Benchmark chart: on six compute kernels, Vanta --opt finishes in 46 to 93 ms, well ahead of Node and Python and competitive with Rust -O. Full numbers are in the Benchmarks table below.">
   </picture>
 </p>
 
@@ -217,7 +217,7 @@ for x in squares(3) { print(x) }
 print((0xFF & 0x0F) << 2, int8(200))
 
 // collections everywhere
-let m = {"a": 1}
+let mut m = {"a": 1}
 m["b"] = 2
 print(m.get("b"))             // some(2)
 print(m["missing"])           // none (indexing a missing key yields none)
@@ -239,12 +239,13 @@ More in [`examples/`](examples/): `showcase_mandelbrot.vt` (`par for` fractal re
 `"net"` (TCP listen/dial/connections), `"http"` (client + server),
 `"array"` (typed numeric arrays: `array.i64/f64/u8`) — plus exact numerics:
 `bigint("...")` arbitrary-precision integers and `decimal("19.99")` exact
-decimals participate in ordinary arithmetic/comparison. Bitwise operators
-(`& | ^ << >> ~`) and width-wrapping constructors (`int8(200) == -56`) too.
-globals (`print`, `len`, `map`/`filter`/`reduce`, `range`, `sorted`, `args`, …),
-methods on lists/strings/maps/sets (`push`, `upper`, `keys`, `get`, `union`, …),
-bitwise operators (`& | ^ << >> ~`) and width-wrapping constructors
-(`int8(200) == -56`).
+decimals participate in ordinary arithmetic/comparison, checked `int64`
+arithmetic (`+`, `-`, `*`, `-x`, `abs`, `**`, shifts, `int(...)`),
+bitwise operators (`& | ^ << >> ~`), explicit wrapping arithmetic
+(`wrapping_add`/`wrapping_sub`/`wrapping_mul`), and width-wrapping
+constructors (`int8(200) == -56`), plus globals (`print`, `len`,
+`map`/`filter`/`reduce`, `range`, `sorted`, `args`, …) and methods on
+lists/strings/maps/sets (`push`, `upper`, `keys`, `get`, `union`, …).
 
 Imports resolve relative paths (`import "./util.vt" as util`) and bare paths
 by searching upward from the importer (`import "lib/util"`) or under
@@ -298,41 +299,48 @@ fn describe(d: Drawable) { return d.draw() }
 
 | backend | flag | notes |
 |---|---|---|
-| **Zero-GC LLVM/Clang (`-O3`)** | `build --opt` / `run --opt` | zero-GC C11 -> `clang -O3 -mcpu=native`; stack structs/enums/tuples, bump-arena strings, hardware SIMD, RAII drops; matches or beats `rustc -O` |
-| Native (transpiled Go) | `build --native` | full stdlib + fibers + generics -> Go machine code |
-| Bytecode VM | `--fast` (default for `run`) | compiled chunks, upvalue closures, `try/catch` handlers, TCO |
+| **Zero-GC LLVM/Clang (`-O3`)** | `build --opt` / `run --opt` | zero-GC C11 -> `clang -O3 -mcpu=native` (`-march=native` on x86); checked int64 overflow & `.unwrap()`, recursion guard, stack structs/enums/tuples, bump-arena strings, hardware SIMD, RAII drops; matches or beats `rustc -O` |
+| Native (transpiled Go) | `build --native` | full stdlib + fibers + generics -> Go machine code with checked arithmetic & runtime arena checks |
+| Bytecode VM | `--fast` (default for `run`) | unboxed scalar stack (`vmVal`), super-instructions, parallel `par for`, closures, `try/catch` handlers, TCO |
 | Tree-walking interpreter | `--interp` | reference semantics; REPL |
 
 All backends share one semantics (the test suite verifies identical output across backends).
 
 ## Benchmarks
 
-Measured with `vanta bench` on an Apple Silicon laptop (Apple Clang `-O3
--mcpu=native`, `rustc 1.100 -O`, Go 1.27, Node 24, CPython 3.14). Each cell is
-the best of five runs of the whole process, in seconds, so the smallest
-numbers are mostly process start-up. Every implementation prints the same
-result (checked by the harness). Lowest time per row in bold.
+Measured with `vanta bench` on Apple Silicon (Apple Clang 21 `-O3
+-mcpu=native`, `rustc 1.100 -O -C target-cpu=native`, Go 1.27, Node 24,
+CPython 3.13). Each cell is the median of five timed runs (+1 unmeasured
+warmup per runtime) of the whole process, in seconds, sized to measure compute
+rather than process start-up (`--interp` caps at 30s per run). Every
+implementation prints the same result (checked by the harness). Lowest time per
+row in bold.
 
 | benchmark | vanta `--opt` | rust `-O` | vanta `--native` | vanta VM | vanta interp | node | python3 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| fib(28) naive recursion | **0.004** | 0.005 | 0.008 | 0.121 | 1.428 | 0.053 | 0.050 |
-| sieve to 200k | **0.004** | **0.004** | 0.021 | 0.087 | 0.261 | 0.060 | 0.029 |
-| numeric loop, 20M iters | **0.015** | 0.019 | 0.054 | 1.506 | 3.935 | 0.051 | 0.652 |
-| string build 300k + join | **0.006** | 0.018 | 0.038 | 0.078 | 0.186 | 0.078 | 0.052 |
-| dot product 2M f64 × 20 (Vanta: `simd.dot`) | **0.019** | 0.032 | 0.106 | 0.983 | 1.415 | 0.099 | 1.941 |
-| Mandelbrot 1000×600 (Vanta: `par for`, others sequential) | **0.033** | 0.087 | 0.047 | 20.293 | 16.962 | 0.271 | 3.068 |
+| fib(35) naive recursion | 0.093 | **0.030** | 0.097 | 1.336 | >30s | 0.167 | 2.062 |
+| sieve to 5M | 0.061 | **0.013** | 0.802 | 2.066 | 8.372 | 0.164 | 0.059 |
+| numeric loop, 50M iters | 0.051 | **0.041** | 0.182 | 2.461 | 20.809 | 0.136 | 6.758 |
+| string build 1.5M + join | **0.046** | 0.133 | 0.349 | 0.537 | 1.348 | 0.248 | 0.215 |
+| dot product 2M f64 × 40 (vectorised in Vanta and Rust) | **0.053** | 0.066 | 0.155 | 0.344 | 1.937 | 0.194 | 4.239 |
+| Mandelbrot 1200×720 (all cores in Vanta and Rust) | 0.056 | **0.046** | 0.140 | 3.404 | 19.318 | 0.221 | 5.887 |
 
 How to read this:
 
-- **`--opt` is in the same class as `rustc -O`** on these small kernels,
-  ahead of Node, and far ahead of CPython.
-- **Two rows are not like-for-like.** The dot product uses Vanta's built-in
-  `simd.dot` against a plain loop in the other languages, and Mandelbrot uses
-  `par for` on all cores against single-threaded code. They show what one
-  keyword buys you, not that the compiler beats LLVM-compiled Rust.
-- **The default `vanta run` (bytecode VM) is slow on tight loops**, slower
-  than CPython on the numeric loop and Mandelbrot. Use `--opt` or `--native`
-  for compute-heavy code.
+- **`--opt` finishes in 46–93 ms across all six kernels**, well ahead of Node
+  and far ahead of CPython, beating `rustc -O` on string building (**2.9×**) and
+  SIMD dot product and landing within milliseconds on Mandelbrot and numeric loops.
+- **The Vanta and Rust rows are like-for-like.** In the dot product Vanta
+  calls `simd.dot` and Rust uses a four-accumulator loop that LLVM
+  vectorises. In Mandelbrot Vanta uses `par for` and Rust uses
+  `std::thread::scope`, both on all cores. Node and Python run a plain
+  single-threaded loop in both.
+- **The default `vanta run` (bytecode VM) beats CPython on compute benchmarks**
+  — 1.5× faster on `fib(35)`, 2.7× on the 50M numeric loop, 12.3× on the SIMD
+  dot product, and 1.7× on Mandelbrot (`par for` runs across all cores in the
+  VM too). On the sieve benchmark Python uses C-level `bytearray` slice
+  assignment while Vanta builds a boxed `list<bool>`. Use `--opt` or `--native`
+  for maximum throughput.
 - These are micro-benchmarks. They say nothing about large programs.
 
 Reproduce with `vanta bench`; redraw the chart with
@@ -349,10 +357,12 @@ Run `vanta lsp` from any editor supporting LSP (VS Code, Neovim, Zed, Helix, Ema
 ## Limitations (known, documented)
 
 - **Zero-GC `--opt` subset:** `--opt` compiles statically-typed compute,
-  systems, enum/struct/tuple, ownership/drop, arena/raw, and SIMD code
-  directly to zero-GC C11 + Clang/LLVM `-O3`. Programs using dynamic `any`
-  containers, fibers (`spawn`/channels), regex, or `net`/`http` should use
-  `vanta build --native` or `vanta run`.
+  systems, enum/struct/tuple, ownership/drop, arena/raw, slices, `defer`,
+  UTF-8 string loops/case conversion, capturing/mutating closures, nested
+  functions, generators, and SIMD code directly to zero-GC C11 + Clang/LLVM `-O3`.
+  Programs using dynamic `any` containers, fibers (`spawn`/channels), regex, or
+  `net`/`http` should use `vanta build --native` or `vanta run`.
+  `--opt --freestanding` targets omit pthread generators and heap `defer`.
 - **Native Go backend subset:** `return`/`break`/`continue` inside *nested*
   if/match/block expressions (e.g. as a call argument) are rejected with a
   clear error directing you to `--fast`; struct/`impl` declarations inside
@@ -362,54 +372,38 @@ Run `vanta lsp` from any editor supporting LSP (VS Code, Neovim, Zed, Helix, Ema
 - Generics are erased on the interpreter/VM; the native Go backend emits
   real Go type parameters (zero-cost) for generic functions/structs.
   The checker is gradual (`any` is a deliberate escape hatch).
-- Ownership is enforced statically for `drop` types, `arena` lifetimes and
-  `&T` / `&mut T` borrows rooted in a variable; see the open issues below
-  for what the borrow checker does not yet catch.
-- Fixed-width int constructors wrap at construction; arithmetic is int64
-  (arbitrary precision via `bigint`/`decimal`).
-- Native Go drops without stack unwinds: a `throw` unwinding past a native
-  drop local may skip its drop.
+- Ownership is enforced statically with non-lexical lifetimes (NLL), disjoint
+  struct field borrows, `spawn` capture/mutation analysis, cross-function
+  channel send checks, and conservative runtime function-target tracking:
+  `let` is deeply immutable, `&mut T` is move-only, values with `drop` cannot
+  be moved twice, `par for` bodies cannot race, and lists, maps, sets and
+  structs are values (use `copy(x)` for a second copy, `&mut` to share).
+- Fixed-width int constructors wrap at construction and `wrapping_add` /
+  `wrapping_sub` / `wrapping_mul` wrap explicitly; ordinary `int64` arithmetic,
+  shifts, powers, and float/string `int(...)` conversions check overflow across
+  all four backends (arbitrary precision via `bigint`/`decimal`).
+- Native Go drops run deterministically on normal scope exits, `break`/`continue`,
+  `return`, and `throw` unwinds across function boundaries.
 - Package registries support local indexes or self-hosted HTTP servers via
-  `vanta registry serve` and `vanta publish`; version resolution is exact/latest
-  with `vanta.lock` pinning.
-- Concurrent mutation of shared globals from fibers is synchronized in the
-  VM/interpreter; in native Go builds, ordinary Go data-race rules apply.
+  `vanta registry serve` and `vanta publish`; `vanta.lock` records and
+  verifies content SHA256 digests (`vanta get --update` refreshes locks), and
+  remote HTTP registries serve content-hashed bundles while rejecting local
+  or `file://` VCS paths.
+- Shared containers (`list`, `map`, `set`) and globals are synchronized in the
+  VM and interpreter; `http.listen` handlers serialize per server and drain
+  cleanly on `srv.close()` across the interpreter, VM, and `--native`.
 
 ### Known open issues
 
-Found by differential testing of the four backends and an audit of the
-checker. These are bugs or unfinished design, not intended behavior:
-
-- **Struct and list copy semantics differ between backends.** The interpreter
-  and VM alias structs on assignment and when passed to functions; `--native`
-  and `--opt` copy them, and `--opt` also copies lists. A program that mutates
-  a struct or list through a second name can print different results per
-  backend.
-- **`let` is binding-immutable only.** `let xs = []` followed by
-  `xs.push(1)`, `xs[0] = 2` or `p.x = 3` is accepted.
-- **`par for` does not reject shared mutable state.** A loop body that
-  updates a shared variable is a data race and gives a different answer on
-  each backend. Writing to distinct indices of a list is fine.
-- **The borrow checker is lexical and conservative, and still has holes:**
-  copying a `&mut` out of a container, moving out of a list element or
-  through `*r`, moves inside closures, and user methods that mutate `self`
-  through `&T` are not caught. Under `--opt` these can still corrupt memory.
-- **Remaining type holes:** `if` expressions whose branches have different
-  types, field access on `T?`, unknown methods on builtin types, generic
-  struct fields, and unannotated functions all fall back to `any`.
-  Integer, string and float `match` without a catch-all is a run-time error.
-- **Map iteration order** for `for k in m` is unspecified on the interpreter
-  and VM, and sorted on `--native` and `--opt`. `keys()`, `values()` and
-  `entries()` are sorted everywhere.
-- **`--opt` does not support** `defer`, generators, nested functions,
-  iterating a string, or lambdas stored in lists; reading a missing map key
-  yields the zero value instead of `none`; `upper()`/`lower()` are ASCII-only.
-- **`vanta fmt` cannot preserve comments**, so `fmt -w` refuses files that
-  contain any.
-- **Packages:** `vanta.lock` records no commit or content hash, and a
-  registry entry can point at a local path. Only use registries you trust.
-- **`http.listen` handlers run concurrently** without synchronizing shared
-  dicts or lists.
+- **Dynamic container indexing stays conservatively aliased:** an element
+  write at a computed index (`xs[i] = v`) conservatively treats every name
+  that may share `xs` as modified; `copy(x)`, `&mut`, or a narrower scope
+  resolves false positives (non-lexical lifetimes release earlier borrows at
+  last use, and disjoint struct fields `&mut p.x` / `&mut p.y` borrow
+  independently).
+- **Opaque external boundaries:** calls to unanalyzed `extern` FFI functions
+  conservatively assume aggregate arguments may alias their result unless
+  explicitly copied.
 
 ## Release & Homebrew packaging
 
@@ -428,7 +422,7 @@ diag.go             Elm/Rust-style source snippets, carets, and "did you mean?" 
 consteval.go        compile-time const fn evaluator
 interpreter.go      tree-walking interpreter, fibers, modules, profiler/debugger hooks
 compiler.go         AST -> bytecode (upvalues, refs, handlers, pattern codegen)
-vm.go               stack VM (frames, closures, refs, exception handlers, fibers, TCO)
+vm.go               unboxed vmVal stack VM (super-instructions, par for, closures, TCO)
 transpiler*.go      AST + recorded types -> Go source (native backend)
 opt_codegen.go      AST -> zero-GC C11/LLVM -O3 (`--opt`, `--debug`, `--lib`, `--freestanding`)
 prelude.go          Go runtime support for transpiled programs

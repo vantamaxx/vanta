@@ -6,6 +6,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -96,11 +97,11 @@ func builtinValues() map[string]Value {
 		case string:
 			return int64(len([]rune(t))), nil
 		case *VList:
-			return int64(len(t.Elems)), nil
+			return int64(t.Len()), nil
 		case *VTuple:
 			return int64(len(t.Elems)), nil
 		case *VDict:
-			return int64(len(t.M)), nil
+			return int64(t.Len()), nil
 		case *VArray:
 			return int64(t.Len()), nil
 		case *VRawBuf:
@@ -125,24 +126,34 @@ func builtinValues() map[string]Value {
 		case int64:
 			return t, nil
 		case float64:
-			return floatToIntSat(t), nil
+			return floatToIntChecked(t, Span{})
 		case bool:
 			if t {
 				return int64(1), nil
 			}
 			return int64(0), nil
 		case string:
-			if iv, err := strconv.ParseInt(strings.TrimSpace(t), 10, 64); err == nil {
+			s := strings.TrimSpace(t)
+			if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
 				return iv, nil
+			} else if errors.Is(err, strconv.ErrRange) {
+				return nil, rtErr(Span{}, "integer overflow")
 			}
-			if fv, err := strconv.ParseFloat(strings.TrimSpace(t), 64); err == nil {
-				return floatToIntSat(fv), nil
+			if fv, err := strconv.ParseFloat(s, 64); err == nil {
+				return floatToIntChecked(fv, Span{})
 			}
 			return nil, rtErr(Span{}, "cannot convert %q to int", t)
 		case *VBigInt:
+			if !t.I.IsInt64() {
+				return nil, rtErr(Span{}, "integer overflow")
+			}
 			return t.I.Int64(), nil
 		case *VDecimal:
-			return new(big.Int).Quo(t.R.Num(), t.R.Denom()).Int64(), nil
+			q := new(big.Int).Quo(t.R.Num(), t.R.Denom())
+			if !q.IsInt64() {
+				return nil, rtErr(Span{}, "integer overflow")
+			}
+			return q.Int64(), nil
 		}
 		return nil, rtErr(Span{}, "cannot convert %s to int", typeNameOf(v))
 	})
@@ -212,6 +223,12 @@ func builtinValues() map[string]Value {
 		}
 		return args[0], nil
 	})
+	m["copy"] = bi("copy", func(ctx *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("copy", args, 1); err != nil {
+			return nil, err
+		}
+		return deepCopyValue(args[0]), nil
+	})
 	m["enumerate"] = bi("enumerate", func(ctx *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("enumerate", args, 1); err != nil {
 			return nil, err
@@ -220,8 +237,9 @@ func builtinValues() map[string]Value {
 		if !ok {
 			return nil, rtErr(Span{}, "enumerate expects a list, got %s", typeNameOf(args[0]))
 		}
-		out := &VList{Elems: make([]Value, len(lv.Elems))}
-		for i, e := range lv.Elems {
+		elems := lv.Snapshot()
+		out := &VList{Elems: make([]Value, len(elems))}
+		for i, e := range elems {
 			out.Elems[i] = &VTuple{Elems: []Value{int64(i), e}}
 		}
 		return out, nil
@@ -235,13 +253,15 @@ func builtinValues() map[string]Value {
 		if !ok1 || !ok2 {
 			return nil, rtErr(Span{}, "zip expects two lists")
 		}
-		n := len(a.Elems)
-		if len(b.Elems) < n {
-			n = len(b.Elems)
+		ae := a.Snapshot()
+		be := b.Snapshot()
+		n := len(ae)
+		if len(be) < n {
+			n = len(be)
 		}
 		out := &VList{Elems: make([]Value, n)}
 		for i := 0; i < n; i++ {
-			out.Elems[i] = &VTuple{Elems: []Value{a.Elems[i], b.Elems[i]}}
+			out.Elems[i] = &VTuple{Elems: []Value{ae[i], be[i]}}
 		}
 		return out, nil
 	})
@@ -251,6 +271,9 @@ func builtinValues() map[string]Value {
 		}
 		switch t := args[0].(type) {
 		case int64:
+			if t == math.MinInt64 {
+				return nil, rtErr(Span{}, "integer overflow")
+			}
 			if t < 0 {
 				return -t, nil
 			}
@@ -272,7 +295,7 @@ func builtinValues() map[string]Value {
 			var elems []Value
 			if len(args) == 1 {
 				if l, ok := args[0].(*VList); ok {
-					elems = l.Elems
+					elems = l.Snapshot()
 				} else if a, ok := args[0].(*VArray); ok {
 					elems = a.Elems()
 				} else {
@@ -311,7 +334,7 @@ func builtinValues() map[string]Value {
 			if err != nil {
 				return nil, err
 			}
-			elems = l.Elems
+			elems = l.Snapshot()
 		}
 		var total Value = int64(0)
 		for _, e := range elems {
@@ -357,7 +380,7 @@ func builtinValues() map[string]Value {
 			return nil, err
 		}
 		out := &VList{}
-		for _, e := range l.Elems {
+		for _, e := range l.Snapshot() {
 			v, err := ctx.Call(args[1], []Value{e})
 			if err != nil {
 				return nil, err
@@ -375,7 +398,7 @@ func builtinValues() map[string]Value {
 			return nil, err
 		}
 		out := &VList{}
-		for _, e := range l.Elems {
+		for _, e := range l.Snapshot() {
 			v, err := ctx.Call(args[1], []Value{e})
 			if err != nil {
 				return nil, err
@@ -395,7 +418,7 @@ func builtinValues() map[string]Value {
 			return nil, err
 		}
 		acc := args[2]
-		for _, e := range l.Elems {
+		for _, e := range l.Snapshot() {
 			v, err := ctx.Call(args[1], []Value{acc, e})
 			if err != nil {
 				return nil, err
@@ -412,8 +435,7 @@ func builtinValues() map[string]Value {
 		if err != nil {
 			return nil, err
 		}
-		out := &VList{}
-		out.Elems = append(out.Elems, l.Elems...)
+		out := &VList{Elems: l.Snapshot()}
 		var serr error
 		sort.SliceStable(out.Elems, func(i, j int) bool {
 			cmp, ok := compareVals(out.Elems[i], out.Elems[j])
@@ -451,8 +473,8 @@ func builtinValues() map[string]Value {
 			return nil, err
 		}
 		out := &VList{}
-		for _, k := range sortedKeys(d) {
-			out.Elems = append(out.Elems, d.M[k])
+		for _, p := range d.sortedPairs() {
+			out.Elems = append(out.Elems, p.V)
 		}
 		return out, nil
 	})
@@ -470,7 +492,7 @@ func builtinValues() map[string]Value {
 		if err != nil {
 			return nil, err
 		}
-		l.Elems = append(l.Elems, args[1])
+		l.Append(args[1])
 		return l, nil
 	})
 	m["pop"] = bi("pop", func(ctx *CallCtx, args []Value) (Value, error) {
@@ -481,11 +503,10 @@ func builtinValues() map[string]Value {
 		if err != nil {
 			return nil, err
 		}
-		if len(l.Elems) == 0 {
+		v, ok := l.Pop()
+		if !ok {
 			return nil, nil
 		}
-		v := l.Elems[len(l.Elems)-1]
-		l.Elems = l.Elems[:len(l.Elems)-1]
 		return v, nil
 	})
 	m["join"] = bi("join", func(ctx *CallCtx, args []Value) (Value, error) {
@@ -500,11 +521,49 @@ func builtinValues() map[string]Value {
 		if err != nil {
 			return nil, err
 		}
-		parts := make([]string, len(l.Elems))
-		for i, e := range l.Elems {
-			parts[i] = vantaStr(e)
+		return strings.Join(joinListParts(l), sep), nil
+	})
+	m["wrapping_add"] = bi("wrapping_add", func(ctx *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("wrapping_add", args, 2); err != nil {
+			return nil, err
 		}
-		return strings.Join(parts, sep), nil
+		a, err := needInt(args[0], "a")
+		if err != nil {
+			return nil, err
+		}
+		b, err := needInt(args[1], "b")
+		if err != nil {
+			return nil, err
+		}
+		return a + b, nil
+	})
+	m["wrapping_sub"] = bi("wrapping_sub", func(ctx *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("wrapping_sub", args, 2); err != nil {
+			return nil, err
+		}
+		a, err := needInt(args[0], "a")
+		if err != nil {
+			return nil, err
+		}
+		b, err := needInt(args[1], "b")
+		if err != nil {
+			return nil, err
+		}
+		return a - b, nil
+	})
+	m["wrapping_mul"] = bi("wrapping_mul", func(ctx *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("wrapping_mul", args, 2); err != nil {
+			return nil, err
+		}
+		a, err := needInt(args[0], "a")
+		if err != nil {
+			return nil, err
+		}
+		b, err := needInt(args[1], "b")
+		if err != nil {
+			return nil, err
+		}
+		return a * b, nil
 	})
 	m["split"] = bi("split", func(ctx *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("split", args, 2); err != nil {
@@ -600,7 +659,7 @@ func builtinValues() map[string]Value {
 		}
 		if len(args) == 1 {
 			if l, ok := args[0].(*VList); ok {
-				for _, e := range l.Elems {
+				for _, e := range l.Snapshot() {
 					if err := addOne(e); err != nil {
 						return nil, err
 					}
@@ -764,13 +823,17 @@ func rangeList(args []Value, inclusive bool) (Value, error) {
 	return out, nil
 }
 
-func sortedKeys(d *VDict) []interface{} {
-	keys := make([]interface{}, 0, len(d.M))
-	for k := range d.M {
-		keys = append(keys, k)
+func joinListParts(l *VList) []string {
+	elems := l.Snapshot()
+	parts := make([]string, len(elems))
+	for i, e := range elems {
+		parts[i] = vantaStr(e)
 	}
-	sort.Slice(keys, func(i, j int) bool { return vantaStr(keys[i]) < vantaStr(keys[j]) })
-	return keys
+	return parts
+}
+
+func sortedKeys(d *VDict) []interface{} {
+	return d.sortedKeys()
 }
 
 func registerBuiltins(env *Env, ctx *CallCtx) {
@@ -894,23 +957,22 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if err := needArgs(name, args, 1); err != nil {
 				return nil, true, err
 			}
-			r.Elems = append(r.Elems, args[0])
+			r.Append(args[0])
 			return r, true, nil
 		case "pop":
-			if len(r.Elems) == 0 {
+			v, ok := r.Pop()
+			if !ok {
 				return nil, true, nil
 			}
-			v := r.Elems[len(r.Elems)-1]
-			r.Elems = r.Elems[:len(r.Elems)-1]
 			return v, true, nil
 		case "len":
-			return int64(len(r.Elems)), true, nil
+			return int64(r.Len()), true, nil
 		case "map":
 			if err := needArgs(name, args, 1); err != nil {
 				return nil, true, err
 			}
 			out := &VList{}
-			for _, e := range r.Elems {
+			for _, e := range r.Snapshot() {
 				v, err := ctx.Call(args[0], []Value{e})
 				if err != nil {
 					return nil, true, err
@@ -923,7 +985,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, err
 			}
 			out := &VList{}
-			for _, e := range r.Elems {
+			for _, e := range r.Snapshot() {
 				v, err := ctx.Call(args[0], []Value{e})
 				if err != nil {
 					return nil, true, err
@@ -938,7 +1000,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, err
 			}
 			acc := args[1]
-			for _, e := range r.Elems {
+			for _, e := range r.Snapshot() {
 				v, err := ctx.Call(args[0], []Value{acc, e})
 				if err != nil {
 					return nil, true, err
@@ -948,7 +1010,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			return acc, true, nil
 		case "sum":
 			var total Value = int64(0)
-			for _, e := range r.Elems {
+			for _, e := range r.Snapshot() {
 				total = must(numericBinary("+", total, e, Span{}))
 			}
 			return total, true, nil
@@ -960,11 +1022,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if err != nil {
 				return nil, true, err
 			}
-			parts := make([]string, len(r.Elems))
-			for i, e := range r.Elems {
-				parts[i] = vantaStr(e)
-			}
-			return strings.Join(parts, sep), true, nil
+			return strings.Join(joinListParts(r), sep), true, nil
 		case "contains":
 			if err := needArgs(name, args, 1); err != nil {
 				return nil, true, err
@@ -974,7 +1032,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if err := needArgs(name, args, 1); err != nil {
 				return nil, true, err
 			}
-			for i, e := range r.Elems {
+			for i, e := range r.Snapshot() {
 				if valuesEqual(e, args[0]) {
 					return int64(i), true, nil
 				}
@@ -986,14 +1044,9 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			}
 			return sliceValue(r, args[0], args[1], Span{}), true, nil
 		case "reverse":
-			out := &VList{}
-			for i := len(r.Elems) - 1; i >= 0; i-- {
-				out.Elems = append(out.Elems, r.Elems[i])
-			}
-			return out, true, nil
+			return r.ReverseCopy(), true, nil
 		case "sort", "sorted":
-			out := &VList{}
-			out.Elems = append(out.Elems, r.Elems...)
+			out := &VList{Elems: r.Snapshot()}
 			var serr error
 			sort.SliceStable(out.Elems, func(i, j int) bool {
 				cmp, ok := compareVals(out.Elems[i], out.Elems[j])
@@ -1008,15 +1061,17 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			}
 			return out, true, nil
 		case "first":
-			if len(r.Elems) == 0 {
+			v, ok := r.First()
+			if !ok {
 				return nil, true, nil
 			}
-			return r.Elems[0], true, nil
+			return v, true, nil
 		case "last":
-			if len(r.Elems) == 0 {
+			v, ok := r.Last()
+			if !ok {
 				return nil, true, nil
 			}
-			return r.Elems[len(r.Elems)-1], true, nil
+			return v, true, nil
 		}
 	case string:
 		s := r
@@ -1052,11 +1107,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if err != nil {
 				return nil, true, err
 			}
-			parts := make([]string, len(l.Elems))
-			for i, e := range l.Elems {
-				parts[i] = vantaStr(e)
-			}
-			return strings.Join(parts, s), true, nil
+			return strings.Join(joinListParts(l), s), true, nil
 		case "contains":
 			if err := needArgs(name, args, 1); err != nil {
 				return nil, true, err
@@ -1121,7 +1172,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 	case *VDict:
 		switch name {
 		case "len":
-			return int64(len(r.M)), true, nil
+			return int64(r.Len()), true, nil
 		case "keys":
 			out := &VList{}
 			for _, k := range sortedKeys(r) {
@@ -1130,14 +1181,14 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			return out, true, nil
 		case "values":
 			out := &VList{}
-			for _, k := range sortedKeys(r) {
-				out.Elems = append(out.Elems, r.M[k])
+			for _, p := range r.sortedPairs() {
+				out.Elems = append(out.Elems, p.V)
 			}
 			return out, true, nil
 		case "entries":
 			out := &VList{}
-			for _, k := range sortedKeys(r) {
-				out.Elems = append(out.Elems, &VTuple{Elems: []Value{k, r.M[k]}})
+			for _, p := range r.sortedPairs() {
+				out.Elems = append(out.Elems, &VTuple{Elems: []Value{p.K, p.V}})
 			}
 			return out, true, nil
 		case "get":
@@ -1148,7 +1199,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if !ok {
 				return nil, true, rtErr(Span{}, "unhashable key type %s", typeNameOf(args[0]))
 			}
-			if v, found := r.M[hk]; found {
+			if v, found := r.Get(hk); found {
 				return &VOption{Some: true, Val: v}, true, nil
 			}
 			return &VOption{Some: false}, true, nil
@@ -1160,8 +1211,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if !ok {
 				return false, true, nil
 			}
-			_, found := r.M[hk]
-			return found, true, nil
+			return r.Has(hk), true, nil
 		case "delete", "remove":
 			if err := needArgs(name, args, 1); err != nil {
 				return nil, true, err
@@ -1170,11 +1220,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if !ok {
 				return false, true, nil
 			}
-			if _, found := r.M[hk]; found {
-				delete(r.M, hk)
-				return true, true, nil
-			}
-			return false, true, nil
+			return r.Delete(hk), true, nil
 		}
 	case *VOption:
 		switch name {
@@ -1240,17 +1286,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if !ok {
 				return false, true, nil
 			}
-			if r.M[hk] {
-				delete(r.M, hk)
-				for i, e := range r.Order {
-					if e == hk {
-						r.Order = append(r.Order[:i], r.Order[i+1:]...)
-						break
-					}
-				}
-				return true, true, nil
-			}
-			return false, true, nil
+			return r.Delete(hk), true, nil
 		case "has", "contains":
 			if err := needArgs(name, args, 1); err != nil {
 				return nil, true, err
@@ -1259,14 +1295,13 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if !ok {
 				return false, true, nil
 			}
-			return r.M[hk], true, nil
+			return r.Has(hk), true, nil
 		case "len":
-			return int64(len(r.M)), true, nil
+			return int64(r.Len()), true, nil
 		case "is_empty":
-			return len(r.M) == 0, true, nil
+			return r.Len() == 0, true, nil
 		case "clear":
-			r.M = map[interface{}]bool{}
-			r.Order = nil
+			r.Clear()
 			return r, true, nil
 		case "union":
 			if err := needArgs(name, args, 1); err != nil {
@@ -1277,10 +1312,10 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, rtErr(Span{}, "union expects a set, got %s", typeNameOf(args[0]))
 			}
 			out := newSet()
-			for _, e := range r.Order {
+			for _, e := range r.SnapshotOrder() {
 				out.add(e)
 			}
-			for _, e := range other.Order {
+			for _, e := range other.SnapshotOrder() {
 				out.add(e)
 			}
 			return out, true, nil
@@ -1293,8 +1328,9 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, rtErr(Span{}, "intersect expects a set, got %s", typeNameOf(args[0]))
 			}
 			out := newSet()
-			for _, e := range r.Order {
-				if other.M[e] {
+			otherMap := other.SnapshotMap()
+			for _, e := range r.SnapshotOrder() {
+				if otherMap[e] {
 					out.add(e)
 				}
 			}
@@ -1308,16 +1344,15 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, rtErr(Span{}, "difference expects a set, got %s", typeNameOf(args[0]))
 			}
 			out := newSet()
-			for _, e := range r.Order {
-				if !other.M[e] {
+			otherMap := other.SnapshotMap()
+			for _, e := range r.SnapshotOrder() {
+				if !otherMap[e] {
 					out.add(e)
 				}
 			}
 			return out, true, nil
 		case "to_list":
-			out := &VList{}
-			out.Elems = append(out.Elems, r.Order...)
-			return out, true, nil
+			return &VList{Elems: r.SnapshotOrder()}, true, nil
 		}
 	case *VRegex:
 		switch name {
@@ -1495,11 +1530,17 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			return r.Addr, true, nil
 		case "close":
 			r.Srv.Close()
+			if r.wg != nil {
+				r.wg.Wait()
+			}
 			return nil, true, nil
 		}
 	case *VBigInt:
 		switch name {
 		case "to_int":
+			if !r.I.IsInt64() {
+				return nil, true, rtErr(Span{}, "integer overflow")
+			}
 			return r.I.Int64(), true, nil
 		case "abs":
 			return &VBigInt{I: new(big.Int).Abs(r.I)}, true, nil
@@ -1507,7 +1548,11 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 	case *VDecimal:
 		switch name {
 		case "to_int":
-			return new(big.Int).Quo(r.R.Num(), r.R.Denom()).Int64(), true, nil
+			q := new(big.Int).Quo(r.R.Num(), r.R.Denom())
+			if !q.IsInt64() {
+				return nil, true, rtErr(Span{}, "integer overflow")
+			}
+			return q.Int64(), true, nil
 		case "abs":
 			return &VDecimal{R: new(big.Rat).Abs(r.R)}, true, nil
 		}
@@ -1880,7 +1925,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 				if err != nil {
 					return nil, err
 				}
-				return floatToIntSat(f(x)), nil
+				return floatToIntChecked(f(x), Span{})
 			})
 		}
 		i1("floor", math.Floor)
@@ -1958,11 +2003,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			if err != nil {
 				return nil, err
 			}
-			parts := make([]string, len(l.Elems))
-			for i, e := range l.Elems {
-				parts[i] = vantaStr(e)
-			}
-			return strings.Join(parts, sep), nil
+			return strings.Join(joinListParts(l), sep), nil
 		})
 		members["contains"] = bi("strings.contains", func(c *CallCtx, args []Value) (Value, error) {
 			if err := needArgs("contains", args, 2); err != nil {
@@ -2184,10 +2225,11 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			if err != nil {
 				return nil, err
 			}
-			if len(l.Elems) == 0 {
+			elems := l.Snapshot()
+			if len(elems) == 0 {
 				return nil, rtErr(Span{}, "choice from empty list")
 			}
-			return l.Elems[rng.IntN(len(l.Elems))], nil
+			return elems[rng.IntN(len(elems))], nil
 		})
 		members["shuffle"] = bi("random.shuffle", func(c *CallCtx, args []Value) (Value, error) {
 			if err := needArgs("shuffle", args, 1); err != nil {
@@ -2197,9 +2239,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			if err != nil {
 				return nil, err
 			}
-			rng.Shuffle(len(l.Elems), func(i, j int) {
-				l.Elems[i], l.Elems[j] = l.Elems[j], l.Elems[i]
-			})
+			l.WithShuffle(rng.Shuffle)
 			return l, nil
 		})
 	case "re":
@@ -2348,7 +2388,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 					return nil, err
 				}
 				arr := &VArray{Kind: kind}
-				for _, e := range l.Elems {
+				for _, e := range l.Snapshot() {
 					cv, err := arr.convertElem(e, Span{})
 					if err != nil {
 						return nil, err
@@ -2480,8 +2520,9 @@ func jsonFromValue(v Value) (interface{}, error) {
 	case bool, int64, float64, string:
 		return t, nil
 	case *VList:
-		out := make([]interface{}, len(t.Elems))
-		for i, e := range t.Elems {
+		elems := t.Snapshot()
+		out := make([]interface{}, len(elems))
+		for i, e := range elems {
 			enc, err := jsonFromValue(e)
 			if err != nil {
 				return nil, err
@@ -2491,7 +2532,7 @@ func jsonFromValue(v Value) (interface{}, error) {
 		return out, nil
 	case *VDict:
 		out := map[string]interface{}{}
-		for k, val := range t.M {
+		for k, val := range t.Snapshot() {
 			ks, ok := k.(string)
 			if !ok {
 				return nil, rtErr(Span{}, "json.stringify requires string map keys, got %s", typeNameOf(k))

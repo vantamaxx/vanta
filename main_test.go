@@ -80,7 +80,7 @@ print("hello"[1:3])
 print("a" + "b")
 `, "hello vanta, 3!\nABC\n1\na-b\n[\"a\", \"b\", \"c\"]\ntrue\ne\nel\nab\n"},
 	{"lists", `
-let xs = [3, 1, 2]
+let mut xs = [3, 1, 2]
 xs.push(4)
 print(xs)
 print(xs.len())
@@ -97,7 +97,7 @@ let ys = [1, 2] + [3]
 print(ys)
 `, "[3, 1, 2, 4]\n4\n10\n7\n[1, 2]\n3 4\n[1, 2, 3, 4]\n[0, 1, 4, 9]\n[0, 3, 6, 9]\ntrue\nfalse\n[1, 2, 3]\n"},
 	{"dicts", `
-let m = {"a": 1, "b": 2}
+let mut m = {"a": 1, "b": 2}
 m["c"] = 3
 print(m["a"] + m["c"])
 print(m.len())
@@ -152,7 +152,7 @@ impl Point {
   fn dist2(self) -> float { return self.x * self.x + self.y * self.y }
   fn is_origin(self) -> bool { return self.x == 0.0 && self.y == 0.0 }
 }
-let p = Point(x: 3.0, y: 4.0)
+let mut p = Point(x: 3.0, y: 4.0)
 print(p.dist2())
 print(p.is_origin())
 print(p)
@@ -266,10 +266,10 @@ print(find(d, "a") ?? 99)
 print(find(d, "b") ?? 99)
 `, "1\n99\n"},
 	{"loop_capture", `
-let fns = []
+let mut fns = []
 for i in 0..3 { fns.push(fn() => i * 10) }
 print(fns[0](), fns[1](), fns[2]())
-let gns = []
+let mut gns = []
 for x in ["a", "b"] { gns.push(fn() => x) }
 print(gns[0](), gns[1]())
 `, "0 10 20\na b\n"},
@@ -469,7 +469,7 @@ print(xs[5])`},
 		{"call_non_fn", `fn callit(g) { return g(1) }
 print(callit(5))`},
 		{"missing_field", "struct P { x: int }\nfn get(p) { return p.y }\nprint(get(P(x: 1)))"},
-		{"match_non_exhaustive", `print(match 5 { 1 => "a" })`},
+		{"match_non_exhaustive", "fn m(x) { return match x { 1 => \"a\" } }\nprint(m(5))"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -707,7 +707,7 @@ func TestSetsRegexDatetimePrograms(t *testing.T) {
 	src := `
 import "re"
 import "datetime"
-let s = set(3, 1, 3, 2)
+let mut s = set(3, 1, 3, 2)
 print(s)
 print(s.len(), s.has(2), 2 in s)
 s.add(4)
@@ -1066,7 +1066,8 @@ func TestNumericPrograms(t *testing.T) {
 	src := `
 let big = bigint("123456789012345678901234567890")
 print(big + 10)
-print(int(big))
+try { print(int(big)) } catch e { print(e) }
+print(int(bigint("42")))
 let price = decimal("19.99")
 print(price * 2 + 1)
 print(price / 3)
@@ -1077,7 +1078,7 @@ print(fact)
 print(abs(decimal("-4.5")))
 print(big > 100)
 `
-	want := "123456789012345678901234567900\n-4362896299872285998\n40.98\n1999/300\n0.3\n2432902008176640000\n4.5\ntrue\n"
+	want := "123456789012345678901234567900\ninteger overflow\n42\n40.98\n1999/300\n0.3\n2432902008176640000\n4.5\ntrue\n"
 	for name, run := range map[string]func(string, string) (string, error){"interp": runInterpSrc, "vm": runVMSrc} {
 		out, err := run(src, "")
 		if err != nil {
@@ -1101,7 +1102,7 @@ print(big > 100)
 func TestTypedArrays(t *testing.T) {
 	src := `
 import "array"
-let a = array.i64([10, 20, 30])
+let mut a = array.i64([10, 20, 30])
 print(a)
 a[1] = 99
 a.push(40)
@@ -1193,7 +1194,7 @@ struct P { x: int, y: int }
 let a = arena.new()
 let p = a.alloc(P(x: 1, y: 2))
 print(p.x + p.y)
-let bytes = a.alloc(raw.alloc(16))
+let mut bytes = a.alloc(raw.alloc(16))
 bytes.put_u32(0, 4)
 bytes.put_u32(4, 42)
 bytes.put_u32(8, 7)
@@ -1458,7 +1459,7 @@ func TestFixedArrays(t *testing.T) {
 	src := `
 let a: [int; 3] = [1, 2, 3]
 print(a.len(), a[0] + a[2])
-let b = a
+let mut b = a
 b[0] = 99
 print(a[0], b[0])
 const N = 4
@@ -1543,7 +1544,7 @@ print(bad())
 func TestUnsafePointers(t *testing.T) {
 	src := `
 import "raw"
-let b = raw.alloc(16)
+let mut b = raw.alloc(16)
 b.put_u32(0, 305419896)
 unsafe {
     let p = raw.ptr(b, 0)

@@ -346,7 +346,7 @@ func TestCfxCallArityAndVoid(t *testing.T) {
 		{"empty_fn_result_as_value", "fn v(x: int) { }\nlet r: int = v(1)\n", "cannot assign void"},
 
 		{"zero_param_ok", "fn z() -> int { return 1 }\nprint(z())\n", ""},
-		{"builtin_methods_ok", "let xs = [3, 1]\nprint(xs.sort(), xs.pop(), \"a b\".split(\" \"), xs.len())\n", ""},
+		{"builtin_methods_ok", "let mut xs = [3, 1]\nprint(xs.sort(), xs.pop(), \"a b\".split(\" \"), xs.len())\n", ""},
 		{"void_call_stmt_ok", "fn v(x: int) { let y = x }\nv(1)\nlet r = v(2)\n", ""},
 		{"untyped_returning_ok", "fn v(x) { if x > 0 { return 1 } }\nlet r: int = v(1)\nprint(r)\n", ""},
 	})
@@ -377,16 +377,16 @@ func TestCfxOperatorTypes(t *testing.T) {
 
 func TestCfxTypedContainers(t *testing.T) {
 	cfxRun(t, []cfxCase{
-		{"map_wrong_key", "let m: map<string, int> = {\"a\": 1}\nm[5] = 2\n", "cannot index map<string, int> with a key of type int"},
-		{"map_wrong_value", "let m: map<string, int> = {\"a\": 1}\nm[\"b\"] = \"x\"\n", "cannot assign string to a value of map<string, int>"},
-		{"list_wrong_elem", "let xs: list<int> = [1, 2]\nxs[0] = \"a\"\n", "cannot assign string to an element of list<int>"},
+		{"map_wrong_key", "let mut m: map<string, int> = {\"a\": 1}\nm[5] = 2\n", "cannot index map<string, int> with a key of type int"},
+		{"map_wrong_value", "let mut m: map<string, int> = {\"a\": 1}\nm[\"b\"] = \"x\"\n", "cannot assign string to a value of map<string, int>"},
+		{"list_wrong_elem", "let mut xs: list<int> = [1, 2]\nxs[0] = \"a\"\n", "cannot assign string to an element of list<int>"},
 		{"mixed_list_annotated", "let xs: list<int> = [1, \"a\", 2.5]\n", "list element 2: expected int, got string"},
 		{"none_in_int_list", "let xs: list<int> = [1, none, 3]\n", "list element 2: expected int, got none"},
 		{"coalesce_wrong_default", "let o: int? = none\nlet a: int = o ?? \"x\"\n", "cannot assign string to 'a' of type int"},
 
-		{"map_ok", "let m: map<string, int> = {\"a\": 1}\nm[\"b\"] = 2\nm[\"a\"] += 1\nprint(m)\n", ""},
-		{"untyped_map_ok", "let m = {}\nm[\"a\"] = 1\nm[2] = \"x\"\nprint(m)\n", ""},
-		{"list_ok", "let xs: list<float> = [1, 2.5]\nxs[0] = 3\nlet ys: list<int?> = [1, none]\nlet zs: list<any> = [1, \"a\"]\nlet ws = [1, \"a\", 2.5]\nprint(xs, ys, zs, ws)\n", ""},
+		{"map_ok", "let mut m: map<string, int> = {\"a\": 1}\nm[\"b\"] = 2\nm[\"a\"] += 1\nprint(m)\n", ""},
+		{"untyped_map_ok", "let mut m = {}\nm[\"a\"] = 1\nm[2] = \"x\"\nprint(m)\n", ""},
+		{"list_ok", "let mut xs: list<float> = [1, 2.5]\nxs[0] = 3\nlet ys: list<int?> = [1, none]\nlet zs: list<any> = [1, \"a\"]\nlet ws = [1, \"a\", 2.5]\nprint(xs, ys, zs, ws)\n", ""},
 		{"coalesce_ok", "let o: int? = none\nlet a: int = o ?? 0\nprint(a, o ?? \"n/a\")\n", ""},
 	})
 }

@@ -1,8 +1,8 @@
 // bench_chart.vt: draws the benchmark figure in the README.
 //
-// The numbers are the best of five `vanta bench` runs (whole-process wall
-// time, seconds) on an Apple Silicon laptop, 2026-12-09, with rustc 1.100 -O,
-// Node 24 and CPython 3.14. Re-measure with `vanta bench`, paste the new
+// The numbers are the median of five `vanta bench` runs (+1 warmup, whole-process
+// wall time, seconds) on Apple Silicon, with rustc 1.100 -O -C target-cpu=native,
+// Node 24 and CPython 3.13. Re-measure with `vanta bench`, paste the new
 // numbers below, then regenerate both files from the repository root:
 //
 //   vanta run examples/bench_chart.vt
@@ -18,21 +18,21 @@ struct Theme {
 }
 
 let names = [
-    "fib(28), naive recursion",
-    "Sieve of Eratosthenes to 200k",
-    "Numeric loop, 20M iterations",
-    "Build + join 300k strings",
-    "Dot product, 2M floats x 20 *",
-    "Mandelbrot 1000x600 **"
+    "fib(35), naive recursion",
+    "Sieve of Eratosthenes to 5M",
+    "Numeric loop, 50M iterations",
+    "Build + join 1.5M strings",
+    "Dot product, 2M floats x 40 *",
+    "Mandelbrot 1200x720 **"
 ]
 // seconds: [vanta --opt, rust -O, node, python3]
 let times = [
-    [0.004, 0.005, 0.053, 0.050],
-    [0.004, 0.004, 0.060, 0.029],
-    [0.015, 0.019, 0.051, 0.652],
-    [0.006, 0.018, 0.078, 0.052],
-    [0.019, 0.032, 0.099, 1.941],
-    [0.033, 0.087, 0.271, 3.068]
+    [0.093, 0.030, 0.167, 2.062],
+    [0.061, 0.013, 0.164, 0.059],
+    [0.051, 0.041, 0.136, 6.758],
+    [0.046, 0.133, 0.248, 0.215],
+    [0.053, 0.066, 0.194, 4.239],
+    [0.056, 0.046, 0.221, 5.887]
 ]
 
 const W = 860.0
@@ -86,11 +86,11 @@ fn render(th: Theme) -> string {
     let h = bottom + 96.0
     let mut s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + fmt1(W) + " " + fmt1(h) + "\" width=\"860\" font-family=\"-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif\" role=\"img\" aria-label=\"Benchmark: time to finish six small programs in Vanta, Rust, Node and Python\">\n"
     s += "<rect width=\"100%\" height=\"100%\" rx=\"10\" fill=\"" + th.surface + "\"/>\n"
-    s += text("28", "40", "19", th.text, "start", "600", "Time to finish six small programs")
-    s += text("28", "62", "13", th.muted, "start", "400", "Lower is better. Log scale: each gridline is 10x slower. Best of 5 runs, whole process, Apple Silicon.")
+    s += text("28", "40", "19", th.text, "start", "600", "Time to finish six compute benchmarks")
+    s += text("28", "62", "13", th.muted, "start", "400", "Lower is better. Log scale: each gridline is 10x slower. Median of 5 runs (+1 warmup), whole process, Apple Silicon.")
 
     // legend
-    let labels = ["Vanta --opt", "Rust -O", "Node 24", "Python 3.14"]
+    let labels = ["Vanta --opt", "Rust -O", "Node 24", "Python 3.13"]
     let lx = [28.0, 160.0, 262.0, 364.0]
     for k in 0..4 {
         s += marker(k, fmt1(lx[k] + 7.0), 87.0, th)
@@ -127,8 +127,8 @@ fn render(th: Theme) -> string {
         s += text(fmt1(X1 + 86.0), fmt1(cy + 4.5), "13", th.text, "end", "600", label(t[0]))
     }
 
-    s += text("28", fmt1(bottom + 52.0), "12", th.muted, "start", "400", "* Vanta calls its built-in simd.dot; the others use a plain loop.")
-    s += text("28", fmt1(bottom + 70.0), "12", th.muted, "start", "400", "** Vanta uses par for on all cores; Rust, Node and Python run single-threaded.")
+    s += text("28", fmt1(bottom + 52.0), "12", th.muted, "start", "400", "* Vanta calls simd.dot and Rust uses a vectorised loop; Node and Python use a plain loop.")
+    s += text("28", fmt1(bottom + 70.0), "12", th.muted, "start", "400", "** Vanta (par for) and Rust (threads) use all cores; Node and Python run single-threaded.")
     s += "</svg>\n"
     return s
 }

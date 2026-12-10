@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -65,7 +66,7 @@ func writeHTTPResponse(w http.ResponseWriter, respVal Value) {
 		w.WriteHeader(200)
 		fmt.Fprint(w, r)
 	case *VHTTPResponse:
-		for k, v := range r.Headers.M {
+		for k, v := range r.Headers.Snapshot() {
 			if ks, ok := k.(string); ok {
 				if vs, ok := v.(string); ok {
 					w.Header().Set(ks, vs)
@@ -95,7 +96,7 @@ func httpDoRequest(method, url, body string, headers *VDict) (Value, error) {
 		return nil, rtErr(Span{}, "http: %v", err)
 	}
 	if headers != nil {
-		for k, v := range headers.M {
+		for k, v := range headers.Snapshot() {
 			if ks, ok := k.(string); ok {
 				if vs, ok := v.(string); ok {
 					req.Header.Set(ks, vs)
@@ -134,6 +135,8 @@ func httpListenMod(c *CallCtx, args []Value) (Value, error) {
 	}
 	handler := args[1]
 	hctxBase := c
+	var handlerMu sync.Mutex
+	var wg sync.WaitGroup
 	mux := http.NewServeMux()
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
@@ -153,11 +156,17 @@ func httpListenMod(c *CallCtx, args []Value) (Value, error) {
 			}
 		}
 		vreq := &VHTTPRequest{Method: req.Method, Path: req.URL.Path, Headers: hdrs, Body: string(bodyBytes)}
-		hctx := hctxBase
-		if hctxBase.SpawnCtx != nil {
-			hctx = hctxBase.SpawnCtx()
-		}
-		respVal, herr := hctx.Call(handler, []Value{vreq})
+		wg.Add(1)
+		defer wg.Done()
+		respVal, herr := func() (Value, error) {
+			handlerMu.Lock()
+			defer handlerMu.Unlock()
+			hctx := hctxBase
+			if hctxBase.SpawnCtx != nil {
+				hctx = hctxBase.SpawnCtx()
+			}
+			return hctx.Call(handler, []Value{vreq})
+		}()
 		if herr != nil {
 			w.WriteHeader(500)
 			fmt.Fprint(w, herr.Error())
@@ -169,7 +178,7 @@ func httpListenMod(c *CallCtx, args []Value) (Value, error) {
 	if err != nil {
 		return nil, rtErr(Span{}, "http.listen: %v", err)
 	}
-	hs := &VHTTPServer{Srv: srv, Addr: l.Addr().String()}
+	hs := &VHTTPServer{Srv: srv, Addr: l.Addr().String(), wg: &wg}
 	go srv.Serve(l)
 	return hs, nil
 }

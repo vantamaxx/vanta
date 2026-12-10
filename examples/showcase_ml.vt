@@ -39,7 +39,7 @@ print("prediction:", pred, "actual:", actual)
 
 // Parallel batch inference across 200,000 samples using `par for`
 let n_batch = 200000
-let preds = array.f64([])
+let mut preds = array.f64([])
 for _ in 0..n_batch { preds.push(0.0) }
 let w0 = w[0]
 let w1 = w[1]

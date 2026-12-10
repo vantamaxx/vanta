@@ -98,11 +98,11 @@ import "array"
 let mut xs = [1, 2, 3]
 print(xs[0], xs[-1], xs[-3])
 fn at(l: list<int>, i: int) -> int { return l[i] }
-fn setat(l: list<int>, i: int, v: int) { l[i] = v }
+fn setat(l: &mut list<int>, i: int, v: int) { l[i] = v }
 for i in [3, -4, 100, -100, 9223372036854775807] {
     try { print(at(xs, i)) } catch e { print("c", e) }
 }
-try { setat(xs, 100000000, 1) } catch e { print("c", e) }
+try { setat(&mut xs, 100000000, 1) } catch e { print("c", e) }
 try { xs[3] = 1 } catch e { print("c", e) }
 try { xs[-4] = 1 } catch e { print("c", e) }
 try { xs[7] += 1 } catch e { print("c", e) }
@@ -121,7 +121,7 @@ try { print(ss[-3]) } catch e { print("c", e) }
 print(fs[-1], bs[-1], ss[-1])
 let e0: list<int> = []
 try { print(e0[0]) } catch e { print("c", e) }
-let arr = array.f64([1.5, 2.5, 3.5])
+let mut arr = array.f64([1.5, 2.5, 3.5])
 print(arr[-1])
 try { print(arr[3]) } catch e { print("c", e) }
 try { arr[-9] = 1.0 } catch e { print("c", e) }
@@ -162,7 +162,7 @@ print(m.len(), steps)
 func TestOptFixRawBufferBounds(t *testing.T) {
 	out, _, code := optfixExec(t, `
 import "raw"
-let b = raw.alloc(8)
+let mut b = raw.alloc(8)
 b[0] = 255
 b.put_u32(4, 7)
 print(b[0], b.u32_at(4), b[-1])
@@ -179,8 +179,9 @@ print("done")
 	}
 }
 
-// Bug 2: integer division / modulo by zero are catchable, INT64_MIN / -1 and
-// overflow wrap, shifts and abs are fully defined, int(float) saturates.
+// Bug 2: integer division / modulo by zero, overflow, INT64_MIN / -1,
+// out-of-range shifts, and NaN/Inf/out-of-range int(float) are catchable
+// errors; wrapping_add / wrapping_sub / wrapping_mul wrap explicitly.
 func TestOptFixIntegerSemantics(t *testing.T) {
 	out := optfixSame(t, `
 fn d(a: int, b: int) -> int { return a / b }
@@ -191,16 +192,30 @@ fn pw(a: int, b: int) -> int { return a ** b }
 fn mul(a: int, b: int) -> int { return a * b }
 let mn = -9223372036854775807 - 1
 let mx = 9223372036854775807
-print(d(mn, -1), m(mn, -1), d(7, -1), m(7, -1), d(-7, 2), m(-7, 2))
-print(mx + 1, mn - 1, mx * 2, mul(mx, 2), mul(mx, mx), -mn, abs(mn), abs(-3))
-print(sh(1, 63), sh(1, 64), sh(1, 65), sh(3, 1000), sr(-8, 1), sr(-8, 64), sr(8, 64), 1 << 3, 256 >> 4)
+print(d(7, -1), m(7, -1), d(-7, 2), m(-7, 2))
+try { print(d(mn, -1)) } catch e { print("c", e) }
+try { print(m(mn, -1)) } catch e { print("c", e) }
+try { print(mx + 1) } catch e { print("c", e) }
+try { print(mn - 1) } catch e { print("c", e) }
+try { print(mx * 2) } catch e { print("c", e) }
+try { print(mul(mx, mx)) } catch e { print("c", e) }
+try { print(-mn) } catch e { print("c", e) }
+try { print(abs(mn)) } catch e { print("c", e) }
+print(wrapping_add(mx, 1), wrapping_sub(mn, 1), wrapping_mul(mx, 2), abs(-3))
+print(sh(1, 63), sr(-8, 1), 1 << 3, 256 >> 4)
+try { print(sh(1, 64)) } catch e { print("c", e) }
+try { print(sr(8, 64)) } catch e { print("c", e) }
 try { print(sh(1, -1)) } catch e { print("c", e) }
 try { print(sr(1, -1)) } catch e { print("c", e) }
 try { print(d(1, 0)) } catch e { print("c", e) }
 try { print(m(1, 0)) } catch e { print("c", e) }
 try { print(1 / 0) } catch e { print("c", e) }
-print(pw(2, 10), pw(3, 0), pw(2, 64), pw(-2, 63), 2 ** -1, 2 ** -2)
-print(int(1e19), int(-1e19), int(3.99), int(-3.99), int(1e300))
+print(pw(2, 10), pw(3, 0), pw(-2, 63), 1 ** 1000000000, 2 ** -1, 2 ** -2)
+try { print(pw(2, 63)) } catch e { print("c", e) }
+print(int(3.99), int(-3.99), int(-9223372036854775808.0))
+try { print(int(1e300)) } catch e { print("c", e) }
+try { print(int(0.0 / 0.0)) } catch e { print("c", e) }
+try { print(int(1.0 / 0.0)) } catch e { print("c", e) }
 let mut q = 100
 q /= 7
 q %= 5
@@ -230,7 +245,18 @@ print(cm)
 try { cm["a"] %= 0 } catch e { print("c", e) }
 try { cm["missing"] += 4 } catch e { print("c", e) }
 `)
-	for _, want := range []string{"c division by zero", "c modulo by zero", "c negative shift count", "-9223372036854775808 0 -7 0 -3 -1", "0.5 0.25"} {
+	for _, want := range []string{
+		"c division by zero",
+		"c modulo by zero",
+		"c negative shift count",
+		"c shift count out of range",
+		"c integer overflow",
+		"c cannot convert NaN to int",
+		"c cannot convert inf to int",
+		"-7 0 -3 -1",
+		"-9223372036854775808 9223372036854775807 -2 3",
+		"1024 1 -9223372036854775808 1 0.5 0.25",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output %q is missing %q", out, want)
 		}
@@ -536,12 +562,12 @@ print(s, len(s))
 let mut i = 0
 while mk()[i] < 6 { i += 1 }
 print(i)
-let b = raw.alloc(4)
+let mut b = raw.alloc(4)
 b[0] = 250
 b[0] += 10
 b[1] = b[0] / 2
 print(b[0], b[1], len(b))
-let a = array.i64([1, 2, 3])
+let mut a = array.i64([1, 2, 3])
 a[0] += 41
 a[2] <<= 4
 print(a, a.sum())
@@ -562,5 +588,116 @@ fn opt_get(m: map<string, int>, k: string) -> int {
     return -2
 }
 print(opt_get({"a": 7}, "a"), opt_get({"a": 7}, "b"))
+`)
+}
+
+// Stage 3.3 parity: slices, defer, UTF-8 string loops, capturing/mutating closures,
+// nested recursive fns, lambdas in lists, untyped [], Unicode case, generators,
+// and missing map key semantics.
+func TestOptFixStage3Parity(t *testing.T) {
+	optfixSame(t, `
+// 1. Slices on list & UTF-8 string (including negative indices and .slice())
+let xs = [10, 20, 30, 40, 50]
+print(xs[1:4], xs[-2:], xs.slice(0, 3))
+let greet = "café 🌍!"
+print(greet[1:4], greet[-2:], greet[0:4])
+
+// 2. defer: LIFO order, immediate arg eval, early return, throw unwind
+fn test_defer(flag: bool) -> int {
+    let mut k = 1
+    defer print("first", k)
+    k = 2
+    defer print("second", k)
+    if flag {
+        return 77
+    }
+    return 88
+}
+print(test_defer(true), test_defer(false))
+fn defer_throw() {
+    defer print("unwind")
+    throw "boom"
+}
+try {
+    defer_throw()
+} catch e {
+    print("caught", e)
+}
+
+// 3. for ch in s UTF-8 rune iteration
+let mut runes: list<string> = []
+for ch in "hé🌍" {
+    runes.push(ch)
+}
+print(runes, len("hé🌍"))
+
+// 4. Closures capturing & mutating locals, nested recursive FnDecl, lambdas in lists
+let mut total = 0
+let inc = fn(d: int) { total += d }
+inc(5)
+inc(7)
+print("total", total)
+
+fn outer(n: int) -> int {
+    fn rec(k: int) -> int {
+        if k <= 1 { return 1 }
+        return k * rec(k - 1)
+    }
+    return rec(n)
+}
+print("fact", outer(5))
+
+let fs = [fn(x: int) => x + 1, fn(x: int) => x * 10]
+print(fs[0](4), fs[1](4))
+fn make_adder(base: int) -> fn(int) -> int {
+    return fn(v: int) => base + v
+}
+print(make_adder(5)(3))
+
+// 5. Untyped []
+fn mk_empty() -> list<int> { return [] }
+let mut empty = []
+empty.push(11)
+empty.push(22)
+let mut empty2 = mk_empty()
+empty2.push(33)
+print(empty, empty2)
+
+// 6. Unicode upper/lower
+print("café".upper(), "CAFÉ".lower())
+print("über".upper(), "ÜBER".lower())
+print("αβγ".upper(), "ΑΒΓ".lower())
+print("привет".upper(), "ПРИВЕТ".lower())
+
+// 7. Generators
+fn count(limit: int) {
+    let mut i = 0
+    while i < limit {
+        yield i * 2
+        i += 1
+    }
+}
+let g = count(5)
+print(g.next(), g.next())
+g.close()
+print(g.next())
+let mut sum_g = 0
+for v in count(4) {
+    sum_g += v
+}
+print("sum_g", sum_g)
+
+// 8. Missing map keys
+let m = {"a": 10}
+print(m["missing"], m["missing"] == none, m["missing"] != none, m["a"] == none, m["a"] != none)
+let opt_v: int? = m["missing"]
+let fallback = m["missing"] ?? 99
+print(opt_v, fallback)
+try {
+    let bad = m["missing"] + 1
+    print(bad)
+} catch e {
+    print("missing_err")
+}
 `)
 }

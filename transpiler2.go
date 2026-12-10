@@ -37,6 +37,7 @@ func (t *transpiler) genStmtsValueAssign(stmts []Stmt, target string, targetType
 			return
 		}
 		code := t.genExpr(es.Expr)
+		t.markMovedGo(es.Expr)
 		t.emit(target + " = " + t.convert(code, t.typesOf(es.Expr), targetType))
 		return
 	}
@@ -71,26 +72,23 @@ func (t *transpiler) genStmt(st Stmt) {
 		if vi := t.lookupVar(d.Name); vi != nil && t.isPackageVar(vi) {
 			if d.Value != nil {
 				t.emit(vi.goName + " = " + t.convert(t.genExpr(d.Value), t.typesOf(d.Value), vi.typ))
+				t.markMovedGo(d.Value)
 			}
 			return
 		}
-		var srcVI *varInfo
-		if ve, ok := d.Value.(*VarExpr); ok {
-			srcVI = t.lookupVar(ve.Name)
-		}
-		t.defineVar(d.Name, &varInfo{goName: goName, typ: vt, mut: d.Mutable})
-		t.registerDropVar(d.Name, vt)
-		if srcVI != nil {
-			srcVI.movedAway = true
-		}
+		vi := &varInfo{goName: goName, typ: vt, mut: d.Mutable}
 		if d.Value != nil && isStmtFormExpr(d.Value) {
 			t.emit("var " + goName + " " + t.goType(vt) + " = " + zeroGo(t, vt))
 			t.genValueAssignStmt(d.Value, goName, vt)
 		} else if d.Value != nil {
-			t.emit("var " + goName + " " + t.goType(vt) + " = " + t.convert(t.genExpr(d.Value), t.typesOf(d.Value), vt))
+			valCode := t.convert(t.genExpr(d.Value), t.typesOf(d.Value), vt)
+			t.markMovedGo(d.Value)
+			t.emit("var " + goName + " " + t.goType(vt) + " = " + valCode)
 		} else {
 			t.emit("var " + goName + " " + t.goType(vt) + " = " + zeroGo(t, vt))
 		}
+		t.defineVar(d.Name, vi)
+		t.registerDropVar(d.Name, vt)
 		// Go rejects unused locals; Vanta does not
 		if goName != "_" {
 			t.emit("_ = " + goName)
@@ -127,9 +125,9 @@ func (t *transpiler) genStmt(st Stmt) {
 		cond := t.genCondition(d.Cond)
 		t.emit("for " + cond + " {")
 		t.pushScope()
-		t.constructs = append(t.constructs, "loop")
+		t.enterLoop()
 		t.genStmts(d.Body)
-		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.leaveLoop()
 		t.popScope()
 		t.emit("}")
 	case *ForStmt:
@@ -140,6 +138,7 @@ func (t *transpiler) genStmt(st Stmt) {
 			t.emitCtlReturn()
 			return
 		}
+		t.emitLoopScopeDrops()
 		t.emit("break")
 	case *ContinueStmt:
 		if t.breakNeedsCtl() {
@@ -147,6 +146,7 @@ func (t *transpiler) genStmt(st Stmt) {
 			t.emitCtlReturn()
 			return
 		}
+		t.emitLoopScopeDrops()
 		t.emit("continue")
 	case *DeferStmt:
 		if t.iifeDepth > 0 || t.inTryContext() {
@@ -245,7 +245,6 @@ func (t *transpiler) genReturnStmt(d *ReturnStmt, span Span) {
 		t.emit("var " + tmp + " " + t.goType(rt) + " = " + zeroGo(t, rt))
 		t.genValueAssignStmt(d.Value, tmp, rt)
 		t.markMovedGo(d.Value)
-		t.emitAllScopeDrops()
 		if t.inTryContext() {
 			t.emit("__ctl = vCtlRet{V: " + tmp + "}")
 			t.emitCtlReturn()
@@ -267,7 +266,6 @@ func (t *transpiler) genReturnStmt(d *ReturnStmt, span Span) {
 		code = "nil"
 	}
 	t.markMovedGo(d.Value)
-	t.emitAllScopeDrops()
 	if t.inTryContext() {
 		t.emit("__ctl = vCtlRet{V: " + code + "}")
 		t.emitCtlReturn()
@@ -315,6 +313,13 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 					plo := t.temp()
 					phi := t.temp()
 					t.emit(fmt.Sprintf("pParRange(%s, %s, %v, func(%s, %s int64) {", loT, hiT, incl, plo, phi))
+					savedW := t.w
+					var parB strings.Builder
+					t.w = &parB
+					savedTop := t.curTopFn
+					t.topFnSeq++
+					t.curTopFn = t.topFnSeq
+					savedParDrops := t.enterDropClosure()
 					t.emit(fmt.Sprintf("for %s := %s; %s < %s; %s++ {", curT, plo, curT, phi, curT))
 					t.pushScope()
 					t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: tInt})
@@ -322,11 +327,18 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 					if d.Var != "_" {
 						t.emit("_ = " + goIdent(d.Var))
 					}
-					t.constructs = append(t.constructs, "loop")
+					t.enterLoop()
 					t.genStmts(d.Body)
-					t.constructs = t.constructs[:len(t.constructs)-1]
+					t.leaveLoop()
 					t.popScope()
 					t.emit("}")
+					parDropName, parDropUsed := t.leaveDropClosure(savedParDrops)
+					t.curTopFn = savedTop
+					t.w = savedW
+					if parDropUsed {
+						t.w.WriteString(fmt.Sprintf("var %s []func()\ndefer pRunDrops(&%s)\n", parDropName, parDropName))
+					}
+					t.w.WriteString(parB.String())
 					t.emit("})")
 					return
 				}
@@ -339,9 +351,9 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 						t.emit("_ = " + goIdent(d.Var))
 					}
 				}
-				t.constructs = append(t.constructs, "loop")
+				t.enterLoop()
 				t.genStmts(d.Body)
-				t.constructs = t.constructs[:len(t.constructs)-1]
+				t.leaveLoop()
 				t.popScope()
 				t.emit("}")
 				return
@@ -367,9 +379,9 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 		if d.Var != "_" {
 			t.emit("_ = " + goIdent(d.Var))
 		}
-		t.constructs = append(t.constructs, "loop")
+		t.enterLoop()
 		t.genStmts(d.Body)
-		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.leaveLoop()
 		t.popScope()
 		t.emit("}")
 		return
@@ -383,14 +395,61 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 		collGoT = t.goType(collT)
 	}
 	t.emit(fmt.Sprintf("var %s %s = %s", coll, collGoT, t.convert(collCode, collT, collT)))
+	if t.usesArena {
+		t.emit("pCheckArenaOf(" + coll + ")")
+	}
 	elemT := tAny
 	if collT != nil && collT.Kind == "list" {
 		elemT = collT.Elem
+	} else if collT != nil && collT.Kind == "array" {
+		if collT.Name == "f64" {
+			elemT = tFloat
+		} else {
+			elemT = tInt
+		}
 	} else if collT != nil && collT.Kind == "map" {
 		elemT = collT.Key
 	}
 	gt := t.goType(elemT)
 	switch {
+	case collT != nil && collT.Kind == "array":
+		if t.usesArena {
+			idx := t.temp()
+			t.emit(fmt.Sprintf("for %s := int64(0); %s < int64(%s.Len()); %s++ {", idx, idx, coll, idx))
+			t.pushScope()
+			t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: elemT})
+			valExpr := fmt.Sprintf("%s.I[%s]", coll, idx)
+			if collT.Name == "f64" {
+				valExpr = fmt.Sprintf("%s.F[%s]", coll, idx)
+			}
+			t.emit(fmt.Sprintf("var %s %s = %s", goIdent(d.Var), gt, valExpr))
+			if d.Var != "_" {
+				t.emit("_ = " + goIdent(d.Var))
+			}
+			t.enterLoop()
+			t.genStmts(d.Body)
+			t.leaveLoop()
+			t.popScope()
+			t.emit("}")
+		} else {
+			idx := t.temp()
+			t.emit(fmt.Sprintf("for _, %s := range %s {", idx, coll))
+			t.pushScope()
+			t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: elemT})
+			valExpr := idx
+			if collT.Name == "u8" {
+				valExpr = "int64(" + idx + ")"
+			}
+			t.emit(fmt.Sprintf("var %s %s = %s", goIdent(d.Var), gt, valExpr))
+			if d.Var != "_" {
+				t.emit("_ = " + goIdent(d.Var))
+			}
+			t.enterLoop()
+			t.genStmts(d.Body)
+			t.leaveLoop()
+			t.popScope()
+			t.emit("}")
+		}
 	case collT != nil && collT.Kind == "list":
 		idx := t.temp()
 		t.emit(fmt.Sprintf("for %s := int64(0); %s < int64(len(%s.Elems)); %s++ {", idx, idx, coll, idx))
@@ -400,9 +459,9 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 		if d.Var != "_" {
 			t.emit("_ = " + goIdent(d.Var))
 		}
-		t.constructs = append(t.constructs, "loop")
+		t.enterLoop()
 		t.genStmts(d.Body)
-		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.leaveLoop()
 		t.popScope()
 		t.emit("}")
 	case collT != nil && collT.Kind == "string":
@@ -414,9 +473,9 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 		if d.Var != "_" {
 			t.emit("_ = " + goIdent(d.Var))
 		}
-		t.constructs = append(t.constructs, "loop")
+		t.enterLoop()
 		t.genStmts(d.Body)
-		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.leaveLoop()
 		t.popScope()
 		t.emit("}")
 	case collT != nil && collT.Kind == "map":
@@ -429,9 +488,9 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 		if d.Var != "_" {
 			t.emit("_ = " + goIdent(d.Var))
 		}
-		t.constructs = append(t.constructs, "loop")
+		t.enterLoop()
 		t.genStmts(d.Body)
-		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.leaveLoop()
 		t.popScope()
 		t.emit("}")
 	case collT == nil || collT.Kind == "any":
@@ -449,9 +508,9 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 		if d.Var != "_" {
 			t.emit("_ = " + goIdent(d.Var))
 		}
-		t.constructs = append(t.constructs, "loop")
+		t.enterLoop()
 		t.genStmts(d.Body)
-		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.leaveLoop()
 		t.popScope()
 		t.emit("}")
 	default:
@@ -481,11 +540,21 @@ func (t *transpiler) genTry(d *TryStmt, span Span) {
 	t.ctlRetVal = ""
 	if hasFinally {
 		t.emit("defer func() {")
+		savedW := t.w
+		var sbFin strings.Builder
+		t.w = &sbFin
+		savedFinDrops := t.enterDropClosure()
 		t.constructs = append(t.constructs, "try")
 		t.pushScope()
 		t.genStmts(d.Finally)
 		t.popScope()
 		t.constructs = t.constructs[:len(t.constructs)-1]
+		finDropName, finDropUsed := t.leaveDropClosure(savedFinDrops)
+		t.w = savedW
+		if finDropUsed {
+			t.w.WriteString(fmt.Sprintf("var %s []func()\ndefer pRunDrops(&%s)\n", finDropName, finDropName))
+		}
+		t.w.WriteString(sbFin.String())
 		t.emit("}()")
 	}
 	// catch/recover defer. Raw Go panics (runtime errors) are caught like
@@ -498,6 +567,10 @@ func (t *transpiler) genTry(d *TryStmt, span Span) {
 		t.emit(fmt.Sprintf("if %s := recover(); %s != nil {", recT, recT))
 		t.emit(fmt.Sprintf("%s, %s := pCatchVal(%s)", valT, okT, recT))
 		t.emit(fmt.Sprintf("if !%s { panic(%s) }", okT, recT))
+		savedW := t.w
+		var sbCatch strings.Builder
+		t.w = &sbCatch
+		savedCatchDrops := t.enterDropClosure()
 		t.constructs = append(t.constructs, "try")
 		t.pushScope()
 		t.defineVar(d.CatchVar, &varInfo{goName: goIdent(d.CatchVar), typ: tAny})
@@ -506,16 +579,32 @@ func (t *transpiler) genTry(d *TryStmt, span Span) {
 		t.genStmts(d.CatchBody)
 		t.popScope()
 		t.constructs = t.constructs[:len(t.constructs)-1]
+		catchDropName, catchDropUsed := t.leaveDropClosure(savedCatchDrops)
+		t.w = savedW
+		if catchDropUsed {
+			t.w.WriteString(fmt.Sprintf("var %s []func()\ndefer pRunDrops(&%s)\n", catchDropName, catchDropName))
+		}
+		t.w.WriteString(sbCatch.String())
 		t.emit("}")
 		t.emit("}()")
 	}
 	// body
 	t.ctlRetVal = "nil"
+	savedBodyW := t.w
+	var sbTry strings.Builder
+	t.w = &sbTry
+	savedTryDrops := t.enterDropClosure()
 	t.constructs = append(t.constructs, "try")
 	t.pushScope()
 	t.genStmts(d.Body)
 	t.popScope()
 	t.constructs = t.constructs[:len(t.constructs)-1]
+	tryDropName, tryDropUsed := t.leaveDropClosure(savedTryDrops)
+	t.w = savedBodyW
+	if tryDropUsed {
+		t.w.WriteString(fmt.Sprintf("var %s []func()\ndefer pRunDrops(&%s)\n", tryDropName, tryDropName))
+	}
+	t.w.WriteString(sbTry.String())
 	t.ctlRetVal = savedCtl
 	t.emit("return nil")
 	t.emit("}()")
@@ -529,10 +618,14 @@ func (t *transpiler) genTry(d *TryStmt, span Span) {
 		t.emit("}")
 	}
 	if needBreak {
-		t.emit("if _, ok := __ctl.(vCtlBreak); ok { break }")
+		t.emit("if _, ok := __ctl.(vCtlBreak); ok {")
+		t.emitLoopScopeDrops()
+		t.emit("break }")
 	}
 	if needContinue {
-		t.emit("if _, ok := __ctl.(vCtlContinue); ok { continue }")
+		t.emit("if _, ok := __ctl.(vCtlContinue); ok {")
+		t.emitLoopScopeDrops()
+		t.emit("continue }")
 	}
 	t.emit("__ctl = nil")
 }
@@ -597,7 +690,6 @@ func (t *transpiler) genExpr(e Expr) string {
 		// VResult case
 		t.emit("case VResult:")
 		t.emit("if !__vr.Ok {")
-		t.emitAllScopeDrops()
 		retCodeRes := t.convert("__vr", &VType{Kind: "result", Elem: tAny, Val: tAny}, t.retType)
 		if t.inTryContext() {
 			t.emit("__ctl = vCtlRet{V: " + retCodeRes + "}")
@@ -612,7 +704,6 @@ func (t *transpiler) genExpr(e Expr) string {
 		// VOption case
 		t.emit("case VOption:")
 		t.emit("if !__vr.Some {")
-		t.emitAllScopeDrops()
 		retCodeOpt := zeroGo(t, t.retType)
 		if t.inTryContext() {
 			t.emit("__ctl = vCtlRet{V: " + retCodeOpt + "}")
@@ -626,7 +717,6 @@ func (t *transpiler) genExpr(e Expr) string {
 		t.emit(fmt.Sprintf("%s = %s", outV, t.convert("__vr.Val", tAny, resT)))
 		// nil case
 		t.emit("case nil:")
-		t.emitAllScopeDrops()
 		if t.inTryContext() {
 			t.emit("__ctl = vCtlRet{V: " + retCodeOpt + "}")
 			t.emitCtlReturn()
@@ -677,7 +767,13 @@ func (t *transpiler) genExpr(e Expr) string {
 			return "vDeref(" + code + ")"
 		}
 		if ex.Op == "-" {
-			if et != nil && (et.Kind == "int" || et.Kind == "float") && !isAnyReturningCall(code) {
+			if et != nil && et.Kind == "int" && !isAnyReturningCall(code) {
+				if _, isLit := ex.Expr.(*IntLit); isLit {
+					return "(-" + code + ")"
+				}
+				return "nxNeg(" + code + ")"
+			}
+			if et != nil && et.Kind == "float" && !isAnyReturningCall(code) {
 				return "(-" + code + ")"
 			}
 			return "vNeg(" + code + ")"
@@ -695,7 +791,7 @@ func (t *transpiler) genExpr(e Expr) string {
 	case *CallExpr:
 		return t.genCall(ex, span)
 	case *IndexExpr:
-		if isVarExpr(ex.Obj) {
+		if !t.usesArena && isVarExpr(ex.Obj) {
 			if ot := t.typesOf(ex.Obj); ot != nil && ot.Kind == "array" {
 				oc := t.genExpr(ex.Obj)
 				ic := t.genExpr(ex.Index)
@@ -718,7 +814,7 @@ func (t *transpiler) genExpr(e Expr) string {
 		if ex.Hi != nil {
 			hiCode = t.genExpr(ex.Hi)
 		}
-		if isVarExpr(ex.Obj) {
+		if !t.usesArena && isVarExpr(ex.Obj) {
 			if ot := t.typesOf(ex.Obj); ot != nil && ot.Kind == "array" {
 				oc := t.genExpr(ex.Obj)
 				switch ot.Name {
@@ -952,6 +1048,12 @@ func nativeArithCode(op, l, r string, flt, bothConst bool) string {
 		return "(" + l + " " + op + " " + r + ")"
 	}
 	switch op {
+	case "+":
+		return "nxAdd(" + l + ", " + r + ")"
+	case "-":
+		return "nxSub(" + l + ", " + r + ")"
+	case "*":
+		return "nxMul(" + l + ", " + r + ")"
 	case "/":
 		return "nxDiv(" + l + ", " + r + ")"
 	case "%":
@@ -1036,25 +1138,30 @@ func (t *transpiler) genIfExpr(ex *IfExpr, span Span) string {
 	resGo := t.goType(resT)
 	res := t.temp()
 	var b strings.Builder
-	fmt.Fprintf(&b, "(func() %s { var %s %s = %s; if %s {", resGo, res, resGo, zeroGo(t, resT), t.genCondition(ex.Cond))
+	fmt.Fprintf(&b, "(func() %s { var %s %s = %s; ", resGo, res, resGo, zeroGo(t, rt))
+	condCode := t.genCondition(ex.Cond)
 	saved := t.w
 	var sb strings.Builder
 	t.w = &sb
+	savedIfDrops := t.enterDropClosure()
+	t.emit("if " + condCode + " {")
 	t.pushScope()
-	t.genStmtsValueAssign(ex.Then, res, resT)
+	t.genStmtsValueAssign(ex.Then, res, rt)
 	t.popScope()
-	b.WriteString(sb.String())
-	b.WriteString("} else {")
-	sb.Reset()
-	t.w = &sb
+	t.emit("} else {")
 	if ex.Else != nil {
 		t.pushScope()
-		t.genStmtsValueAssign(ex.Else, res, resT)
+		t.genStmtsValueAssign(ex.Else, res, rt)
 		t.popScope()
 	}
+	t.emit("}")
+	ifDropName, ifDropUsed := t.leaveDropClosure(savedIfDrops)
 	t.w = saved
+	if ifDropUsed {
+		fmt.Fprintf(&b, "var %s []func()\ndefer pRunDrops(&%s)\n", ifDropName, ifDropName)
+	}
 	b.WriteString(sb.String())
-	b.WriteString("}; return " + res + " })()")
+	b.WriteString("; return " + res + " })()")
 	return b.String()
 }
 
@@ -1075,10 +1182,15 @@ func (t *transpiler) genBlockExpr(ex *BlockExpr, span Span) string {
 	saved := t.w
 	var sb strings.Builder
 	t.w = &sb
+	savedBlkDrops := t.enterDropClosure()
 	t.pushScope()
 	t.genStmtsValueAssign(ex.Stmts, res, rt)
 	t.popScope()
+	blkDropName, blkDropUsed := t.leaveDropClosure(savedBlkDrops)
 	t.w = saved
+	if blkDropUsed {
+		fmt.Fprintf(&b, "var %s []func()\ndefer pRunDrops(&%s)\n", blkDropName, blkDropName)
+	}
 	b.WriteString(sb.String())
 	b.WriteString("; return " + res + " })()")
 	return b.String()
@@ -1093,8 +1205,20 @@ func (t *transpiler) genFnExpr(ex *FnExpr, span Span) string {
 	}
 	defer func() { t.genCtx = savedGenCtx }()
 	params := t.resolveParams(t.curMod, ex.Generics, ex.Params)
+	ft := t.typesOf(ex)
+	if ft != nil && ft.Kind == "fn" {
+		for i := range params {
+			if ex.Params[i].Type == nil && i < len(ft.Params) && ft.Params[i] != nil && ft.Params[i].Kind != "any" && !hasTypeVar(ft.Params[i]) {
+				params[i].typ = ft.Params[i]
+				params[i].goT = t.goType(ft.Params[i])
+			}
+		}
+	}
 	inferred := t.inferReturnType(t.curMod, ex.Body)
 	retType := t.resolveRet(t.curMod, ex.Generics, ex.RetType, inferred)
+	if ex.RetType == nil && (retType == nil || retType.Kind == "any") && ft != nil && ft.Kind == "fn" && ft.Ret != nil && ft.Ret.Kind != "any" && !hasTypeVar(ft.Ret) {
+		retType = ft.Ret
+	}
 	if ContainsYield(ex.Body) {
 		retType = &VType{Kind: "generator", Elem: tAny}
 	}
@@ -1118,9 +1242,10 @@ func (t *transpiler) genSpawn(ex *SpawnExpr, span Span) string {
 	savedScopes := t.scopes
 	savedConstructs := t.constructs
 	savedRet, savedRetGo := t.retType, t.retGo
-	savedDropScopes := t.dropScopes
-	t.dropScopes = [][]string{nil}
-	defer func() { t.dropScopes = savedDropScopes }()
+	savedTopFn := t.curTopFn
+	t.topFnSeq++
+	t.curTopFn = t.topFnSeq
+	savedSpawnDrops := t.enterDropClosure()
 	cloned := make([]map[string]*varInfo, len(t.scopes))
 	for i, m := range t.scopes {
 		nm := map[string]*varInfo{}
@@ -1145,23 +1270,25 @@ func (t *transpiler) genSpawn(ex *SpawnExpr, span Span) string {
 		if es, ok := last.(*ExprStmt); ok {
 			if t.exprIsVoid(es.Expr) {
 				t.genStmt(last)
-				t.emitAllScopeDrops()
 				t.emit("return nil")
 			} else {
 				code := t.genExpr(es.Expr)
 				t.markMovedGo(es.Expr)
-				t.emitAllScopeDrops()
 				t.emit("return " + code)
 			}
 		} else {
 			t.genStmt(last)
-			t.emitAllScopeDrops()
 			t.emit("return nil")
 		}
 	} else {
 		t.emit("return nil")
 	}
+	spawnDropName, spawnDropUsed := t.leaveDropClosure(savedSpawnDrops)
+	t.curTopFn = savedTopFn
 	bodyStr := b.String()
+	if spawnDropUsed {
+		bodyStr = fmt.Sprintf("var %s []func()\ndefer pRunDrops(&%s)\n", spawnDropName, spawnDropName) + bodyStr
+	}
 	t.w = savedW
 	t.scopes = savedScopes
 	t.constructs = savedConstructs

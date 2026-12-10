@@ -4,6 +4,7 @@
 package main
 
 import (
+	"math"
 	"strconv"
 	"strings"
 )
@@ -13,17 +14,469 @@ import (
 // everything else prints in canonical form. Formatted output must re-parse
 // to an equivalent program (verified by tests).
 
+type sourceComment struct {
+	Text     string
+	Line     int
+	Col      int
+	EndLine  int
+	EndCol   int
+	InInterp bool
+	IsLine   bool
+}
+
+type braceSpan struct {
+	openLine  int
+	openCol   int
+	closeLine int
+	closeCol  int
+}
+
 type printer struct {
-	sb    strings.Builder
-	depth int
+	sb         strings.Builder
+	depth      int
+	comments   []sourceComment
+	cidx       int
+	braces     []braceSpan
+	usedBrace  []bool
+	maxBoundL  int
+	maxBoundC  int
+	lastCloseL int
+	lastCloseC int
+	hasClosed  bool
 }
 
 func FormatProgram(prog []Stmt) string {
 	p := &printer{}
-	for _, st := range prog {
-		p.stmt(st)
-	}
+	p.stmtSeq(prog, 0, 0)
 	return p.sb.String()
+}
+
+// FormatSource formats Vanta source code while preserving all comments.
+func FormatSource(src, file string) (string, error) {
+	prog, err := ParseSource(src, file)
+	if err != nil {
+		return "", err
+	}
+	comments, braces := scanCommentsAndBraces(src)
+	if len(comments) == 0 {
+		return FormatProgram(prog), nil
+	}
+	p := &printer{
+		comments:  comments,
+		braces:    braces,
+		usedBrace: make([]bool, len(braces)),
+	}
+	p.stmtSeq(prog, math.MaxInt, math.MaxInt)
+	out := p.sb.String()
+	outComments := extractComments(out)
+	if commentsPreserved(comments, outComments) {
+		if _, err := ParseSource(out, file); err == nil {
+			return out, nil
+		}
+	}
+	// Fallback: normalize line indentation while keeping all lines and comments intact.
+	fb := formatPreservingLines(src)
+	if _, err := ParseSource(fb, file); err == nil && commentsPreserved(comments, extractComments(fb)) {
+		return fb, nil
+	}
+	if !strings.HasSuffix(src, "\n") && src != "" {
+		return src + "\n", nil
+	}
+	return src, nil
+}
+
+func extractComments(src string) []sourceComment {
+	c, _ := scanCommentsAndBraces(src)
+	return c
+}
+
+func scanBlockCloses(src string) []braceSpan {
+	_, b := scanCommentsAndBraces(src)
+	return b
+}
+
+func commentsPreserved(orig, out []sourceComment) bool {
+	if len(orig) != len(out) {
+		return false
+	}
+	for i := range orig {
+		if orig[i].Text != out[i].Text {
+			return false
+		}
+	}
+	return true
+}
+
+func scanCommentsAndBraces(src string) ([]sourceComment, []braceSpan) {
+	var comments []sourceComment
+	var braces []braceSpan
+	var braceStack []int
+	n := len(src)
+	i := 0
+	line := 1
+	lineStart := 0
+
+	colAt := func(pos int) int { return pos - lineStart + 1 }
+	adv := func(count int) {
+		for k := 0; k < count && i < n; k++ {
+			if src[i] == '\n' {
+				line++
+				i++
+				lineStart = i
+			} else {
+				i++
+			}
+		}
+	}
+	scanLineComment := func(inInterp bool) {
+		start := i
+		sL, sC := line, colAt(i)
+		adv(2)
+		for i < n && src[i] != '\n' {
+			adv(1)
+		}
+		comments = append(comments, sourceComment{
+			Text:     src[start:i],
+			Line:     sL,
+			Col:      sC,
+			EndLine:  line,
+			EndCol:   colAt(i),
+			InInterp: inInterp,
+			IsLine:   true,
+		})
+	}
+	scanBlockComment := func(inInterp bool) {
+		start := i
+		sL, sC := line, colAt(i)
+		adv(2)
+		depth := 1
+		for i < n && depth > 0 {
+			if i+1 < n && src[i] == '*' && src[i+1] == '/' {
+				adv(2)
+				depth--
+			} else if i+1 < n && src[i] == '/' && src[i+1] == '*' {
+				adv(2)
+				depth++
+			} else {
+				adv(1)
+			}
+		}
+		comments = append(comments, sourceComment{
+			Text:     src[start:i],
+			Line:     sL,
+			Col:      sC,
+			EndLine:  line,
+			EndCol:   colAt(i),
+			InInterp: inInterp,
+			IsLine:   false,
+		})
+	}
+	scanRawString := func() {
+		adv(1)
+		for i < n && src[i] != '`' {
+			adv(1)
+		}
+		if i < n {
+			adv(1)
+		}
+	}
+	var scanString func()
+	scanString = func() {
+		adv(1) // "
+		for i < n {
+			c := src[i]
+			if c == '"' {
+				adv(1)
+				return
+			}
+			if c == '\n' {
+				return
+			}
+			if c == '\\' {
+				adv(1)
+				if i < n {
+					adv(1)
+				}
+				continue
+			}
+			if c == '$' && i+1 < n && src[i+1] == '{' {
+				adv(2)
+				depth := 1
+				for i < n && depth > 0 {
+					ic := src[i]
+					if ic == '{' {
+						depth++
+						adv(1)
+					} else if ic == '}' {
+						depth--
+						adv(1)
+					} else if ic == '"' {
+						scanString()
+					} else if ic == '`' {
+						scanRawString()
+					} else if ic == '/' && i+1 < n && src[i+1] == '*' {
+						scanBlockComment(true)
+					} else if ic == '/' && i+1 < n && src[i+1] == '/' {
+						scanLineComment(true)
+					} else {
+						adv(1)
+					}
+				}
+				continue
+			}
+			adv(1)
+		}
+	}
+
+	for i < n {
+		c := src[i]
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			scanLineComment(false)
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			scanBlockComment(false)
+			continue
+		}
+		if c == '"' {
+			scanString()
+			continue
+		}
+		if c == '`' {
+			scanRawString()
+			continue
+		}
+		if c == '{' {
+			slot := len(braces)
+			braces = append(braces, braceSpan{openLine: line, openCol: colAt(i)})
+			braceStack = append(braceStack, slot)
+			adv(1)
+			continue
+		}
+		if c == '}' {
+			if len(braceStack) > 0 {
+				slot := braceStack[len(braceStack)-1]
+				braceStack = braceStack[:len(braceStack)-1]
+				braces[slot].closeLine = line
+				braces[slot].closeCol = colAt(i)
+			}
+			adv(1)
+			continue
+		}
+		adv(1)
+	}
+	return comments, braces
+}
+
+func formatPreservingLines(src string) string {
+	lines := strings.Split(src, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	var out strings.Builder
+	depth := 0
+	inRaw := false
+	blockCommentDepth := 0
+	for _, raw := range lines {
+		if inRaw || blockCommentDepth > 0 {
+			out.WriteString(raw + "\n")
+		} else {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				out.WriteString("\n")
+				continue
+			}
+			leadingClose := 0
+			for k := 0; k < len(trimmed) && trimmed[k] == '}'; k++ {
+				leadingClose++
+			}
+			curDepth := depth - leadingClose
+			if curDepth < 0 {
+				curDepth = 0
+			}
+			out.WriteString(strings.Repeat("    ", curDepth) + trimmed + "\n")
+		}
+		// Update multi-line state & brace depth outside strings/comments for this line.
+		inStr := false
+		for i := 0; i < len(raw); i++ {
+			c := raw[i]
+			if inRaw {
+				if c == '`' {
+					inRaw = false
+				}
+				continue
+			}
+			if blockCommentDepth > 0 {
+				if i+1 < len(raw) && c == '*' && raw[i+1] == '/' {
+					blockCommentDepth--
+					i++
+				} else if i+1 < len(raw) && c == '/' && raw[i+1] == '*' {
+					blockCommentDepth++
+					i++
+				}
+				continue
+			}
+			if inStr {
+				if c == '\\' {
+					i++
+				} else if c == '"' {
+					inStr = false
+				}
+				continue
+			}
+			if i+1 < len(raw) && c == '/' && raw[i+1] == '/' {
+				break
+			}
+			if i+1 < len(raw) && c == '/' && raw[i+1] == '*' {
+				blockCommentDepth = 1
+				i++
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '`':
+				inRaw = true
+			case '{':
+				depth++
+			case '}':
+				if depth > 0 {
+					depth--
+				}
+			}
+		}
+	}
+	return out.String()
+}
+
+func posBefore(l1, c1, l2, c2 int) bool {
+	if l1 != l2 {
+		return l1 < l2
+	}
+	return c1 < c2
+}
+
+func posAtOrAfter(l1, c1, l2, c2 int) bool {
+	if l1 != l2 {
+		return l1 > l2
+	}
+	return c1 >= c2
+}
+
+func (p *printer) hasComments() bool {
+	return len(p.comments) > 0
+}
+
+func (p *printer) emitCommentsBefore(line, col int) {
+	if line <= 0 || p.cidx >= len(p.comments) {
+		return
+	}
+	for p.cidx < len(p.comments) {
+		c := p.comments[p.cidx]
+		if c.EndLine > line || (c.EndLine == line && (c.EndCol > col || c.InInterp)) {
+			break
+		}
+		p.line(c.Text)
+		p.cidx++
+	}
+}
+
+func (p *printer) flushInlineComments(line, minCol int) {
+	if line <= 0 || p.cidx >= len(p.comments) {
+		return
+	}
+	var inline []sourceComment
+	for p.cidx < len(p.comments) {
+		c := p.comments[p.cidx]
+		if c.Line != line {
+			break
+		}
+		if minCol > 0 && c.Col <= minCol {
+			break
+		}
+		inline = append(inline, c)
+		p.cidx++
+	}
+	if len(inline) == 0 {
+		return
+	}
+	p.removeLastNewline()
+	for _, c := range inline {
+		p.sb.WriteString(" " + c.Text)
+	}
+	p.sb.WriteString("\n")
+}
+
+func (p *printer) claimBrace(minL, minC, maxL, maxC int) (braceSpan, bool) {
+	if len(p.braces) == 0 || minL <= 0 {
+		return braceSpan{}, false
+	}
+	for i := range p.braces {
+		if p.usedBrace[i] {
+			continue
+		}
+		b := p.braces[i]
+		if !posAtOrAfter(b.openLine, b.openCol, minL, minC) {
+			continue
+		}
+		if maxL > 0 && !posBefore(b.openLine, b.openCol, maxL, maxC) {
+			return braceSpan{}, false
+		}
+		if b.closeLine == 0 {
+			return braceSpan{}, false
+		}
+		p.usedBrace[i] = true
+		return b, true
+	}
+	return braceSpan{}, false
+}
+
+func (p *printer) hasCommentBetween(minL, minC, maxL, maxC int) bool {
+	if p.cidx >= len(p.comments) || minL <= 0 || maxL <= 0 {
+		return false
+	}
+	for i := p.cidx; i < len(p.comments); i++ {
+		c := p.comments[i]
+		if !posAtOrAfter(c.Line, c.Col, minL, minC) {
+			continue
+		}
+		return posBefore(c.Line, c.Col, maxL, maxC)
+	}
+	return false
+}
+
+func (p *printer) stmtSeq(stmts []Stmt, endL, endC int) {
+	savedMaxL, savedMaxC := p.maxBoundL, p.maxBoundC
+	defer func() {
+		p.maxBoundL, p.maxBoundC = savedMaxL, savedMaxC
+	}()
+	for i, st := range stmts {
+		nextL, nextC := endL, endC
+		if i+1 < len(stmts) {
+			np := stmts[i+1].GetSpan()
+			if np.Line > 0 {
+				nextL, nextC = np.Line, np.Col
+			}
+		}
+		p.maxBoundL, p.maxBoundC = nextL, nextC
+		pos := st.GetSpan()
+		p.emitCommentsBefore(pos.Line, pos.Col)
+		p.hasClosed = false
+		p.stmt(st)
+		endStmtLine := pos.Line
+		minInlineCol := 0
+		if p.hasClosed && p.lastCloseL >= endStmtLine {
+			endStmtLine = p.lastCloseL
+			minInlineCol = p.lastCloseC
+		}
+		p.flushInlineComments(endStmtLine, minInlineCol)
+		if nextL > 0 {
+			p.emitCommentsBefore(nextL, nextC)
+		}
+	}
+	if endL > 0 {
+		p.emitCommentsBefore(endL, endC)
+	}
 }
 
 func (p *printer) indent() string { return strings.Repeat("    ", p.depth) }
@@ -32,13 +485,35 @@ func (p *printer) line(s string) {
 }
 
 func (p *printer) block(stmts []Stmt) {
+	p.blockWithClose(stmts, 0, 0)
+}
+
+func (p *printer) blockWithClose(stmts []Stmt, closeL, closeC int) {
 	p.sb.WriteString("{\n")
 	p.depth++
-	for _, st := range stmts {
-		p.stmt(st)
-	}
+	p.stmtSeq(stmts, closeL, closeC)
 	p.depth--
 	p.sb.WriteString(p.indent() + "}")
+	if closeL > 0 {
+		p.lastCloseL = closeL
+		p.lastCloseC = closeC
+		p.hasClosed = true
+	}
+}
+
+func (p *printer) blockAt(stmts []Stmt, minL, minC int) {
+	maxL, maxC := p.maxBoundL, p.maxBoundC
+	if len(stmts) > 0 {
+		if fp := stmts[0].GetSpan(); fp.Line > 0 {
+			maxL, maxC = fp.Line, fp.Col
+		}
+	}
+	b, ok := p.claimBrace(minL, minC, maxL, maxC)
+	if ok {
+		p.blockWithClose(stmts, b.closeLine, b.closeCol)
+	} else {
+		p.blockWithClose(stmts, 0, 0)
+	}
 }
 
 func (p *printer) stmt(st Stmt) {
@@ -67,32 +542,12 @@ func (p *printer) stmt(st Stmt) {
 		}
 		p.line(kw + "(" + strings.Join(d.Names, ", ") + ") = " + p.expr(d.Value, 0))
 	case *FnDecl:
-		pfx := ""
-		if d.Const {
-			pfx = "const "
-		} else if d.Memo {
-			pfx = "memo "
-		} else if d.Extern {
-			pfx = "extern "
-		}
-		p.line(pfx + p.fnHeader(d.Name, d.Generics, d.Params, d.RetType))
-		p.removeLastNewline()
-		for _, req := range d.Requires {
-			p.sb.WriteString("\n" + p.indent() + "    requires " + p.expr(req, 0))
-		}
-		for _, ens := range d.Ensures {
-			p.sb.WriteString("\n" + p.indent() + "    ensures " + p.expr(ens, 0))
-		}
-		if len(d.Requires) > 0 || len(d.Ensures) > 0 {
-			p.sb.WriteString("\n" + p.indent())
-		} else {
-			p.sb.WriteString(" ")
-		}
-		p.block(d.Body)
-		p.sb.WriteString("\n")
+		p.writeFnDecl(d)
 	case *StructDecl:
 		gen := genericStr(d.Generics)
-		if len(d.Fields) <= 2 {
+		b, hasB := p.claimBrace(d.Pos.Line, d.Pos.Col, p.maxBoundL, p.maxBoundC)
+		multiline := len(d.Fields) > 2 || (hasB && p.hasCommentBetween(b.openLine, b.openCol, b.closeLine, b.closeCol))
+		if !multiline {
 			parts := []string{}
 			for _, f := range d.Fields {
 				parts = append(parts, f.Name+": "+p.typeStr(f.Type))
@@ -102,16 +557,26 @@ func (p *printer) stmt(st Stmt) {
 			p.sb.WriteString(p.indent() + "struct " + d.Name + gen + " {\n")
 			p.depth++
 			for _, f := range d.Fields {
+				p.emitCommentsBefore(f.Pos.Line, f.Pos.Col)
 				p.line(f.Name + ": " + p.typeStr(f.Type) + ",")
+				p.flushInlineComments(f.Pos.Line, 0)
+			}
+			if hasB {
+				p.emitCommentsBefore(b.closeLine, b.closeCol)
 			}
 			p.depth--
 			p.line("}")
 		}
+		if hasB {
+			p.lastCloseL, p.lastCloseC, p.hasClosed = b.closeLine, b.closeCol, true
+		}
 	case *EnumDecl:
 		gen := genericStr(d.Generics)
+		b, hasB := p.claimBrace(d.Pos.Line, d.Pos.Col, p.maxBoundL, p.maxBoundC)
 		p.sb.WriteString(p.indent() + "enum " + d.Name + gen + " {\n")
 		p.depth++
 		for _, v := range d.Variants {
+			p.emitCommentsBefore(v.Pos.Line, v.Pos.Col)
 			if len(v.Fields) == 0 {
 				p.line(v.Name + ",")
 			} else {
@@ -121,34 +586,70 @@ func (p *printer) stmt(st Stmt) {
 				}
 				p.line(v.Name + "(" + strings.Join(fts, ", ") + "),")
 			}
+			p.flushInlineComments(v.Pos.Line, 0)
+		}
+		if hasB {
+			p.emitCommentsBefore(b.closeLine, b.closeCol)
 		}
 		p.depth--
 		p.line("}")
+		if hasB {
+			p.lastCloseL, p.lastCloseC, p.hasClosed = b.closeLine, b.closeCol, true
+		}
 	case *InterfaceDecl:
+		b, hasB := p.claimBrace(d.Pos.Line, d.Pos.Col, p.maxBoundL, p.maxBoundC)
 		p.sb.WriteString(p.indent() + "interface " + d.Name + " {\n")
 		p.depth++
 		for _, m := range d.Methods {
+			p.emitCommentsBefore(m.Pos.Line, m.Pos.Col)
 			p.line(p.fnSignature(m))
+			p.flushInlineComments(m.Pos.Line, 0)
+		}
+		if hasB {
+			p.emitCommentsBefore(b.closeLine, b.closeCol)
 		}
 		p.depth--
 		p.line("}")
+		if hasB {
+			p.lastCloseL, p.lastCloseC, p.hasClosed = b.closeLine, b.closeCol, true
+		}
 	case *ImplDecl:
-		p.sb.WriteString(p.indent() + "impl " + d.TypeName + " {\n")
+		b, hasB := p.claimBrace(d.Pos.Line, d.Pos.Col, p.maxBoundL, p.maxBoundC)
+		savedMaxL, savedMaxC := p.maxBoundL, p.maxBoundC
+		if hasB {
+			p.maxBoundL, p.maxBoundC = b.closeLine, b.closeCol
+		}
+		p.sb.WriteString(p.indent() + "impl " + d.TypeName + genericStr(d.Generics) + " {\n")
 		p.depth++
-		for _, m := range d.Methods {
-			p.line(p.fnHeader(m.Name, m.Generics, m.Params, m.RetType))
-			p.removeLastNewline()
-			// body block indented inside impl
-			p.sb.WriteString(" {\n")
-			p.depth++
-			for _, bs := range m.Body {
-				p.stmt(bs)
+		for i, m := range d.Methods {
+			nextL, nextC := p.maxBoundL, p.maxBoundC
+			if i+1 < len(d.Methods) && d.Methods[i+1].Pos.Line > 0 {
+				nextL, nextC = d.Methods[i+1].Pos.Line, d.Methods[i+1].Pos.Col
 			}
-			p.depth--
-			p.line("}")
+			outerMaxL, outerMaxC := p.maxBoundL, p.maxBoundC
+			p.maxBoundL, p.maxBoundC = nextL, nextC
+			p.emitCommentsBefore(m.Pos.Line, m.Pos.Col)
+			p.hasClosed = false
+			p.writeFnDecl(m)
+			endML, minMC := m.Pos.Line, 0
+			if p.hasClosed && p.lastCloseL >= endML {
+				endML, minMC = p.lastCloseL, p.lastCloseC
+			}
+			p.flushInlineComments(endML, minMC)
+			if nextL > 0 {
+				p.emitCommentsBefore(nextL, nextC)
+			}
+			p.maxBoundL, p.maxBoundC = outerMaxL, outerMaxC
+		}
+		if hasB {
+			p.emitCommentsBefore(b.closeLine, b.closeCol)
 		}
 		p.depth--
 		p.line("}")
+		p.maxBoundL, p.maxBoundC = savedMaxL, savedMaxC
+		if hasB {
+			p.lastCloseL, p.lastCloseC, p.hasClosed = b.closeLine, b.closeCol, true
+		}
 	case *ImportStmt:
 		s := "import " + strconv.Quote(d.Path)
 		if d.Alias != "" {
@@ -163,7 +664,7 @@ func (p *printer) stmt(st Stmt) {
 		}
 	case *WhileStmt:
 		p.sb.WriteString(p.indent() + "while " + p.expr(d.Cond, 0) + " ")
-		p.block(d.Body)
+		p.blockAt(d.Body, d.Pos.Line, d.Pos.Col)
 		p.sb.WriteString("\n")
 	case *ForStmt:
 		pfx := ""
@@ -171,14 +672,14 @@ func (p *printer) stmt(st Stmt) {
 			pfx = "par "
 		}
 		p.sb.WriteString(p.indent() + pfx + "for " + d.Var + " in " + p.expr(d.Iter, 0) + " ")
-		p.block(d.Body)
+		p.blockAt(d.Body, d.Pos.Line, d.Pos.Col)
 		p.sb.WriteString("\n")
 	case *BreakStmt:
 		p.line("break")
 	case *ContinueStmt:
 		p.line("continue")
 	case *UnsafeStmt:
-		p.line("unsafe " + p.blockStr(d.Body))
+		p.line("unsafe " + p.blockStrAt(d.Body, d.Pos.Line, d.Pos.Col))
 	case *YieldStmt:
 		p.line("yield " + p.expr(d.Value, 0))
 	case *DeferStmt:
@@ -187,24 +688,64 @@ func (p *printer) stmt(st Stmt) {
 		p.line("throw " + p.expr(d.Value, 0))
 	case *TryStmt:
 		p.sb.WriteString(p.indent() + "try ")
-		p.block(d.Body)
+		p.hasClosed = false
+		p.blockAt(d.Body, d.Pos.Line, d.Pos.Col)
 		p.sb.WriteString("\n")
+		nextL, nextC := d.Pos.Line, d.Pos.Col
+		if p.hasClosed {
+			p.flushInlineComments(p.lastCloseL, p.lastCloseC)
+			nextL, nextC = p.lastCloseL, p.lastCloseC+1
+		}
 		if d.CatchBody != nil {
 			p.sb.WriteString(p.indent() + "catch " + d.CatchVar + " ")
-			p.block(d.CatchBody)
+			p.hasClosed = false
+			p.blockAt(d.CatchBody, nextL, nextC)
 			p.sb.WriteString("\n")
+			if p.hasClosed {
+				if d.Finally != nil {
+					p.flushInlineComments(p.lastCloseL, p.lastCloseC)
+				}
+				nextL, nextC = p.lastCloseL, p.lastCloseC+1
+			}
 		}
 		if d.Finally != nil {
 			p.sb.WriteString(p.indent() + "finally ")
-			p.block(d.Finally)
+			p.hasClosed = false
+			p.blockAt(d.Finally, nextL, nextC)
 			p.sb.WriteString("\n")
 		}
 	case *BlockStmt:
 		p.sb.WriteString(p.indent())
-		p.block(d.Stmts)
+		p.blockAt(d.Stmts, d.Pos.Line, d.Pos.Col)
 		p.sb.WriteString("\n")
 	}
 	_ = st
+}
+
+func (p *printer) writeFnDecl(d *FnDecl) {
+	pfx := ""
+	if d.Const {
+		pfx = "const "
+	} else if d.Memo {
+		pfx = "memo "
+	} else if d.Extern {
+		pfx = "extern "
+	}
+	p.line(pfx + p.fnHeader(d.Name, d.Generics, d.Params, d.RetType))
+	p.removeLastNewline()
+	for _, req := range d.Requires {
+		p.sb.WriteString("\n" + p.indent() + "    requires " + p.expr(req, 0))
+	}
+	for _, ens := range d.Ensures {
+		p.sb.WriteString("\n" + p.indent() + "    ensures " + p.expr(ens, 0))
+	}
+	if len(d.Requires) > 0 || len(d.Ensures) > 0 {
+		p.sb.WriteString("\n" + p.indent())
+	} else {
+		p.sb.WriteString(" ")
+	}
+	p.blockAt(d.Body, d.Pos.Line, d.Pos.Col)
+	p.sb.WriteString("\n")
 }
 
 func (p *printer) removeLastNewline() {
@@ -386,6 +927,7 @@ func (p *printer) exprInner(e Expr) string {
 	case *TryPropExpr:
 		return p.expr(ex.Expr, 100) + "?"
 	case *DictLit:
+		p.claimBrace(ex.Pos.Line, ex.Pos.Col, p.maxBoundL, p.maxBoundC)
 		parts := []string{}
 		for i, k := range ex.Keys {
 			parts = append(parts, p.expr(k, 0)+": "+p.expr(ex.Values[i], 0))
@@ -458,20 +1000,7 @@ func (p *printer) exprInner(e Expr) string {
 	case *IfExpr:
 		return p.ifExprStr(ex)
 	case *BlockExpr:
-		var b strings.Builder
-		b.WriteString("{\n")
-		saved := p.sb
-		p.sb = strings.Builder{}
-		p.depth++
-		for _, st := range ex.Stmts {
-			p.stmt(st)
-		}
-		p.depth--
-		body := p.sb.String()
-		p.sb = saved
-		b.WriteString(body)
-		b.WriteString(p.indent() + "}")
-		return b.String()
+		return p.blockStrAt(ex.Stmts, ex.Pos.Line, ex.Pos.Col)
 	case *FnExpr:
 		return p.fnExprStr(ex)
 	case *MatchExpr:
@@ -479,20 +1008,7 @@ func (p *printer) exprInner(e Expr) string {
 		// VM desugar is compiler-only) print naturally.
 		return p.matchStr(ex)
 	case *SpawnExpr:
-		var b strings.Builder
-		b.WriteString("spawn {\n")
-		saved := p.sb
-		p.sb = strings.Builder{}
-		p.depth++
-		for _, st := range ex.Body {
-			p.stmt(st)
-		}
-		p.depth--
-		body := p.sb.String()
-		p.sb = saved
-		b.WriteString(body)
-		b.WriteString(p.indent() + "}")
-		return b.String()
+		return "spawn " + p.blockStrAt(ex.Body, ex.Pos.Line, ex.Pos.Col)
 	case *RecvExpr:
 		return "<-" + p.expr(ex.Ch, 14)
 	}
@@ -500,7 +1016,7 @@ func (p *printer) exprInner(e Expr) string {
 }
 
 func (p *printer) ifExprStr(ex *IfExpr) string {
-	s := "if " + p.expr(ex.Cond, 0) + " " + p.blockStr(ex.Then)
+	s := "if " + p.expr(ex.Cond, 0) + " " + p.blockStrAt(ex.Then, ex.Pos.Line, ex.Pos.Col)
 	if ex.Else != nil {
 		s += " else "
 		if len(ex.Else) == 1 {
@@ -511,26 +1027,26 @@ func (p *printer) ifExprStr(ex *IfExpr) string {
 				}
 			}
 		}
-		s += p.blockStr(ex.Else)
+		elseL, elseC := ex.Pos.Line, ex.Pos.Col
+		if p.hasClosed {
+			elseL, elseC = p.lastCloseL, p.lastCloseC+1
+		}
+		s += p.blockStrAt(ex.Else, elseL, elseC)
 	}
 	return s
 }
 
 func (p *printer) blockStr(stmts []Stmt) string {
-	var b strings.Builder
-	b.WriteString("{\n")
+	return p.blockStrAt(stmts, 0, 0)
+}
+
+func (p *printer) blockStrAt(stmts []Stmt, minL, minC int) string {
 	saved := p.sb
 	p.sb = strings.Builder{}
-	p.depth++
-	for _, st := range stmts {
-		p.stmt(st)
-	}
-	p.depth--
-	body := p.sb.String()
+	p.blockAt(stmts, minL, minC)
+	out := p.sb.String()
 	p.sb = saved
-	b.WriteString(body)
-	b.WriteString(p.indent() + "}")
-	return b.String()
+	return out
 }
 
 func (p *printer) fnExprStr(ex *FnExpr) string {
@@ -547,16 +1063,22 @@ func (p *printer) fnExprStr(ex *FnExpr) string {
 			return head + " => " + p.expr(rs.Value, 0)
 		}
 	}
-	return head + " " + p.blockStr(ex.Body)
+	return head + " " + p.blockStrAt(ex.Body, ex.Pos.Line, ex.Pos.Col)
 }
 
 func (p *printer) matchStr(ex *MatchExpr) string {
+	scr := p.expr(ex.Scr, 0)
+	mb, hasMB := p.claimBrace(ex.Pos.Line, ex.Pos.Col, p.maxBoundL, p.maxBoundC)
 	var b strings.Builder
-	b.WriteString("match " + p.expr(ex.Scr, 0) + " {\n")
+	b.WriteString("match " + scr + " {\n")
 	saved := p.sb
 	p.sb = strings.Builder{}
 	p.depth++
 	for _, arm := range ex.Arms {
+		if len(arm.Patterns) > 0 {
+			pp := arm.Patterns[0].GetSpan()
+			p.emitCommentsBefore(pp.Line, pp.Col)
+		}
 		pats := []string{}
 		for _, pat := range arm.Patterns {
 			pats = append(pats, p.patternStr(pat))
@@ -568,17 +1090,23 @@ func (p *printer) matchStr(ex *MatchExpr) string {
 		line += " => "
 		p.sb.WriteString(line)
 		if be, ok := arm.Body.(*BlockExpr); ok {
-			p.sb.WriteString(p.blockStr(be.Stmts))
+			p.sb.WriteString(p.blockStrAt(be.Stmts, be.Pos.Line, be.Pos.Col))
 		} else {
 			p.sb.WriteString(p.expr(arm.Body, 0))
 		}
 		p.sb.WriteString(",\n")
+	}
+	if hasMB {
+		p.emitCommentsBefore(mb.closeLine, mb.closeCol)
 	}
 	p.depth--
 	body := p.sb.String()
 	p.sb = saved
 	b.WriteString(body)
 	b.WriteString(p.indent() + "}")
+	if hasMB {
+		p.lastCloseL, p.lastCloseC, p.hasClosed = mb.closeLine, mb.closeCol, true
+	}
 	return b.String()
 }
 

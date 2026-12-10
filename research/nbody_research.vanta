@@ -182,7 +182,7 @@ fn compute_energies(
     let v2 = simd.add(vx2, vy2)
     let ke = 0.5 * simd.dot(mass, v2)
 
-    let pe_row = array.f64([])
+    let mut pe_row = array.f64([])
     for _ in 0..n { pe_row.push(0.0) }
     par for i in 0..n {
         let xi = px[i]
@@ -250,7 +250,7 @@ fn step_system(
 fn make_zeros(n: int) -> array<f64>
     requires n >= 0
 {
-    let a = array.f64([])
+    let mut a = array.f64([])
     for _ in 0..n { a.push(0.0) }
     return a
 }
@@ -313,22 +313,22 @@ let n1 = 128
 let steps1 = 600
 let dt1 = 0.004
 
-let e_px = make_zeros(n1)
-let e_py = make_zeros(n1)
-let e_vx = make_zeros(n1)
-let e_vy = make_zeros(n1)
-let e_m = make_zeros(n1)
+let mut e_px = make_zeros(n1)
+let mut e_py = make_zeros(n1)
+let mut e_vx = make_zeros(n1)
+let mut e_vy = make_zeros(n1)
+let mut e_m = make_zeros(n1)
 init_galaxies(n1 / 2, e_px, e_py, e_vx, e_vy, e_m)
 
-let v_px = make_zeros(n1)
-let v_py = make_zeros(n1)
-let v_vx = make_zeros(n1)
-let v_vy = make_zeros(n1)
-let v_m = make_zeros(n1)
+let mut v_px = make_zeros(n1)
+let mut v_py = make_zeros(n1)
+let mut v_vx = make_zeros(n1)
+let mut v_vy = make_zeros(n1)
+let mut v_m = make_zeros(n1)
 let e_ax = make_zeros(n1)
 let e_ay = make_zeros(n1)
-let v_ax = make_zeros(n1)
-let v_ay = make_zeros(n1)
+let mut v_ax = make_zeros(n1)
+let mut v_ay = make_zeros(n1)
 for i in 0..n1 {
     v_px[i] = e_px[i]
     v_py[i] = e_py[i]
@@ -339,8 +339,8 @@ for i in 0..n1 {
 compute_accel_par(n1, v_px, v_py, v_m, v_ax, v_ay)
 
 let (_, _, e0_1) = compute_energies(n1, e_px, e_py, e_vx, e_vy, e_m)
-let euler_drift = array.f64([])
-let verlet_drift = array.f64([])
+let mut euler_drift = array.f64([])
+let mut verlet_drift = array.f64([])
 
 for s in 0..steps1 {
     step_system(Integrator.Euler, n1, dt1, e_px, e_py, e_vx, e_vy, e_m, e_ax, e_ay)
@@ -364,23 +364,23 @@ let n2 = 1024
 let steps2 = 480
 let dt2 = 0.0085
 
-let g_px = make_zeros(n2)
-let g_py = make_zeros(n2)
-let g_vx = make_zeros(n2)
-let g_vy = make_zeros(n2)
-let g_m = make_zeros(n2)
+let mut g_px = make_zeros(n2)
+let mut g_py = make_zeros(n2)
+let mut g_vx = make_zeros(n2)
+let mut g_vy = make_zeros(n2)
+let mut g_m = make_zeros(n2)
 init_galaxies(n2 / 2, g_px, g_py, g_vx, g_vy, g_m)
 
-let g_ax = make_zeros(n2)
-let g_ay = make_zeros(n2)
+let mut g_ax = make_zeros(n2)
+let mut g_ay = make_zeros(n2)
 compute_accel_par(n2, g_px, g_py, g_m, g_ax, g_ay)
 
 // Store 4 star-field snapshots (each of size n2)
-let snap_x = array.f64([])
-let snap_y = array.f64([])
-let ke_hist = array.f64([])
-let pe_hist = array.f64([])
-let virial_hist = array.f64([])
+let mut snap_x = array.f64([])
+let mut snap_y = array.f64([])
+let mut ke_hist = array.f64([])
+let mut pe_hist = array.f64([])
+let mut virial_hist = array.f64([])
 
 let t_gal_start = time.now()
 for s in 0..=steps2 {
@@ -414,20 +414,20 @@ let ns = [256, 512, 1024, 2048]
 let reps = [80, 32, 12, 6]
 // Measured on the same Apple Silicon workstation with `rustc -O -C target-cpu=native`
 let rust_mints = [667.71, 787.26, 940.90, 1133.82]
-let seq_mints = array.f64([])
-let par_mints = array.f64([])
-let speedups = array.f64([])
+let mut seq_mints = array.f64([])
+let mut par_mints = array.f64([])
+let mut speedups = array.f64([])
 
 for idx in 0..4 {
     let bn = ns[idx]
     let br = reps[idx]
-    let bx = make_zeros(bn)
-    let by = make_zeros(bn)
-    let bvx = make_zeros(bn)
-    let bvy = make_zeros(bn)
-    let bm = make_zeros(bn)
-    let bax = make_zeros(bn)
-    let bay = make_zeros(bn)
+    let mut bx = make_zeros(bn)
+    let mut by = make_zeros(bn)
+    let mut bvx = make_zeros(bn)
+    let mut bvy = make_zeros(bn)
+    let mut bm = make_zeros(bn)
+    let mut bax = make_zeros(bn)
+    let mut bay = make_zeros(bn)
     init_galaxies(bn / 2, bx, by, bvx, bvy, bm)
     // Warmup
     compute_accel_par(bn, bx, by, bm, bax, bay)
@@ -458,7 +458,7 @@ for idx in 0..4 {
 // ============================================================================
 // GENERATE FIGURE 1: 4-Panel Galaxy Merger Star-Field SVG (100% in Vanta!)
 // ============================================================================
-let f1_parts = []
+let mut f1_parts = []
 f1_parts.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 700 198\" width=\"100%\">")
 f1_parts.push("<defs><radialGradient id=\"glowA\" cx=\"50%\" cy=\"50%\" r=\"50%\"><stop offset=\"0%\" stop-color=\"#38bdf8\" stop-opacity=\"1\"/><stop offset=\"100%\" stop-color=\"#38bdf8\" stop-opacity=\"0\"/></radialGradient>")
 f1_parts.push("<radialGradient id=\"glowB\" cx=\"50%\" cy=\"50%\" r=\"50%\"><stop offset=\"0%\" stop-color=\"#fbbf24\" stop-opacity=\"1\"/><stop offset=\"100%\" stop-color=\"#fbbf24\" stop-opacity=\"0\"/></radialGradient></defs>")
@@ -498,7 +498,7 @@ io.write_file("research/fig1_galaxy_merger.svg", fig1_svg)
 // ============================================================================
 // GENERATE FIGURE 2: Symplectic Energy Drift + Virial Equilibrium SVG
 // ============================================================================
-let f2_parts = []
+let mut f2_parts = []
 f2_parts.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 700 220\" width=\"100%\">")
 // Left panel: Energy drift (log10 scale from -6 to 0)
 f2_parts.push("<rect x=\"8\" y=\"22\" width=\"336\" height=\"186\" rx=\"8\" fill=\"#0b1120\" stroke=\"#1e293b\"/>")
@@ -509,8 +509,8 @@ for g in 0..5 {
     f2_parts.push("<line x1=\"46\" y1=\"${fmt2(gy)}\" x2=\"332\" y2=\"${fmt2(gy)}\" stroke=\"#1e293b\" stroke-dasharray=\"3,3\"/>")
     f2_parts.push("<text x=\"41\" y=\"${fmt2(gy + 3.5)}\" text-anchor=\"end\" font-family=\"monospace\" font-size=\"9\" fill=\"#64748b\">1e${lbl}</text>")
 }
-let e_pts = []
-let v_pts = []
+let mut e_pts = []
+let mut v_pts = []
 let m1 = euler_drift.len()
 for i in 0..m1 {
     let x = 46.0 + (float(i) / float(m1 - 1)) * 286.0
@@ -537,7 +537,7 @@ for g in 0..5 {
 }
 // Equilibrium line Q = 1.0
 f2_parts.push("<line x1=\"394\" y1=\"110\" x2=\"680\" y2=\"110\" stroke=\"#fbbf24\" stroke-width=\"1.2\" stroke-dasharray=\"5,4\"/>")
-let q_pts = []
+let mut q_pts = []
 let m2 = virial_hist.len()
 for i in 0..m2 {
     let x = 394.0 + (float(i) / float(m2 - 1)) * 286.0
@@ -555,7 +555,7 @@ io.write_file("research/fig2_energy_virial.svg", fig2_svg)
 // ============================================================================
 // GENERATE FIGURE 3: Strong-Scaling Throughput Bar Chart SVG
 // ============================================================================
-let f3_parts = []
+let mut f3_parts = []
 f3_parts.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 700 210\" width=\"100%\">")
 f3_parts.push("<rect x=\"8\" y=\"22\" width=\"684\" height=\"178\" rx=\"8\" fill=\"#0b1120\" stroke=\"#1e293b\"/>")
 f3_parts.push("<text x=\"350\" y=\"14\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"11\" font-weight=\"600\" fill=\"currentColor\">N-Body Force Kernel Throughput (Million Interactions / sec, higher is better)</text>")
@@ -594,7 +594,7 @@ io.write_file("research/fig3_scaling.svg", fig3_svg)
 // ============================================================================
 let peak_thr = par_mints[3]
 let peak_sp = speedups[3]
-let md = []
+let mut md = []
 md.push("# Symplectic N-Body Galaxy Merger & Multi-Core Strong Scaling in Vanta")
 md.push("")
 md.push("*100% simulated, analyzed, plotted, and typeset by a single compiled Vanta `--opt` binary ([nbody_research.vanta](nbody_research.vanta)).*")
@@ -628,7 +628,7 @@ io.write_file("research/report.md", md.join("\n"))
 // ============================================================================
 // WRITE FULL SELF-CONTAINED HTML RESEARCH PAPER (for inline rendering!)
 // ============================================================================
-let html = []
+let mut html = []
 html.push("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>")
 html.push("* { box-sizing: border-box; margin: 0; padding: 0; }")
 html.push("body { font-family: var(--font-sans, system-ui, sans-serif); color: var(--foreground); font-size: 13px; line-height: 1.5; }")

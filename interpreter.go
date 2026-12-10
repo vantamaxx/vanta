@@ -6,6 +6,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"path/filepath"
 	"runtime"
@@ -642,8 +643,11 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 	switch t := iter.(type) {
 	case *VList:
 		// live iteration by index (mutations visible, Python-like)
-		for idx := 0; idx < len(t.Elems); idx++ {
-			item := t.Elems[idx]
+		for idx := 0; ; idx++ {
+			item, _, ok := t.GetNonNeg(idx)
+			if !ok {
+				break
+			}
 			benv := newEnv(env)
 			benv.define(d.Var, item)
 			if it.execLoopBodyEnv(d.Body, benv) == loopBreak {
@@ -656,9 +660,7 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 			items = append(items, string(r))
 		}
 	case *VDict:
-		for k := range t.M {
-			items = append(items, k)
-		}
+		items = append(items, t.sortedKeys()...)
 	default:
 		if iter == nil {
 			return
@@ -973,6 +975,9 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 		case "-":
 			switch n := v.(type) {
 			case int64:
+				if n == math.MinInt64 {
+					panic(rtErr(ex.GetSpan(), "integer overflow"))
+				}
 				return -n
 			case float64:
 				return -n
@@ -1091,8 +1096,8 @@ func (it *Interpreter) evalBinary(ex *BinaryExpr, env *Env) Value {
 		if ll, ok := lv.(*VList); ok {
 			if rl, ok := rv.(*VList); ok {
 				out := &VList{}
-				out.Elems = append(out.Elems, ll.Elems...)
-				out.Elems = append(out.Elems, rl.Elems...)
+				out.Elems = append(out.Elems, ll.Snapshot()...)
+				out.Elems = append(out.Elems, rl.Snapshot()...)
 				return out
 			}
 		}
@@ -1143,7 +1148,7 @@ func unwrapOption(v Value) (Value, bool) {
 func containsValue(container, item Value, span Span) Value {
 	switch t := container.(type) {
 	case *VList:
-		for _, e := range t.Elems {
+		for _, e := range t.Snapshot() {
 			if valuesEqual(e, item) {
 				return true
 			}
@@ -1154,8 +1159,7 @@ func containsValue(container, item Value, span Span) Value {
 		if !ok {
 			return false
 		}
-		_, found := t.M[hk]
-		return found
+		return t.Has(hk)
 	case string:
 		s, ok := item.(string)
 		if !ok {
@@ -1167,7 +1171,7 @@ func containsValue(container, item Value, span Span) Value {
 		if !ok {
 			return false
 		}
-		return t.M[hk]
+		return t.Has(hk)
 	case *VArray:
 		for _, e := range t.Elems() {
 			if valuesEqual(e, item) {
@@ -1266,13 +1270,11 @@ func indexValue(obj, idx Value, span Span) Value {
 		if !ok {
 			panic(rtErr(span, "list index must be int, got %s", typeNameOf(idx)))
 		}
-		if i < 0 {
-			i += int64(len(o.Elems))
+		v, n, inBounds := o.GetAt(i)
+		if !inBounds {
+			panic(rtErr(span, "list index out of range (len %d)", n))
 		}
-		if i < 0 || i >= int64(len(o.Elems)) {
-			panic(rtErr(span, "list index out of range (len %d)", len(o.Elems)))
-		}
-		return o.Elems[i]
+		return v
 	case string:
 		i, ok := toInt(idx)
 		if !ok {
@@ -1291,7 +1293,7 @@ func indexValue(obj, idx Value, span Span) Value {
 		if !ok {
 			panic(rtErr(span, "unhashable dict key type %s", typeNameOf(idx)))
 		}
-		if v, found := o.M[hk]; found {
+		if v, found := o.Get(hk); found {
 			return v
 		}
 		return nil
@@ -1337,10 +1339,27 @@ func indexValue(obj, idx Value, span Span) Value {
 
 func sliceValue(obj, lo, hi Value, span Span) Value {
 	checkArenaOf(obj, span)
+	if o, ok := obj.(*VList); ok {
+		loI, hiI := 0, 0
+		hasLo, hasHi := lo != nil, hi != nil
+		if hasLo {
+			v, ok := toInt(lo)
+			if !ok {
+				panic(rtErr(span, "slice bounds must be int"))
+			}
+			loI = int(v)
+		}
+		if hasHi {
+			v, ok := toInt(hi)
+			if !ok {
+				panic(rtErr(span, "slice bounds must be int"))
+			}
+			hiI = int(v)
+		}
+		return o.SliceBoundsCopy(hasLo, loI, hasHi, hiI)
+	}
 	n := 0
 	switch o := obj.(type) {
-	case *VList:
-		n = len(o.Elems)
 	case *VRawBuf:
 		checkArena(o.arena, span)
 		n = len(o.B)
@@ -1380,10 +1399,6 @@ func sliceValue(obj, lo, hi Value, span Span) Value {
 		loI = hiI
 	}
 	switch o := obj.(type) {
-	case *VList:
-		out := &VList{}
-		out.Elems = append(out.Elems, o.Elems[loI:hiI]...)
-		return out
 	case *VRawBuf:
 		return &VRawBuf{B: o.B[loI:hiI], arena: o.arena}
 	case string:
@@ -1401,20 +1416,17 @@ func setIndexValue(obj, idx, val Value, span Span) {
 		if !ok {
 			panic(rtErr(span, "list index must be int, got %s", typeNameOf(idx)))
 		}
-		if i < 0 {
-			i += int64(len(o.Elems))
+		n, inBounds := o.SetAt(i, val)
+		if !inBounds {
+			panic(rtErr(span, "list index out of range (len %d)", n))
 		}
-		if i < 0 || i >= int64(len(o.Elems)) {
-			panic(rtErr(span, "list index out of range (len %d)", len(o.Elems)))
-		}
-		o.Elems[i] = val
 		return
 	case *VDict:
 		hk, ok := hashKey(idx)
 		if !ok {
 			panic(rtErr(span, "unhashable dict key type %s", typeNameOf(idx)))
 		}
-		o.M[hk] = val
+		o.Set(hk, val)
 		return
 	case *VRawBuf:
 		checkArena(o.arena, span)
@@ -2099,7 +2111,11 @@ func matchPattern(pat Pattern, v Value, binds map[string]Value) bool {
 		return true
 	case *PatList:
 		lv, ok := v.(*VList)
-		if !ok || len(lv.Elems) != len(pp.Elems) {
+		if !ok {
+			return false
+		}
+		elems := lv.Snapshot()
+		if len(elems) != len(pp.Elems) {
 			return false
 		}
 		// snapshot binds in case of partial failure
@@ -2108,7 +2124,7 @@ func matchPattern(pat Pattern, v Value, binds map[string]Value) bool {
 			saved[k] = val
 		}
 		for i, ep := range pp.Elems {
-			if !matchPattern(ep, lv.Elems[i], binds) {
+			if !matchPattern(ep, elems[i], binds) {
 				for k := range binds {
 					delete(binds, k)
 				}

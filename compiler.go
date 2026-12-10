@@ -5,6 +5,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,6 +119,21 @@ const (
 	OpMakeCellRef    // arg=mut; pop val, push *VRef cell
 	OpDeref          // pop *VRef, push dereferenced value
 	OpStoreRef       // pop val, pop *VRef, store val, push val
+	OpForRangeInit
+	OpForRangeInitIncl
+	OpForRangeStep
+	OpForRangeStepIncl
+	OpAddLocalConst
+	OpAddLocal
+	OpParFor
+	OpSetLocalPop
+	OpReturnLocal
+	OpLocalAddConst
+	OpJumpIfLocalGeConst
+	OpJumpIfLocalGtConst
+	OpJumpIfLocalGeLocal
+	OpJumpIfLocalGtLocal
+	OpCallGlobal
 )
 
 // ---------- Program ----------
@@ -134,15 +150,22 @@ type ModuleInfo struct {
 }
 
 type Program struct {
-	HasSpawn     bool
-	Script       *VMFunction
-	Globals      []string
-	Methods      map[string]map[string]*VMFunction
-	Modules      []ModuleInfo
-	StructFields map[string][]string
+	HasSpawn       bool
+	HasParFor      bool
+	HasConcurrency bool
+	HasDrops       bool
+	HasFixedArrays bool
+	MutableGlobals []bool
+	Script         *VMFunction
+	Globals        []string
+	Methods        map[string]map[string]*VMFunction
+	Modules        []ModuleInfo
+	StructFields   map[string][]string
 
 	globalIdx   map[string]int
 	moduleCache map[string]int
+	mutGlobals  map[int]bool
+	defGlobals  map[int]int
 }
 
 func (p *Program) internGlobal(name string) int {
@@ -165,6 +188,38 @@ func (p *Program) rebuildIndexes() {
 	p.globalIdx = map[string]int{}
 	for i, n := range p.Globals {
 		p.globalIdx[n] = i
+	}
+	p.rebuildConstVals()
+}
+
+func (p *Program) rebuildConstVals() {
+	seen := map[*Chunk]bool{}
+	var walkFn func(fn *VMFunction)
+	walkFn = func(fn *VMFunction) {
+		if fn == nil || fn.Chunk == nil {
+			return
+		}
+		ch := fn.Chunk
+		if seen[ch] {
+			return
+		}
+		seen[ch] = true
+		ch.constVals = make([]vmVal, len(ch.Constants))
+		for i, c := range ch.Constants {
+			ch.constVals[i] = toVMVal(c)
+			if sub, ok := c.(*VMFunction); ok {
+				walkFn(sub)
+			}
+		}
+	}
+	walkFn(p.Script)
+	for _, mmap := range p.Methods {
+		for _, fn := range mmap {
+			walkFn(fn)
+		}
+	}
+	for _, mod := range p.Modules {
+		walkFn(mod.Proto)
 	}
 }
 
@@ -255,21 +310,29 @@ func (c *Compiler) here() int     { return len(c.chunk().Code) }
 
 func (c *Compiler) emit(op Opcode, arg int, span Span) int {
 	ip := len(c.chunk().Code)
-	c.chunk().Code = append(c.chunk().Code, Instr{Op: op, Arg: arg})
+	c.chunk().Code = append(c.chunk().Code, Instr{Op: op, Arg: int32(arg)})
 	line := span.Line
 	c.chunk().Lines = append(c.chunk().Lines, line)
 	return ip
 }
 
+func (c *Compiler) emit3(op Opcode, arg, arg2, arg3 int, span Span) int {
+	ip := len(c.chunk().Code)
+	c.chunk().Code = append(c.chunk().Code, Instr{Op: op, Arg: int32(arg), Arg2: int32(arg2), Arg3: int32(arg3)})
+	c.chunk().Lines = append(c.chunk().Lines, span.Line)
+	return ip
+}
+
 func (c *Compiler) emitAt(op Opcode, arg, line int) int {
 	ip := len(c.chunk().Code)
-	c.chunk().Code = append(c.chunk().Code, Instr{Op: op, Arg: arg})
+	c.chunk().Code = append(c.chunk().Code, Instr{Op: op, Arg: int32(arg)})
 	c.chunk().Lines = append(c.chunk().Lines, line)
 	return ip
 }
 
 func (c *Compiler) makeConstant(v Value) int {
 	c.chunk().Constants = append(c.chunk().Constants, v)
+	c.chunk().constVals = append(c.chunk().constVals, toVMVal(v))
 	return len(c.chunk().Constants) - 1
 }
 
@@ -284,7 +347,11 @@ func (c *Compiler) fail(span Span, format string, args ...interface{}) {
 
 func (c *Compiler) patchJump(at int) {
 	// jump target = current ip; offset relative to instruction after the jump
-	c.chunk().Code[at].Arg = c.here() - (at + 1)
+	c.chunk().Code[at].Arg = int32(c.here() - (at + 1))
+}
+
+func (c *Compiler) patchJumpArg3(at int) {
+	c.chunk().Code[at].Arg3 = int32(c.here() - (at + 1))
 }
 
 func (c *Compiler) emitJump(op Opcode, span Span) int {
@@ -323,6 +390,10 @@ func (c *Compiler) defineVarFromStack(name string, slot int, span Span) {
 		return
 	}
 	idx := c.globalIndex(name)
+	c.program.defGlobals[idx]++
+	if c.program.defGlobals[idx] > 1 {
+		c.program.mutGlobals[idx] = true
+	}
 	c.emit(OpDefineGlobal, idx, span)
 	if c.isTop && c.prefix != "" {
 		c.exports = append(c.exports, ExportRef{Name: name, Idx: idx})
@@ -343,8 +414,10 @@ func (c *Compiler) endScope(span Span) {
 		top := len(c.locals) - 1
 		if c.locals[top].Captured {
 			c.emit(OpCloseUpvalue, top, span)
-		} else {
+		} else if c.program.HasDrops {
 			c.emit(OpDropPop, 0, span)
+		} else {
+			c.emit(OpPop, 0, span)
 		}
 		c.locals = c.locals[:top]
 	}
@@ -376,8 +449,10 @@ func (c *Compiler) popLocalsAbove(count int, span Span) {
 	for i := len(c.locals) - 1; i >= count; i-- {
 		if c.locals[i].Captured {
 			c.emit(OpCloseUpvalue, i, span)
-		} else {
+		} else if c.program.HasDrops {
 			c.emit(OpDropPop, 0, span)
+		} else {
+			c.emit(OpPop, 0, span)
 		}
 	}
 }
@@ -449,7 +524,9 @@ func (c *Compiler) emitSetVar(name string, span Span) {
 		c.emit(OpSetUpvalue, idx, span)
 		return
 	}
-	c.emit(OpSetGlobal, c.globalIndex(name), span)
+	idx := c.globalIndex(name)
+	c.program.mutGlobals[idx] = true
+	c.emit(OpSetGlobal, idx, span)
 }
 
 // ----- function compilation -----
@@ -479,6 +556,9 @@ func (c *Compiler) compileFunctionContracts(params []string, body []Stmt, name s
 	}
 	child.function.NumParams = len(params)
 	child.function.IsGenerator = ContainsYield(body)
+	if child.function.IsGenerator {
+		c.program.HasConcurrency = true
+	}
 	for _, req := range reqs {
 		child.emitContractCheck(req, "requires")
 	}
@@ -520,6 +600,9 @@ func (c *Compiler) compileFunctionMode(params []string, body []Stmt, name string
 	}
 	child.function.NumParams = len(params)
 	child.function.IsGenerator = ContainsYield(body)
+	if child.function.IsGenerator {
+		c.program.HasConcurrency = true
+	}
 	child.compileFnBody(body)
 	return child.finish()
 }
@@ -572,6 +655,208 @@ func (c *Compiler) emitClosure(fn *VMFunction, span Span) {
 
 // ----- top-level entry -----
 
+func scanProgramFlags(p *Program, prog []Stmt) {
+	var scanType func(t *TypeExpr)
+	scanType = func(t *TypeExpr) {
+		if t == nil {
+			return
+		}
+		if t.Kind == TypFixedArray {
+			p.HasFixedArrays = true
+		}
+		for _, a := range t.Args {
+			scanType(a)
+		}
+	}
+	var scanPat func(pat Pattern)
+	scanPat = func(pat Pattern) {
+		switch pt := pat.(type) {
+		case *PatSome:
+			scanPat(pt.Inner)
+		case *PatOk:
+			scanPat(pt.Inner)
+		case *PatErr:
+			scanPat(pt.Inner)
+		case *PatList:
+			for _, e := range pt.Elems {
+				scanPat(e)
+			}
+		case *PatTuple:
+			for _, e := range pt.Elems {
+				scanPat(e)
+			}
+		case *PatStruct:
+			for _, f := range pt.Fields {
+				if f.Pat != nil {
+					scanPat(f.Pat)
+				}
+			}
+		case *PatEnum:
+			for _, a := range pt.Args {
+				scanPat(a)
+			}
+		}
+	}
+	var scanExpr func(e Expr)
+	var scanStmts func(stmts []Stmt)
+	scanExpr = func(e Expr) {
+		if e == nil {
+			return
+		}
+		switch ex := e.(type) {
+		case *ListLit:
+			for _, el := range ex.Elems {
+				scanExpr(el)
+			}
+		case *TupleLit:
+			for _, el := range ex.Elems {
+				scanExpr(el)
+			}
+		case *TryPropExpr:
+			scanExpr(ex.Expr)
+		case *DictLit:
+			for i := range ex.Keys {
+				scanExpr(ex.Keys[i])
+				scanExpr(ex.Values[i])
+			}
+		case *BinaryExpr:
+			scanExpr(ex.Left)
+			scanExpr(ex.Right)
+		case *UnaryExpr:
+			scanExpr(ex.Expr)
+		case *CallExpr:
+			scanExpr(ex.Fn)
+			for _, a := range ex.Args {
+				scanExpr(a)
+			}
+		case *IndexExpr:
+			scanExpr(ex.Obj)
+			scanExpr(ex.Index)
+		case *SliceExpr:
+			scanExpr(ex.Obj)
+			scanExpr(ex.Lo)
+			scanExpr(ex.Hi)
+		case *FieldExpr:
+			scanExpr(ex.Obj)
+		case *AssignExpr:
+			scanExpr(ex.Target)
+			scanExpr(ex.Value)
+		case *IfExpr:
+			scanExpr(ex.Cond)
+			scanStmts(ex.Then)
+			scanStmts(ex.Else)
+		case *BlockExpr:
+			scanStmts(ex.Stmts)
+		case *FnExpr:
+			for _, pr := range ex.Params {
+				scanType(pr.Type)
+			}
+			scanType(ex.RetType)
+			scanStmts(ex.Body)
+		case *MatchExpr:
+			scanExpr(ex.Scr)
+			for _, arm := range ex.Arms {
+				for _, pat := range arm.Patterns {
+					scanPat(pat)
+				}
+				scanExpr(arm.Guard)
+				scanExpr(arm.Body)
+			}
+		case *SpawnExpr:
+			scanStmts(ex.Body)
+		case *RecvExpr:
+			scanExpr(ex.Ch)
+		}
+	}
+	scanStmts = func(stmts []Stmt) {
+		for _, st := range stmts {
+			switch d := st.(type) {
+			case *ExprStmt:
+				scanExpr(d.Expr)
+			case *LetStmt:
+				scanType(d.Type)
+				scanExpr(d.Value)
+			case *LetTupleStmt:
+				scanExpr(d.Value)
+			case *FnDecl:
+				for _, pr := range d.Params {
+					scanType(pr.Type)
+				}
+				scanType(d.RetType)
+				for _, r := range d.Requires {
+					scanExpr(r)
+				}
+				for _, en := range d.Ensures {
+					scanExpr(en)
+				}
+				scanStmts(d.Body)
+			case *StructDecl:
+				for _, f := range d.Fields {
+					scanType(f.Type)
+				}
+			case *EnumDecl:
+				for _, v := range d.Variants {
+					for _, ft := range v.Fields {
+						scanType(ft)
+					}
+				}
+			case *InterfaceDecl:
+				for _, m := range d.Methods {
+					for _, pr := range m.Params {
+						scanType(pr.Type)
+					}
+					scanType(m.RetType)
+				}
+			case *ImplDecl:
+				for _, m := range d.Methods {
+					if m.Name == "drop" {
+						p.HasDrops = true
+					}
+					for _, pr := range m.Params {
+						scanType(pr.Type)
+					}
+					scanType(m.RetType)
+					for _, r := range m.Requires {
+						scanExpr(r)
+					}
+					for _, en := range m.Ensures {
+						scanExpr(en)
+					}
+					scanStmts(m.Body)
+				}
+			case *ImportStmt:
+				if !stdlibNames[d.Path] {
+					p.HasDrops = true
+					p.HasFixedArrays = true
+				}
+			case *ReturnStmt:
+				scanExpr(d.Value)
+			case *WhileStmt:
+				scanExpr(d.Cond)
+				scanStmts(d.Body)
+			case *ForStmt:
+				scanExpr(d.Iter)
+				scanStmts(d.Body)
+			case *UnsafeStmt:
+				scanStmts(d.Body)
+			case *YieldStmt:
+				scanExpr(d.Value)
+			case *DeferStmt:
+				scanExpr(d.Expr)
+			case *ThrowStmt:
+				scanExpr(d.Value)
+			case *TryStmt:
+				scanStmts(d.Body)
+				scanStmts(d.CatchBody)
+				scanStmts(d.Finally)
+			case *BlockStmt:
+				scanStmts(d.Stmts)
+			}
+		}
+	}
+	scanStmts(prog)
+}
+
 func CompileProgram(prog []Stmt, file, dir string) (result *Program, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -587,7 +872,10 @@ func CompileProgram(prog []Stmt, file, dir string) (result *Program, err error) 
 		Methods:      map[string]map[string]*VMFunction{},
 		StructFields: map[string][]string{},
 		moduleCache:  map[string]int{},
+		mutGlobals:   map[int]bool{},
+		defGlobals:   map[int]int{},
 	}
+	scanProgramFlags(p, prog)
 	for name := range builtinValues() {
 		p.internGlobal(name)
 	}
@@ -601,6 +889,12 @@ func CompileProgram(prog []Stmt, file, dir string) (result *Program, err error) 
 	c.emit(OpNil, 0, Span{File: file})
 	c.emit(OpReturn, 0, Span{File: file})
 	p.Script = c.finish()
+	p.MutableGlobals = make([]bool, len(p.Globals))
+	for idx := range p.mutGlobals {
+		if idx >= 0 && idx < len(p.MutableGlobals) {
+			p.MutableGlobals[idx] = true
+		}
+	}
 	return p, nil
 }
 
@@ -719,10 +1013,89 @@ func (c *Compiler) emitFinallyInline(span Span, minLoopDepth int) {
 	c.finallyStack = savedStack
 }
 
+func (c *Compiler) emitClone(expr Expr, span Span) {
+	if !c.program.HasFixedArrays {
+		return
+	}
+	switch ex := expr.(type) {
+	case *IntLit, *FloatLit, *BoolLit, *StringLit, *NilLit, *BinaryExpr:
+		return
+	case *UnaryExpr:
+		if ex.Op == "-" || ex.Op == "!" || ex.Op == "~" {
+			return
+		}
+	}
+	c.emit(OpClone, 0, span)
+}
+
+type condJump struct {
+	idx  int
+	arg3 bool
+}
+
+func (c *Compiler) compileCondJumpFalse(cond Expr, span Span) []condJump {
+	if be, ok := cond.(*BinaryExpr); ok {
+		switch be.Op {
+		case "&&":
+			left := c.compileCondJumpFalse(be.Left, span)
+			right := c.compileCondJumpFalse(be.Right, span)
+			return append(left, right...)
+		case "<", "<=":
+			if ve, okL := be.Left.(*VarExpr); okL {
+				if slot, okS := c.resolveLocal(ve.Name, span); okS && !c.locals[slot].Captured {
+					opConst := OpJumpIfLocalGeConst
+					opLocal := OpJumpIfLocalGeLocal
+					if be.Op == "<=" {
+						opConst = OpJumpIfLocalGtConst
+						opLocal = OpJumpIfLocalGtLocal
+					}
+					if il, okR := be.Right.(*IntLit); okR && il.Val >= -1<<31 && il.Val <= (1<<31)-1 {
+						idx := c.emit3(opConst, slot, int(il.Val), 0, span)
+						return []condJump{{idx: idx, arg3: true}}
+					}
+					if vr, okR := be.Right.(*VarExpr); okR {
+						if slotB, okSB := c.resolveLocal(vr.Name, span); okSB && !c.locals[slotB].Captured {
+							idx := c.emit3(opLocal, slot, slotB, 0, span)
+							return []condJump{{idx: idx, arg3: true}}
+						}
+					}
+				}
+			}
+		}
+	}
+	c.compileExpr(cond)
+	return []condJump{{idx: c.emitJump(OpJumpIfFalse, span)}}
+}
+
+func (c *Compiler) patchCondJumps(jumps []condJump) {
+	for _, j := range jumps {
+		if j.arg3 {
+			c.patchJumpArg3(j.idx)
+		} else {
+			c.patchJump(j.idx)
+		}
+	}
+}
+
 func (c *Compiler) compileStmt(st Stmt) {
 	span := st.GetSpan()
 	switch d := st.(type) {
 	case *ExprStmt:
+		if ae, ok := d.Expr.(*AssignExpr); ok {
+			if c.tryCompileFastLocalAssign(ae, true, span) {
+				return
+			}
+			if ae.Op == "=" {
+				if ve, ok2 := ae.Target.(*VarExpr); ok2 {
+					if slot, ok3 := c.resolveLocal(ve.Name, span); ok3 {
+						c.compileExpr(ae.Value)
+						c.emitClone(ae.Value, span)
+						c.emit(OpSetLocalPop, slot, span)
+						return
+					}
+				}
+			}
+		}
 		c.compileExpr(d.Expr)
 		c.emit(OpPop, 0, span)
 	case *LetStmt:
@@ -735,7 +1108,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 		if d.Type != nil && d.Type.Kind == TypFixedArray {
 			c.emit(OpToFixedArray, c.fixedArrayArg(d.Type), span)
 		} else {
-			c.emit(OpClone, 0, span)
+			c.emitClone(d.Value, span)
 		}
 		if d.Const {
 			if il, ok := d.Value.(*IntLit); ok {
@@ -760,7 +1133,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 			slot := c.declareVar(name)
 			c.emitGetVar(tmpName, span)
 			c.emit(OpTupleElem, i, span)
-			c.emit(OpClone, 0, span)
+			c.emitClone(nil, span)
 			c.defineVarFromStack(name, slot, span)
 		}
 	case *FnDecl:
@@ -842,7 +1215,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 				c.compileExpr(ce.Fn)
 				for _, a := range ce.Args {
 					c.compileExpr(a)
-					c.emit(OpClone, 0, span)
+					c.emitClone(a, span)
 				}
 				c.emit(OpTailCall, len(ce.Args), span)
 				// reached only when the VM declines the tail call because
@@ -851,12 +1224,20 @@ func (c *Compiler) compileStmt(st Stmt) {
 				return
 			}
 		}
+		if d.Value != nil && len(c.curEnsures) == 0 && len(c.finallyStack) == 0 && !c.program.HasFixedArrays {
+			if ve, ok := d.Value.(*VarExpr); ok {
+				if slot, ok2 := c.resolveLocal(ve.Name, span); ok2 {
+					c.emit(OpReturnLocal, slot, span)
+					return
+				}
+			}
+		}
 		if d.Value != nil {
 			c.compileExpr(d.Value)
 		} else {
 			c.emit(OpNil, 0, span)
 		}
-		c.emit(OpClone, 0, span)
+		c.emitClone(d.Value, span)
 		c.emitEnsuresChecks(span)
 		c.emitFinallyInline(span, 0)
 		c.emit(OpReturn, 0, span)
@@ -911,8 +1292,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 
 func (c *Compiler) compileWhile(d *WhileStmt, span Span) {
 	start := c.here()
-	c.compileExpr(d.Cond)
-	exitJump := c.emitJump(OpJumpIfFalse, span)
+	exits := c.compileCondJumpFalse(d.Cond, span)
 	entryCount := len(c.locals)
 	c.beginScope()
 	ctx := &loopCtx{startIP: start, entryCount: entryCount, bodyCount: len(c.locals), scopeDepth: c.scopeDepth}
@@ -921,7 +1301,7 @@ func (c *Compiler) compileWhile(d *WhileStmt, span Span) {
 	c.loops = c.loops[:len(c.loops)-1]
 	c.endScope(span)
 	c.emitLoop(start, span)
-	c.patchJump(exitJump)
+	c.patchCondJumps(exits)
 	for _, b := range ctx.breaks {
 		c.patchJump(b)
 	}
@@ -977,8 +1357,87 @@ func (c *Compiler) compileFor(d *ForStmt, span Span) {
 	}
 }
 
-// compileRangeFor compiles `for x in lo..hi` (or ..=) as a counting loop.
+// compileRangeFor compiles `for x in lo..hi` (or ..=) as a counting loop,
+// or as parallel chunks when d.Parallel is set.
 func (c *Compiler) compileRangeFor(d *ForStmt, call *CallExpr, inclusive bool, span Span) {
+	if d.Parallel && !bodyHasReturn(d.Body) {
+		c.program.HasParFor = true
+		c.program.HasConcurrency = true
+		c.compileExpr(call.Args[0])
+		c.compileExpr(call.Args[1])
+		child := newCompiler(c.program, c, fnFunction, "<par>", span, c.prefix, c.file, c.dir)
+		child.beginScope()
+		child.addLocal("") // slot 0
+		child.locals[0].Depth = child.scopeDepth
+		loSlot := child.addLocal("__par_lo")
+		child.locals[loSlot].Depth = child.scopeDepth
+		hiSlot := child.addLocal("__par_hi")
+		child.locals[hiSlot].Depth = child.scopeDepth
+		child.function.NumParams = 2
+		synthCall := &CallExpr{
+			Fn:   &VarExpr{Name: "__range"},
+			Args: []Expr{&VarExpr{Name: "__par_lo"}, &VarExpr{Name: "__par_hi"}},
+		}
+		synthFor := &ForStmt{
+			Var:      d.Var,
+			Iter:     synthCall,
+			Body:     d.Body,
+			Parallel: false,
+		}
+		synthFor.Pos = span
+		child.compileRangeFor(synthFor, synthCall, false, span)
+		child.emit(OpNil, 0, span)
+		child.emit(OpReturn, 0, span)
+		workerFn := child.finish()
+		c.emitClosure(workerFn, span)
+		inclArg := 0
+		if inclusive {
+			inclArg = 1
+		}
+		c.emit(OpParFor, inclArg, span)
+		return
+	}
+	if !bodyMayCapture(d.Body, d.Var) {
+		entryCount := len(c.locals)
+		c.beginScope()
+		varName := d.Var
+		if varName == "_" {
+			varName = "__for_idx"
+		}
+		varSlot := c.addLocal(varName)
+		c.compileExpr(call.Args[0])
+		c.locals[varSlot].Depth = c.scopeDepth
+		hiSlot := c.addLocal("__hi")
+		c.compileExpr(call.Args[1])
+		c.locals[hiSlot].Depth = c.scopeDepth
+
+		initOp := OpForRangeInit
+		stepOp := OpForRangeStep
+		if inclusive {
+			initOp = OpForRangeInitIncl
+			stepOp = OpForRangeStepIncl
+		}
+		initIdx := c.emit3(initOp, varSlot, hiSlot, 0, span)
+		loopStart := c.here()
+		bodyCount := len(c.locals)
+		c.beginScope()
+		ctx := &loopCtx{startIP: loopStart, entryCount: entryCount, bodyCount: bodyCount, scopeDepth: c.scopeDepth, isFor: true}
+		c.loops = append(c.loops, ctx)
+		c.compileStmts(d.Body)
+		c.loops = c.loops[:len(c.loops)-1]
+		c.endScope(span)
+		for _, cj := range ctx.continues {
+			c.patchJump(cj)
+		}
+		backOff := (c.here() + 1) - loopStart
+		c.emit3(stepOp, varSlot, hiSlot, backOff, span)
+		c.patchJumpArg3(initIdx)
+		c.endScope(span)
+		for _, b := range ctx.breaks {
+			c.patchJump(b)
+		}
+		return
+	}
 	entryCount := len(c.locals)
 	c.beginScope()
 	loSlot := c.addLocal("__lo")
@@ -1028,6 +1487,173 @@ func (c *Compiler) compileRangeFor(d *ForStmt, call *CallExpr, inclusive bool, s
 	}
 }
 
+func bodyHasReturn(stmts []Stmt) bool {
+	found := false
+	var walkS func([]Stmt)
+	var walkE func(Expr)
+	walkE = func(e Expr) {
+		if e == nil || found {
+			return
+		}
+		switch ex := e.(type) {
+		case *IfExpr:
+			walkE(ex.Cond)
+			walkS(ex.Then)
+			walkS(ex.Else)
+		case *BlockExpr:
+			walkS(ex.Stmts)
+		case *MatchExpr:
+			walkE(ex.Scr)
+			for _, a := range ex.Arms {
+				walkE(a.Guard)
+				walkE(a.Body)
+			}
+		}
+	}
+	walkS = func(list []Stmt) {
+		for _, st := range list {
+			if found {
+				return
+			}
+			switch d := st.(type) {
+			case *ReturnStmt:
+				found = true
+			case *ExprStmt:
+				walkE(d.Expr)
+			case *WhileStmt:
+				walkE(d.Cond)
+				walkS(d.Body)
+			case *ForStmt:
+				walkE(d.Iter)
+				walkS(d.Body)
+			case *BlockStmt:
+				walkS(d.Stmts)
+			case *UnsafeStmt:
+				walkS(d.Body)
+			case *TryStmt:
+				walkS(d.Body)
+				walkS(d.CatchBody)
+				walkS(d.Finally)
+			}
+		}
+	}
+	walkS(stmts)
+	return found
+}
+
+func bodyMayCapture(stmts []Stmt, _ string) bool {
+	found := false
+	var walkS func([]Stmt)
+	var walkE func(Expr)
+	walkE = func(e Expr) {
+		if e == nil || found {
+			return
+		}
+		switch ex := e.(type) {
+		case *FnExpr, *SpawnExpr:
+			found = true
+		case *BinaryExpr:
+			walkE(ex.Left)
+			walkE(ex.Right)
+		case *UnaryExpr:
+			if ex.Op == "&" || ex.Op == "&mut" {
+				found = true
+				return
+			}
+			walkE(ex.Expr)
+		case *AssignExpr:
+			walkE(ex.Target)
+			walkE(ex.Value)
+		case *CallExpr:
+			walkE(ex.Fn)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *IndexExpr:
+			walkE(ex.Obj)
+			walkE(ex.Index)
+		case *SliceExpr:
+			walkE(ex.Obj)
+			walkE(ex.Lo)
+			walkE(ex.Hi)
+		case *FieldExpr:
+			walkE(ex.Obj)
+		case *ListLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *TupleLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *DictLit:
+			for i := range ex.Keys {
+				walkE(ex.Keys[i])
+				walkE(ex.Values[i])
+			}
+		case *TryPropExpr:
+			walkE(ex.Expr)
+		case *IfExpr:
+			walkE(ex.Cond)
+			walkS(ex.Then)
+			walkS(ex.Else)
+		case *BlockExpr:
+			walkS(ex.Stmts)
+		case *MatchExpr:
+			walkE(ex.Scr)
+			for _, a := range ex.Arms {
+				walkE(a.Guard)
+				walkE(a.Body)
+			}
+		}
+	}
+	walkS = func(list []Stmt) {
+		for _, st := range list {
+			if found {
+				return
+			}
+			switch d := st.(type) {
+			case *FnDecl:
+				found = true
+			case *ExprStmt:
+				walkE(d.Expr)
+			case *LetStmt:
+				walkE(d.Value)
+			case *LetTupleStmt:
+				walkE(d.Value)
+			case *ReturnStmt:
+				walkE(d.Value)
+			case *ThrowStmt:
+				walkE(d.Value)
+			case *DeferStmt:
+				found = true
+			case *YieldStmt:
+				walkE(d.Value)
+			case *WhileStmt:
+				walkE(d.Cond)
+				walkS(d.Body)
+			case *ForStmt:
+				if d.Parallel {
+					found = true
+					return
+				}
+				walkE(d.Iter)
+				walkS(d.Body)
+			case *BlockStmt:
+				walkS(d.Stmts)
+			case *UnsafeStmt:
+				walkS(d.Body)
+			case *TryStmt:
+				walkS(d.Body)
+				walkS(d.CatchBody)
+				walkS(d.Finally)
+			}
+		}
+	}
+	walkS(stmts)
+	return found
+}
+
 func (c *Compiler) compileFinallyBlock(stmts []Stmt, span Span) {
 	c.beginScope()
 	c.compileStmts(stmts)
@@ -1059,7 +1685,7 @@ func (c *Compiler) compileTry(d *TryStmt, span Span) {
 	}
 	endJump := c.emitJump(OpJump, span)
 	catchIP := c.here()
-	c.chunk().Code[handlerPos].Arg = catchIP
+	c.chunk().Code[handlerPos].Arg = int32(catchIP)
 	if hasCatch {
 		c.beginScope()
 		catchName := d.CatchVar
@@ -1095,6 +1721,7 @@ func (c *Compiler) compileImport(d *ImportStmt, span Span) {
 	slot := c.declareVar(alias)
 	if d.Path == "net" || d.Path == "http" {
 		c.program.HasSpawn = true
+		c.program.HasConcurrency = true
 	}
 	if stdlibNames[d.Path] {
 		c.emit(OpImportStd, c.makeConstant(d.Path), span)
@@ -1141,7 +1768,7 @@ func (c *Compiler) compileExpr(e Expr) {
 	case *TupleLit:
 		for _, el := range ex.Elems {
 			c.compileExpr(el)
-			c.emit(OpClone, 0, span)
+			c.emitClone(el, span)
 		}
 		c.emit(OpBuildTuple, len(ex.Elems), span)
 	case *TryPropExpr:
@@ -1172,7 +1799,11 @@ func (c *Compiler) compileExpr(e Expr) {
 					c.emit(OpMakeUpvalRef, (idx<<1)|mutBit, span)
 					return
 				}
-				c.emit(OpMakeGlobalRef, (c.globalIndex(ve.Name)<<1)|mutBit, span)
+				idx := c.globalIndex(ve.Name)
+				if mutBit == 1 {
+					c.program.mutGlobals[idx] = true
+				}
+				c.emit(OpMakeGlobalRef, (idx<<1)|mutBit, span)
 				return
 			}
 			c.compileExpr(ex.Expr)
@@ -1213,13 +1844,12 @@ func (c *Compiler) compileExpr(e Expr) {
 	case *AssignExpr:
 		c.compileAssign(ex, span)
 	case *IfExpr:
-		c.compileExpr(ex.Cond)
-		jf := c.emitJump(OpJumpIfFalse, span)
+		jfs := c.compileCondJumpFalse(ex.Cond, span)
 		c.beginScope()
 		c.compileStmtsValue(ex.Then, span)
 		c.endScopeKeepValue(span)
 		jend := c.emitJump(OpJump, span)
-		c.patchJump(jf)
+		c.patchCondJumps(jfs)
 		if ex.Else != nil {
 			c.beginScope()
 			c.compileStmtsValue(ex.Else, span)
@@ -1296,6 +1926,7 @@ func (c *Compiler) compileExpr(e Expr) {
 		c.patchJump(jend)
 	case *SpawnExpr:
 		c.program.HasSpawn = true
+		c.program.HasConcurrency = true
 		fn := c.compileFunction(nil, ex.Body, "", span)
 		c.emitClosure(fn, span)
 		c.emit(OpSpawn, 0, span)
@@ -1365,6 +1996,24 @@ func (c *Compiler) compileBinary(ex *BinaryExpr, span Span) {
 		c.emit(OpSend, 0, span)
 		return
 	}
+	if ex.Op == "+" || ex.Op == "-" {
+		if ve, ok := ex.Left.(*VarExpr); ok {
+			if slot, ok2 := c.resolveLocal(ve.Name, span); ok2 && !c.locals[slot].Captured {
+				if il, ok3 := ex.Right.(*IntLit); ok3 && !(ex.Op == "-" && il.Val == math.MinInt64) {
+					delta := il.Val
+					subFlag := 0
+					if ex.Op == "-" {
+						delta = -delta
+						subFlag = 1
+					}
+					if delta >= -1<<31 && delta <= (1<<31)-1 {
+						c.emit3(OpLocalAddConst, slot, int(delta), subFlag, span)
+						return
+					}
+				}
+			}
+		}
+	}
 	c.compileExpr(ex.Left)
 	c.compileExpr(ex.Right)
 	switch ex.Op {
@@ -1418,7 +2067,7 @@ func (c *Compiler) compileCall(ex *CallExpr, span Span) {
 			c.emit(OpUnwrapOpt, 0, span)
 			for _, a := range ex.Args {
 				c.compileExpr(a)
-				c.emit(OpClone, 0, span)
+				c.emitClone(a, span)
 			}
 			c.emit(OpCallMethod, c.nameConstant(fe.Name)<<16|len(ex.Args), span)
 			jend := c.emitJump(OpJump, span)
@@ -1437,7 +2086,7 @@ func (c *Compiler) compileCall(ex *CallExpr, span Span) {
 			c.emit(OpGetField, c.nameConstant(fe.Name), span)
 			for _, a := range ex.Args {
 				c.compileExpr(a)
-				c.emit(OpClone, 0, span)
+				c.emitClone(a, span)
 			}
 			names := make([]string, len(ex.ArgNames))
 			copy(names, ex.ArgNames)
@@ -1446,23 +2095,35 @@ func (c *Compiler) compileCall(ex *CallExpr, span Span) {
 		}
 		for _, a := range ex.Args {
 			c.compileExpr(a)
-			c.emit(OpClone, 0, span)
-			c.emit(OpClone, 0, span)
+			c.emitClone(a, span)
 		}
 		c.emit(OpCallMethod, c.nameConstant(fe.Name)<<16|len(ex.Args), span)
 		return
-	}
-	c.compileExpr(ex.Fn)
-	for _, a := range ex.Args {
-		c.compileExpr(a)
-		c.emit(OpClone, 0, span)
-		c.emit(OpClone, 0, span)
 	}
 	hasNamed := false
 	for _, n := range ex.ArgNames {
 		if n != "" {
 			hasNamed = true
 		}
+	}
+	if !hasNamed {
+		if ve, ok := ex.Fn.(*VarExpr); ok {
+			if _, isLocal := c.resolveLocal(ve.Name, span); !isLocal {
+				if _, isUpval := c.resolveUpvalue(ve.Name); !isUpval {
+					for _, a := range ex.Args {
+						c.compileExpr(a)
+						c.emitClone(a, span)
+					}
+					c.emit3(OpCallGlobal, c.globalIndex(ve.Name), len(ex.Args), 0, span)
+					return
+				}
+			}
+		}
+	}
+	c.compileExpr(ex.Fn)
+	for _, a := range ex.Args {
+		c.compileExpr(a)
+		c.emitClone(a, span)
 	}
 	if hasNamed {
 		names := make([]string, len(ex.ArgNames))
@@ -1478,10 +2139,10 @@ func DumpChunk(ch *Chunk, indent string, sb *strings.Builder) {
 	for i, ins := range ch.Code {
 		arg := ""
 		if ins.Op == OpCallMethod {
-			if idx := ins.Arg >> 16; idx >= 0 && idx < len(ch.Constants) {
+			if idx := int(ins.Arg >> 16); idx >= 0 && idx < len(ch.Constants) {
 				arg = fmt.Sprintf(" ; %v argc=%d", ch.Constants[idx], ins.Arg&0xffff)
 			}
-		} else if ins.Arg >= 0 && ins.Arg < len(ch.Constants) {
+		} else if int(ins.Arg) >= 0 && int(ins.Arg) < len(ch.Constants) {
 			switch ins.Op {
 			case OpConstant, OpGetField, OpSetField, OpCallStructNames, OpJumpIfNotStructName, OpImportStd:
 				arg = fmt.Sprintf(" ; %v", ch.Constants[ins.Arg])
@@ -1499,7 +2160,44 @@ func DumpChunk(ch *Chunk, indent string, sb *strings.Builder) {
 	}
 }
 
+func (c *Compiler) tryCompileFastLocalAssign(ex *AssignExpr, isStmt bool, span Span) bool {
+	if ex.Op != "+=" && ex.Op != "-=" {
+		return false
+	}
+	ve, ok := ex.Target.(*VarExpr)
+	if !ok {
+		return false
+	}
+	slot, ok2 := c.resolveLocal(ve.Name, span)
+	if !ok2 || c.locals[slot].Captured {
+		return false
+	}
+	stmtFlag := 0
+	if isStmt {
+		stmtFlag = 1
+	}
+	if il, ok3 := ex.Value.(*IntLit); ok3 {
+		delta := il.Val
+		if ex.Op == "-=" {
+			delta = -delta
+		}
+		if delta >= -1<<31 && delta <= (1<<31)-1 {
+			c.emit3(OpAddLocalConst, slot, int(delta), stmtFlag, span)
+			return true
+		}
+	}
+	if ex.Op == "+=" {
+		c.compileExpr(ex.Value)
+		c.emit3(OpAddLocal, slot, stmtFlag, 0, span)
+		return true
+	}
+	return false
+}
+
 func (c *Compiler) compileAssign(ex *AssignExpr, span Span) {
+	if c.tryCompileFastLocalAssign(ex, false, span) {
+		return
+	}
 	compound := ex.Op != "="
 	binaryOp := func() Opcode {
 		switch ex.Op {
@@ -1538,7 +2236,7 @@ func (c *Compiler) compileAssign(ex *AssignExpr, span Span) {
 			return
 		}
 		c.compileExpr(ex.Value)
-		c.emit(OpClone, 0, span)
+		c.emitClone(ex.Value, span)
 		c.emitSetVar(tgt.Name, span)
 	case *UnaryExpr:
 		if tgt.Op == "*" {
@@ -1552,7 +2250,7 @@ func (c *Compiler) compileAssign(ex *AssignExpr, span Span) {
 				return
 			}
 			c.compileExpr(ex.Value)
-			c.emit(OpClone, 0, span)
+			c.emitClone(ex.Value, span)
 			c.emit(OpStoreRef, 0, span)
 			return
 		}
@@ -1571,7 +2269,7 @@ func (c *Compiler) compileAssign(ex *AssignExpr, span Span) {
 		}
 		c.compileExpr(tgt.Index)
 		c.compileExpr(ex.Value)
-		c.emit(OpClone, 0, span)
+		c.emitClone(ex.Value, span)
 		c.emit(OpSetIndex, 0, span)
 	case *FieldExpr:
 		c.compileExpr(tgt.Obj)
@@ -1584,7 +2282,7 @@ func (c *Compiler) compileAssign(ex *AssignExpr, span Span) {
 			return
 		}
 		c.compileExpr(ex.Value)
-		c.emit(OpClone, 0, span)
+		c.emitClone(ex.Value, span)
 		c.emit(OpSetField, c.nameConstant(tgt.Name), span)
 	default:
 		c.fail(span, "invalid assignment target")
@@ -1998,7 +2696,7 @@ func (c *Compiler) compileMatch(ex *MatchExpr, span Span) {
 
 // patchJumpTo patches a jump at `at` to absolute target `target`.
 func (c *Compiler) patchJumpTo(at, target int) {
-	c.chunk().Code[at].Arg = target - (at + 1)
+	c.chunk().Code[at].Arg = int32(target - (at + 1))
 }
 
 // compileDefer evaluates callee and args now, registers the call to run
@@ -2023,7 +2721,7 @@ func (c *Compiler) compileDefer(d *DeferStmt, span Span) {
 	}
 	for _, a := range call.Args {
 		c.compileExpr(a)
-		c.emit(OpClone, 0, span)
+		c.emitClone(a, span)
 	}
 	c.emit(OpDeferPush, len(call.Args), span)
 }

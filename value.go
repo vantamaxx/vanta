@@ -25,8 +25,154 @@ type Value = interface{}
 
 // VList is a list value (arena set when arena-allocated).
 type VList struct {
+	mu    sync.RWMutex
 	Elems []Value
 	arena *VArena
+}
+
+func (l *VList) Len() int {
+	l.mu.RLock()
+	n := len(l.Elems)
+	l.mu.RUnlock()
+	return n
+}
+
+func (l *VList) Snapshot() []Value {
+	l.mu.RLock()
+	cp := append([]Value(nil), l.Elems...)
+	l.mu.RUnlock()
+	return cp
+}
+
+func (l *VList) GetAt(idx int64) (Value, int, bool) {
+	l.mu.RLock()
+	n := len(l.Elems)
+	i := idx
+	if i < 0 {
+		i += int64(n)
+	}
+	if i < 0 || i >= int64(n) {
+		l.mu.RUnlock()
+		return nil, n, false
+	}
+	v := l.Elems[i]
+	l.mu.RUnlock()
+	return v, n, true
+}
+
+func (l *VList) GetNonNeg(idx int) (Value, int, bool) {
+	l.mu.RLock()
+	n := len(l.Elems)
+	if idx < 0 || idx >= n {
+		l.mu.RUnlock()
+		return nil, n, false
+	}
+	v := l.Elems[idx]
+	l.mu.RUnlock()
+	return v, n, true
+}
+
+func (l *VList) SetAt(idx int64, val Value) (int, bool) {
+	l.mu.Lock()
+	n := len(l.Elems)
+	i := idx
+	if i < 0 {
+		i += int64(n)
+	}
+	if i < 0 || i >= int64(n) {
+		l.mu.Unlock()
+		return n, false
+	}
+	l.Elems[i] = val
+	l.mu.Unlock()
+	return n, true
+}
+
+func (l *VList) Append(vs ...Value) {
+	l.mu.Lock()
+	l.Elems = append(l.Elems, vs...)
+	l.mu.Unlock()
+}
+
+func (l *VList) Pop() (Value, bool) {
+	l.mu.Lock()
+	if len(l.Elems) == 0 {
+		l.mu.Unlock()
+		return nil, false
+	}
+	v := l.Elems[len(l.Elems)-1]
+	l.Elems = l.Elems[:len(l.Elems)-1]
+	l.mu.Unlock()
+	return v, true
+}
+
+func (l *VList) ReverseCopy() *VList {
+	snap := l.Snapshot()
+	rev := make([]Value, len(snap))
+	for i := range snap {
+		rev[i] = snap[len(snap)-1-i]
+	}
+	return &VList{Elems: rev}
+}
+
+func (l *VList) SliceBoundsCopy(hasLo bool, lo int, hasHi bool, hi int) *VList {
+	l.mu.RLock()
+	n := len(l.Elems)
+	loI, hiI := 0, n
+	if hasLo {
+		loI = lo
+	}
+	if hasHi {
+		hiI = hi
+	}
+	if loI < 0 {
+		loI += n
+	}
+	if hiI < 0 {
+		hiI += n
+	}
+	if loI < 0 {
+		loI = 0
+	}
+	if hiI > n {
+		hiI = n
+	}
+	if loI > hiI {
+		loI = hiI
+	}
+	cp := append([]Value(nil), l.Elems[loI:hiI]...)
+	l.mu.RUnlock()
+	return &VList{Elems: cp}
+}
+
+func (l *VList) First() (Value, bool) {
+	l.mu.RLock()
+	if len(l.Elems) == 0 {
+		l.mu.RUnlock()
+		return nil, false
+	}
+	v := l.Elems[0]
+	l.mu.RUnlock()
+	return v, true
+}
+
+func (l *VList) Last() (Value, bool) {
+	l.mu.RLock()
+	if len(l.Elems) == 0 {
+		l.mu.RUnlock()
+		return nil, false
+	}
+	v := l.Elems[len(l.Elems)-1]
+	l.mu.RUnlock()
+	return v, true
+}
+
+func (l *VList) WithShuffle(fn func(n int, swap func(i, j int))) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fn(len(l.Elems), func(i, j int) {
+		l.Elems[i], l.Elems[j] = l.Elems[j], l.Elems[i]
+	})
 }
 
 // VTuple is an immutable fixed-arity tuple value: (a, b, ...).
@@ -52,11 +198,86 @@ func unwrapRef(v Value) Value {
 }
 
 type VDict struct {
+	mu    sync.RWMutex
 	M     map[interface{}]Value
 	arena *VArena
 }
 
 func newDict() *VDict { return &VDict{M: map[interface{}]Value{}} }
+
+func (d *VDict) Len() int {
+	d.mu.RLock()
+	n := len(d.M)
+	d.mu.RUnlock()
+	return n
+}
+
+func (d *VDict) Get(k interface{}) (Value, bool) {
+	d.mu.RLock()
+	v, ok := d.M[k]
+	d.mu.RUnlock()
+	return v, ok
+}
+
+func (d *VDict) Has(k interface{}) bool {
+	d.mu.RLock()
+	_, ok := d.M[k]
+	d.mu.RUnlock()
+	return ok
+}
+
+func (d *VDict) Set(k interface{}, v Value) {
+	d.mu.Lock()
+	d.M[k] = v
+	d.mu.Unlock()
+}
+
+func (d *VDict) Delete(k interface{}) bool {
+	d.mu.Lock()
+	_, ok := d.M[k]
+	if ok {
+		delete(d.M, k)
+	}
+	d.mu.Unlock()
+	return ok
+}
+
+func (d *VDict) Snapshot() map[interface{}]Value {
+	d.mu.RLock()
+	cp := make(map[interface{}]Value, len(d.M))
+	for k, v := range d.M {
+		cp[k] = v
+	}
+	d.mu.RUnlock()
+	return cp
+}
+
+type dictPair struct {
+	K Value
+	V Value
+}
+
+// sortedKeys returns d's keys in deterministic sorted order matching key string form.
+func (d *VDict) sortedKeys() []Value {
+	d.mu.RLock()
+	keys := make([]Value, 0, len(d.M))
+	for k := range d.M {
+		keys = append(keys, k)
+	}
+	d.mu.RUnlock()
+	sort.Slice(keys, func(i, j int) bool { return vantaStr(keys[i]) < vantaStr(keys[j]) })
+	return keys
+}
+
+func (d *VDict) sortedPairs() []dictPair {
+	snap := d.Snapshot()
+	pairs := make([]dictPair, 0, len(snap))
+	for k, v := range snap {
+		pairs = append(pairs, dictPair{K: k, V: v})
+	}
+	sort.Slice(pairs, func(i, j int) bool { return vantaStr(pairs[i].K) < vantaStr(pairs[j].K) })
+	return pairs
+}
 
 type StructTypeVal struct {
 	Name     string
@@ -127,6 +348,7 @@ type VReturnSignal struct{ Val Value }
 
 // VSet is a Vanta set value (insertion-ordered).
 type VSet struct {
+	mu    sync.RWMutex
 	M     map[interface{}]bool
 	Order []interface{}
 	arena *VArena
@@ -134,14 +356,72 @@ type VSet struct {
 
 func newSet() *VSet { return &VSet{M: map[interface{}]bool{}} }
 
+func (s *VSet) Len() int {
+	s.mu.RLock()
+	n := len(s.M)
+	s.mu.RUnlock()
+	return n
+}
+
+func (s *VSet) Has(v interface{}) bool {
+	s.mu.RLock()
+	ok := s.M[v]
+	s.mu.RUnlock()
+	return ok
+}
+
 // add inserts v (must be hashable, validated by caller). Returns true if new.
 func (s *VSet) add(v interface{}) bool {
+	s.mu.Lock()
 	if s.M[v] {
+		s.mu.Unlock()
 		return false
 	}
 	s.M[v] = true
 	s.Order = append(s.Order, v)
+	s.mu.Unlock()
 	return true
+}
+
+func (s *VSet) Delete(v interface{}) bool {
+	s.mu.Lock()
+	if !s.M[v] {
+		s.mu.Unlock()
+		return false
+	}
+	delete(s.M, v)
+	for i, e := range s.Order {
+		if e == v {
+			s.Order = append(s.Order[:i], s.Order[i+1:]...)
+			break
+		}
+	}
+	s.mu.Unlock()
+	return true
+}
+
+func (s *VSet) Clear() {
+	s.mu.Lock()
+	s.M = map[interface{}]bool{}
+	s.Order = nil
+	s.mu.Unlock()
+}
+
+func (s *VSet) SnapshotOrder() []interface{} {
+	s.mu.RLock()
+	cp := append([]interface{}(nil), s.Order...)
+	s.mu.RUnlock()
+	return cp
+}
+
+func (s *VSet) SnapshotMap() map[interface{}]bool {
+	s.mu.RLock()
+	cp := make(map[interface{}]bool, len(s.M))
+	for k, v := range s.M {
+		cp[k] = v
+	}
+	s.mu.RUnlock()
+	return cp
 }
 
 // VRegex is a compiled regular expression.
@@ -163,6 +443,7 @@ type VConn struct {
 type VHTTPServer struct {
 	Srv  *http.Server
 	Addr string
+	wg   *sync.WaitGroup
 }
 
 // VHTTPRequest is an inbound HTTP request passed to handlers.
@@ -303,10 +584,11 @@ func toFixedArrayValue(v Value, kind string, n int, span Span) (*VArray, error) 
 	}
 	switch t := v.(type) {
 	case *VList:
-		if len(t.Elems) != n {
-			return nil, rtErr(span, "fixed array length mismatch: expected %d, got %d", n, len(t.Elems))
+		elems := t.Snapshot()
+		if len(elems) != n {
+			return nil, rtErr(span, "fixed array length mismatch: expected %d, got %d", n, len(elems))
 		}
-		for _, e := range t.Elems {
+		for _, e := range elems {
 			if err := add(e); err != nil {
 				return nil, err
 			}
@@ -732,9 +1014,9 @@ func truthy(v Value) bool {
 	case string:
 		return t != ""
 	case *VList:
-		return len(t.Elems) > 0
+		return t.Len() > 0
 	case *VDict:
-		return len(t.M) > 0
+		return t.Len() > 0
 	case *VOption:
 		return t.Some
 	case *VRawBuf:
@@ -791,11 +1073,16 @@ func valuesEqual(a, b Value) bool {
 		return valuesEqual(av.Val, bv.Val)
 	case *VList:
 		bv, ok := b.(*VList)
-		if !ok || len(av.Elems) != len(bv.Elems) {
+		if !ok {
 			return false
 		}
-		for i := range av.Elems {
-			if !valuesEqual(av.Elems[i], bv.Elems[i]) {
+		ae := av.Snapshot()
+		be := bv.Snapshot()
+		if len(ae) != len(be) {
+			return false
+		}
+		for i := range ae {
+			if !valuesEqual(ae[i], be[i]) {
 				return false
 			}
 		}
@@ -815,11 +1102,16 @@ func valuesEqual(a, b Value) bool {
 		return valuesEqual(av.Get(), unwrapRef(b))
 	case *VDict:
 		bv, ok := b.(*VDict)
-		if !ok || len(av.M) != len(bv.M) {
+		if !ok {
 			return false
 		}
-		for k, v := range av.M {
-			bvv, ok := bv.M[k]
+		am := av.Snapshot()
+		bm := bv.Snapshot()
+		if len(am) != len(bm) {
+			return false
+		}
+		for k, v := range am {
+			bvv, ok := bm[k]
 			if !ok || !valuesEqual(v, bvv) {
 				return false
 			}
@@ -849,11 +1141,16 @@ func valuesEqual(a, b Value) bool {
 		return true
 	case *VSet:
 		bv, ok := b.(*VSet)
-		if !ok || len(av.M) != len(bv.M) {
+		if !ok {
 			return false
 		}
-		for k := range av.M {
-			if !bv.M[k] {
+		am := av.SnapshotMap()
+		bm := bv.SnapshotMap()
+		if len(am) != len(bm) {
+			return false
+		}
+		for k := range am {
+			if !bm[k] {
 				return false
 			}
 		}
@@ -1032,7 +1329,7 @@ func writeValueStr(sb *strings.Builder, v Value, quoted bool) {
 		}
 	case *VList:
 		sb.WriteString("[")
-		for i, e := range t.Elems {
+		for i, e := range t.Snapshot() {
 			if i > 0 {
 				sb.WriteString(", ")
 			}
@@ -1055,21 +1352,15 @@ func writeValueStr(sb *strings.Builder, v Value, quoted bool) {
 		writeValueStr(sb, t.Get(), quoted)
 	case *VDict:
 		// deterministic: sort keys by their string form
-		keys := make([]interface{}, 0, len(t.M))
-		for k := range t.M {
-			keys = append(keys, k)
-		}
-		sort.Slice(keys, func(i, j int) bool {
-			return vantaStr(keys[i]) < vantaStr(keys[j])
-		})
+		pairs := t.sortedPairs()
 		sb.WriteString("{")
-		for i, k := range keys {
+		for i, p := range pairs {
 			if i > 0 {
 				sb.WriteString(", ")
 			}
-			writeValueStr(sb, k, true)
+			writeValueStr(sb, p.K, true)
 			sb.WriteString(": ")
-			writeValueStr(sb, t.M[k], true)
+			writeValueStr(sb, p.V, true)
 		}
 		sb.WriteString("}")
 	case *VStruct:
@@ -1134,7 +1425,7 @@ func writeValueStr(sb *strings.Builder, v Value, quoted bool) {
 		sb.WriteString("<return>")
 	case *VSet:
 		sb.WriteString("{")
-		for i, e := range t.Order {
+		for i, e := range t.SnapshotOrder() {
 			if i > 0 {
 				sb.WriteString(", ")
 			}
@@ -1346,28 +1637,46 @@ func numericBinary(op string, a, b Value, span Span) (Value, error) {
 		if bi, bok := b.(int64); bok {
 			switch op {
 			case "+":
-				return ai + bi, nil
+				r, ok := checkedAdd64(ai, bi)
+				if !ok {
+					return nil, rtErr(span, "integer overflow")
+				}
+				return r, nil
 			case "-":
-				return ai - bi, nil
+				r, ok := checkedSub64(ai, bi)
+				if !ok {
+					return nil, rtErr(span, "integer overflow")
+				}
+				return r, nil
 			case "*":
-				return ai * bi, nil
+				r, ok := checkedMul64(ai, bi)
+				if !ok {
+					return nil, rtErr(span, "integer overflow")
+				}
+				return r, nil
 			case "/":
 				if bi == 0 {
 					return nil, rtErr(span, "division by zero")
+				}
+				if ai == math.MinInt64 && bi == -1 {
+					return nil, rtErr(span, "integer overflow")
 				}
 				return ai / bi, nil
 			case "%":
 				if bi == 0 {
 					return nil, rtErr(span, "modulo by zero")
 				}
+				if ai == math.MinInt64 && bi == -1 {
+					return nil, rtErr(span, "integer overflow")
+				}
 				return ai % bi, nil
 			case "**":
 				if bi < 0 {
 					return math.Pow(float64(ai), float64(bi)), nil
 				}
-				r := int64(1)
-				for i := int64(0); i < bi; i++ {
-					r *= ai
+				r, ok := checkedPow64(ai, bi)
+				if !ok {
+					return nil, rtErr(span, "integer overflow")
 				}
 				return r, nil
 			}
@@ -1413,10 +1722,16 @@ func bitBinary(op string, a, b Value, span Span) (Value, error) {
 		if bi < 0 {
 			return nil, rtErr(span, "negative shift count")
 		}
+		if bi >= 64 {
+			return nil, rtErr(span, "shift count out of range")
+		}
 		return ai << uint(bi), nil
 	case ">>":
 		if bi < 0 {
 			return nil, rtErr(span, "negative shift count")
+		}
+		if bi >= 64 {
+			return nil, rtErr(span, "shift count out of range")
 		}
 		return ai >> uint(bi), nil
 	}
@@ -1576,7 +1891,7 @@ func valueReferences(root, target Value) bool {
 				return false
 			}
 			seen[t] = true
-			for _, e := range t.Elems {
+			for _, e := range t.Snapshot() {
 				if visit(e) {
 					return true
 				}
@@ -1586,7 +1901,7 @@ func valueReferences(root, target Value) bool {
 				return false
 			}
 			seen[t] = true
-			for k, val := range t.M {
+			for k, val := range t.Snapshot() {
 				if visit(k) || visit(val) {
 					return true
 				}
@@ -1606,7 +1921,7 @@ func valueReferences(root, target Value) bool {
 				return false
 			}
 			seen[t] = true
-			for _, e := range t.Order {
+			for _, e := range t.SnapshotOrder() {
 				if visit(e) {
 					return true
 				}
@@ -1619,18 +1934,134 @@ func valueReferences(root, target Value) bool {
 	return visit(root)
 }
 
-// floatToIntSat converts a float to int64 the same way on every platform and
-// backend: truncate toward zero, saturate at the int64 range, NaN becomes 0.
-// A bare Go int64(f) conversion is implementation-defined when f is out of
-// range (it differs between amd64 and arm64).
-func floatToIntSat(f float64) int64 {
+func checkedAdd64(a, b int64) (int64, bool) {
+	r := a + b
+	return r, ((a ^ r) & (b ^ r)) >= 0
+}
+
+func checkedSub64(a, b int64) (int64, bool) {
+	r := a - b
+	return r, ((a ^ b) & (a ^ r)) >= 0
+}
+
+func checkedMul64(a, b int64) (int64, bool) {
+	if int64(int32(a)) == a && int64(int32(b)) == b {
+		return a * b, true
+	}
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a == math.MinInt64 && b == -1 || a == -1 && b == math.MinInt64 {
+		return 0, false
+	}
+	r := a * b
+	return r, r/a == b
+}
+
+func checkedPow64(base, exp int64) (int64, bool) {
+	if exp == 0 || base == 1 {
+		return 1, true
+	}
+	if base == -1 {
+		if exp&1 == 0 {
+			return 1, true
+		}
+		return -1, true
+	}
+	if base == 0 {
+		return 0, true
+	}
+	res := int64(1)
+	for exp > 0 {
+		if exp&1 != 0 {
+			var ok bool
+			res, ok = checkedMul64(res, base)
+			if !ok {
+				return 0, false
+			}
+		}
+		exp >>= 1
+		if exp > 0 {
+			var ok bool
+			base, ok = checkedMul64(base, base)
+			if !ok {
+				return 0, false
+			}
+		}
+	}
+	return res, true
+}
+
+// floatToIntChecked converts a finite float within [MinInt64, 2^63) to int64,
+// raising a runtime error on NaN, Inf, or out-of-range values.
+func floatToIntChecked(f float64, span Span) (int64, error) {
 	switch {
 	case f != f:
-		return 0
-	case f >= 9223372036854775808.0:
-		return math.MaxInt64
-	case f <= -9223372036854775808.0:
-		return math.MinInt64
+		return 0, rtErr(span, "cannot convert NaN to int")
+	case math.IsInf(f, 0):
+		return 0, rtErr(span, "cannot convert inf to int")
+	case f >= 9223372036854775808.0 || f < -9223372036854775808.0:
+		return 0, rtErr(span, "integer overflow")
 	}
-	return int64(f)
+	return int64(f), nil
+}
+
+// deepCopyValue implements copy(x): an independent deep copy of a value.
+// Lists, maps, sets, tuples, options, results, structs, enum values and typed
+// arrays are copied recursively; everything else (numbers, strings, functions,
+// handles such as channels, buffers and files) is returned as is.
+func deepCopyValue(v Value) Value {
+	switch x := v.(type) {
+	case *VRef:
+		return deepCopyValue(unwrapRef(x))
+	case *VList:
+		snap := x.Snapshot()
+		out := &VList{Elems: make([]Value, len(snap))}
+		for i, e := range snap {
+			out.Elems[i] = deepCopyValue(e)
+		}
+		return out
+	case *VTuple:
+		out := &VTuple{Elems: make([]Value, len(x.Elems))}
+		for i, e := range x.Elems {
+			out.Elems[i] = deepCopyValue(e)
+		}
+		return out
+	case *VDict:
+		out := newDict()
+		for k, e := range x.Snapshot() {
+			out.M[k] = deepCopyValue(e)
+		}
+		return out
+	case *VSet:
+		out := newSet()
+		for _, k := range x.SnapshotOrder() {
+			out.add(k)
+		}
+		return out
+	case *VStruct:
+		out := &VStruct{Type: x.Type, Fields: make([]Value, len(x.Fields))}
+		for i, e := range x.Fields {
+			out.Fields[i] = deepCopyValue(e)
+		}
+		return out
+	case *VEnumVal:
+		out := &VEnumVal{EnumName: x.EnumName, Variant: x.Variant, Fields: make([]Value, len(x.Fields))}
+		for i, e := range x.Fields {
+			out.Fields[i] = deepCopyValue(e)
+		}
+		return out
+	case *VOption:
+		if x.Some {
+			return &VOption{Some: true, Val: deepCopyValue(x.Val)}
+		}
+		return x
+	case *VResult:
+		return &VResult{Ok: x.Ok, Val: deepCopyValue(x.Val)}
+	case *VArray:
+		out := x.Clone()
+		out.arena = nil
+		return out
+	}
+	return v
 }

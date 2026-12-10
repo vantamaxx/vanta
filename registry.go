@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -102,8 +103,10 @@ type registryPackage struct {
 }
 
 type registryVersion struct {
-	VCS string `json:"vcs"`
-	Dir string `json:"dir,omitempty"`
+	VCS    string `json:"vcs,omitempty"`
+	Bundle string `json:"bundle,omitempty"`
+	SHA256 string `json:"sha256,omitempty"`
+	Dir    string `json:"dir,omitempty"`
 }
 
 func loadRegistryIndex() (*registryIndex, error) {
@@ -168,22 +171,27 @@ func splitBareSpec(spec string) (name, version string) {
 // resolveBareSpec looks up a bare package spec in the registry index.
 // Returns (fetchSource, packageName, subdir).
 func resolveBareSpec(spec string) (string, string, string, error) {
+	fetchSpec, name, subdir, _, _, err := resolveBareSpecEx(spec)
+	return fetchSpec, name, subdir, err
+}
+
+func resolveBareSpecEx(spec string) (fetchSpec, pkgName, subdir, version, expectedSHA string, err error) {
 	name, version := splitBareSpec(spec)
 	if err := secValidPkgName(name); err != nil {
-		return "", "", "", err
+		return "", "", "", "", "", err
 	}
 	if version != "" {
 		if err := secValidPkgVersion(version); err != nil {
-			return "", "", "", err
+			return "", "", "", "", "", err
 		}
 	}
 	idx, err := loadRegistryIndex()
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", "", err
 	}
 	pkg, ok := idx.Packages[name]
 	if !ok {
-		return "", "", "", fmt.Errorf("package %q not found in registry", name)
+		return "", "", "", "", "", fmt.Errorf("package %q not found in registry", name)
 	}
 	if version == "" {
 		version = pkg.Latest
@@ -195,16 +203,37 @@ func resolveBareSpec(spec string) (string, string, string, error) {
 			avail = append(avail, v)
 		}
 		sort.Strings(avail)
-		return "", "", "", fmt.Errorf("package %q has no version %q (available: %s)", name, version, strings.Join(avail, ", "))
-	}
-	if ver.VCS == "" {
-		return "", "", "", fmt.Errorf("package %q version %q has no vcs source", name, version)
+		return "", "", "", "", "", fmt.Errorf("package %q has no version %q (available: %s)", name, version, strings.Join(avail, ", "))
 	}
 	// The index is untrusted input: never let it steer paths on this machine.
 	if err := secValidSubdir(ver.Dir); err != nil {
-		return "", "", "", fmt.Errorf("registry entry for %q: %v", name, err)
+		return "", "", "", "", "", fmt.Errorf("registry entry for %q: %v", name, err)
 	}
-	return ver.VCS, name, ver.Dir, nil
+	src := os.Getenv("VANTA_REGISTRY")
+	isRemote := strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://")
+	if ver.Bundle != "" {
+		if !isRemote {
+			return "", "", "", "", "", fmt.Errorf("package %q version %q bundle requires an http(s) registry URL", name, version)
+		}
+		if !strings.HasPrefix(ver.Bundle, "/packages/") || strings.Contains(ver.Bundle, "..") || strings.ContainsAny(ver.Bundle, "\x00\r\n") {
+			return "", "", "", "", "", fmt.Errorf("invalid bundle path %q for %q", ver.Bundle, name)
+		}
+		bName, bVer, ok := strings.Cut(strings.TrimPrefix(ver.Bundle, "/packages/"), "/")
+		if !ok || strings.Contains(bVer, "/") || secValidPkgName(bName) != nil || secValidPkgVersion(bVer) != nil {
+			return "", "", "", "", "", fmt.Errorf("invalid bundle path %q for %q", ver.Bundle, name)
+		}
+		base := strings.TrimSuffix(strings.TrimSuffix(src, "/index.json"), "/")
+		return "vanta-bundle+" + base + ver.Bundle, name, ver.Dir, version, ver.SHA256, nil
+	}
+	if ver.VCS == "" {
+		return "", "", "", "", "", fmt.Errorf("package %q version %q has no vcs source", name, version)
+	}
+	if isRemote {
+		if strings.HasPrefix(ver.VCS, "file://") || secValidateGitSource(ver.VCS) != nil {
+			return "", "", "", "", "", fmt.Errorf("remote registry entry for %q cannot reference local or disallowed source %q", name, ver.VCS)
+		}
+	}
+	return ver.VCS, name, ver.Dir, version, ver.SHA256, nil
 }
 
 // cmdSearch lists registry packages matching an optional query.
@@ -365,28 +394,20 @@ func secNewRegistryHandler(dir, token string) http.Handler {
 			http.Error(w, "either files or vcs is required", http.StatusBadRequest)
 			return
 		}
-		if strings.HasPrefix(req.VCS, "-") || strings.ContainsAny(req.VCS, "\x00\r\n") {
+		if len(req.Files) == 0 {
+			if strings.HasPrefix(req.VCS, "file://") || secValidateGitSource(req.VCS) != nil {
+				http.Error(w, "invalid vcs source", http.StatusBadRequest)
+				return
+			}
+		} else if req.VCS != "" && (strings.HasPrefix(req.VCS, "-") || strings.ContainsAny(req.VCS, "\x00\r\n")) {
 			http.Error(w, "invalid vcs source", http.StatusBadRequest)
 			return
 		}
 		// Validate every file key before anything touches the disk.
-		cleaned := make(map[string]string, len(req.Files))
-		for rel, content := range req.Files {
-			local := filepath.FromSlash(rel)
-			if rel == "" || strings.ContainsRune(rel, 0) || !filepath.IsLocal(local) {
-				http.Error(w, fmt.Sprintf("invalid file path %q: must be a relative path inside the package", rel), http.StatusBadRequest)
-				return
-			}
-			clean := filepath.Clean(local)
-			if clean == "." {
-				http.Error(w, fmt.Sprintf("invalid file path %q", rel), http.StatusBadRequest)
-				return
-			}
-			if _, dup := cleaned[clean]; dup {
-				http.Error(w, fmt.Sprintf("duplicate file path %q", rel), http.StatusBadRequest)
-				return
-			}
-			cleaned[clean] = content
+		cleaned, ferr := secValidateBundleFiles(req.Files)
+		if ferr != nil {
+			http.Error(w, ferr.Error(), http.StatusBadRequest)
+			return
 		}
 
 		mu.Lock()
@@ -405,7 +426,7 @@ func secNewRegistryHandler(dir, token string) http.Handler {
 			http.Error(w, fmt.Sprintf("%s@%s is already published; versions are immutable, publish a new version instead", req.Name, req.Version), http.StatusConflict)
 			return
 		}
-		vcs := req.VCS
+		entry := registryVersion{VCS: req.VCS, Dir: req.Dir}
 		if len(cleaned) > 0 {
 			if err := os.MkdirAll(pkgRoot, 0755); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -438,17 +459,23 @@ func secNewRegistryHandler(dir, token string) http.Handler {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			if abs, err := filepath.Abs(pkgDir); err == nil {
-				vcs = abs
-			} else {
-				vcs = pkgDir
+			sum, err := hashPackageTree(pkgDir)
+			if err != nil {
+				os.RemoveAll(pkgDir)
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			entry = registryVersion{
+				Bundle: fmt.Sprintf("/packages/%s/%s", req.Name, req.Version),
+				SHA256: sum,
+				Dir:    req.Dir,
 			}
 		}
 		if pkg.Versions == nil {
 			pkg.Versions = map[string]registryVersion{}
 		}
 		pkg.Latest = req.Version
-		pkg.Versions[req.Version] = registryVersion{VCS: vcs, Dir: req.Dir}
+		pkg.Versions[req.Version] = entry
 		idx.Packages[req.Name] = pkg
 		out, _ := json.MarshalIndent(idx, "", "  ")
 		if err := os.MkdirAll(dir, 0755); err == nil {
@@ -466,7 +493,89 @@ func secNewRegistryHandler(dir, token string) http.Handler {
 			os.RemoveAll(pkgDir) // roll back the version we just staged
 		}
 	})
+	mux.HandleFunc("/packages/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		rest := strings.TrimPrefix(r.URL.Path, "/packages/")
+		name, ver, ok := strings.Cut(rest, "/")
+		if !ok || strings.Contains(ver, "/") || secValidPkgName(name) != nil || secValidPkgVersion(ver) != nil {
+			http.NotFound(w, r)
+			return
+		}
+		pkgDir := filepath.Join(dir, "packages", name, ver)
+		st, err := os.Stat(pkgDir)
+		if err != nil || !st.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		files := map[string]string{}
+		total := 0
+		err = filepath.WalkDir(pkgDir, func(path string, d fs.DirEntry, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			if d.Name() == ".git" {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			rel, rerr := filepath.Rel(pkgDir, path)
+			if rerr != nil {
+				return rerr
+			}
+			data, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return rerr
+			}
+			total += len(data)
+			if total > secRegistryMaxBody {
+				return errors.New("package bundle exceeds size limit")
+			}
+			files[filepath.ToSlash(rel)] = string(data)
+			return nil
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		out, err := json.Marshal(publishPayload{Name: name, Version: ver, Files: files})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if len(out) > secRegistryMaxBody {
+			http.Error(w, fmt.Sprintf("package bundle exceeds %d MiB", secRegistryMaxBody>>20), http.StatusRequestEntityTooLarge)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(out)
+	})
 	return mux
+}
+
+func secValidateBundleFiles(files map[string]string) (map[string]string, error) {
+	cleaned := make(map[string]string, len(files))
+	for rel, content := range files {
+		local := filepath.FromSlash(rel)
+		if rel == "" || strings.ContainsRune(rel, 0) || !filepath.IsLocal(local) {
+			return nil, fmt.Errorf("invalid file path %q: must be a relative path inside the package", rel)
+		}
+		clean := filepath.Clean(local)
+		if clean == "." {
+			return nil, fmt.Errorf("invalid file path %q", rel)
+		}
+		if _, dup := cleaned[clean]; dup {
+			return nil, fmt.Errorf("duplicate file path %q", rel)
+		}
+		cleaned[clean] = content
+	}
+	return cleaned, nil
 }
 
 // secIsLoopbackHost reports whether host only accepts local connections.
@@ -657,8 +766,9 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 	if pkg.Versions == nil {
 		pkg.Versions = map[string]registryVersion{}
 	}
+	sum, _ := hashPackageTree(absPkg)
 	pkg.Latest = version
-	pkg.Versions[version] = registryVersion{VCS: absPkg}
+	pkg.Versions[version] = registryVersion{VCS: absPkg, SHA256: sum}
 	idx.Packages[name] = pkg
 	os.MkdirAll(filepath.Dir(reg), 0755)
 	out, _ := json.MarshalIndent(&idx, "", "  ")

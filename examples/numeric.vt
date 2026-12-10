@@ -16,7 +16,7 @@ print(price * 2 + 1)
 print(decimal("0.1") + decimal("0.2"))
 
 // typed arrays
-let scores = array.i64([10, 20, 30, 40])
+let mut scores = array.i64([10, 20, 30, 40])
 scores.push(50)
 print(scores.sum(), scores.max())
 let weights = array.f64([1.5, 2.5, 3.0])

@@ -214,6 +214,12 @@ func (t *transpiler) genBuiltinCall(name string, ex *CallExpr, span Span) (strin
 		return "pWrapInt(" + raw(0) + ", 32, true)", true
 	case "uint64":
 		return "pWrapInt(" + raw(0) + ", 64, true)", true
+	case "wrapping_add":
+		return "pWrapAdd(" + convArg(0, tInt) + ", " + convArg(1, tInt) + ")", true
+	case "wrapping_sub":
+		return "pWrapSub(" + convArg(0, tInt) + ", " + convArg(1, tInt) + ")", true
+	case "wrapping_mul":
+		return "pWrapMul(" + convArg(0, tInt) + ", " + convArg(1, tInt) + ")", true
 	case "set":
 		return "pMakeSet(" + joinArgs() + ")", true
 	case "bigint":
@@ -258,6 +264,8 @@ func (t *transpiler) genBuiltinCall(name string, ex *CallExpr, span Span) (strin
 		return "vZip(" + raw(0) + ", " + raw(1) + ")", true
 	case "dbg":
 		return "pDbg(" + raw(0) + ")", true
+	case "copy":
+		return t.convert("pCopyAny(any("+raw(0)+"))", tAny, t.typesOf(ex)), true
 	}
 	return "", false
 }
@@ -381,7 +389,9 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 	if recvType == nil {
 		recvType = tAny
 	}
+	refCode := ""
 	if recvType.Kind == "ref" {
+		refCode = recvCode
 		recvCode = t.convert("vDeref("+recvCode+")", tAny, recvType.Elem)
 		recvType = recvType.Elem
 		if recvType == nil {
@@ -392,7 +402,9 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 		switch name {
 		case "alloc":
 			if len(ex.Args) == 1 {
-				return "pArenaAlloc(" + recvCode + ", " + t.genExpr(ex.Args[0]) + ")"
+				argT := t.typesOf(ex.Args[0])
+				argCode := t.convert(t.genExpr(ex.Args[0]), argT, argT)
+				return "pArenaAlloc(" + recvCode + ", " + argCode + ")"
 			}
 		case "free":
 			return "pArenaFree(" + recvCode + ")"
@@ -426,9 +438,6 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 	}
 	// struct methods / fields
 	if recvType.Kind == "struct" {
-		if t.curMod != nil && t.curMod.taints[fe] != 0 {
-			recvCode = "pArenaTouch(" + recvCode + ")"
-		}
 		gi := t.structInfoFor(recvType.Name, t.curMod.idx)
 		if gi != nil {
 			if sig, ok := gi.methods[name]; ok {
@@ -438,6 +447,25 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 				}
 				args := t.genCallArgs(ex, pts)
 				argStr := strings.Join(args, ", ")
+				if gi.pointer[name] && refCode != "" {
+					// self-mutating method through a reference: call it on the
+					// referent's value and store the result back through the
+					// reference
+					retGo, retKw, resDecl := "", "", ""
+					if sig.Ret != nil && sig.Ret.Kind != "void" {
+						retGo = " " + t.goType(sig.Ret)
+						retKw = "return __res"
+						resDecl = "__res := "
+					}
+					st := t.goType(recvType)
+					return "(func()" + retGo + " { __p := any(" + refCode + "); __r := vAssert[" + st + "](vDeref(__p)); " +
+						resDecl + "__r." + goFieldName(name) + "(" + argStr + "); if __pr, __ok := __p.(*VRef); __ok && __pr.Mut { __pr.Set(__r) }; " + retKw + " })()"
+				}
+				if gi.pointer[name] && !isVarExpr(fe.Obj) && t.addressableFieldPath(fe.Obj) && !strings.ContainsAny(recvCode, "()[") {
+					// a field path through struct values rooted at a variable
+					// is addressable in Go: the method modifies it in place
+					return recvCode + "." + goFieldName(name) + "(" + argStr + ")"
+				}
 				if gi.pointer[name] && !isVarExpr(fe.Obj) {
 					// self-mutating method on a non-variable receiver: call
 					// it on a copy; for an indexed element (whose Go value
@@ -460,8 +488,12 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 			if idx, ok := gi.fieldIdx[name]; ok {
 				f := gi.fields[idx]
 				if f.typ != nil && f.typ.Kind == "fn" {
+					rc := recvCode
+					if t.usesArena || (t.curMod != nil && t.curMod.taints[fe] != 0) {
+						rc = "pArenaTouch(" + rc + ")"
+					}
 					args := t.genCallArgs(ex, f.typ.Params)
-					return "(" + recvCode + "." + f.goName + ")(" + strings.Join(args, ", ") + ")"
+					return "(" + rc + "." + f.goName + ")(" + strings.Join(args, ", ") + ")"
 				}
 				t.fail(span, "native backend: field '%s' of %s is not callable", name, recvType.Name)
 			}
@@ -521,7 +553,7 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 		return recvCode + ".L.Addr().String()"
 	}
 	// typed array fast paths (native []int64/[]float64/[]byte locals)
-	if recvType.Kind == "array" && isVarExpr(fe.Obj) {
+	if !t.usesArena && recvType.Kind == "array" && isVarExpr(fe.Obj) {
 		elemGo := map[string]string{"i64": "int64", "f64": "float64", "u8": "int64"}[recvType.Name]
 		_ = elemGo
 		switch name {
@@ -610,6 +642,20 @@ func (t *transpiler) argRaw(ex *CallExpr, i int) string {
 func isCallExprNode(e Expr) bool {
 	_, ok := e.(*CallExpr)
 	return ok
+}
+
+// addressableFieldPath reports whether e is `v.f.g...` where every step
+// selects a field of a struct value (so the Go expression is addressable).
+func (t *transpiler) addressableFieldPath(e Expr) bool {
+	fe, ok := e.(*FieldExpr)
+	if !ok || fe.Optional {
+		return false
+	}
+	ot := t.effectiveRecvType(fe.Obj, t.typesOf(fe.Obj))
+	if ot == nil || ot.Kind != "struct" {
+		return false
+	}
+	return isVarExpr(fe.Obj) || t.addressableFieldPath(fe.Obj)
 }
 
 func isVarExpr(e Expr) bool {
@@ -1021,7 +1067,7 @@ func (t *transpiler) genField(ex *FieldExpr, span Span) string {
 		recvType = recvType.Elem
 	}
 	recvCode = t.structRecv(recvCode, recvType)
-	if t.curMod != nil && t.curMod.taints[ex] != 0 && recvType != nil && recvType.Kind == "struct" {
+	if recvType != nil && recvType.Kind == "struct" && (t.usesArena || (t.curMod != nil && t.curMod.taints[ex] != 0)) {
 		recvCode = "pArenaTouch(" + recvCode + ")"
 	}
 	if ex.Optional && recvType != nil && recvType.Kind == "none" {
@@ -1032,8 +1078,14 @@ func (t *transpiler) genField(ex *FieldExpr, span Span) string {
 		if recvType != nil && recvType.Kind == "option" {
 			innerT = recvType.Elem
 		}
-		core1 := t.fieldCore(t.assertFor("__t.Val", innerT), innerT, ex.Name, span)
-		core2 := t.fieldCore(t.assertFor("__r", innerT), innerT, ex.Name, span)
+		lhs1 := t.assertFor("__t.Val", innerT)
+		lhs2 := t.assertFor("__r", innerT)
+		if t.usesArena && innerT != nil && innerT.Kind == "struct" {
+			lhs1 = "pArenaTouch(" + lhs1 + ")"
+			lhs2 = "pArenaTouch(" + lhs2 + ")"
+		}
+		core1 := t.fieldCore(lhs1, innerT, ex.Name, span)
+		core2 := t.fieldCore(lhs2, innerT, ex.Name, span)
 		return "(func() any { __r := any(" + recvCode + "); switch __t := __r.(type) { case nil: return nil; case VOption: if !__t.Some { return nil }; return " + core1 + "; default: return " + core2 + " } })()"
 	}
 	return t.fieldCore(recvCode, recvType, ex.Name, span)
@@ -1094,11 +1146,14 @@ func (t *transpiler) fieldCore(recvCode string, recvType *VType, name string, sp
 			return recvCode + "." + gn
 		}
 	}
-	switch name {
-	case "year", "month", "day", "hour", "minute", "second", "method", "path", "headers", "body", "status":
-		if recvType == nil || recvType.Kind == "any" || recvType.Kind == "datetime" {
+	if recvType != nil && recvType.Kind == "datetime" {
+		switch name {
+		case "year", "month", "day", "hour", "minute", "second":
 			return "vGetProp(" + recvCode + ", " + strconv.Quote(name) + ")"
 		}
+	}
+	if recvType == nil || recvType.Kind == "any" || recvType.Kind == "typevar" {
+		return "vGetProp(" + recvCode + ", " + strconv.Quote(name) + ")"
 	}
 	t.fail(span, "native backend: field access '%s' on %s is not supported", name, recvType)
 	return "nil"

@@ -24,7 +24,7 @@ fn mandelbrot_iter(cx: float, cy: float, max_it: int) -> int
 // 1. Render crisp ASCII Mandelbrot preview using `par for`
 let pw = 68
 let ph = 22
-let preview = array.i64([])
+let mut preview = array.i64([])
 for _ in 0..(pw * ph) { preview.push(0) }
 
 par for py in 0..ph {
@@ -52,8 +52,8 @@ for py in 0..ph {
 // 2. Benchmark 1000 x 600 grid (600,000 pixels x 200 max iters): sequential vs `par for`
 let bw = 1000
 let bh = 600
-let grid_seq = array.i64([])
-let grid_par = array.i64([])
+let mut grid_seq = array.i64([])
+let mut grid_par = array.i64([])
 for _ in 0..(bw * bh) {
     grid_seq.push(0)
     grid_par.push(0)

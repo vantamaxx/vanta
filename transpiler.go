@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -770,6 +773,10 @@ func zeroGo(t *transpiler, typ *VType) string {
 	return "nil"
 }
 
+// anyIIFEPrefix starts every generated closure call whose Go result type is
+// `any` regardless of the expression's static Vanta type.
+const anyIIFEPrefix = "(func() any {"
+
 // convert adapts an expression of type `from` to a required type `to`.
 func (t *transpiler) convert(code string, from, to *VType) string {
 	if to == nil || to.Kind == "any" || to.Kind == "void" {
@@ -834,11 +841,30 @@ func (t *transpiler) convert(code string, from, to *VType) string {
 		}
 	}
 	if from.Kind == "int" && to.Kind == "float" {
+		if isAnyReturningCall(code) {
+			return "vAsFloat64(" + code + ")"
+		}
 		return "float64(" + code + ")"
 	}
 	if from.Kind == to.Kind {
 		if strings.HasPrefix(code, "pArenaAlloc(") {
 			return "*(" + code + ")"
+		}
+		if isAnyReturningCall(code) {
+			switch to.Kind {
+			case "int":
+				return "vAsInt64(" + code + ")"
+			case "float":
+				return "vAsFloat64(" + code + ")"
+			case "string":
+				return "vAsString(" + code + ")"
+			case "bool":
+				return "vAsBool(" + code + ")"
+			}
+			if gt := t.goType(to); gt != "any" {
+				return "vAssert[" + gt + "](" + code + ")"
+			}
+			return code
 		}
 		// Some generators produce `any`-typed Go values (vCallMethod,
 		// vIndex, prelude helpers, ...) even when the Vanta type is
@@ -1275,7 +1301,9 @@ func (t *transpiler) genFunctionLike(m *nativeModule, params []fnParam, body []S
 	t.popScope()
 	bodyStr := b.String()
 	if isGen {
-		bodyStr = "__genCh := make(chan any)\n__gen := &VGenerator{Ch: __genCh, Stop: make(chan struct{})}\n__genStop := __gen.Stop\ngo func() {\ndefer close(__genCh)\ndefer func() { if r := recover(); r != nil { if ve, ok := r.(VThrow); ok { __gen.Err = ve.Val } else { __gen.Err = fmt.Sprintf(\"%v\", r) } } }()\n" + bodyStr + "}()\nreturn __gen\n"
+		// The body runs on its own goroutine but strictly alternates with
+		// its consumer (see awaitResume/pGenYield in the prelude).
+		bodyStr = "__gen := pNewGen()\ngo func() {\ndefer close(__gen.Ch)\ndefer func() { pGenFinish(__gen, recover()) }()\n__gen.awaitResume()\n" + bodyStr + "}()\nreturn __gen\n"
 	}
 	t.w = savedW
 	t.scopes = savedScopes

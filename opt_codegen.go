@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -42,6 +45,110 @@ const optRuntimeHeader = `#if defined(__APPLE__)
 #include <unistd.h>
 #include <setjmp.h>
 
+// ---- Strings (value slice: zero-copy pass & O(1) byte len) ----
+typedef struct {
+    const char* data;
+    int64_t len;
+} VStr;
+
+static inline VStr v_str_lit(const char* s, int64_t len) {
+    VStr r = {s, len};
+    return r;
+}
+
+// ---- Zero-GC Exception Stack (try / catch / throw) ----
+// Handler frames live on the C stack of the function containing the try and
+// are chained per thread, so nesting depth is unbounded and a throw on a
+// par-for worker thread can never jump into another thread's frame.
+typedef struct VTry { jmp_buf jb; struct VTry* prev; } VTry;
+static _Thread_local VTry* vrt_try_top = NULL;
+static _Thread_local VStr v_exc_msg;
+static _Thread_local const char* vrt_exc_kind = "uncaught exception: ";
+// Locals mutated inside a try body have their address published here so the C
+// compiler must keep them in memory across setjmp/longjmp (no stale registers).
+static _Thread_local void* volatile vrt_escape_sink;
+#define V_KEEP(p) (vrt_escape_sink = (void*)(p))
+
+__attribute__((noinline, cold, noreturn))
+static void vrt_raise(VStr msg, const char* uncaught_prefix) {
+    VTry* t = vrt_try_top;
+    if (t) {
+        v_exc_msg = msg;
+        vrt_exc_kind = uncaught_prefix;
+        vrt_try_top = t->prev;
+        longjmp(t->jb, 1);
+    }
+    fflush(stdout);
+    fprintf(stderr, "%s%.*s\n", uncaught_prefix, (int)msg.len, msg.data);
+    exit(1);
+}
+__attribute__((noinline, cold, noreturn))
+static void v_throw_str(VStr msg) { vrt_raise(msg, "uncaught exception: "); }
+__attribute__((noinline, cold, noreturn))
+static void vrt_rt_error(const char* msg) { vrt_raise(v_str_lit(msg, (int64_t)strlen(msg)), "runtime error: "); }
+__attribute__((noinline, cold, noreturn))
+static void vrt_contract_fail(const char* msg, int64_t len) { vrt_raise(v_str_lit(msg, len), ""); }
+__attribute__((noinline, cold, noreturn))
+static void vrt_die(const char* msg) {
+    fflush(stdout);
+    fprintf(stderr, "%s\n", msg);
+    exit(1);
+}
+
+// ---- Checked indexing: one unsigned compare on the hot path ----
+__attribute__((noinline, cold))
+static int64_t vrt_idx_slow(int64_t i, int64_t len, int kind) {
+    if (i < 0 && i + len >= 0) return i + len; // negative index counts from the end
+    static const char* const names[3] = {"list", "array", "bytes"};
+    char* p = (char*)malloc(80);
+    if (!p) vrt_die("out of memory");
+    int n = snprintf(p, 80, "%s index out of range (len %lld)", names[kind], (long long)len);
+    vrt_raise(v_str_lit(p, n), "runtime error: ");
+}
+static inline int64_t vrt_idx(int64_t i, int64_t len, int kind) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)len, 0)) return vrt_idx_slow(i, len, kind);
+    return i;
+}
+// Byte-range check for raw buffer multi-byte accessors (no negative offsets).
+static inline int64_t vrt_raw_off(int64_t off, int64_t width, int64_t len) {
+    if (__builtin_expect(off < 0 || off > len - width, 0)) (void)vrt_idx_slow(len, len, 2);
+    return off;
+}
+
+// ---- Defined integer semantics (wrapping; checked division and shifts) ----
+static inline int64_t vrt_idiv(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) vrt_rt_error("division by zero");
+    if (__builtin_expect(b == -1, 0)) return (int64_t)(0u - (uint64_t)a);
+    return a / b;
+}
+static inline int64_t vrt_imod(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) vrt_rt_error("modulo by zero");
+    if (__builtin_expect(b == -1, 0)) return 0;
+    return a % b;
+}
+static inline int64_t vrt_shl(int64_t a, int64_t b) {
+    if (__builtin_expect((uint64_t)b >= 64u, 0)) {
+        if (b < 0) vrt_rt_error("negative shift count");
+        return 0;
+    }
+    return (int64_t)((uint64_t)a << b);
+}
+static inline int64_t vrt_shr(int64_t a, int64_t b) {
+    if (__builtin_expect((uint64_t)b >= 64u, 0)) {
+        if (b < 0) vrt_rt_error("negative shift count");
+        return a < 0 ? -1 : 0;
+    }
+    return a >> b;
+}
+static inline int64_t vrt_iabs(int64_t a) { return a < 0 ? (int64_t)(0u - (uint64_t)a) : a; }
+// float -> int: truncates, saturates at the int64 range, NaN -> 0.
+static inline int64_t vrt_f2i(double d) {
+    if (d != d) return 0;
+    if (d >= 9223372036854775808.0) return INT64_MAX;
+    if (d <= -9223372036854775808.0) return INT64_MIN;
+    return (int64_t)d;
+}
+
 // ---- Bump arena for ultra-fast zero-free string & buffer allocations ----
 typedef struct VChunk {
     struct VChunk* next;
@@ -58,12 +165,12 @@ typedef struct {
 static VArena v_str_arena = {NULL, false};
 
 static inline void* v_arena_alloc_raw(VArena* a, size_t n) {
-    if (a->freed) { fprintf(stderr, "error: use of freed arena\n"); exit(1); }
+    if (a->freed) vrt_rt_error("use of freed arena");
     size_t align_n = (n + 7u) & ~7u;
     if (!a->cur || a->cur->used + align_n > a->cur->cap) {
         size_t cap = align_n > (4u * 1024u * 1024u) ? align_n : (4u * 1024u * 1024u);
         VChunk* ch = (VChunk*)malloc(sizeof(VChunk) + cap);
-        if (!ch) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!ch) vrt_die("out of memory");
         ch->next = a->cur;
         ch->cap = cap;
         ch->used = 0;
@@ -89,17 +196,6 @@ static inline void v_arena_free(VArena* a) {
     }
     a->cur = NULL;
     a->freed = true;
-}
-
-// ---- Strings (value slice: zero-copy pass & O(1) byte len) ----
-typedef struct {
-    const char* data;
-    int64_t len;
-} VStr;
-
-static inline VStr v_str_lit(const char* s, int64_t len) {
-    VStr r = {s, len};
-    return r;
 }
 
 static const char v_digits200[201] =
@@ -143,10 +239,86 @@ static inline VStr v_i64_str(int64_t v) {
     return v_str_lit(p, n);
 }
 
+// Shortest round-trip float formatting, identical to the interpreter
+// (Go strconv 'g' with precision -1): exponent form when exp < -4 || exp >= 6.
+static int vrt_f64_to_buf(double v, char* out) {
+    if (v != v) { memcpy(out, "nan", 3); return 3; }
+    if (v > 1.7976931348623157e308) { memcpy(out, "inf", 3); return 3; }
+    if (v < -1.7976931348623157e308) { memcpy(out, "-inf", 4); return 4; }
+    char e[48];
+    if (v != 0 && v > -2.2250738585072014e-308 && v < 2.2250738585072014e-308) {
+        // Subnormals carry fewer than 15 significant digits: search upwards.
+        for (int p = 0; p <= 16; p++) {
+            snprintf(e, sizeof e, "%.*e", p, v);
+            if (strtod(e, NULL) == v) break;
+        }
+    } else {
+        // Normal doubles: a 15-digit rendering that round-trips is the shortest
+        // one once trailing zeros are trimmed; otherwise 16 or 17 digits.
+        snprintf(e, sizeof e, "%.14e", v);
+        if (strtod(e, NULL) != v) {
+            snprintf(e, sizeof e, "%.15e", v);
+            if (strtod(e, NULL) != v) snprintf(e, sizeof e, "%.16e", v);
+        }
+    }
+    const char* s = e;
+    char* o = out;
+    if (*s == '-') { *o++ = '-'; s++; }
+    char dig[24];
+    int nd = 0;
+    for (; *s && *s != 'e'; s++) {
+        if (*s >= '0' && *s <= '9') dig[nd++] = *s;
+    }
+    int ex = (*s == 'e') ? atoi(s + 1) : 0;
+    while (nd > 1 && dig[nd - 1] == '0') nd--;
+    if (ex < -4 || ex >= 6) {
+        *o++ = dig[0];
+        if (nd > 1) { *o++ = '.'; memcpy(o, dig + 1, (size_t)(nd - 1)); o += nd - 1; }
+        *o++ = 'e';
+        *o++ = ex < 0 ? '-' : '+';
+        int ax = ex < 0 ? -ex : ex;
+        if (ax >= 100) { *o++ = (char)('0' + ax / 100); ax %= 100; }
+        *o++ = (char)('0' + ax / 10);
+        *o++ = (char)('0' + ax % 10);
+    } else if (ex >= 0) {
+        for (int i = 0; i <= ex; i++) *o++ = i < nd ? dig[i] : '0';
+        if (nd > ex + 1) { *o++ = '.'; memcpy(o, dig + ex + 1, (size_t)(nd - ex - 1)); o += nd - ex - 1; }
+    } else {
+        *o++ = '0'; *o++ = '.';
+        for (int i = 0; i < -ex - 1; i++) *o++ = '0';
+        memcpy(o, dig, (size_t)nd); o += nd;
+    }
+    return (int)(o - out);
+}
+
 static inline VStr v_f64_str(double v) {
-    char* p = (char*)v_arena_alloc_raw(&v_str_arena, 40);
-    int n = snprintf(p, 40, "%.15g", v);
+    char* p = (char*)v_arena_alloc_raw(&v_str_arena, 48);
+    int n = vrt_f64_to_buf(v, p);
+    p[n] = '\0';
     return v_str_lit(p, n);
+}
+
+// Strings are indexed and measured in Unicode code points, like the interpreter.
+static inline int64_t vrt_str_rune_len(VStr s) {
+    int64_t n = 0;
+    for (int64_t i = 0; i < s.len; i++) n += ((unsigned char)s.data[i] & 0xC0) != 0x80;
+    return n;
+}
+static VStr vrt_str_at(VStr s, int64_t i) {
+    int64_t n = vrt_str_rune_len(s);
+    if (i < 0) i += n;
+    if (i < 0 || i >= n) vrt_rt_error("string index out of range");
+    int64_t pos = 0, k = 0;
+    if (n == s.len) {
+        pos = i;
+    } else {
+        for (; pos < s.len; pos++) {
+            if (((unsigned char)s.data[pos] & 0xC0) != 0x80) { if (k == i) break; k++; }
+        }
+    }
+    int64_t end = pos + 1;
+    while (end < s.len && ((unsigned char)s.data[end] & 0xC0) == 0x80) end++;
+    return v_str_lit(s.data + pos, end - pos);
 }
 
 static inline VStr v_bool_str(bool v) {
@@ -236,7 +408,7 @@ static inline NAME NAME##_push(NAME* v, T x) { \
     return *v; \
 } \
 static inline T NAME##_pop(NAME* v) { \
-    if (v->len == 0) { fprintf(stderr, "pop from empty list\n"); exit(1); } \
+    if (v->len == 0) vrt_rt_error("pop from empty list"); \
     return v->data[--v->len]; \
 }
 
@@ -306,7 +478,7 @@ static inline VVec_i64 v_simd_i64x4(int64_t a, int64_t b, int64_t c, int64_t d) 
 }
 
 static inline double v_simd_dot(VVec_f64 av, VVec_f64 bv) {
-    if (av.len != bv.len) { fprintf(stderr, "simd.dot: length mismatch\n"); exit(1); }
+    if (av.len != bv.len) vrt_rt_error("simd.dot: length mismatch");
     const double* restrict a = av.data;
     const double* restrict b = bv.data;
     int64_t i = 0, n = av.len;
@@ -326,7 +498,7 @@ static inline double v_simd_dot(VVec_f64 av, VVec_f64 bv) {
 static inline double v_simd_sum(VVec_f64 av) { return v_vec_f64_sum(av); }
 
 static inline VVec_f64 v_simd_add(VVec_f64 av, VVec_f64 bv) {
-    if (av.len != bv.len) { fprintf(stderr, "simd.add: length mismatch\n"); exit(1); }
+    if (av.len != bv.len) vrt_rt_error("simd.add: length mismatch");
     int64_t n = av.len;
     VVec_f64 out = {(double*)malloc((size_t)n * sizeof(double)), n, n};
     const double* restrict a = av.data;
@@ -338,7 +510,7 @@ static inline VVec_f64 v_simd_add(VVec_f64 av, VVec_f64 bv) {
 }
 
 static inline VVec_f64 v_simd_sub(VVec_f64 av, VVec_f64 bv) {
-    if (av.len != bv.len) { fprintf(stderr, "simd.sub: length mismatch\n"); exit(1); }
+    if (av.len != bv.len) vrt_rt_error("simd.sub: length mismatch");
     int64_t n = av.len;
     VVec_f64 out = {(double*)malloc((size_t)n * sizeof(double)), n, n};
     const double* restrict a = av.data;
@@ -350,7 +522,7 @@ static inline VVec_f64 v_simd_sub(VVec_f64 av, VVec_f64 bv) {
 }
 
 static inline VVec_f64 v_simd_mul(VVec_f64 av, VVec_f64 bv) {
-    if (av.len != bv.len) { fprintf(stderr, "simd.mul: length mismatch\n"); exit(1); }
+    if (av.len != bv.len) vrt_rt_error("simd.mul: length mismatch");
     int64_t n = av.len;
     VVec_f64 out = {(double*)malloc((size_t)n * sizeof(double)), n, n};
     const double* restrict a = av.data;
@@ -372,7 +544,7 @@ static inline VVec_f64 v_simd_scale(VVec_f64 av, double k) {
 }
 
 static inline VVec_f64 v_simd_fma(VVec_f64 av, VVec_f64 bv, VVec_f64 cv) {
-    if (av.len != bv.len || av.len != cv.len) { fprintf(stderr, "simd.fma: length mismatch\n"); exit(1); }
+    if (av.len != bv.len || av.len != cv.len) vrt_rt_error("simd.fma: length mismatch");
     int64_t n = av.len;
     VVec_f64 out = {(double*)malloc((size_t)n * sizeof(double)), n, n};
     const double* restrict a = av.data;
@@ -385,7 +557,7 @@ static inline VVec_f64 v_simd_fma(VVec_f64 av, VVec_f64 bv, VVec_f64 cv) {
 }
 
 static inline int64_t v_simd_dot_i64(VVec_i64 av, VVec_i64 bv) {
-    if (av.len != bv.len) { fprintf(stderr, "simd.dot_i64: length mismatch\n"); exit(1); }
+    if (av.len != bv.len) vrt_rt_error("simd.dot_i64: length mismatch");
     const int64_t* restrict a = av.data;
     const int64_t* restrict b = bv.data;
     int64_t n = av.len, s = 0;
@@ -395,7 +567,7 @@ static inline int64_t v_simd_dot_i64(VVec_i64 av, VVec_i64 bv) {
 }
 
 static inline VVec_i64 v_simd_add_i64(VVec_i64 av, VVec_i64 bv) {
-    if (av.len != bv.len) { fprintf(stderr, "simd.add_i64: length mismatch\n"); exit(1); }
+    if (av.len != bv.len) vrt_rt_error("simd.add_i64: length mismatch");
     int64_t n = av.len;
     VVec_i64 out = {(int64_t*)malloc((size_t)n * sizeof(int64_t)), n, n};
     const int64_t* restrict a = av.data;
@@ -414,9 +586,10 @@ typedef struct {
 } VRawBuf;
 
 static inline void v_check_raw_arena(VRawBuf b) {
-    if (b.arena && b.arena->freed) { fprintf(stderr, "error: use of arena value after free\n"); exit(1); }
+    if (b.arena && b.arena->freed) vrt_rt_error("use of arena value after free");
 }
 static inline VRawBuf v_raw_alloc(int64_t n) {
+    if (n < 0) n = 0;
     VRawBuf b = {(uint8_t*)calloc((size_t)(n > 0 ? n : 1), 1), n, NULL};
     return b;
 }
@@ -427,42 +600,64 @@ static inline VRawBuf v_raw_from_str(VStr s) {
 }
 static inline int64_t v_raw_u32_at(VRawBuf b, int64_t off) {
     v_check_raw_arena(b);
-    uint32_t v; memcpy(&v, b.data + off, 4); return (int64_t)v;
+    uint32_t v; memcpy(&v, b.data + vrt_raw_off(off, 4, b.len), 4); return (int64_t)v;
 }
 static inline int64_t v_raw_put_u32(VRawBuf b, int64_t off, int64_t val) {
     v_check_raw_arena(b);
-    uint32_t v = (uint32_t)val; memcpy(b.data + off, &v, 4); return val;
+    uint32_t v = (uint32_t)val; memcpy(b.data + vrt_raw_off(off, 4, b.len), &v, 4); return val;
 }
 static inline int64_t v_raw_u16_at(VRawBuf b, int64_t off) {
     v_check_raw_arena(b);
-    uint16_t v; memcpy(&v, b.data + off, 2); return (int64_t)v;
+    uint16_t v; memcpy(&v, b.data + vrt_raw_off(off, 2, b.len), 2); return (int64_t)v;
 }
 static inline int64_t v_raw_put_u16(VRawBuf b, int64_t off, int64_t val) {
     v_check_raw_arena(b);
-    uint16_t v = (uint16_t)val; memcpy(b.data + off, &v, 2); return val;
+    uint16_t v = (uint16_t)val; memcpy(b.data + vrt_raw_off(off, 2, b.len), &v, 2); return val;
 }
 static inline int64_t v_raw_u64_at(VRawBuf b, int64_t off) {
     v_check_raw_arena(b);
-    uint64_t v; memcpy(&v, b.data + off, 8); return (int64_t)v;
+    uint64_t v; memcpy(&v, b.data + vrt_raw_off(off, 8, b.len), 8); return (int64_t)v;
 }
 static inline int64_t v_raw_put_u64(VRawBuf b, int64_t off, int64_t val) {
     v_check_raw_arena(b);
-    uint64_t v = (uint64_t)val; memcpy(b.data + off, &v, 8); return val;
+    uint64_t v = (uint64_t)val; memcpy(b.data + vrt_raw_off(off, 8, b.len), &v, 8); return val;
 }
 static inline double v_raw_f64_at(VRawBuf b, int64_t off) {
     v_check_raw_arena(b);
-    double v; memcpy(&v, b.data + off, 8); return v;
+    double v; memcpy(&v, b.data + vrt_raw_off(off, 8, b.len), 8); return v;
 }
 static inline double v_raw_put_f64(VRawBuf b, int64_t off, double val) {
     v_check_raw_arena(b);
-    memcpy(b.data + off, &val, 8); return val;
+    memcpy(b.data + vrt_raw_off(off, 8, b.len), &val, 8); return val;
 }
 
 // ---- Print helpers ----
 static inline void v_print_i64(int64_t v) { printf("%lld", (long long)v); }
-static inline void v_print_f64(double v) { printf("%.15g", v); }
+static inline void v_print_f64(double v) { char b[48]; int n = vrt_f64_to_buf(v, b); fwrite(b, 1, (size_t)n, stdout); }
 static inline void v_print_bool(bool v) { fputs(v ? "true" : "false", stdout); }
 static inline void v_print_str(VStr s) { if (s.len > 0) fwrite(s.data, 1, (size_t)s.len, stdout); }
+// Quoted form used inside lists / maps / structs (escapes like the interpreter).
+static void vrt_print_str_q(VStr s) {
+    putchar('"');
+    for (int64_t i = 0; i < s.len; i++) {
+        unsigned char c = (unsigned char)s.data[i];
+        switch (c) {
+        case '"': fputs("\\\"", stdout); break;
+        case '\\': fputs("\\\\", stdout); break;
+        case '\n': fputs("\\n", stdout); break;
+        case '\r': fputs("\\r", stdout); break;
+        case '\t': fputs("\\t", stdout); break;
+        case '\a': fputs("\\a", stdout); break;
+        case '\b': fputs("\\b", stdout); break;
+        case '\f': fputs("\\f", stdout); break;
+        case '\v': fputs("\\v", stdout); break;
+        default:
+            if (c < 0x20 || c == 0x7f) printf("\\x%02x", c);
+            else putchar(c);
+        }
+    }
+    putchar('"');
+}
 static inline void v_print_vec_i64(VVec_i64 v) {
     putchar('[');
     for (int64_t i = 0; i < v.len; i++) { if (i > 0) fputs(", ", stdout); v_print_i64(v.data[i]); }
@@ -482,7 +677,7 @@ static inline void v_print_vec_str(VVec_str v) {
     putchar('[');
     for (int64_t i = 0; i < v.len; i++) {
         if (i > 0) fputs(", ", stdout);
-        putchar('"'); v_print_str(v.data[i]); putchar('"');
+        vrt_print_str_q(v.data[i]);
     }
     putchar(']');
 }
@@ -494,6 +689,7 @@ static inline double v_time_now(void) {
 }
 
 static inline int64_t v_ipow(int64_t base, int64_t exp) {
+    if (__builtin_expect(exp < 0, 0)) vrt_rt_error("negative integer exponent (use a float base for fractional results)");
     int64_t res = 1;
     while (exp > 0) {
         if (exp & 1) res *= base;
@@ -532,7 +728,9 @@ static inline double v_rand_f64(void) {
 }
 static inline int64_t v_rand_int(int64_t lo, int64_t hi) {
     if (hi <= lo) return lo;
-    return lo + (int64_t)(v_rand_u64() % (uint64_t)(hi - lo + 1));
+    uint64_t span = (uint64_t)hi - (uint64_t)lo + 1u;
+    if (span == 0) return (int64_t)v_rand_u64();
+    return (int64_t)((uint64_t)lo + v_rand_u64() % span);
 }
 
 // ---- File I/O ----
@@ -541,7 +739,7 @@ static inline void v_io_write_file(VStr path, VStr content) {
     memcpy(p, path.data, (size_t)path.len); p[path.len] = '\0';
     FILE* f = fopen(p, "wb");
     free(p);
-    if (!f) { fprintf(stderr, "io.write_file: failed to open file\n"); exit(1); }
+    if (!f) vrt_rt_error("io.write_file: failed to open file");
     if (content.len > 0) fwrite(content.data, 1, (size_t)content.len, f);
     fclose(f);
 }
@@ -550,7 +748,7 @@ static inline VStr v_io_read_file(VStr path) {
     memcpy(p, path.data, (size_t)path.len); p[path.len] = '\0';
     FILE* f = fopen(p, "rb");
     free(p);
-    if (!f) { fprintf(stderr, "io.read_file: failed to open file\n"); exit(1); }
+    if (!f) vrt_rt_error("io.read_file: failed to open file");
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -661,19 +859,6 @@ static void v_par_run(void* (*fn)(void*), void* ctxs, size_t stride, long count)
     pthread_mutex_unlock(&v_pool_mu);
 }
 
-// ---- Zero-GC Exception Stack (try / catch / throw) ----
-static jmp_buf v_try_bufs[64];
-static int v_try_depth = 0;
-static VStr v_exc_msg;
-static inline void v_throw_str(VStr msg) {
-    if (v_try_depth > 0) {
-        v_exc_msg = msg;
-        longjmp(v_try_bufs[--v_try_depth], 1);
-    }
-    fprintf(stderr, "uncaught exception: %.*s\n", (int)msg.len, msg.data);
-    exit(1);
-}
-
 // ---- Zero-GC Generic Open-Addressed Hash Maps ----
 static inline uint64_t v_hash_i64(int64_t k) {
     uint64_t x = (uint64_t)k;
@@ -698,8 +883,24 @@ static inline uint64_t v_hash_str(VStr s) {
     return h;
 }
 static inline bool v_eq_str(VStr a, VStr b) { return v_str_eq(a, b); }
+// Key ordering used by keys()/values()/entries()/print: by printed form, like the interpreter.
+static inline int vrt_kcmp_str(VStr a, VStr b) { return v_str_cmp(a, b); }
+static inline int vrt_kcmp_i64(int64_t a, int64_t b) {
+    char x[24], y[24];
+    int nx = v_i64_to_buf(a, x), ny = v_i64_to_buf(b, y);
+    int r = memcmp(x, y, (size_t)(nx < ny ? nx : ny));
+    return r != 0 ? r : nx - ny;
+}
+static inline int vrt_kcmp_f64(double a, double b) {
+    char x[48], y[48];
+    int nx = vrt_f64_to_buf(a, x), ny = vrt_f64_to_buf(b, y);
+    int r = memcmp(x, y, (size_t)(nx < ny ? nx : ny));
+    return r != 0 ? r : nx - ny;
+}
+static inline int vrt_kcmp_bool(bool a, bool b) { return (int)a - (int)b; }
+static _Thread_local const void* vrt_sort_ctx;
 
-#define DEFINE_VMAP(NAME, K, V, HASH, EQ) \
+#define DEFINE_VMAP(NAME, K, V, HASH, EQ, KCMP) \
 typedef struct { K* keys; V* vals; uint8_t* states; int64_t len; int64_t cap; } NAME; \
 static inline NAME NAME##_new(void) { NAME m = {NULL, NULL, NULL, 0, 0}; return m; } \
 static inline void NAME##_rehash(NAME* m, int64_t ncap) { \
@@ -764,6 +965,28 @@ static inline bool NAME##_del(NAME* m, K k) { \
         idx = (idx + 1) & mask; \
     } \
     return false; \
+} \
+static int NAME##_ordcmp(const void* a, const void* b) { \
+    const NAME* m = (const NAME*)vrt_sort_ctx; \
+    return KCMP(m->keys[*(const int64_t*)a], m->keys[*(const int64_t*)b]); \
+} \
+/* Slot indices of the live entries, sorted by key; caller frees. */ \
+static int64_t* NAME##_order(NAME m) { \
+    int64_t* ord = (int64_t*)malloc((size_t)(m.len > 0 ? m.len : 1) * sizeof(int64_t)); \
+    if (!ord) vrt_die("out of memory"); \
+    int64_t n = 0; \
+    for (int64_t i = 0; i < m.cap; i++) { if (m.states[i] == 1) ord[n++] = i; } \
+    if (n > 1) { vrt_sort_ctx = &m; qsort(ord, (size_t)n, sizeof(int64_t), NAME##_ordcmp); } \
+    return ord; \
+} \
+/* Snapshot of the keys in sorted order (safe to mutate the map while iterating); caller frees. */ \
+static K* NAME##_keys_sorted(NAME m) { \
+    int64_t* ord = NAME##_order(m); \
+    K* ks = (K*)malloc((size_t)(m.len > 0 ? m.len : 1) * sizeof(K)); \
+    if (!ks) vrt_die("out of memory"); \
+    for (int64_t i = 0; i < m.len; i++) ks[i] = m.keys[ord[i]]; \
+    free(ord); \
+    return ks; \
 }
 `
 
@@ -772,6 +995,13 @@ type optVar struct {
 	typ       *VType
 	isMod     string
 	movedAway bool
+}
+
+// optTryFrame is one enclosing protected region: leaving it early (return /
+// break / continue / `?`) must pop its handler frame and run its finally block.
+type optTryFrame struct {
+	frameVar string // C name of the live VTry frame ("" when none is installed)
+	finally  []Stmt
 }
 
 type optCodegen struct {
@@ -798,7 +1028,8 @@ type optCodegen struct {
 	emittedVecs   map[string]string // elemC -> vec struct name
 	emittedMaps   map[string]string // keyC|valC -> map struct name
 	emittedFns    map[string]string // sigKey -> fn pointer typedef name
-	tryDepth      int
+	tryFrames     []optTryFrame     // enclosing try / catch regions of the function being emitted
+	loopTryBase   []int             // len(tryFrames) at entry of each enclosing loop
 	lamSeq        int
 	debugInfo     bool
 	srcFile       string
@@ -902,6 +1133,12 @@ func (g *optCodegen) typeOf(e Expr) *VType {
 }
 
 func (g *optCodegen) typeOfRaw(e Expr) *VType {
+	// int ** <negative literal> is a float, as in the interpreter (2 ** -1 == 0.5).
+	if be, ok := e.(*BinaryExpr); ok && be.Op == "**" {
+		if cv, isConst := optIntConst(be.Right); isConst && cv < 0 {
+			return tFloat
+		}
+	}
 	if ce, ok := e.(*CallExpr); ok {
 		if ve, ok2 := ce.Fn.(*VarExpr); ok2 {
 			if gd, isGen := g.genericFns[ve.Name]; isGen {
@@ -1120,7 +1357,7 @@ func (g *optCodegen) cType(t *VType, span Span) string {
 		}
 		name := fmt.Sprintf("VMap_%d", len(g.emittedMaps)+1)
 		g.emittedMaps[key] = name
-		fmt.Fprintf(&g.typeDecls, "DEFINE_VMAP(%s, %s, %s, %s, %s)\n", name, kc, vc, hashFn, eqFn)
+		fmt.Fprintf(&g.typeDecls, "DEFINE_VMAP(%s, %s, %s, %s, %s, %s)\n", name, kc, vc, hashFn, eqFn, strings.Replace(hashFn, "v_hash_", "vrt_kcmp_", 1))
 		return name
 	case "fn":
 		retT := t.Ret
@@ -1250,8 +1487,36 @@ const optFreestandingHeader = `#include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 
+// Zero-libc build: there is no unwinder or stderr, so runtime faults trap.
+static inline void vrt_contract_fail(const char* msg, int64_t len) { (void)msg; (void)len; __builtin_trap(); }
+static inline int64_t vrt_idiv(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) __builtin_trap();
+    if (__builtin_expect(b == -1, 0)) return (int64_t)(0u - (uint64_t)a);
+    return a / b;
+}
+static inline int64_t vrt_imod(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) __builtin_trap();
+    if (__builtin_expect(b == -1, 0)) return 0;
+    return a % b;
+}
+static inline int64_t vrt_shl(int64_t a, int64_t b) {
+    if (__builtin_expect((uint64_t)b >= 64u, 0)) { if (b < 0) __builtin_trap(); return 0; }
+    return (int64_t)((uint64_t)a << b);
+}
+static inline int64_t vrt_shr(int64_t a, int64_t b) {
+    if (__builtin_expect((uint64_t)b >= 64u, 0)) { if (b < 0) __builtin_trap(); return a < 0 ? -1 : 0; }
+    return a >> b;
+}
+static inline int64_t vrt_iabs(int64_t a) { return a < 0 ? (int64_t)(0u - (uint64_t)a) : a; }
+static inline int64_t vrt_f2i(double d) {
+    if (d != d) return 0;
+    if (d >= 9223372036854775808.0) return INT64_MAX;
+    if (d <= -9223372036854775808.0) return INT64_MIN;
+    return (int64_t)d;
+}
+
 static inline int64_t v_ipow(int64_t base, int64_t exp) {
-    if (exp < 0) return 0;
+    if (exp < 0) __builtin_trap();
     int64_t res = 1;
     while (exp > 0) {
         if (exp & 1) res *= base;
@@ -1291,13 +1556,14 @@ func TranspileOptCWithOpts(prog []Stmt, file string, debugInfo bool) (string, er
 func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, headerSrc string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			cSrc = ""
+			headerSrc = ""
 			if oe, ok := r.(optError); ok {
 				err = oe
-				cSrc = ""
-				headerSrc = ""
 				return
 			}
-			panic(r)
+			// Never surface a Go stack trace for a program the checker accepted.
+			err = optError{fmt.Sprintf("%s: internal compiler error in --opt: %v (please report this; `vanta build --native` may work as a fallback)", file, r)}
 		}
 	}()
 	errs, types, patTypes, _, chk := CheckAndCollect(prog, file)
@@ -1736,6 +2002,9 @@ func (g *optCodegen) emitFnDef(cName string, params []Param, sig *VType, body []
 	var b strings.Builder
 	savedCur := g.cur
 	savedRet := g.retType
+	savedFrames, savedLoops := g.tryFrames, g.loopTryBase
+	g.tryFrames, g.loopTryBase = nil, nil
+	defer func() { g.tryFrames, g.loopTryBase = savedFrames, savedLoops }()
 	g.cur = &b
 	g.retType = sig.Ret
 
@@ -1758,7 +2027,7 @@ func (g *optCodegen) emitFnDef(cName string, params []Param, sig *VType, body []
 	}
 	for _, req := range g.curRequires {
 		msg := fmt.Sprintf("contract violation in %s: requires failed: %s", g.curFnName, contractExprText(req))
-		g.emit(fmt.Sprintf("    if (__builtin_expect(!(%s), 0)) { fprintf(stderr, %q \"\\n\"); exit(1); }", g.genCond(req), msg))
+		g.emit(fmt.Sprintf("    if (__builtin_expect(!(%s), 0)) vrt_contract_fail(%s, %dLL);", g.genCond(req), cQuote(msg), len(msg)))
 	}
 	for idx, st := range body {
 		// Implicit return of final expression statement in non-void functions
@@ -1939,7 +2208,7 @@ func (g *optCodegen) emitOptEnsures(tmp string, retT *VType) {
 	g.scopes[len(g.scopes)-1]["result"] = &optVar{cName: tmp, typ: retT}
 	for _, ens := range g.curEnsures {
 		msg := fmt.Sprintf("contract violation in %s: ensures failed: %s", g.curFnName, contractExprText(ens))
-		g.emit(fmt.Sprintf("    if (__builtin_expect(!(%s), 0)) { fprintf(stderr, %q \"\\n\"); exit(1); }", g.genCond(ens), msg))
+		g.emit(fmt.Sprintf("    if (__builtin_expect(!(%s), 0)) vrt_contract_fail(%s, %dLL);", g.genCond(ens), cQuote(msg), len(msg)))
 	}
 	g.popScope()
 }
@@ -1988,7 +2257,7 @@ func (g *optCodegen) genStmt(st Stmt) {
 		}
 		var initCode string
 		if d.Value != nil {
-			initCode = g.convertC(g.genExpr(d.Value), g.typeOf(d.Value), vt, span)
+			initCode = g.genExprAs(d.Value, vt, span)
 			g.markMoved(d.Value)
 		} else {
 			initCode = g.zeroC(vt, span)
@@ -2016,9 +2285,7 @@ func (g *optCodegen) genStmt(st Stmt) {
 		}
 	case *ReturnStmt:
 		if d.Value == nil || g.retType == nil || g.retType.Kind == "void" {
-			if g.tryDepth > 0 {
-				g.emit(fmt.Sprintf("    v_try_depth -= %d;", g.tryDepth))
-			}
+			g.emitTryUnwind(0)
 			g.emitAllScopeDrops()
 			g.emit("    return;")
 			return
@@ -2028,18 +2295,15 @@ func (g *optCodegen) genStmt(st Stmt) {
 		tmp := g.temp()
 		g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(g.retType, span), tmp, val))
 		g.emitOptEnsures(tmp, g.retType)
-		if g.tryDepth > 0 {
-			g.emit(fmt.Sprintf("    v_try_depth -= %d;", g.tryDepth))
-		}
+		g.emitTryUnwind(0)
 		g.emitAllScopeDrops()
 		g.emit(fmt.Sprintf("    return %s;", tmp))
 	case *WhileStmt:
-		g.emit("    while (" + g.genCond(d.Cond) + ") {")
-		g.pushScope()
-		for _, s := range d.Body {
-			g.genStmt(s)
-		}
-		g.popScope()
+		// The condition is re-evaluated inside the loop so statements hoisted
+		// while generating it (temporaries, checked calls) run on every iteration.
+		g.emit("    for (;;) {")
+		g.emit("    if (!(" + g.genCond(d.Cond) + ")) break;")
+		g.genLoopBody(d.Body, nil)
 		g.emit("    }")
 	case *ForStmt:
 		// Fast-path: for i in lo..hi / lo..=hi (desugared as __range / __range_incl)
@@ -2061,14 +2325,11 @@ func (g *optCodegen) genStmt(st Stmt) {
 					return
 				}
 				g.emit(fmt.Sprintf("    { int64_t %s = %s; for (int64_t %s = %s; %s %s %s; %s++) {", hiTmp, hi, cn, lo, cn, op, hiTmp, cn))
-				g.pushScope()
-				if d.Var != "_" {
-					g.defineVar(d.Var, &optVar{cName: cn, typ: tInt})
-				}
-				for _, s := range d.Body {
-					g.genStmt(s)
-				}
-				g.popScope()
+				g.genLoopBody(d.Body, func() {
+					if d.Var != "_" {
+						g.defineVar(d.Var, &optVar{cName: cn, typ: tInt})
+					}
+				})
 				g.emit("    } }")
 				return
 			}
@@ -2076,21 +2337,21 @@ func (g *optCodegen) genStmt(st Stmt) {
 		// Map key iteration: for k in m
 		itT := g.typeOf(d.Iter)
 		if itT.Kind == "map" {
+			// Iterate a sorted snapshot of the keys: deterministic, and the body
+			// may insert into / delete from the map without invalidating the loop.
 			mc := g.cType(itT, span)
-			mapTmp := g.temp()
-			idxTmp := g.temp()
-			g.emit(fmt.Sprintf("    { %s %s = %s; for (int64_t %s = 0; %s < %s.cap; %s++) { if (%s.states[%s] != 1) continue;", mc, mapTmp, g.genExpr(d.Iter), idxTmp, idxTmp, mapTmp, idxTmp, mapTmp, idxTmp))
-			g.pushScope()
-			if d.Var != "_" {
-				cn := cIdent(d.Var)
-				g.emit(fmt.Sprintf("        %s %s = %s.keys[%s];", g.cType(itT.Key, span), cn, mapTmp, idxTmp))
-				g.defineVar(d.Var, &optVar{cName: cn, typ: itT.Key})
-			}
-			for _, s := range d.Body {
-				g.genStmt(s)
-			}
-			g.popScope()
-			g.emit("    } }")
+			kc := g.cType(itT.Key, span)
+			mapTmp, keysTmp, nTmp, idxTmp := g.temp(), g.temp(), g.temp(), g.temp()
+			g.emit(fmt.Sprintf("    { %s %s = %s; int64_t %s = %s.len; %s* %s = %s_keys_sorted(%s);", mc, mapTmp, g.genExpr(d.Iter), nTmp, mapTmp, kc, keysTmp, mc, mapTmp))
+			g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s; %s++) {", idxTmp, idxTmp, nTmp, idxTmp))
+			g.genLoopBody(d.Body, func() {
+				if d.Var != "_" {
+					cn := cIdent(d.Var)
+					g.emit(fmt.Sprintf("        %s %s = %s[%s];", kc, cn, keysTmp, idxTmp))
+					g.defineVar(d.Var, &optVar{cName: cn, typ: itT.Key})
+				}
+			})
+			g.emit(fmt.Sprintf("    } free(%s); }", keysTmp))
 			return
 		}
 		// General vector iteration: for x in vec
@@ -2105,27 +2366,36 @@ func (g *optCodegen) genStmt(st Stmt) {
 		} else {
 			elemT = tInt
 		}
+		// Iterate the live vector, re-reading data/len on every step exactly like
+		// the interpreter: the body may push (reallocating the buffer) or pop
+		// without the loop ever touching freed or out-of-range memory.
 		vecTmp := g.temp()
 		idxTmp := g.temp()
-		g.emit(fmt.Sprintf("    { %s %s = %s; for (int64_t %s = 0; %s < %s.len; %s++) {", g.cType(itT, span), vecTmp, g.genExpr(d.Iter), idxTmp, idxTmp, vecTmp, idxTmp))
-		g.pushScope()
-		if d.Var != "_" {
-			cn := cIdent(d.Var)
-			elemExpr := fmt.Sprintf("%s.data[%s]", vecTmp, idxTmp)
-			if elemT.Kind == "bool" {
-				elemExpr = "(" + elemExpr + " != 0)"
+		vecC := g.cType(itT, span)
+		iterC := g.genExpr(d.Iter)
+		if optIsPlace(d.Iter) {
+			g.emit(fmt.Sprintf("    { %s* %s = &(%s);", vecC, vecTmp, iterC))
+		} else {
+			g.emit(fmt.Sprintf("    { %s %s_v = %s; %s* %s = &%s_v;", vecC, vecTmp, iterC, vecC, vecTmp, vecTmp))
+		}
+		g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s->len; %s++) {", idxTmp, idxTmp, vecTmp, idxTmp))
+		g.genLoopBody(d.Body, func() {
+			if d.Var != "_" {
+				cn := cIdent(d.Var)
+				elemExpr := fmt.Sprintf("%s->data[%s]", vecTmp, idxTmp)
+				if elemT.Kind == "bool" {
+					elemExpr = "(" + elemExpr + " != 0)"
+				}
+				g.emit(fmt.Sprintf("        %s %s = %s;", g.cType(elemT, span), cn, elemExpr))
+				g.defineVar(d.Var, &optVar{cName: cn, typ: elemT})
 			}
-			g.emit(fmt.Sprintf("        %s %s = %s;", g.cType(elemT, span), cn, elemExpr))
-			g.defineVar(d.Var, &optVar{cName: cn, typ: elemT})
-		}
-		for _, s := range d.Body {
-			g.genStmt(s)
-		}
-		g.popScope()
+		})
 		g.emit("    } }")
 	case *BreakStmt:
+		g.emitTryUnwind(g.loopBase())
 		g.emit("    break;")
 	case *ContinueStmt:
+		g.emitTryUnwind(g.loopBase())
 		g.emit("    continue;")
 	case *BlockStmt:
 		g.emit("    {")
@@ -2161,39 +2431,348 @@ func (g *optCodegen) genStmt(st Stmt) {
 		}
 		g.emit(fmt.Sprintf("    v_throw_str(%s);", msg))
 	case *TryStmt:
-		g.emit("    if (setjmp(v_try_bufs[v_try_depth++]) == 0) {")
-		g.pushScope()
-		g.tryDepth++
-		for _, s := range d.Body {
-			g.genStmt(s)
+		g.genTry(d)
+	default:
+		g.fail(span, "statement %T is not yet supported in --opt (use --native)", st)
+	}
+}
+
+// loopBase is the number of try frames that were open when the innermost
+// enclosing loop started; break / continue unwind down to it.
+func (g *optCodegen) loopBase() int {
+	if n := len(g.loopTryBase); n > 0 {
+		return g.loopTryBase[n-1]
+	}
+	return len(g.tryFrames)
+}
+
+// genLoopBody emits a loop body in its own scope; bind (optional) declares the
+// loop variable inside that scope first.
+func (g *optCodegen) genLoopBody(body []Stmt, bind func()) {
+	g.loopTryBase = append(g.loopTryBase, len(g.tryFrames))
+	g.pushScope()
+	if bind != nil {
+		bind()
+	}
+	for _, s := range body {
+		g.genStmt(s)
+	}
+	g.popScope()
+	g.loopTryBase = g.loopTryBase[:len(g.loopTryBase)-1]
+}
+
+// emitTryUnwind leaves every protected region above `to` (innermost first):
+// pops its handler frame and runs its finally block. Used before return,
+// break, continue and `?` so no stale handler survives and finally always runs.
+func (g *optCodegen) emitTryUnwind(to int) {
+	if to >= len(g.tryFrames) {
+		return
+	}
+	saved := g.tryFrames
+	for i := len(saved) - 1; i >= to; i-- {
+		f := saved[i]
+		if f.frameVar != "" {
+			g.emit(fmt.Sprintf("    vrt_try_top = %s.prev;", f.frameVar))
 		}
-		g.tryDepth--
-		g.popScope()
-		g.emit("        v_try_depth--;")
-		g.emit("    } else {")
-		g.pushScope()
-		if d.CatchVar != "" && d.CatchVar != "_" {
-			cn := cIdent(d.CatchVar)
-			g.emit(fmt.Sprintf("        VStr %s = v_exc_msg;", cn))
-			g.defineVar(d.CatchVar, &optVar{cName: cn, typ: tString})
-		}
-		for _, s := range d.CatchBody {
-			g.genStmt(s)
-		}
-		g.popScope()
-		g.emit("    }")
-		if len(d.Finally) > 0 {
+		if len(f.finally) > 0 {
+			g.tryFrames = saved[:i]
 			g.emit("    {")
 			g.pushScope()
-			for _, s := range d.Finally {
+			for _, s := range f.finally {
 				g.genStmt(s)
 			}
 			g.popScope()
 			g.emit("    }")
 		}
-	default:
-		g.fail(span, "statement %T is not yet supported in --opt (use --native)", st)
 	}
+	g.tryFrames = saved
+}
+
+// genTry emits try / catch / finally on the per-thread handler chain.
+//
+//   - the handler frame is a C local, pushed before setjmp and popped on every
+//     exit path (normal completion, throw, return, break, continue, `?`);
+//   - finally runs on every exit path, including when the catch body itself
+//     throws (the exception is re-raised after finally);
+//   - locals mutated inside the try are pinned to memory (V_KEEP) so their
+//     values survive the longjmp into the catch block.
+func (g *optCodegen) genTry(d *TryStmt) {
+	frame := g.temp() + "_try"
+	g.emit("    {")
+	for _, name := range optMutatedVars(append(append([]Stmt{}, d.Body...), d.CatchBody...)) {
+		v := g.lookupVar(name)
+		if v == nil || v.isMod != "" || v.typ == nil || v.typ.Kind == "fn" || g.topConsts[name] {
+			continue
+		}
+		g.emit(fmt.Sprintf("    V_KEEP(&%s);", v.cName))
+		if v.typ.Kind == "ref" {
+			g.emit(fmt.Sprintf("    V_KEEP(%s);", v.cName))
+		}
+	}
+	g.emit(fmt.Sprintf("    VTry %s; %s.prev = vrt_try_top; vrt_try_top = &%s;", frame, frame, frame))
+	g.emit(fmt.Sprintf("    if (setjmp(%s.jb) == 0) {", frame))
+	g.pushScope()
+	g.tryFrames = append(g.tryFrames, optTryFrame{frameVar: frame, finally: d.Finally})
+	for _, s := range d.Body {
+		g.genStmt(s)
+	}
+	g.tryFrames = g.tryFrames[:len(g.tryFrames)-1]
+	g.popScope()
+	g.emit(fmt.Sprintf("        vrt_try_top = %s.prev;", frame))
+	g.emit("    } else {")
+	g.pushScope()
+	if d.CatchVar != "" && d.CatchVar != "_" {
+		cn := cIdent(d.CatchVar)
+		g.emit(fmt.Sprintf("        VStr %s = v_exc_msg;", cn))
+		g.defineVar(d.CatchVar, &optVar{cName: cn, typ: tString})
+	}
+	if len(d.Finally) == 0 {
+		for _, s := range d.CatchBody {
+			g.genStmt(s)
+		}
+	} else {
+		// Protect the catch body so finally still runs if it throws.
+		cframe := g.temp() + "_try"
+		g.emit(fmt.Sprintf("    VTry %s; %s.prev = vrt_try_top; vrt_try_top = &%s;", cframe, cframe, cframe))
+		g.emit(fmt.Sprintf("    if (setjmp(%s.jb) == 0) {", cframe))
+		g.pushScope()
+		g.tryFrames = append(g.tryFrames, optTryFrame{frameVar: cframe, finally: d.Finally})
+		for _, s := range d.CatchBody {
+			g.genStmt(s)
+		}
+		g.tryFrames = g.tryFrames[:len(g.tryFrames)-1]
+		g.popScope()
+		g.emit(fmt.Sprintf("        vrt_try_top = %s.prev;", cframe))
+		g.emit("    } else {")
+		mTmp, kTmp := g.temp(), g.temp()
+		g.emit(fmt.Sprintf("        VStr %s = v_exc_msg; const char* %s = vrt_exc_kind;", mTmp, kTmp))
+		g.emit("        {")
+		g.pushScope()
+		for _, s := range d.Finally {
+			g.genStmt(s)
+		}
+		g.popScope()
+		g.emit("        }")
+		g.emit(fmt.Sprintf("        vrt_raise(%s, %s);", mTmp, kTmp))
+		g.emit("    }")
+	}
+	g.popScope()
+	g.emit("    }")
+	if len(d.Finally) > 0 {
+		g.emit("    {")
+		g.pushScope()
+		for _, s := range d.Finally {
+			g.genStmt(s)
+		}
+		g.popScope()
+		g.emit("    }")
+	}
+	g.emit("    }")
+}
+
+// optWalkExprs calls visit on every expression nested in stmts (pre-order),
+// without descending into lambda bodies (they are separate C functions).
+func optWalkExprs(stmts []Stmt, visit func(Expr)) {
+	var walkE func(Expr)
+	var walkS func([]Stmt)
+	walkE = func(e Expr) {
+		if e == nil {
+			return
+		}
+		visit(e)
+		switch ex := e.(type) {
+		case *ListLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *TupleLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *DictLit:
+			for i := range ex.Keys {
+				walkE(ex.Keys[i])
+				walkE(ex.Values[i])
+			}
+		case *TryPropExpr:
+			walkE(ex.Expr)
+		case *BinaryExpr:
+			walkE(ex.Left)
+			walkE(ex.Right)
+		case *UnaryExpr:
+			walkE(ex.Expr)
+		case *CallExpr:
+			walkE(ex.Fn)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *IndexExpr:
+			walkE(ex.Obj)
+			walkE(ex.Index)
+		case *SliceExpr:
+			walkE(ex.Obj)
+			walkE(ex.Lo)
+			walkE(ex.Hi)
+		case *FieldExpr:
+			walkE(ex.Obj)
+		case *AssignExpr:
+			walkE(ex.Target)
+			walkE(ex.Value)
+		case *IfExpr:
+			walkE(ex.Cond)
+			walkS(ex.Then)
+			walkS(ex.Else)
+		case *BlockExpr:
+			walkS(ex.Stmts)
+		case *MatchExpr:
+			walkE(ex.Scr)
+			for _, a := range ex.Arms {
+				walkE(a.Guard)
+				walkE(a.Body)
+			}
+		}
+	}
+	walkS = func(list []Stmt) {
+		for _, st := range list {
+			switch d := st.(type) {
+			case *ExprStmt:
+				walkE(d.Expr)
+			case *LetStmt:
+				walkE(d.Value)
+			case *LetTupleStmt:
+				walkE(d.Value)
+			case *ReturnStmt:
+				walkE(d.Value)
+			case *ThrowStmt:
+				walkE(d.Value)
+			case *WhileStmt:
+				walkE(d.Cond)
+				walkS(d.Body)
+			case *ForStmt:
+				walkE(d.Iter)
+				walkS(d.Body)
+			case *BlockStmt:
+				walkS(d.Stmts)
+			case *UnsafeStmt:
+				walkS(d.Body)
+			case *TryStmt:
+				walkS(d.Body)
+				walkS(d.CatchBody)
+				walkS(d.Finally)
+			}
+		}
+	}
+	walkS(stmts)
+}
+
+// optPlaceRoot returns the variable at the root of a place expression
+// (x, x.f, x[i], *x and combinations), or "".
+func optPlaceRoot(e Expr) string {
+	for {
+		switch ex := e.(type) {
+		case *VarExpr:
+			return ex.Name
+		case *FieldExpr:
+			e = ex.Obj
+		case *IndexExpr:
+			e = ex.Obj
+		case *UnaryExpr:
+			if ex.Op != "*" {
+				return ""
+			}
+			e = ex.Expr
+		default:
+			return ""
+		}
+	}
+}
+
+// optIsPlace reports whether e denotes addressable storage built only from
+// variables, fields and derefs (so its C form is an lvalue free of side effects).
+func optIsPlace(e Expr) bool {
+	switch ex := e.(type) {
+	case *VarExpr:
+		return true
+	case *FieldExpr:
+		return optIsPlace(ex.Obj)
+	case *UnaryExpr:
+		return ex.Op == "*" && optIsPlace(ex.Expr)
+	}
+	return false
+}
+
+// optPure reports whether evaluating e twice is indistinguishable from
+// evaluating it once (no calls, no assignments), so its C text may be repeated.
+func optPure(e Expr) bool {
+	switch ex := e.(type) {
+	case *IntLit, *FloatLit, *BoolLit, *StringLit, *VarExpr:
+		return true
+	case *FieldExpr:
+		return optPure(ex.Obj)
+	case *IndexExpr:
+		return optPure(ex.Obj) && optPure(ex.Index)
+	case *UnaryExpr:
+		return optPure(ex.Expr)
+	case *BinaryExpr:
+		return ex.Op != "??" && optPure(ex.Left) && optPure(ex.Right)
+	}
+	return false
+}
+
+// optMutatedVars lists (in first-use order) the variables that stmts may
+// modify in place: assignment targets, method-call receivers and operands of
+// & / &mut.
+func optMutatedVars(stmts []Stmt) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(e Expr) {
+		if n := optPlaceRoot(e); n != "" && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	optWalkExprs(stmts, func(e Expr) {
+		switch ex := e.(type) {
+		case *AssignExpr:
+			add(ex.Target)
+		case *CallExpr:
+			if fe, ok := ex.Fn.(*FieldExpr); ok {
+				add(fe.Obj)
+			}
+		case *UnaryExpr:
+			if ex.Op == "&" || ex.Op == "&mut" {
+				add(ex.Expr)
+			}
+		}
+	})
+	return out
+}
+
+// cQuote renders s as a C string literal. Every byte that is not plain
+// printable ASCII becomes a 3-digit octal escape, which (unlike \x) cannot
+// absorb following characters; '?' is escaped to rule out trigraphs.
+func cQuote(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '"' || c == '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case c == '\n':
+			b.WriteString("\\n")
+		case c == '\t':
+			b.WriteString("\\t")
+		case c < 0x20 || c >= 0x7f || c == '?':
+			fmt.Fprintf(&b, "\\%03o", c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func (g *optCodegen) collectOptCaptures(stmts []Stmt, loopVar string) []string {
@@ -2312,6 +2891,8 @@ func (g *optCodegen) genParRange(d *ForStmt, lo, hi string, incl bool, span Span
 	savedCur := g.cur
 	savedScopes := g.scopes
 	savedDrops := g.dropScopes
+	savedFrames, savedLoops := g.tryFrames, g.loopTryBase
+	g.tryFrames, g.loopTryBase = nil, nil
 	g.cur = &wb
 	// Keep top-level scope (functions & modules) + worker scope
 	g.scopes = []map[string]*optVar{savedScopes[0], {}}
@@ -2326,18 +2907,16 @@ func (g *optCodegen) genParRange(d *ForStmt, lo, hi string, incl bool, span Span
 		g.scopes[1][name] = &optVar{cName: cIdent(name), typ: v.typ}
 	}
 	g.emit(fmt.Sprintf("    for (int64_t %s = __ctx->lo; %s < __ctx->hi; %s++) {", cn, cn, cn))
-	g.pushScope()
-	if d.Var != "_" {
-		g.defineVar(d.Var, &optVar{cName: cn, typ: tInt})
-	}
-	for _, s := range d.Body {
-		g.genStmt(s)
-	}
-	g.popScope()
+	g.genLoopBody(d.Body, func() {
+		if d.Var != "_" {
+			g.defineVar(d.Var, &optVar{cName: cn, typ: tInt})
+		}
+	})
 	g.emit("    }")
 	g.cur = savedCur
 	g.scopes = savedScopes
 	g.dropScopes = savedDrops
+	g.tryFrames, g.loopTryBase = savedFrames, savedLoops
 
 	fmt.Fprintf(&g.parDefs, "static void* %s(void* __arg) {\n    %s* __ctx = (%s*)__arg;\n%s    return NULL;\n}\n\n",
 		fnName, ctxName, ctxName, wb.String())
@@ -2402,12 +2981,20 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 			g.emit(fmt.Sprintf("    %s = %s;", v.cName, g.convertC(val, g.typeOf(ae.Value), v.typ, span)))
 			g.markMoved(ae.Value)
 		} else {
-			g.emit(fmt.Sprintf("    %s %s %s;", v.cName, ae.Op, val))
+			g.emitCompoundAssign(v.cName, v.typ, ae, val, span)
 		}
 	case *UnaryExpr:
 		if tgt.Op == "*" {
 			rc := g.genExpr(tgt.Expr)
-			g.emit(fmt.Sprintf("    (*(%s)) %s %s;", rc, ae.Op, val))
+			tt := g.typeOf(tgt.Expr)
+			if tt.Kind == "ref" {
+				tt = tt.Elem
+			}
+			if ae.Op == "=" {
+				g.emit(fmt.Sprintf("    (*(%s)) = %s;", rc, g.convertC(val, g.typeOf(ae.Value), tt, span)))
+			} else {
+				g.emitCompoundAssign("(*("+rc+"))", tt, ae, val, span)
+			}
 			return
 		}
 	case *IndexExpr:
@@ -2418,16 +3005,35 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 			ot = ot.Elem
 		}
 		ic := g.genExpr(tgt.Index)
-		if ot.Kind == "list" || ot.Kind == "array" {
-			rhs := val
-			if ot.Kind == "list" && ot.Elem != nil && ot.Elem.Kind == "bool" {
-				rhs = "(uint8_t)(" + val + ")"
+		if ot.Kind == "list" || ot.Kind == "array" || ot.Kind == "rawbuf" {
+			// Bounds-checked element place; evaluated exactly once via a pointer.
+			if !optPure(tgt.Obj) {
+				tmp := g.temp()
+				g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(ot, span), tmp, oc))
+				oc = tmp
 			}
-			g.emit(fmt.Sprintf("    %s.data[%s] %s %s;", oc, ic, ae.Op, rhs))
-			return
-		}
-		if ot.Kind == "rawbuf" {
-			g.emit(fmt.Sprintf("    %s.data[%s] %s (uint8_t)(%s);", oc, ic, ae.Op, val))
+			elemT := optElemType(ot)
+			place := fmt.Sprintf("%s.data[vrt_idx(%s, %s.len, %d)]", oc, ic, oc, optIdxKind(ot))
+			if ot.Kind == "rawbuf" {
+				g.emit(fmt.Sprintf("    v_check_raw_arena(%s);", oc))
+			}
+			if ae.Op == "=" {
+				rhs := val
+				switch {
+				case ot.Kind == "rawbuf" || (ot.Kind == "array" && ot.Name == "u8"):
+					rhs = "(uint8_t)(" + val + ")"
+				case elemT.Kind == "bool":
+					rhs = "(uint8_t)(" + val + ")"
+				default:
+					rhs = g.convertC(val, g.typeOf(ae.Value), elemT, span)
+				}
+				g.emit(fmt.Sprintf("    %s = %s;", place, rhs))
+				return
+			}
+			pt := g.temp()
+			g.emit(fmt.Sprintf("    { __typeof__(%s.data) %s = &%s;", oc, pt, place))
+			g.emitCompoundAssign("(*"+pt+")", elemT, ae, val, span)
+			g.emit("    }")
 			return
 		}
 		if ot.Kind == "map" {
@@ -2445,8 +3051,16 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 				kt := g.temp()
 				cur := g.temp()
 				g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(ot.Key, span), kt, kc))
+				if ot.Val != nil && (ot.Val.Kind == "int" || ot.Val.Kind == "float") {
+					// The interpreter reads a missing key as none, and none <op> n is an error.
+					rk := "int"
+					if rvt := g.typeOf(ae.Value); rvt != nil && rvt.Kind == "float" {
+						rk = "float"
+					}
+					g.emit(fmt.Sprintf("    if (__builtin_expect(!%s_has(*(%s), %s), 0)) vrt_rt_error(\"operator %s requires numbers, got none and %s\");", mc, mapPtr, kt, op, rk))
+				}
 				g.emit(fmt.Sprintf("    %s %s = %s_get(*(%s), %s, %s);", g.cType(ot.Val, span), cur, mc, mapPtr, kt, g.zeroC(ot.Val, span)))
-				g.emit(fmt.Sprintf("    %s_set(%s, %s, (%s) %s (%s));", mc, mapPtr, kt, cur, op, val))
+				g.emit(fmt.Sprintf("    %s_set(%s, %s, %s);", mc, mapPtr, kt, g.arithC(op, cur, val, ot.Val, g.typeOf(ae.Value), ae.Value, span)))
 			}
 			return
 		}
@@ -2457,10 +3071,151 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 		if ot.Kind == "ref" {
 			oc = "(*(" + oc + "))"
 		}
-		g.emit(fmt.Sprintf("    %s.%s %s %s;", oc, cIdent(tgt.Name), ae.Op, val))
+		place := fmt.Sprintf("%s.%s", oc, cIdent(tgt.Name))
+		if ae.Op == "=" {
+			g.emit(fmt.Sprintf("    %s = %s;", place, g.convertC(val, g.typeOf(ae.Value), g.typeOf(tgt), span)))
+		} else if optPure(tgt.Obj) {
+			g.emitCompoundAssign(place, g.typeOf(tgt), ae, val, span)
+		} else {
+			pt := g.temp()
+			g.emit(fmt.Sprintf("    { __typeof__(%s)* %s = &%s;", place, pt, place))
+			g.emitCompoundAssign("(*"+pt+")", g.typeOf(tgt), ae, val, span)
+			g.emit("    }")
+		}
 	default:
 		g.fail(span, "unsupported assignment target")
 	}
+}
+
+// optElemType is the element type of an indexable container.
+func optElemType(t *VType) *VType {
+	switch t.Kind {
+	case "list":
+		if t.Elem != nil {
+			return t.Elem
+		}
+	case "array":
+		if t.Name == "f64" {
+			return tFloat
+		}
+	}
+	return tInt
+}
+
+// optIdxKind selects the runtime's out-of-range message (list / array / bytes).
+func optIdxKind(t *VType) int {
+	switch t.Kind {
+	case "array":
+		return 1
+	case "rawbuf":
+		return 2
+	}
+	return 0
+}
+
+// emitCompoundAssign emits `place op= val` (place must be a side-effect-free
+// C lvalue) with the same defined semantics as the binary operator.
+func (g *optCodegen) emitCompoundAssign(place string, placeT *VType, ae *AssignExpr, val string, span Span) {
+	op := strings.TrimSuffix(ae.Op, "=")
+	vt := g.typeOf(ae.Value)
+	if placeT != nil && placeT.Kind == "string" && op == "+" {
+		g.emit(fmt.Sprintf("    %s = v_str_concat(%s, %s);", place, place, val))
+		return
+	}
+	if placeT != nil && placeT.Kind == "int" && vt != nil && vt.Kind == "int" {
+		g.emit(fmt.Sprintf("    %s = %s;", place, g.arithC(op, place, val, placeT, vt, ae.Value, span)))
+		return
+	}
+	switch op {
+	case "+", "-", "*", "/":
+		g.emit(fmt.Sprintf("    %s %s= %s;", place, op, val))
+	default:
+		g.emit(fmt.Sprintf("    %s = %s;", place, g.arithC(op, place, val, placeT, vt, ae.Value, span)))
+	}
+}
+
+// optIntConst returns the value of an integer literal (optionally negated).
+func optIntConst(e Expr) (int64, bool) {
+	switch ex := e.(type) {
+	case *IntLit:
+		return ex.Val, true
+	case *UnaryExpr:
+		if ex.Op == "-" {
+			if v, ok := optIntConst(ex.Expr); ok {
+				return -v, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// arithC emits lc <op> rc for arithmetic / bitwise operators with fully
+// defined behaviour: + - * wrap (the C is compiled with -fwrapv), / and % by
+// zero raise a catchable error, INT64_MIN / -1 wraps, shifts by >= 64 or by a
+// negative count behave like the interpreter. rightE (may be nil) is the
+// right operand's AST, used to skip checks for safe literal operands.
+func (g *optCodegen) arithC(op, lc, rc string, lt, rt *VType, rightE Expr, span Span) string {
+	// Only reject operands that are definitely not numbers; unresolved (any /
+	// type-variable) operands are left to the C compiler as before.
+	isNum := func(t *VType) bool {
+		if t == nil {
+			return true
+		}
+		switch t.Kind {
+		case "list", "array", "map", "struct", "enum", "tuple", "option", "result", "fn", "string", "none", "rawbuf", "arena":
+			return false
+		}
+		return true
+	}
+	isFloat := (lt != nil && lt.Kind == "float") || (rt != nil && rt.Kind == "float")
+	cv, isConst := int64(0), false
+	if rightE != nil {
+		cv, isConst = optIntConst(rightE)
+	}
+	switch op {
+	case "+", "-", "*", "/", "%":
+		if !isNum(lt) || !isNum(rt) {
+			g.fail(span, "operator %s requires numbers, got %s and %s", op, lt, rt)
+		}
+		if isFloat {
+			if op == "%" {
+				return fmt.Sprintf("fmod((double)(%s), (double)(%s))", lc, rc)
+			}
+			return fmt.Sprintf("((double)(%s) %s (double)(%s))", lc, op, rc)
+		}
+		if op == "/" || op == "%" {
+			if isConst && cv != 0 && cv != -1 {
+				return fmt.Sprintf("((%s) %s (%s))", lc, op, rc)
+			}
+			if op == "/" {
+				return fmt.Sprintf("vrt_idiv(%s, %s)", lc, rc)
+			}
+			return fmt.Sprintf("vrt_imod(%s, %s)", lc, rc)
+		}
+		return fmt.Sprintf("((%s) %s (%s))", lc, op, rc)
+	case "**":
+		if lt != nil && rt != nil && lt.Kind == "int" && rt.Kind == "int" {
+			if isConst && cv < 0 {
+				return fmt.Sprintf("pow((double)(%s), (double)(%s))", lc, rc)
+			}
+			return fmt.Sprintf("v_ipow(%s, %s)", lc, rc)
+		}
+		return fmt.Sprintf("pow((double)(%s), (double)(%s))", lc, rc)
+	case "&", "|", "^":
+		return fmt.Sprintf("((%s) %s (%s))", lc, op, rc)
+	case "<<":
+		if isConst && cv >= 0 && cv < 64 {
+			return fmt.Sprintf("((int64_t)((uint64_t)(%s) << %d))", lc, cv)
+		}
+		return fmt.Sprintf("vrt_shl(%s, %s)", lc, rc)
+	case ">>":
+		if isConst && cv >= 0 && cv < 64 {
+			return fmt.Sprintf("((int64_t)(%s) >> %d)", lc, cv)
+		}
+		return fmt.Sprintf("vrt_shr(%s, %s)", lc, rc)
+	}
+	g.fail(span, "operator %q not supported in --opt", op)
+	return "0"
 }
 
 func (g *optCodegen) genCond(e Expr) string {
@@ -2511,7 +3266,7 @@ func (g *optCodegen) genExpr(e Expr) string {
 		}
 		return "false"
 	case *StringLit:
-		return fmt.Sprintf("v_str_lit(%s, %dLL)", strconv.Quote(ex.Val), len(ex.Val))
+		return fmt.Sprintf("v_str_lit(%s, %dLL)", cQuote(ex.Val), len(ex.Val))
 	case *NilLit:
 		return fmt.Sprintf("(%s){.some = false}", g.cType(optionOf(tInt), span))
 	case *VarExpr:
@@ -2586,15 +3341,25 @@ func (g *optCodegen) genExpr(e Expr) string {
 			ot = ot.Elem
 		}
 		ic := g.genExpr(ex.Index)
-		if ot.Kind == "list" || ot.Kind == "array" {
-			acc := fmt.Sprintf("(%s.data[%s])", oc, ic)
+		if ot.Kind == "list" || ot.Kind == "array" || ot.Kind == "rawbuf" {
+			// The container's C text is used twice (data + len); copy it to a
+			// temporary first unless repeating it is free of side effects.
+			if !optPure(ex.Obj) {
+				tmp := g.temp()
+				g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(ot, span), tmp, oc))
+				oc = tmp
+			}
+			acc := fmt.Sprintf("(%s.data[vrt_idx(%s, %s.len, %d)])", oc, ic, oc, optIdxKind(ot))
+			if ot.Kind == "rawbuf" {
+				return fmt.Sprintf("(v_check_raw_arena(%s), (int64_t)%s)", oc, acc)
+			}
 			if ot.Kind == "list" && ot.Elem != nil && ot.Elem.Kind == "bool" {
 				return "(" + acc + " != 0)"
 			}
 			return acc
 		}
-		if ot.Kind == "rawbuf" {
-			return fmt.Sprintf("((int64_t)%s.data[%s])", oc, ic)
+		if ot.Kind == "string" {
+			return fmt.Sprintf("vrt_str_at(%s, %s)", oc, ic)
 		}
 		if ot.Kind == "map" {
 			mc := g.cType(ot, span)
@@ -2645,6 +3410,7 @@ func (g *optCodegen) genExpr(e Expr) string {
 		g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(et, span), tmp, g.genExpr(ex.Expr)))
 		if et.Kind == "result" {
 			g.emit(fmt.Sprintf("    if (!%s.ok) {", tmp))
+			g.emitTryUnwind(0)
 			g.emitAllScopeDrops()
 			retC := g.cType(g.retType, span)
 			g.emit(fmt.Sprintf("        return (%s){.ok = false, .err_val = %s.err_val};", retC, tmp))
@@ -2654,6 +3420,7 @@ func (g *optCodegen) genExpr(e Expr) string {
 		}
 		if et.Kind == "option" {
 			g.emit(fmt.Sprintf("    if (!%s.some) {", tmp))
+			g.emitTryUnwind(0)
 			g.emitAllScopeDrops()
 			retC := g.cType(g.retType, span)
 			g.emit(fmt.Sprintf("        return (%s){.some = false};", retC))
@@ -2665,6 +3432,24 @@ func (g *optCodegen) genExpr(e Expr) string {
 		g.fail(span, "expression %T is not yet supported in --opt (use --native)", e)
 	}
 	return "0"
+}
+
+// genExprAs generates e converted to the expected type want. Empty list / map
+// literals carry no element type of their own and take it from want.
+func (g *optCodegen) genExprAs(e Expr, want *VType, span Span) string {
+	if want != nil {
+		switch lit := e.(type) {
+		case *ListLit:
+			if len(lit.Elems) == 0 && (want.Kind == "list" || want.Kind == "array") {
+				return g.cType(want, span) + "_new()"
+			}
+		case *DictLit:
+			if len(lit.Keys) == 0 && want.Kind == "map" {
+				return g.cType(want, span) + "_new()"
+			}
+		}
+	}
+	return g.convertC(g.genExpr(e), g.typeOf(e), want, span)
 }
 
 func (g *optCodegen) genStmtsAssign(stmts []Stmt, target string, targetT *VType) {
@@ -2691,13 +3476,37 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 		if sl, ok := ex.Left.(*StringLit); ok {
 			if ce, ok2 := ex.Right.(*CallExpr); ok2 {
 				if ve, ok3 := ce.Fn.(*VarExpr); ok3 && ve.Name == "__vanta_str" && len(ce.Args) == 1 && g.typeOf(ce.Args[0]).Kind == "int" {
-					return fmt.Sprintf("v_str_fmt_si(%s, %dLL, %s)", strconv.Quote(sl.Val), len(sl.Val), g.genExpr(ce.Args[0]))
+					return fmt.Sprintf("v_str_fmt_si(%s, %dLL, %s)", cQuote(sl.Val), len(sl.Val), g.genExpr(ce.Args[0]))
 				}
 			}
 		}
 		return fmt.Sprintf("v_str_concat(%s, %s)", g.genExpr(ex.Left), g.genExpr(ex.Right))
 	}
 	if ex.Op == "??" {
+		// m[k] ?? d on a typed map: the default applies when the key is absent.
+		if ie, ok := ex.Left.(*IndexExpr); ok {
+			mt := g.typeOf(ie.Obj)
+			moc := g.genExpr(ie.Obj)
+			if mt.Kind == "ref" {
+				moc = "(*(" + moc + "))"
+				mt = mt.Elem
+			}
+			if mt.Kind == "map" {
+				mc := g.cType(mt, span)
+				mTmp, kTmp := g.temp(), g.temp()
+				kc := g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), mt.Key, span)
+				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s;", mc, mTmp, moc, g.cType(mt.Key, span), kTmp, kc))
+				dc := g.convertC(g.genExpr(ex.Right), rt, mt.Val, span)
+				return fmt.Sprintf("(%s_has(%s, %s) ? %s_get(%s, %s, %s) : (%s))", mc, mTmp, kTmp, mc, mTmp, kTmp, g.zeroC(mt.Val, span), dc)
+			}
+		}
+		if lt.Kind != "option" {
+			if lt.Kind == "none" {
+				return g.genExpr(ex.Right)
+			}
+			// A non-optional value is never none: the default is unreachable.
+			return g.genExpr(ex.Left)
+		}
 		tmp := g.temp()
 		optT := lt
 		g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(optT, span), tmp, g.genExpr(ex.Left)))
@@ -2706,19 +3515,8 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 	lc := g.genExpr(ex.Left)
 	rc := g.genExpr(ex.Right)
 	switch ex.Op {
-	case "+", "-", "*", "/", "%":
-		if lt.Kind == "float" || rt.Kind == "float" {
-			if ex.Op == "%" {
-				return fmt.Sprintf("fmod((double)(%s), (double)(%s))", lc, rc)
-			}
-			return fmt.Sprintf("((double)(%s) %s (double)(%s))", lc, ex.Op, rc)
-		}
-		return fmt.Sprintf("((%s) %s (%s))", lc, ex.Op, rc)
-	case "**":
-		if lt.Kind == "int" && rt.Kind == "int" {
-			return fmt.Sprintf("v_ipow(%s, %s)", lc, rc)
-		}
-		return fmt.Sprintf("pow((double)(%s), (double)(%s))", lc, rc)
+	case "+", "-", "*", "/", "%", "**":
+		return g.arithC(ex.Op, lc, rc, lt, rt, ex.Right, span)
 	case "==":
 		return g.eqExpr(lc, rc, lt, span)
 	case "!=":
@@ -2731,7 +3529,7 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 	case "&&", "||":
 		return fmt.Sprintf("((%s) %s (%s))", g.genCond(ex.Left), ex.Op, g.genCond(ex.Right))
 	case "&", "|", "^", "<<", ">>":
-		return fmt.Sprintf("((%s) %s (%s))", lc, ex.Op, rc)
+		return g.arithC(ex.Op, lc, rc, lt, rt, ex.Right, span)
 	case "in":
 		if rt.Kind == "map" {
 			mc := g.cType(rt, span)
@@ -2865,14 +3663,24 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				return fmt.Sprintf("%s_pop(%s)", ct, recvPtr())
 			case "len":
 				return fmt.Sprintf("(%s.len)", recvVal())
-			case "get":
-				acc := fmt.Sprintf("(%s.data[%s])", recvVal(), g.genExpr(ex.Args[0]))
+			case "get", "set":
+				if len(ex.Args) != map[string]int{"get": 1, "set": 2}[fe.Name] {
+					g.fail(span, ".%s on %s: wrong number of arguments", fe.Name, rt)
+				}
+				rv := recvVal()
+				if !optPure(fe.Obj) {
+					tmp := g.temp()
+					g.emit(fmt.Sprintf("    %s %s = %s;", ct, tmp, rv))
+					rv = tmp
+				}
+				acc := fmt.Sprintf("(%s.data[vrt_idx(%s, %s.len, %d)])", rv, g.genExpr(ex.Args[0]), rv, optIdxKind(rt))
+				if fe.Name == "set" {
+					return fmt.Sprintf("(%s = %s)", acc, g.genExpr(ex.Args[1]))
+				}
 				if rt.Kind == "list" && rt.Elem != nil && rt.Elem.Kind == "bool" {
 					return "(" + acc + " != 0)"
 				}
 				return acc
-			case "set":
-				return fmt.Sprintf("(%s.data[%s] = %s)", recvVal(), g.genExpr(ex.Args[0]), g.genExpr(ex.Args[1]))
 			case "join":
 				return fmt.Sprintf("v_vec_str_join(%s, %s)", recvVal(), g.genExpr(ex.Args[0]))
 			case "sum":
@@ -2927,33 +3735,38 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				kc := g.convertC(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]), rt.Key, span)
 				return fmt.Sprintf("%s_has(%s, %s)", mc, recvVal(), kc)
 			case "get":
+				// m.get(k) is an Option: some(v) when present, none otherwise.
 				kc := g.convertC(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]), rt.Key, span)
-				return fmt.Sprintf("%s_get(%s, %s, %s)", mc, recvVal(), kc, g.zeroC(rt.Val, span))
+				optC := g.cType(optionOf(rt.Val), span)
+				mTmp, kTmp, rTmp := g.temp(), g.temp(), g.temp()
+				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s; %s %s = {.some = false};", mc, mTmp, recvVal(), g.cType(rt.Key, span), kTmp, kc, optC, rTmp))
+				g.emit(fmt.Sprintf("    if (%s_has(%s, %s)) { %s.some = true; %s.val = %s_get(%s, %s, %s); }", mc, mTmp, kTmp, rTmp, rTmp, mc, mTmp, kTmp, g.zeroC(rt.Val, span)))
+				return rTmp
 			case "delete", "remove":
 				kc := g.convertC(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]), rt.Key, span)
 				return fmt.Sprintf("%s_del(%s, %s)", mc, recvPtr(), kc)
 			case "keys":
 				outT := listOf(rt.Key)
 				outC := g.cType(outT, span)
-				mTmp, rTmp, iTmp := g.temp(), g.temp(), g.temp()
-				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s_new();", mc, mTmp, recvVal(), outC, rTmp, outC))
-				g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.cap; %s++) { if (%s.states[%s] == 1) %s_push(&%s, %s.keys[%s]); }", iTmp, iTmp, mTmp, iTmp, mTmp, iTmp, outC, rTmp, mTmp, iTmp))
+				mTmp, rTmp, iTmp, oTmp := g.temp(), g.temp(), g.temp(), g.temp()
+				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s_new(); int64_t* %s = %s_order(%s);", mc, mTmp, recvVal(), outC, rTmp, outC, oTmp, mc, mTmp))
+				g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.len; %s++) { %s_push(&%s, %s.keys[%s[%s]]); } free(%s);", iTmp, iTmp, mTmp, iTmp, outC, rTmp, mTmp, oTmp, iTmp, oTmp))
 				return rTmp
 			case "values":
 				outT := listOf(rt.Val)
 				outC := g.cType(outT, span)
-				mTmp, rTmp, iTmp := g.temp(), g.temp(), g.temp()
-				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s_new();", mc, mTmp, recvVal(), outC, rTmp, outC))
-				g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.cap; %s++) { if (%s.states[%s] == 1) %s_push(&%s, %s.vals[%s]); }", iTmp, iTmp, mTmp, iTmp, mTmp, iTmp, outC, rTmp, mTmp, iTmp))
+				mTmp, rTmp, iTmp, oTmp := g.temp(), g.temp(), g.temp(), g.temp()
+				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s_new(); int64_t* %s = %s_order(%s);", mc, mTmp, recvVal(), outC, rTmp, outC, oTmp, mc, mTmp))
+				g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.len; %s++) { %s_push(&%s, %s.vals[%s[%s]]); } free(%s);", iTmp, iTmp, mTmp, iTmp, outC, rTmp, mTmp, oTmp, iTmp, oTmp))
 				return rTmp
 			case "entries":
 				tupT := tupleOf([]*VType{rt.Key, rt.Val})
 				tupC := g.cType(tupT, span)
 				outT := listOf(tupT)
 				outC := g.cType(outT, span)
-				mTmp, rTmp, iTmp := g.temp(), g.temp(), g.temp()
-				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s_new();", mc, mTmp, recvVal(), outC, rTmp, outC))
-				g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.cap; %s++) { if (%s.states[%s] == 1) %s_push(&%s, (%s){.f0 = %s.keys[%s], .f1 = %s.vals[%s]}); }", iTmp, iTmp, mTmp, iTmp, mTmp, iTmp, outC, rTmp, tupC, mTmp, iTmp, mTmp, iTmp))
+				mTmp, rTmp, iTmp, oTmp := g.temp(), g.temp(), g.temp(), g.temp()
+				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s_new(); int64_t* %s = %s_order(%s);", mc, mTmp, recvVal(), outC, rTmp, outC, oTmp, mc, mTmp))
+				g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.len; %s++) { %s_push(&%s, (%s){.f0 = %s.keys[%s[%s]], .f1 = %s.vals[%s[%s]]}); } free(%s);", iTmp, iTmp, mTmp, iTmp, outC, rTmp, tupC, mTmp, oTmp, iTmp, mTmp, oTmp, iTmp, oTmp))
 				return rTmp
 			}
 		}
@@ -2961,7 +3774,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			rc := g.genExpr(fe.Obj)
 			switch fe.Name {
 			case "len":
-				return fmt.Sprintf("(%s.len)", rc)
+				return fmt.Sprintf("vrt_str_rune_len(%s)", rc)
 			case "upper":
 				return fmt.Sprintf("v_str_upper(%s)", rc)
 			case "lower":
@@ -3056,17 +3869,33 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 					hasNamed = true
 				}
 			}
+			if !hasNamed && len(ex.Args) != len(info.fieldOrder) {
+				g.fail(span, "struct %s expects %d field(s), got %d", name, len(info.fieldOrder), len(ex.Args))
+			}
 			for i, a := range ex.Args {
 				var fname string
 				if hasNamed {
+					if i >= len(ex.ArgNames) || ex.ArgNames[i] == "" {
+						g.fail(span, "struct %s: cannot mix named and positional fields", name)
+					}
 					fname = ex.ArgNames[i]
 				} else {
 					fname = info.fieldOrder[i]
 				}
-				vals[fname] = g.convertC(g.genExpr(a), g.typeOf(a), info.fields[fname], span)
+				ft, known := info.fields[fname]
+				if !known {
+					g.fail(span, "struct %s has no field '%s'", name, fname)
+				}
+				if _, dup := vals[fname]; dup {
+					g.fail(span, "duplicate field '%s' for struct %s", fname, name)
+				}
+				vals[fname] = g.genExprAs(a, ft, span)
 			}
 			var parts []string
 			for _, fn := range info.fieldOrder {
+				if _, given := vals[fn]; !given {
+					g.fail(span, "missing field '%s' for struct %s", fn, name)
+				}
 				parts = append(parts, fmt.Sprintf(".%s = %s", cIdent(fn), vals[fn]))
 			}
 			return fmt.Sprintf("(S_%s){%s}", name, strings.Join(parts, ", "))
@@ -3074,13 +3903,22 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 		// Builtins
 		switch name {
 		case "print":
+			// Evaluate every argument before printing anything, so output produced
+			// while evaluating a later argument cannot interleave with earlier ones.
+			codes := make([]string, len(ex.Args))
+			for i, a := range ex.Args {
+				codes[i] = g.genExpr(a)
+				if at := g.typeOf(a); len(ex.Args) > 1 && !optPure(a) && codes[i] != "" && at != nil && at.Kind != "void" && at.Kind != "none" && at.Kind != "any" {
+					tmp := g.temp()
+					g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(at, span), tmp, codes[i]))
+					codes[i] = tmp
+				}
+			}
 			for i, a := range ex.Args {
 				if i > 0 {
 					g.emit("    putchar(' ');")
 				}
-				at := g.typeOf(a)
-				ac := g.genExpr(a)
-				g.emitPrintValue(g.cur, ac, at, span, false)
+				g.emitPrintValue(g.cur, codes[i], g.typeOf(a), span, false)
 			}
 			g.emit("    putchar('\\n');")
 			return ""
@@ -3104,13 +3942,19 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				ac = "(*(" + ac + "))"
 				at = at.Elem
 			}
-			if at.Kind == "list" || at.Kind == "array" || at.Kind == "string" || at.Kind == "rawbuf" || at.Kind == "map" {
+			if at.Kind == "string" {
+				return fmt.Sprintf("vrt_str_rune_len(%s)", ac)
+			}
+			if at.Kind == "list" || at.Kind == "array" || at.Kind == "rawbuf" || at.Kind == "map" {
 				return fmt.Sprintf("(%s.len)", ac)
 			}
 		case "int":
 			at := g.typeOf(ex.Args[0])
 			ac := g.genExpr(ex.Args[0])
-			if at.Kind == "float" || at.Kind == "int" || at.Kind == "bool" {
+			if at.Kind == "float" {
+				return fmt.Sprintf("vrt_f2i(%s)", ac)
+			}
+			if at.Kind == "int" || at.Kind == "bool" {
 				return fmt.Sprintf("((int64_t)(%s))", ac)
 			}
 		case "float":
@@ -3121,7 +3965,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			if at.Kind == "float" {
 				return fmt.Sprintf("fabs(%s)", ac)
 			}
-			return fmt.Sprintf("llabs(%s)", ac)
+			return fmt.Sprintf("vrt_iabs(%s)", ac)
 		case "dbg":
 			at := g.typeOf(ex.Args[0])
 			ac := g.genExpr(ex.Args[0])
@@ -3131,7 +3975,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			case "int":
 				g.emit(fmt.Sprintf("    fprintf(stderr, \"[dbg] %%lld\\n\", (long long)%s);", tmp))
 			case "float":
-				g.emit(fmt.Sprintf("    fprintf(stderr, \"[dbg] %%.15g\\n\", %s);", tmp))
+				g.emit(fmt.Sprintf("    { char __b[48]; int __n = vrt_f64_to_buf(%s, __b); fprintf(stderr, \"[dbg] %%.*s\\n\", __n, __b); }", tmp))
 			case "bool":
 				g.emit(fmt.Sprintf("    fprintf(stderr, \"[dbg] %%s\\n\", %s ? \"true\" : \"false\");", tmp))
 			case "string":
@@ -3157,10 +4001,10 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			}
 			return fmt.Sprintf("(%s){.ok = false, .err_val = %s}", g.cType(rt, span), g.convertC(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]), rt.Val, span))
 		case "assert":
-			return fmt.Sprintf("if (!(%s)) { fprintf(stderr, \"assertion failed\\n\"); exit(1); }", g.genCond(ex.Args[0]))
+			return fmt.Sprintf("if (!(%s)) vrt_rt_error(\"assertion failed\")", g.genCond(ex.Args[0]))
 		case "assert_eq":
 			eq := g.eqExpr(g.genExpr(ex.Args[0]), g.genExpr(ex.Args[1]), g.typeOf(ex.Args[0]), span)
-			return fmt.Sprintf("if (!(%s)) { fprintf(stderr, \"assert_eq failed\\n\"); exit(1); }", eq)
+			return fmt.Sprintf("if (!(%s)) vrt_rt_error(\"assert_eq failed\")", eq)
 		case "min":
 			if len(ex.Args) == 2 {
 				t0 := g.typeOf(ex.Args[0])
@@ -3200,7 +4044,10 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			return fmt.Sprintf("%s(%s)", v.cName, strings.Join(args, ", "))
 		}
 	}
-	g.fail(span, "call %v not supported in --opt (use --native)", ex.Fn)
+	if ve, ok := ex.Fn.(*VarExpr); ok {
+		g.fail(span, "call to %s is not supported in --opt (use --native)", ve.Name)
+	}
+	g.fail(span, "calling a computed function value is not supported in --opt (bind it to a variable first, or use --native)")
 	return "0"
 }
 
@@ -3376,11 +4223,11 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 			return fmt.Sprintf("atan2((double)(%s), (double)(%s))", arg(0), arg(1))
 		case "abs":
 			if g.typeOf(ex.Args[0]).Kind == "int" {
-				return fmt.Sprintf("llabs((int64_t)(%s))", arg(0))
+				return fmt.Sprintf("vrt_iabs((int64_t)(%s))", arg(0))
 			}
 			return fmt.Sprintf("fabs((double)(%s))", arg(0))
 		case "round":
-			return fmt.Sprintf("((int64_t)llround((double)(%s)))", arg(0))
+			return fmt.Sprintf("vrt_f2i(round((double)(%s)))", arg(0))
 		}
 	case "random":
 		switch name {
@@ -3426,7 +4273,7 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 		fmt.Fprintf(w, "    v_print_bool(%s);\n", code)
 	case "string":
 		if quoted {
-			fmt.Fprintf(w, "    putchar('\"'); v_print_str(%s); putchar('\"');\n", code)
+			fmt.Fprintf(w, "    vrt_print_str_q(%s);\n", code)
 		} else {
 			fmt.Fprintf(w, "    v_print_str(%s);\n", code)
 		}
@@ -3440,7 +4287,31 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 			fmt.Fprintf(w, "    v_print_vec_bool(%s);\n", code)
 		case "string":
 			fmt.Fprintf(w, "    v_print_vec_str(%s);\n", code)
+		default:
+			// Nested lists, lists of structs / enums / tuples / options / maps.
+			tmp, idx := g.temp(), g.temp()
+			fmt.Fprintf(w, "    { %s %s = %s; putchar('['); for (int64_t %s = 0; %s < %s.len; %s++) { if (%s > 0) fputs(\", \", stdout);\n", g.cType(t, span), tmp, code, idx, idx, tmp, idx, idx)
+			g.emitPrintValue(w, fmt.Sprintf("%s.data[%s]", tmp, idx), t.Elem, span, true)
+			fmt.Fprintf(w, "    } putchar(']'); }\n")
 		}
+	case "map":
+		// Keys in sorted (printed-form) order, exactly like the interpreter.
+		kt, vt := t.Key, t.Val
+		if kt == nil || kt.Kind == "any" {
+			kt = tString
+		}
+		if vt == nil || vt.Kind == "any" {
+			vt = tInt
+		}
+		mc := g.cType(t, span)
+		tmp, ord, idx := g.temp(), g.temp(), g.temp()
+		fmt.Fprintf(w, "    { %s %s = %s; int64_t* %s = %s_order(%s); putchar('{'); for (int64_t %s = 0; %s < %s.len; %s++) { if (%s > 0) fputs(\", \", stdout);\n", mc, tmp, code, ord, mc, tmp, idx, idx, tmp, idx, idx)
+		g.emitPrintValue(w, fmt.Sprintf("%s.keys[%s[%s]]", tmp, ord, idx), kt, span, true)
+		fmt.Fprintf(w, "    fputs(\": \", stdout);\n")
+		g.emitPrintValue(w, fmt.Sprintf("%s.vals[%s[%s]]", tmp, ord, idx), vt, span, true)
+		fmt.Fprintf(w, "    } putchar('}'); free(%s); }\n", ord)
+	case "none":
+		fmt.Fprintf(w, "    fputs(\"none\", stdout);\n")
 	case "array":
 		if t.Name == "f64" {
 			fmt.Fprintf(w, "    v_print_vec_f64(%s);\n", code)
@@ -3460,6 +4331,9 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 			}
 			g.emitPrintValue(w, fmt.Sprintf("%s.f%d", tmp, i), p, span, true)
 		}
+		if len(t.Params) == 1 {
+			fmt.Fprintf(w, "    putchar(',');\n")
+		}
 		fmt.Fprintf(w, "    putchar(')'); }\n")
 	case "option":
 		tmp := g.temp()
@@ -3473,6 +4347,8 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 		fmt.Fprintf(w, "    putchar(')'); } else { fputs(\"Err(\", stdout); ")
 		g.emitPrintValue(w, tmp+".err_val", t.Val, span, true)
 		fmt.Fprintf(w, "    putchar(')'); } }\n")
+	default:
+		g.fail(span, "print of a value of type %s is not supported in --opt (annotate its type, or use --native)", t)
 	}
 }
 
@@ -3532,6 +4408,9 @@ func (g *optCodegen) genPatCheck(pat Pattern, cur string, curT *VType, span Span
 		g.defineVar(pp.Name, &optVar{cName: cn, typ: curT})
 		return nil
 	case *PatLiteral:
+		if _, isNone := pp.Value.(*NilLit); isNone && curT != nil && curT.Kind == "option" {
+			return []string{"!" + cur + ".some"}
+		}
 		lc := g.genExpr(pp.Value)
 		return []string{g.eqExpr(cur, lc, curT, span)}
 	case *PatSome:
@@ -3608,9 +4487,9 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		os.WriteFile(keep, []byte(cSrc), 0644)
 	}
 	if opts.Freestanding {
-		args := []string{"-O3", "-std=c11", "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-DNDEBUG", "-c", "-o", outPath, cFile}
+		args := []string{"-O3", "-std=c11", "-fwrapv", "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-DNDEBUG", "-c", "-o", outPath, cFile}
 		if opts.Debug {
-			args = []string{"-g", "-O0", "-std=c11", "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-c", "-o", outPath, cFile}
+			args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-c", "-o", outPath, cFile}
 		}
 		out, cerr := exec.Command(cc, args...).CombinedOutput()
 		if cerr != nil {
@@ -3622,9 +4501,9 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	if opts.Lib {
 		ext := filepath.Ext(outPath)
 		if ext == ".dylib" || ext == ".so" {
-			args := []string{"-O3", "-std=c11", "-shared", "-fPIC", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
+			args := []string{"-O3", "-std=c11", "-fwrapv", "-shared", "-fPIC", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
 			if opts.Debug {
-				args = []string{"-g", "-O0", "-std=c11", "-shared", "-fPIC", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
+				args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-shared", "-fPIC", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
 			}
 			out, cerr := exec.Command(cc, args...).CombinedOutput()
 			if cerr != nil {
@@ -3632,9 +4511,9 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			}
 		} else {
 			objFile := filepath.Join(dir, "vanta_lib.o")
-			args := []string{"-O3", "-std=c11", "-fPIC", "-ffp-contract=off", "-DNDEBUG", "-c", "-o", objFile, cFile}
+			args := []string{"-O3", "-std=c11", "-fwrapv", "-fPIC", "-ffp-contract=off", "-DNDEBUG", "-c", "-o", objFile, cFile}
 			if opts.Debug {
-				args = []string{"-g", "-O0", "-std=c11", "-fPIC", "-ffp-contract=off", "-c", "-o", objFile, cFile}
+				args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-fPIC", "-ffp-contract=off", "-c", "-o", objFile, cFile}
 			}
 			out, cerr := exec.Command(cc, args...).CombinedOutput()
 			if cerr != nil {
@@ -3654,9 +4533,9 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	}
 	var args []string
 	if opts.Debug {
-		args = []string{"-g", "-O0", "-std=c11", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
+		args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
 	} else {
-		args = []string{"-O3", "-std=c11", "-mcpu=native", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
+		args = []string{"-O3", "-std=c11", "-fwrapv", "-mcpu=native", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
 	}
 	cmd := exec.Command(cc, args...)
 	out, err := cmd.CombinedOutput()
@@ -3664,9 +4543,9 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		// Retry without -mcpu=native for portable compilers
 		var fallback []string
 		if opts.Debug {
-			fallback = []string{"-g", "-O0", "-std=c11", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
+			fallback = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
 		} else {
-			fallback = []string{"-O3", "-std=c11", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
+			fallback = []string{"-O3", "-std=c11", "-fwrapv", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
 		}
 		cmd2 := exec.Command(cc, fallback...)
 		out2, err2 := cmd2.CombinedOutput()

@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -88,6 +91,10 @@ func (t *transpiler) genStmt(st Stmt) {
 		} else {
 			t.emit("var " + goName + " " + t.goType(vt) + " = " + zeroGo(t, vt))
 		}
+		// Go rejects unused locals; Vanta does not
+		if goName != "_" {
+			t.emit("_ = " + goName)
+		}
 	case *FnDecl:
 		// nested function declaration -> closure variable
 		params := t.resolveParams(t.curMod, d.Generics, d.Params)
@@ -102,13 +109,18 @@ func (t *transpiler) genStmt(st Stmt) {
 		if retType != nil && retType.Kind != "void" {
 			retGo = " " + t.goType(retType)
 		}
-		body := t.genFunctionLike(t.curMod, params, d.Body, retType)
 		fnType := &VType{Kind: "fn", Ret: retType}
+		var pgo []string
 		for _, p := range params {
 			fnType.Params = append(fnType.Params, p.typ)
+			pgo = append(pgo, p.goT)
 		}
+		// declare before generating the body so the function can call itself
 		t.defineVar(d.Name, &varInfo{goName: goName, typ: fnType})
-		t.emit(fmt.Sprintf("var %s func(%s)%s = func(%s)%s {\n%s}", goName, strings.Join(ps, ", "), retGo, strings.Join(ps, ", "), retGo, body))
+		t.emit(fmt.Sprintf("var %s func(%s)%s", goName, strings.Join(pgo, ", "), retGo))
+		t.emit("_ = " + goName)
+		body := t.genFunctionLike(t.curMod, params, d.Body, retType)
+		t.emit(fmt.Sprintf("%s = func(%s)%s {\n%s}", goName, strings.Join(ps, ", "), retGo, body))
 	case *ReturnStmt:
 		t.genReturnStmt(d, span)
 	case *WhileStmt:
@@ -145,7 +157,7 @@ func (t *transpiler) genStmt(st Stmt) {
 		if !t.inGen {
 			t.fail(span, "native backend: 'yield' outside a generator function (use --fast)")
 		}
-		t.emit("select { case __genCh <- " + t.genExpr(d.Value) + ": case <-__genStop: return }")
+		t.emit("pGenYield(__gen, " + t.genExpr(d.Value) + ")")
 	case *UnsafeStmt:
 		t.emit("{")
 		t.pushScope()
@@ -197,7 +209,9 @@ func (t *transpiler) genStmt(st Stmt) {
 			}
 			t.defineVar(name, &varInfo{goName: goN, typ: et, mut: d.Mutable})
 			t.emit("var " + goN + " " + t.goType(et) + " = " + t.convert(fmt.Sprintf("vTupleGet(%s, %d)", tmp, i), tAny, et))
-			t.emit("_ = " + goN)
+			if goN != "_" {
+				t.emit("_ = " + goN)
+			}
 		}
 	case *InterfaceDecl:
 		// erased: interface-typed values are `any` holding a struct value
@@ -392,9 +406,11 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 		t.popScope()
 		t.emit("}")
 	case collT != nil && collT.Kind == "string":
-		t.emit(fmt.Sprintf("for _, %s := range []rune(%s) {", goIdent(d.Var), coll))
+		chT := t.temp()
+		t.emit(fmt.Sprintf("for _, %s := range %s {", chT, coll))
 		t.pushScope()
 		t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: tString})
+		t.emit(fmt.Sprintf("var %s string = string(%s)", goIdent(d.Var), chT))
 		if d.Var != "_" {
 			t.emit("_ = " + goIdent(d.Var))
 		}
@@ -404,11 +420,32 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 		t.popScope()
 		t.emit("}")
 	case collT != nil && collT.Kind == "map":
-		keys := t.temp()
-		t.emit(fmt.Sprintf("%s := vKeysOf(%s)", keys, coll))
-		t.emit(fmt.Sprintf("for _, %s := range %s.Elems {", goIdent(d.Var), keys))
+		// keys are visited in sorted order, the same order keys() reports
+		keyT := t.temp()
+		t.emit(fmt.Sprintf("for _, %s := range vIterKeys(%s) {", keyT, coll))
 		t.pushScope()
 		t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: elemT})
+		t.emit(fmt.Sprintf("var %s %s = %s", goIdent(d.Var), gt, t.convert(keyT, tAny, elemT)))
+		if d.Var != "_" {
+			t.emit("_ = " + goIdent(d.Var))
+		}
+		t.constructs = append(t.constructs, "loop")
+		t.genStmts(d.Body)
+		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.popScope()
+		t.emit("}")
+	case collT == nil || collT.Kind == "any":
+		// dynamically typed collection: resolve the items at run time
+		nextT := t.temp()
+		itemT := t.temp()
+		okT := t.temp()
+		t.emit(fmt.Sprintf("%s := vIterator(%s)", nextT, coll))
+		t.emit("for {")
+		t.pushScope()
+		t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: tAny})
+		t.emit(fmt.Sprintf("%s, %s := %s()", itemT, okT, nextT))
+		t.emit(fmt.Sprintf("if !%s { break }", okT))
+		t.emit(fmt.Sprintf("var %s any = %s", goIdent(d.Var), itemT))
 		if d.Var != "_" {
 			t.emit("_ = " + goIdent(d.Var))
 		}
@@ -438,6 +475,10 @@ func (t *transpiler) genTry(d *TryStmt, span Span) {
 	t.emit("__ctl = nil")
 	t.emit("func() any {")
 	// finally defer registered first (runs last)
+	// catch/finally bodies live in void deferred closures: control transfers
+	// out of them use a bare return (the try body's closure returns nil)
+	savedCtl := t.ctlRetVal
+	t.ctlRetVal = ""
 	if hasFinally {
 		t.emit("defer func() {")
 		t.constructs = append(t.constructs, "try")
@@ -447,26 +488,28 @@ func (t *transpiler) genTry(d *TryStmt, span Span) {
 		t.constructs = t.constructs[:len(t.constructs)-1]
 		t.emit("}()")
 	}
-	// catch/recover defer
-	t.emit("defer func() {")
-	t.emit("if r := recover(); r != nil {")
+	// catch/recover defer. Raw Go panics (runtime errors) are caught like
+	// thrown values; generator shutdown keeps unwinding.
 	if hasCatch {
-		t.emit("if ve, ok := r.(VThrow); ok {")
-		t.emit("var " + goIdent(d.CatchVar) + " any = ve.Val")
+		recT := t.temp()
+		valT := t.temp()
+		okT := t.temp()
+		t.emit("defer func() {")
+		t.emit(fmt.Sprintf("if %s := recover(); %s != nil {", recT, recT))
+		t.emit(fmt.Sprintf("%s, %s := pCatchVal(%s)", valT, okT, recT))
+		t.emit(fmt.Sprintf("if !%s { panic(%s) }", okT, recT))
 		t.constructs = append(t.constructs, "try")
 		t.pushScope()
 		t.defineVar(d.CatchVar, &varInfo{goName: goIdent(d.CatchVar), typ: tAny})
+		t.emit("var " + goIdent(d.CatchVar) + " any = " + valT)
+		t.emit("_ = " + goIdent(d.CatchVar))
 		t.genStmts(d.CatchBody)
 		t.popScope()
 		t.constructs = t.constructs[:len(t.constructs)-1]
-		t.emit("} else { panic(r) }")
-	} else {
-		t.emit("panic(r)")
+		t.emit("}")
+		t.emit("}()")
 	}
-	t.emit("}")
-	t.emit("}()")
 	// body
-	savedCtl := t.ctlRetVal
 	t.ctlRetVal = "nil"
 	t.constructs = append(t.constructs, "try")
 	t.pushScope()
@@ -634,13 +677,13 @@ func (t *transpiler) genExpr(e Expr) string {
 			return "vDeref(" + code + ")"
 		}
 		if ex.Op == "-" {
-			if et != nil && (et.Kind == "int" || et.Kind == "float") {
+			if et != nil && (et.Kind == "int" || et.Kind == "float") && !isAnyReturningCall(code) {
 				return "(-" + code + ")"
 			}
 			return "vNeg(" + code + ")"
 		}
 		if ex.Op == "~" {
-			if et != nil && et.Kind == "int" {
+			if et != nil && et.Kind == "int" && !isAnyReturningCall(code) {
 				return "(^" + code + ")"
 			}
 			return "vBitNot(" + code + ")"
@@ -783,15 +826,19 @@ func (t *transpiler) genBinary(ex *BinaryExpr, span Span) string {
 	rt := t.typesOf(ex.Right)
 	lc := func() string { return t.genExpr(ex.Left) }
 	rc := func() string { return t.genExpr(ex.Right) }
+	// tl/tr: operands for natively typed Go operators (any-typed Go values
+	// such as indexing or ?? results are adapted to the static type first)
+	tl := func() string { return t.typedOperand(lc(), lt) }
+	tr := func() string { return t.typedOperand(rc(), rt) }
 	switch ex.Op {
 	case "&&":
 		if lt.Kind == "bool" && rt.Kind == "bool" {
-			return "(" + lc() + " && " + rc() + ")"
+			return "(" + tl() + " && " + tr() + ")"
 		}
 		return "(vTruthy(" + lc() + ") && vTruthy(" + rc() + "))"
 	case "||":
 		if lt.Kind == "bool" && rt.Kind == "bool" {
-			return "(" + lc() + " || " + rc() + ")"
+			return "(" + tl() + " || " + tr() + ")"
 		}
 		return "(vTruthy(" + lc() + ") || vTruthy(" + rc() + "))"
 	case "??":
@@ -804,44 +851,20 @@ func (t *transpiler) genBinary(ex *BinaryExpr, span Span) string {
 		return "(func() any { " + chCode + " <- " + rc() + "; return nil })()"
 	case "+":
 		if lt.Kind == "string" && rt.Kind == "string" {
-			return "(" + lc() + " + " + rc() + ")"
-		}
-		if lt.Kind == "int" && rt.Kind == "int" {
-			return "(" + t.numOperand(lc(), lt, false) + " + " + t.numOperand(rc(), rt, false) + ")"
+			return "(" + tl() + " + " + tr() + ")"
 		}
 		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
-			return "(" + t.numOperand(lc(), lt, lt.Kind == "float" || rt.Kind == "float") + " + " + t.numOperand(rc(), rt, lt.Kind == "float" || rt.Kind == "float") + ")"
+			return t.nativeArith("+", ex, lt, rt)
 		}
 		return "vAdd(" + lc() + ", " + rc() + ")"
 	case "-", "*":
-		if lt.Kind == "int" && rt.Kind == "int" {
-			op := "-"
-			if ex.Op == "*" {
-				op = "*"
-			}
-			return "(" + t.numOperand(lc(), lt, false) + " " + op + " " + t.numOperand(rc(), rt, false) + ")"
-		}
 		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
-			op := "-"
-			if ex.Op == "*" {
-				op = "*"
-			}
-			flt := lt.Kind == "float" || rt.Kind == "float"
-			return "(" + t.numOperand(lc(), lt, flt) + " " + op + " " + t.numOperand(rc(), rt, flt) + ")"
+			return t.nativeArith(ex.Op, ex, lt, rt)
 		}
 		return "vNumOp(" + strconv.Quote(ex.Op) + ", " + lc() + ", " + rc() + ")"
 	case "/", "%":
-		if lt.Kind == "int" && rt.Kind == "int" {
-			// inline native op with zero-check preserving VThrow semantics
-			msg := "division by zero"
-			if ex.Op == "%" {
-				msg = "modulo by zero"
-			}
-			return "(func() int64 { __a := " + t.numOperand(lc(), lt, false) + "; __b := " + t.numOperand(rc(), rt, false) + "; if __b == 0 { panic(pThrowVal(\"" + msg + "\")) }; return __a " + ex.Op + " __b })()"
-		}
 		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
-			flt := lt.Kind == "float" || rt.Kind == "float"
-			return "(" + t.numOperand(lc(), lt, flt) + " " + ex.Op + " " + t.numOperand(rc(), rt, flt) + ")"
+			return t.nativeArith(ex.Op, ex, lt, rt)
 		}
 		return "vNumOp(" + strconv.Quote(ex.Op) + ", " + lc() + ", " + rc() + ")"
 	case "**":
@@ -849,15 +872,15 @@ func (t *transpiler) genBinary(ex *BinaryExpr, span Span) string {
 	case "==", "!=":
 		eq := "vEqual(" + lc() + ", " + rc() + ")"
 		if lt.Kind == "int" && rt.Kind == "int" {
-			eq = "(" + lc() + " == " + rc() + ")"
+			eq = "(" + tl() + " == " + tr() + ")"
 		} else if lt.Kind == "float" || rt.Kind == "float" {
 			if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
 				eq = "(" + t.numOperand(lc(), lt, true) + " == " + t.numOperand(rc(), rt, true) + ")"
 			}
 		} else if lt.Kind == "string" && rt.Kind == "string" {
-			eq = "(" + lc() + " == " + rc() + ")"
+			eq = "(" + tl() + " == " + tr() + ")"
 		} else if lt.Kind == "bool" && rt.Kind == "bool" {
-			eq = "(" + lc() + " == " + rc() + ")"
+			eq = "(" + tl() + " == " + tr() + ")"
 		} else if lt.Kind == "struct" && rt.Kind == "struct" {
 			if gi := t.structInfoFor(lt.Name, t.curMod.idx); gi != nil {
 				eqName := "pEq" + gi.goName
@@ -881,19 +904,87 @@ func (t *transpiler) genBinary(ex *BinaryExpr, span Span) string {
 			return "(" + t.numOperand(lc(), lt, flt) + " " + ex.Op + " " + t.numOperand(rc(), rt, flt) + ")"
 		}
 		if lt.Kind == "string" && rt.Kind == "string" {
-			return "(" + lc() + " " + ex.Op + " " + rc() + ")"
+			return "(" + tl() + " " + ex.Op + " " + tr() + ")"
 		}
 		return "(vCompare(" + lc() + ", " + rc() + ") " + ex.Op + " 0)"
 	case "in":
 		return "vContains(" + rc() + ", " + lc() + ")"
 	case "&", "|", "^", "<<", ">>":
 		if lt.Kind == "int" && rt.Kind == "int" {
-			return "(" + t.numOperand(lc(), lt, false) + " " + ex.Op + " " + t.numOperand(rc(), rt, false) + ")"
+			return t.nativeArith(ex.Op, ex, lt, rt)
 		}
 		return "vBitOp(" + strconv.Quote(ex.Op) + ", " + lc() + ", " + rc() + ")"
 	}
 	t.fail(span, "native backend: unknown operator %s", ex.Op)
 	return "nil"
+}
+
+// nativeArith emits a statically typed int/float binary operation. Division,
+// modulo and shifts go through prelude helpers that raise catchable Vanta
+// errors (division by zero, negative shift count) and give float % its
+// math.Mod meaning. When both operands are Go constant expressions the left
+// one is passed through nxI/nxF so the Go compiler evaluates the operation
+// at run time (wrapping) instead of rejecting an overflowing constant.
+func (t *transpiler) nativeArith(op string, ex *BinaryExpr, lt, rt *VType) string {
+	flt := lt.Kind == "float" || rt.Kind == "float"
+	l := t.numOperand(t.genExpr(ex.Left), lt, flt)
+	r := t.numOperand(t.genExpr(ex.Right), rt, flt)
+	return nativeArithCode(op, l, r, flt, isGoConstExpr(ex.Left) && isGoConstExpr(ex.Right))
+}
+
+func nativeArithCode(op, l, r string, flt, bothConst bool) string {
+	if flt {
+		switch op {
+		case "/":
+			return "nxFDiv(" + l + ", " + r + ")"
+		case "%":
+			return "nxFMod(" + l + ", " + r + ")"
+		}
+		if bothConst {
+			l = "nxF(" + l + ")"
+		}
+		if op == "*" {
+			// the explicit conversion stops Go fusing x*y+z into an FMA
+			// (arm64 and others), which rounds differently from the
+			// interpreter and VM
+			return "float64(" + l + " * " + r + ")"
+		}
+		return "(" + l + " " + op + " " + r + ")"
+	}
+	switch op {
+	case "/":
+		return "nxDiv(" + l + ", " + r + ")"
+	case "%":
+		return "nxMod(" + l + ", " + r + ")"
+	case "<<":
+		return "nxShl(" + l + ", " + r + ")"
+	case ">>":
+		return "nxShr(" + l + ", " + r + ")"
+	}
+	if bothConst {
+		l = "nxI(" + l + ")"
+	}
+	return "(" + l + " " + op + " " + r + ")"
+}
+
+// isGoConstExpr reports whether e is generated as a Go constant expression
+// (numeric literals combined by unary minus / bitwise not).
+func isGoConstExpr(e Expr) bool {
+	switch ex := e.(type) {
+	case *IntLit, *FloatLit:
+		return true
+	case *UnaryExpr:
+		return (ex.Op == "-" || ex.Op == "~") && isGoConstExpr(ex.Expr)
+	}
+	return false
+}
+
+// typedOperand adapts an operand whose Go value is `any` to its static type.
+func (t *transpiler) typedOperand(code string, typ *VType) string {
+	if isAnyReturningCall(code) {
+		return t.convert(code, tAny, typ)
+	}
+	return code
 }
 
 // numOperand adapts an operand for a native numeric operation: handles
@@ -1079,7 +1170,7 @@ func (t *transpiler) genSpawn(ex *SpawnExpr, span Span) string {
 }
 
 func isAnyReturningCall(code string) bool {
-	for _, pfx := range []string{"vCallMethod(", "vIndex(", "vSlice(", "vCall1(", "vCall2(", "vNumOp(", "vAdd(", "vPInt(", "vPFloat(", "vAbs(", "vMinMax(", "pMath", "pStrings", "pJSON", "pIO", "pOS", "pTime", "pRandom", "pRe", "pDT", "pNet", "pHTTP", "vReadline(", "vFiberJoin("} {
+	for _, pfx := range []string{anyIIFEPrefix, "vPush(", "vCall(", "vNeg(", "vBitNot(", "vBitOp(", "vCallMethod(", "vIndex(", "vSlice(", "vCall1(", "vCall2(", "vNumOp(", "vAdd(", "vPInt(", "vPFloat(", "vAbs(", "vMinMax(", "pMath", "pStrings", "pJSON", "pIO", "pOS", "pTime", "pRandom", "pRe", "pDT", "pNet", "pHTTP", "vReadline(", "vFiberJoin("} {
 		if strings.HasPrefix(code, pfx) {
 			return true
 		}

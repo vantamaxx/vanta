@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -26,6 +29,8 @@ type VType struct {
 	StructFields map[string]*VType
 	FieldOrder   []string
 	StructAny    bool // unknown struct: field access -> any
+	UserFn       bool // fn declared in source: the parameter list is exact (even when empty)
+	NoValue      bool // fn declared without a return type whose body never produces a value
 }
 
 var (
@@ -207,7 +212,7 @@ func compatible(expected, actual *VType) bool {
 	case "struct", "enum":
 		return expected.Name == actual.Name
 	case "fn":
-		return true // loose for closures
+		return fnCompatible(expected, actual)
 	case "module":
 		return expected.Name == actual.Name
 	case "typevar":
@@ -310,9 +315,18 @@ func (c *Checker) conformsTo(actual *VType, ifaceName string) bool {
 // ---------- Checker ----------
 
 type activeBorrow struct {
-	target  string
+	target  *sym // borrowed variable (resolved symbol, not its name)
+	holder  *sym // variable holding the reference (nil if anonymous)
 	mutable bool
 	pos     Span
+}
+
+// refRoot is one variable that a value may hold a reference into.
+type refRoot struct {
+	sym      *sym
+	name     string
+	mutable  bool
+	reborrow bool // reference derived through a reference-typed variable (not into its own storage)
 }
 
 type sym struct {
@@ -322,35 +336,70 @@ type sym struct {
 	builtin       bool
 	isParam       bool
 	fnDepth       int
-	arenaID       int  // >0: value derived from arena with this id
-	moved         bool // drop-type value was moved out (use is an error)
-	isArena       bool // this variable IS an arena handle
-	inferredEmpty bool // unannotated `let x = []` whose elem type may be refined by .push()
-	inferredList  bool // unannotated `let x = []` refined via .push() (widen on mixed push)
-	borrowTarget  string
-	borrowMut     bool
-	borrowLocal   bool
-	borrowFnDepth int
+	arenaID       int       // >0: value derived from arena with this id
+	isArena       bool      // this variable IS an arena handle
+	inferredEmpty bool      // unannotated `let x = []` whose elem type may be refined by .push()
+	inferredList  bool      // unannotated `let x = []` refined via .push() (widen on mixed push)
+	name          string    // declared name
+	scope         *scope    // declaring scope
+	refs          []refRoot // variables this value may hold references into
 }
 
 type scope struct {
 	vars    map[string]*sym
-	borrows map[string][]activeBorrow
+	borrows map[*sym][]activeBorrow
 	parent  *scope
+	fnDepth int // function nesting depth of the scope
 }
 
 func newScope(parent *scope) *scope {
-	return &scope{vars: map[string]*sym{}, parent: parent}
-}
-
-func (s *scope) addBorrow(target string, mutable bool, pos Span) {
-	if s.borrows == nil {
-		s.borrows = map[string][]activeBorrow{}
+	s := &scope{vars: map[string]*sym{}, parent: parent}
+	if parent != nil {
+		s.fnDepth = parent.fnDepth
 	}
-	s.borrows[target] = append(s.borrows[target], activeBorrow{target: target, mutable: mutable, pos: pos})
+	return s
 }
 
-func (s *scope) activeBorrows(target string) (hasShared bool, hasMut bool) {
+// addBorrow records that `holder` borrows `target` until this scope ends.
+// Borrows are keyed by resolved symbol, so an unrelated variable that merely
+// shares the name is never considered borrowed.
+func (s *scope) addBorrow(target, holder *sym, mutable bool, pos Span) {
+	if target == nil || target == holder {
+		return
+	}
+	if s.borrows == nil {
+		s.borrows = map[*sym][]activeBorrow{}
+	}
+	for _, b := range s.borrows[target] {
+		if b.holder == holder && b.mutable == mutable {
+			return
+		}
+	}
+	s.borrows[target] = append(s.borrows[target], activeBorrow{target: target, holder: holder, mutable: mutable, pos: pos})
+}
+
+// releaseBorrows drops the borrows held by `holder` that were registered in
+// this scope (used when a reference variable is unconditionally rebound).
+func (s *scope) releaseBorrows(holder *sym) {
+	for t, bs := range s.borrows {
+		kept := bs[:0]
+		for _, b := range bs {
+			if b.holder != holder {
+				kept = append(kept, b)
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.borrows, t)
+		} else {
+			s.borrows[t] = kept
+		}
+	}
+}
+
+func (s *scope) activeBorrows(target *sym) (hasShared bool, hasMut bool) {
+	if target == nil {
+		return
+	}
 	for sc := s; sc != nil; sc = sc.parent {
 		if sc.borrows == nil {
 			continue
@@ -366,6 +415,16 @@ func (s *scope) activeBorrows(target string) (hasShared bool, hasMut bool) {
 	return
 }
 
+// encloses reports whether scope s is `inner` or one of its ancestors.
+func (s *scope) encloses(inner *scope) bool {
+	for sc := inner; sc != nil; sc = sc.parent {
+		if sc == s {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *scope) lookup(name string) (*sym, bool) {
 	for sc := s; sc != nil; sc = sc.parent {
 		if v, ok := sc.vars[name]; ok {
@@ -374,7 +433,14 @@ func (s *scope) lookup(name string) (*sym, bool) {
 	}
 	return nil, false
 }
-func (s *scope) define(name string, sy *sym) { s.vars[name] = sy }
+func (s *scope) define(name string, sy *sym) {
+	sy.name = name
+	sy.scope = s
+	if sy.fnDepth == 0 {
+		sy.fnDepth = s.fnDepth
+	}
+	s.vars[name] = sy
+}
 
 type structInfo struct {
 	name       string
@@ -420,6 +486,36 @@ type Checker struct {
 	constInts     map[string]int64
 	constVals     map[string]Value
 	constFns      map[string]*FnDecl
+	// reference-escape analysis: variables each expression may reference
+	refs     map[Expr][]refRoot
+	patRefs  []refRoot   // roots of the current match scrutinee (bound by patterns)
+	capStack []*capFrame // enclosing closures collecting captured references
+	// move analysis (flow-sensitive): moved drop-typed variables -> move site
+	moved map[*sym]Span
+	loops []*loopFrame
+	// trailing expression statements whose value is void (missing-return analysis)
+	voidStmts map[*ExprStmt]bool
+	// expressions whose alternatives had incompatible concrete types (type collapsed to any)
+	mixed map[Expr][]*VType
+	// more precise types of some calls, used only for checking (the recorded
+	// expression types that code generators consume are left unchanged):
+	// generic calls with their type parameters substituted, and calls of
+	// functions that produce no value (void)
+	refined map[Expr]*VType
+}
+
+// capFrame collects the references captured by one closure being checked.
+type capFrame struct {
+	depth int // fnDepth of the closure body
+	refs  []refRoot
+}
+
+// loopFrame tracks move state for one enclosing loop.
+type loopFrame struct {
+	outer      *scope        // scope containing the loop statement
+	before     map[*sym]Span // moved set on loop entry
+	breakMoved map[*sym]Span // moved state reaching `break`
+	contMoved  map[*sym]Span // moved state reaching `continue`
 }
 
 // CheckAndCollect checks a program and returns recorded expression types
@@ -964,6 +1060,9 @@ func (c *Checker) preRegister(stmts []Stmt, s *scope) {
 			c.generics = savedG
 		case *FnDecl:
 			sig := c.fnSigOfDecl(d, "")
+			if d.RetType == nil && !d.Extern && !ContainsYield(d.Body) && !bodyProducesValue(d.Body) {
+				sig.NoValue = true // no `return <value>` and no trailing expression
+			}
 			s.define(d.Name, &sym{typ: sig})
 			if d.Const {
 				if c.constFns == nil {
@@ -995,7 +1094,7 @@ func (c *Checker) fnSigOfDecl(d *FnDecl, recvType string) *VType {
 		ret = tAny // unknown until body checked; refined by caller if needed
 	}
 	c.generics = saved
-	return &VType{Kind: "fn", Params: params, Ret: ret}
+	return &VType{Kind: "fn", Params: params, Ret: ret, UserFn: true}
 }
 
 func (c *Checker) checkStmts(stmts []Stmt, s *scope, top bool) *VType {
@@ -1023,7 +1122,14 @@ func (c *Checker) checkBlockBody(stmts []Stmt, parent *scope) *VType {
 func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 	switch d := st.(type) {
 	case *ExprStmt:
-		return c.checkExpr(d.Expr, s)
+		et := c.checkExpr(d.Expr, s)
+		if et != nil && et.Kind == "void" {
+			if c.voidStmts == nil {
+				c.voidStmts = map[*ExprStmt]bool{}
+			}
+			c.voidStmts[d] = true
+		}
+		return et
 	case *LetStmt:
 		var vt *VType = tAny
 		if d.Type != nil {
@@ -1037,8 +1143,10 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 				}
 			}
 			if d.Type != nil {
-				if !c.compatibleT(vt, et) {
-					c.errAt(d.GetSpan(), "type mismatch: cannot assign %s to '%s' of type %s", et, d.Name, vt)
+				if rt := c.refinedType(d.Value, et); !c.compatibleT(vt, rt) {
+					c.errAt(d.GetSpan(), "type mismatch: cannot assign %s to '%s' of type %s", rt, d.Name, vt)
+				} else {
+					c.checkMixedAgainst(vt, d.Value, d.GetSpan(), "'"+d.Name+"'")
 				}
 			} else {
 				vt = et
@@ -1073,27 +1181,12 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		}
 		sy := &sym{typ: vt, mutable: d.Mutable, isConst: d.Const, fnDepth: c.fnDepth}
 		if d.Value != nil {
-			if ue, ok := d.Value.(*UnaryExpr); ok && (ue.Op == "&" || ue.Op == "&mut") {
-				if ve, ok2 := ue.Expr.(*VarExpr); ok2 {
-					isMut := ue.Op == "&mut"
-					s.addBorrow(ve.Name, isMut, d.GetSpan())
-					sy.borrowTarget = ve.Name
-					sy.borrowMut = isMut
-					if bsy, ok3 := s.lookup(ve.Name); ok3 {
-						if !bsy.isParam && bsy.fnDepth == c.fnDepth && c.fnDepth > 0 {
-							sy.borrowLocal = true
-							sy.borrowFnDepth = c.fnDepth
-						}
-					}
-				}
-			} else if ve, ok := d.Value.(*VarExpr); ok && vt.Kind == "ref" {
-				if rsy, ok2 := s.lookup(ve.Name); ok2 && rsy.borrowTarget != "" {
-					s.addBorrow(rsy.borrowTarget, vt.Mutable, d.GetSpan())
-					sy.borrowTarget = rsy.borrowTarget
-					sy.borrowMut = vt.Mutable
-					sy.borrowLocal = rsy.borrowLocal
-					sy.borrowFnDepth = rsy.borrowFnDepth
-				}
+			// the new variable borrows every variable its initializer may
+			// reference (through &place, containers, calls, closures, ...)
+			roots := c.refsOf(d.Value)
+			sy.refs = roots
+			for _, r := range roots {
+				s.addBorrow(r.sym, sy, r.mutable, d.GetSpan())
 			}
 		}
 		if d.Type == nil && d.Value != nil {
@@ -1125,7 +1218,14 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			} else if vt.Kind == "list" && vt.Elem != nil {
 				et = vt.Elem
 			}
-			s.define(name, &sym{typ: et, mutable: d.Mutable})
+			nsy := &sym{typ: et, mutable: d.Mutable, fnDepth: c.fnDepth}
+			if c.mayHoldRef(et, true) {
+				nsy.refs = c.refsOf(d.Value)
+				for _, r := range nsy.refs {
+					s.addBorrow(r.sym, nsy, r.mutable, d.GetSpan())
+				}
+			}
+			s.define(name, nsy)
 		}
 		return tVoid
 	case *FnDecl:
@@ -1142,7 +1242,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 				c.errAt(d.GetSpan(), "%s", msg)
 			}
 		}
-		if d.Body != nil {
+		if d.Body != nil || !d.Extern {
 			retT := c.checkFnBody(d.Params, d.RetType, d.Generics, d.Body, s, d.GetSpan())
 			c.checkFnContracts(d, retT, s)
 		}
@@ -1190,22 +1290,22 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			c.errAt(d.GetSpan(), "arena value returned from function")
 		}
 		if d.Value != nil {
-			// Dangling reference check: cannot return a reference to a local variable
-			if ue, ok := d.Value.(*UnaryExpr); ok && (ue.Op == "&" || ue.Op == "&mut") {
-				if ve, ok2 := ue.Expr.(*VarExpr); ok2 {
-					if bsy, ok3 := s.lookup(ve.Name); ok3 && !bsy.isParam && bsy.fnDepth == c.fnDepth {
-						c.errAt(d.GetSpan(), "cannot return reference to local variable '%s' (dangling reference)", ve.Name)
-					}
-				}
-			} else if ve, ok := d.Value.(*VarExpr); ok && vt.Kind == "ref" {
-				if rsy, ok2 := s.lookup(ve.Name); ok2 && rsy.borrowLocal && rsy.borrowFnDepth == c.fnDepth {
-					c.errAt(d.GetSpan(), "cannot return reference '%s' pointing to local variable '%s' (dangling reference)", ve.Name, rsy.borrowTarget)
-				}
+			// Dangling reference check: the returned value must not hold a
+			// reference into a local variable of this function
+			declRet := (*VType)(nil)
+			if len(c.retStack) > 0 {
+				declRet = c.retStack[len(c.retStack)-1]
+			}
+			if declRet == nil || c.mayHoldRef(declRet, true) {
+				c.checkDanglingReturn(d.Value, d.GetSpan())
 			}
 			c.markMovedExpr(d.Value, s)
 		}
 		if len(c.retStack) > 0 {
 			exp := c.retStack[len(c.retStack)-1]
+			if d.Value != nil {
+				vt = c.refinedType(d.Value, vt)
+			}
 			if exp != nil && exp.Kind != "any" && !c.compatibleT(exp, vt) {
 				c.errAt(d.GetSpan(), "return type mismatch: expected %s, got %s", exp, vt)
 			}
@@ -1218,7 +1318,9 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		}
 		c.loopDepth++
 		snapW := c.snapFreed()
+		lf := c.enterLoop(s)
 		c.checkBlockBody(d.Body, s)
+		c.exitLoop(lf)
 		c.freedArenas = unionFreed(snapW, c.freedArenas)
 		c.loopDepth--
 		return tVoid
@@ -1240,10 +1342,16 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			c.errAt(d.GetSpan(), "cannot iterate over %s", it)
 		}
 		bs := newScope(s)
-		bs.define(d.Var, &sym{typ: elemT})
+		lv := &sym{typ: elemT, fnDepth: c.fnDepth}
+		if c.mayHoldRef(elemT, true) {
+			lv.refs = c.refsOf(d.Iter)
+		}
+		bs.define(d.Var, lv)
 		c.loopDepth++
 		snapFor := c.snapFreed()
+		lf := c.enterLoop(s)
 		c.checkBlockBody(d.Body, bs)
+		c.exitLoop(lf)
 		c.freedArenas = unionFreed(snapFor, c.freedArenas)
 		c.loopDepth--
 		return tVoid
@@ -1251,10 +1359,16 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		if c.loopDepth == 0 {
 			c.errAt(d.GetSpan(), "'break' outside a loop")
 		}
+		if n := len(c.loops); n > 0 {
+			c.loops[n-1].breakMoved = unionMoved(c.loops[n-1].breakMoved, c.moved)
+		}
 		return tVoid
 	case *ContinueStmt:
 		if c.loopDepth == 0 {
 			c.errAt(d.GetSpan(), "'continue' outside a loop")
+		}
+		if n := len(c.loops); n > 0 {
+			c.loops[n-1].contMoved = unionMoved(c.loops[n-1].contMoved, c.moved)
 		}
 		return tVoid
 	case *UnsafeStmt:
@@ -1429,6 +1543,7 @@ func (c *Checker) checkFnBody(params []Param, retType *TypeExpr, generics []stri
 		c.generics = append([]string{}, generics...)
 	}
 	s := newScope(outer)
+	s.fnDepth = c.fnDepth + 1
 	for _, g := range generics {
 		s.define(g, &sym{typ: &VType{Kind: "typevar", Name: g}})
 	}
@@ -1455,6 +1570,8 @@ func (c *Checker) checkFnBody(params []Param, retType *TypeExpr, generics []stri
 	savedFreed := c.freedArenas
 	c.freedArenas = map[int]bool{}
 	defer func() { c.freedArenas = savedFreed }()
+	savedLoops := c.loops
+	c.loops = nil
 	c.retStack = append(c.retStack, declared)
 	c.retInfer = append(c.retInfer, nil)
 	// body statements (not new scope beyond params scope is fine: use checkBlockBody-like on same s)
@@ -1463,6 +1580,8 @@ func (c *Checker) checkFnBody(params []Param, retType *TypeExpr, generics []stri
 	for _, st := range body {
 		last = c.checkStmt(st, s)
 	}
+	c.checkImplicitReturnRefs(body, declared, last, span)
+	c.loops = savedLoops
 	inferred := c.retInfer[len(c.retInfer)-1]
 	c.retInfer = c.retInfer[:len(c.retInfer)-1]
 	c.retStack = c.retStack[:len(c.retStack)-1]
@@ -1471,6 +1590,9 @@ func (c *Checker) checkFnBody(params []Param, retType *TypeExpr, generics []stri
 	c.generics = savedGenerics
 	// implicit return: last expr statement value
 	if declared != nil {
+		if needsReturnValue(declared) && !ContainsYield(body) && !c.blockReturns(body) {
+			c.errAt(span, "missing return: function is declared to return %s but not every path returns a value", declared)
+		}
 		if len(body) > 0 {
 			if _, isExpr := body[len(body)-1].(*ExprStmt); isExpr {
 				if !c.compatibleT(declared, last) && last.Kind != "void" {
@@ -1506,6 +1628,7 @@ func (c *Checker) checkExpr(e Expr, s *scope) *VType {
 	if c.taints != nil {
 		c.taints[e] = c.computeTaint(e, t, s)
 	}
+	c.setRefs(e, c.computeRefs(e, t, s))
 	if ce, ok := e.(*CallExpr); ok {
 		c.checkArenaCall(ce, s)
 	}
@@ -1786,21 +1909,7 @@ func (c *Checker) markMovedExpr(e Expr, s *scope) {
 	if e == nil {
 		return
 	}
-	switch ex := e.(type) {
-	case *VarExpr:
-		if sy, ok := s.lookup(ex.Name); ok && c.isDropType(sy.typ) {
-			sy.moved = true
-		}
-	case *ListLit:
-		for _, el := range ex.Elems {
-			c.markMovedExpr(el, s)
-		}
-	case *DictLit:
-		for i := range ex.Keys {
-			c.markMovedExpr(ex.Keys[i], s)
-			c.markMovedExpr(ex.Values[i], s)
-		}
-	}
+	c.markMoved([]Expr{e}, s)
 }
 
 func rootVarOf(e Expr) *VarExpr {
@@ -1887,9 +1996,7 @@ func (c *Checker) checkArenaCall(ex *CallExpr, s *scope) {
 			// drop structs typically; fall through to marking
 		}
 	}
-	for _, a := range ex.Args {
-		c.markMovedExpr(a, s)
-	}
+	c.markMoved(ex.Args, s)
 }
 
 func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
@@ -1906,12 +2013,20 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		return tNone
 	case *ListLit:
 		var elem *VType = tAny
-		if len(ex.Elems) > 0 {
-			elem = c.checkExpr(ex.Elems[0], s)
-			for _, el := range ex.Elems[1:] {
-				et := c.checkExpr(el, s)
-				elem = unify(elem, et)
+		ets := make([]*VType, len(ex.Elems))
+		for i, el := range ex.Elems {
+			ets[i] = c.checkExpr(el, s)
+			if i == 0 {
+				elem = ets[0]
+			} else {
+				elem = unify(elem, ets[i])
 			}
+		}
+		c.checkArgAliasing(ex.Elems, false, "list")
+		if elem.Kind == "any" && len(ex.Elems) > 1 {
+			// heterogeneous literal: remember the element types so an annotated
+			// destination (`let xs: list<int> = [1, "a"]`) can still be checked
+			c.noteMixed(ex, ets)
 		}
 		return listOf(elem)
 	case *TupleLit:
@@ -1919,6 +2034,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		for i, el := range ex.Elems {
 			elems[i] = c.checkExpr(el, s)
 		}
+		c.checkArgAliasing(ex.Elems, false, "tuple")
 		return tupleOf(elems)
 	case *TryPropExpr:
 		et := c.checkExpr(ex.Expr, s)
@@ -1958,11 +2074,19 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		return mapOf(kt, vt)
 	case *VarExpr:
 		if sy, ok := s.lookup(ex.Name); ok {
-			if sy.moved {
+			if c.isMoved(sy) {
 				c.errAt(ex.GetSpan(), "use of moved value '%s'", ex.Name)
 			}
-			if _, hasMut := s.activeBorrows(ex.Name); hasMut {
+			if _, hasMut := s.activeBorrows(sy); hasMut {
 				c.errAt(ex.GetSpan(), "cannot use '%s' because it is mutably borrowed", ex.Name)
+			}
+			// a closure that reads a reference-holding outer variable captures those references
+			if len(sy.refs) > 0 {
+				for _, f := range c.capStack {
+					if sy.fnDepth < f.depth {
+						f.refs = mergeRefs(f.refs, sy.refs)
+					}
+				}
 			}
 			if sy.arenaID != 0 && !sy.isArena && c.freedArenas[sy.arenaID] {
 				c.errAt(ex.GetSpan(), "use of arena value after free")
@@ -2001,13 +2125,13 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 					}
 					return refOf(tAny, isMut)
 				}
-				if sy.moved {
+				if c.isMoved(sy) {
 					c.errAt(ex.GetSpan(), "cannot borrow moved value '%s'", ve.Name)
 				}
 				if isMut && !sy.mutable && !(sy.typ != nil && sy.typ.Kind == "ref" && sy.typ.Mutable) {
 					c.errAt(ex.GetSpan(), "cannot borrow immutable variable '%s' as mutable (declare with 'let mut %s')", ve.Name, ve.Name)
 				}
-				hasShared, hasMut := s.activeBorrows(ve.Name)
+				hasShared, hasMut := s.activeBorrows(sy)
 				if isMut && (hasShared || hasMut) {
 					c.errAt(ex.GetSpan(), "cannot borrow '%s' as mutable because it is already borrowed", ve.Name)
 				} else if !isMut && hasMut {
@@ -2017,6 +2141,15 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 					c.types[ve] = sy.typ
 				}
 				return refOf(sy.typ, isMut)
+			}
+			// borrow of a field/element place: the conflict is on the root variable
+			if root, _, _ := placeRoot(ex.Expr); root != nil && isMut {
+				if rsy, found := s.lookup(root.Name); found && isValueSym(rsy) {
+					// (an existing &mut borrow is reported when the place is evaluated below)
+					if hasShared, hasMut := s.activeBorrows(rsy); hasShared && !hasMut {
+						c.errAt(ex.GetSpan(), "cannot borrow '%s' as mutable because it is already borrowed", root.Name)
+					}
+				}
 			}
 			et := c.checkExpr(ex.Expr, s)
 			return refOf(et, isMut)
@@ -2035,6 +2168,9 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		case "-":
 			if et.Kind == "int" || et.Kind == "float" || et.Kind == "bigint" || et.Kind == "decimal" {
 				return et
+			}
+			if nonNumericKind(et) {
+				c.errAt(ex.GetSpan(), "cannot negate %s", et)
 			}
 			return tAny
 		case "!":
@@ -2104,13 +2240,27 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			c.errAt(ex.GetSpan(), "if condition must be bool, got %s", ct)
 		}
 		snapF := c.snapFreed()
+		movedBefore := c.snapMoved()
 		tt := c.checkBlockBody(ex.Then, s)
 		thenFreed := c.snapFreed()
+		thenMoved := c.moved
 		c.freedArenas = snapF
+		c.moved = movedBefore
 		var et *VType = tVoid
 		hasElse := ex.Else != nil
 		if hasElse {
+			c.moved = unionMoved(movedBefore, nil)
 			et = c.checkBlockBody(ex.Else, s)
+		}
+		// merge move state: a branch that never falls through contributes nothing
+		thenDiv, elseDiv := stmtsDiverge(ex.Then), hasElse && stmtsDiverge(ex.Else)
+		switch {
+		case thenDiv && !elseDiv:
+			// keep the else (or fall-through) state
+		case elseDiv && !thenDiv:
+			c.moved = thenMoved
+		default:
+			c.moved = unionMoved(thenMoved, c.moved)
 		}
 		c.freedArenas = unionFreed(unionFreed(snapF, thenFreed), c.freedArenas)
 		if hasElse {
@@ -2132,9 +2282,12 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		c.fnDepth++
 		savedLoop := c.loopDepth
 		c.loopDepth = 0
+		savedLoops := c.loops
+		c.loops = nil
 		c.retStack = append(c.retStack, nil)
 		c.checkBlockBody(ex.Body, s)
 		c.retStack = c.retStack[:len(c.retStack)-1]
+		c.loops = savedLoops
 		c.loopDepth = savedLoop
 		c.fnDepth--
 		return &VType{Kind: "fiber"}
@@ -2150,6 +2303,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 
 func (c *Checker) checkFnExpr(ex *FnExpr, s *scope) *VType {
 	inner := newScope(s)
+	inner.fnDepth = c.fnDepth + 1
 	var paramTypes []*VType
 	for _, g := range ex.Generics {
 		inner.define(g, &sym{typ: &VType{Kind: "typevar", Name: g}})
@@ -2183,12 +2337,24 @@ func (c *Checker) checkFnExpr(ex *FnExpr, s *scope) *VType {
 	savedFreedFn := c.freedArenas
 	c.freedArenas = map[int]bool{}
 	defer func() { c.freedArenas = savedFreedFn }()
+	savedLoops := c.loops
+	c.loops = nil
+	frame := &capFrame{depth: c.fnDepth}
+	c.capStack = append(c.capStack, frame)
 	c.retStack = append(c.retStack, declared)
 	c.retInfer = append(c.retInfer, nil)
 	c.preRegister(ex.Body, inner)
 	var last *VType = tVoid
 	for _, st := range ex.Body {
 		last = c.checkStmt(st, inner)
+	}
+	c.checkImplicitReturnRefs(ex.Body, declared, last, ex.GetSpan())
+	c.capStack = c.capStack[:len(c.capStack)-1]
+	c.loops = savedLoops
+	// the closure value holds every reference it captured
+	c.setRefs(ex, frame.refs)
+	if declared != nil && needsReturnValue(declared) && !ContainsYield(ex.Body) && !c.blockReturns(ex.Body) {
+		c.errAt(ex.GetSpan(), "missing return: function is declared to return %s but not every path returns a value", declared)
 	}
 	inferred := c.retInfer[len(c.retInfer)-1]
 	c.retInfer = c.retInfer[:len(c.retInfer)-1]
@@ -2213,6 +2379,7 @@ func (c *Checker) checkFnExpr(ex *FnExpr, s *scope) *VType {
 		}
 	}
 	ft := fnType(paramTypes, ret)
+	ft.UserFn = true
 	if ex.Name != "" {
 		s.define(ex.Name, &sym{typ: ft})
 	}
@@ -2235,7 +2402,11 @@ func (c *Checker) checkBinary(ex *BinaryExpr, s *scope) *VType {
 			if c.compatibleT(lt.Elem, rt) {
 				return lt.Elem
 			}
-			return unify(lt.Elem, rt)
+			u := unify(lt.Elem, rt)
+			if u.Kind == "any" && isConcrete(lt.Elem) && isConcrete(rt) {
+				c.noteMixed(ex, []*VType{lt.Elem, rt})
+			}
+			return u
 		}
 		if lt.Kind == "none" {
 			return rt
@@ -2244,6 +2415,20 @@ func (c *Checker) checkBinary(ex *BinaryExpr, s *scope) *VType {
 	}
 	lt := c.checkExpr(ex.Left, s)
 	rt := c.checkExpr(ex.Right, s)
+	if c.refinedType(ex.Left, lt).Kind == "void" || c.refinedType(ex.Right, rt).Kind == "void" {
+		switch ex.Op {
+		case "+", "-", "*", "/", "%", "**", "<", "<=", ">", ">=":
+			c.errAt(ex.GetSpan(), "operator %s used on the result of a function that returns no value", ex.Op)
+		}
+	}
+	if msg := binaryMismatch(ex.Op, lt, rt); msg != "" {
+		c.errAt(ex.GetSpan(), "%s", msg)
+		switch ex.Op {
+		case "<", "<=", ">", ">=":
+			return tBool
+		}
+		return tAny
+	}
 	if lt.Kind == "bigint" || rt.Kind == "bigint" || lt.Kind == "decimal" || rt.Kind == "decimal" {
 		switch ex.Op {
 		case "+", "-", "*", "/", "%", "**":
@@ -2341,7 +2526,7 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 	defer func() {
 		if ve, ok := ex.Target.(*VarExpr); ok {
 			if sy, ok2 := s.lookup(ve.Name); ok2 {
-				sy.moved = false
+				delete(c.moved, sy)
 			}
 		}
 		c.markMovedExpr(ex.Value, s)
@@ -2385,17 +2570,30 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 			c.errAt(ex.GetSpan(), "cannot assign to immutable '%s' (declare it with 'let mut')", tgt.Name)
 			return vt
 		}
-		if hasShared, hasMut := s.activeBorrows(tgt.Name); hasShared || hasMut {
+		if hasShared, hasMut := s.activeBorrows(sy); hasShared || hasMut {
 			c.errAt(ex.GetSpan(), "cannot assign to '%s' because it is borrowed", tgt.Name)
 		}
 		if ex.Op != "=" {
 			if sy.typ != nil && sy.typ.Kind == "fixedarray" {
 				c.errAt(ex.GetSpan(), "compound assignment on a fixed-size array variable is not supported")
 			}
+			c.checkCompoundAssign(ex, sy.typ, vt, "'"+tgt.Name+"'")
 			return sy.typ
 		}
-		if !c.compatibleT(sy.typ, vt) {
-			c.errAt(ex.GetSpan(), "type mismatch: cannot assign %s to '%s' (%s)", vt, tgt.Name, sy.typ)
+		if rt := c.refinedType(ex.Value, vt); !c.compatibleT(sy.typ, rt) {
+			c.errAt(ex.GetSpan(), "type mismatch: cannot assign %s to '%s' (%s)", rt, tgt.Name, sy.typ)
+		}
+		// reference tracking: the variable now holds what the value references
+		if roots := c.refsOf(ex.Value); len(roots) > 0 || len(sy.refs) > 0 {
+			c.checkRefEscape(sy, roots, ex.GetSpan())
+			if sy.scope != nil {
+				// an unconditional rebind in the declaring scope ends the old borrows
+				replace := sy.scope == s
+				if replace {
+					sy.scope.releaseBorrows(sy)
+				}
+				c.bindRefs(sy, roots, sy.scope, ex.GetSpan(), replace)
+			}
 		}
 		return sy.typ
 	case *UnaryExpr:
@@ -2423,11 +2621,26 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 			}
 			ot = ot.Elem
 		}
-		c.checkExpr(tgt.Index, s)
+		it := c.checkExpr(tgt.Index, s)
+		c.checkPlaceMutation(tgt, s, ex.GetSpan(), "assign to")
+		c.storeRefsInto(tgt, ex.Value, s, ex.GetSpan())
 		if ot.Kind == "list" {
+			if ex.Op == "=" && ot.Elem != nil && !c.compatibleT(ot.Elem, vt) {
+				c.errAt(ex.GetSpan(), "type mismatch: cannot assign %s to an element of %s", vt, ot)
+			} else if ex.Op != "=" {
+				c.checkCompoundAssign(ex, ot.Elem, vt, "the element")
+			}
 			return ot.Elem
 		}
 		if ot.Kind == "map" {
+			if ot.Key != nil && !c.compatibleT(ot.Key, it) {
+				c.errAt(ex.GetSpan(), "type mismatch: cannot index %s with a key of type %s", ot, it)
+			}
+			if ex.Op == "=" && ot.Val != nil && !c.compatibleT(ot.Val, vt) {
+				c.errAt(ex.GetSpan(), "type mismatch: cannot assign %s to a value of %s", vt, ot)
+			} else if ex.Op != "=" {
+				c.checkCompoundAssign(ex, ot.Val, vt, "the value")
+			}
 			return ot.Val
 		}
 		return tAny
@@ -2439,10 +2652,14 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 			}
 			ot = ot.Elem
 		}
+		c.checkPlaceMutation(tgt, s, ex.GetSpan(), "assign to")
+		c.storeRefsInto(tgt, ex.Value, s, ex.GetSpan())
 		if ot.Kind == "struct" && ot.StructFields != nil {
 			if ft, ok := ot.StructFields[tgt.Name]; ok {
 				if ex.Op == "=" && !c.compatibleT(ft, vt) {
 					c.errAt(ex.GetSpan(), "type mismatch for field '%s': expected %s, got %s", tgt.Name, ft, vt)
+				} else if ex.Op != "=" && len(ot.TypeArgs) == 0 {
+					c.checkCompoundAssign(ex, ft, vt, "field '"+tgt.Name+"'")
 				}
 				return ft
 			}
@@ -2467,6 +2684,7 @@ func (c *Checker) methodTypeOn(rt *VType, name string) *VType {
 					}
 				}
 				nt := fnType(append([]*VType{}, mt.Params...), substTypeVars(mt.Ret, m))
+				nt.UserFn = mt.UserFn
 				for i, p := range nt.Params {
 					nt.Params[i] = substTypeVars(p, m)
 				}
@@ -2981,12 +3199,19 @@ normalCall:
 		if unwrappedRecv.Kind == "ref" {
 			unwrappedRecv = unwrappedRecv.Elem
 		}
+		if mutatingMethods[fe.Name] {
+			switch unwrappedRecv.Kind {
+			case "list", "map", "set", "array", "any", "typevar":
+				c.checkPlaceMutation(fe.Obj, s, ex.GetSpan(), "call mutating method '"+fe.Name+"' on")
+			}
+		}
 		isMethod = true
 		calleeT = c.fieldTypeOn(recvType, fe.Name, fe.GetSpan())
 		// methodTypeOn includes self as first param for struct/enum methods; drop it for arg checking
 		if (unwrappedRecv.Kind == "struct" || unwrappedRecv.Kind == "enum") && calleeT != nil && calleeT.Kind == "fn" && len(calleeT.Params) > 0 {
 			// first param is self (types line up since fnSigOfDecl keeps self param)
 			nt := fnType(calleeT.Params[1:], calleeT.Ret)
+			nt.UserFn = calleeT.UserFn
 			calleeT = nt
 		}
 		// struct construction via field, e.g. util.Vec(x: 1, y: 2)
@@ -3008,38 +3233,17 @@ normalCall:
 		}
 	}
 	// Check simultaneous conflicting borrows across call arguments (XOR aliasing rule)
-	if len(ex.Args) > 1 {
-		mutB := map[string]bool{}
-		immB := map[string]bool{}
-		for _, arg := range ex.Args {
-			if ue, ok := arg.(*UnaryExpr); ok && (ue.Op == "&" || ue.Op == "&mut") {
-				if ve, ok2 := ue.Expr.(*VarExpr); ok2 {
-					if ue.Op == "&mut" {
-						if mutB[ve.Name] {
-							c.errAt(arg.GetSpan(), "cannot borrow '%s' as mutable more than once at a time", ve.Name)
-						} else if immB[ve.Name] {
-							c.errAt(arg.GetSpan(), "cannot borrow '%s' as mutable because it is also borrowed as immutable", ve.Name)
-						}
-						mutB[ve.Name] = true
-					} else {
-						if mutB[ve.Name] {
-							c.errAt(arg.GetSpan(), "cannot borrow '%s' as immutable because it is also borrowed as mutable", ve.Name)
-						}
-						immB[ve.Name] = true
-					}
-				}
-			} else if ve, ok := arg.(*VarExpr); ok {
-				if mutB[ve.Name] {
-					c.errAt(arg.GetSpan(), "cannot use '%s' because it is also mutably borrowed in the same call", ve.Name)
-				}
-				immB[ve.Name] = true
-			}
-		}
-	}
+	c.checkArgAliasing(ex.Args, true, "call")
 	// check args
 	var argTypes []*VType
 	for _, a := range ex.Args {
 		argTypes = append(argTypes, c.checkExpr(a, s))
+	}
+	// a reference stored into a container makes the container hold that borrow
+	if fe, ok := ex.Fn.(*FieldExpr); ok && storingMethods[fe.Name] {
+		for _, a := range ex.Args {
+			c.storeRefsInto(fe.Obj, a, s, ex.GetSpan())
+		}
 	}
 	// Usage-based element type inference for unannotated `let xs = []` via `xs.push(v)` / `xs.append(v)`
 	if fe, ok := ex.Fn.(*FieldExpr); ok && (fe.Name == "push" || fe.Name == "append") && len(argTypes) == 1 {
@@ -3075,7 +3279,8 @@ normalCall:
 		return tAny
 	}
 	if calleeT.Kind == "fn" {
-		if !calleeT.Variadic && len(calleeT.Params) > 0 {
+		// a source-declared function's parameter list is exact, even when empty
+		if !calleeT.Variadic && (len(calleeT.Params) > 0 || (calleeT.UserFn && len(argTypes) > 0)) {
 			if len(argTypes) != len(calleeT.Params) {
 				// methods on slices etc have params possibly 0; only enforce when params known non-variadic
 				// (builtin sigs with tAny params of length 1 are enforced too — desired)
@@ -3083,6 +3288,7 @@ normalCall:
 			} else {
 				for i, at := range argTypes {
 					pt := calleeT.Params[i]
+					at = c.refinedType(ex.Args[i], at)
 					if pt.Kind != "any" && pt.Kind != "typevar" && !c.compatibleT(pt, at) {
 						c.errAt(ex.Args[i].GetSpan(), "argument %d: expected %s, got %s", i+1, pt, at)
 					}
@@ -3090,6 +3296,24 @@ normalCall:
 			}
 		}
 		_ = isMethod
+		// generic call: bind type parameters from the arguments, require the
+		// bindings to agree, and substitute them into the return type
+		if !calleeT.Variadic && len(argTypes) == len(calleeT.Params) && hasTypeVar(calleeT) {
+			binds := map[string]*VType{}
+			for i, at := range argTypes {
+				at = c.refinedType(ex.Args[i], at)
+				if tv, a, b := bindTypeVars(calleeT.Params[i], at, binds); tv != "" {
+					c.errAt(ex.Args[i].GetSpan(), "conflicting types for generic parameter %s: %s and %s", tv, a, b)
+					return tAny
+				}
+			}
+			if len(binds) > 0 {
+				c.noteRefined(ex, substTypeVarsDeep(calleeT.Ret, binds))
+			}
+		}
+		if calleeT.NoValue {
+			c.noteRefined(ex, tVoid)
+		}
 		return calleeT.Ret
 	}
 	return tAny
@@ -3100,50 +3324,64 @@ func unknownType() *VType { return tAny }
 func (c *Checker) checkStructConstruction(ex *CallExpr, info *structInfo, s *scope) *VType {
 	// generic type args from named/positional args: map typevars by field declared types
 	// simple approach: check each provided arg against declared field type (typevar -> any ok)
-	hasNamed := false
-	for _, n := range ex.ArgNames {
-		if n != "" {
-			hasNamed = true
-		}
-	}
-	var typeArgs []*VType
 	seenTypeVars := map[string]*VType{}
-	if !hasNamed {
-		for i, a := range ex.Args {
-			at := c.checkExpr(a, s)
-			if i < len(info.fieldOrder) {
-				fname := info.fieldOrder[i]
-				ft := info.fields[fname]
-				if ft.Kind == "typevar" {
-					seenTypeVars[ft.Name] = at
-				} else if !c.compatibleT(ft, at) {
-					c.errAt(a.GetSpan(), "field '%s': expected %s, got %s", fname, ft, at)
-				}
-			}
+	// Arguments fill fields exactly as at run time: a named argument fills its
+	// field; a positional one fills the next unfilled field in declaration order.
+	filled := map[string]bool{}
+	posIdx := 0
+	for i, a := range ex.Args {
+		at := c.checkExpr(a, s)
+		fname := ""
+		if i < len(ex.ArgNames) {
+			fname = ex.ArgNames[i]
 		}
-		_ = typeArgs
-	} else {
-		for i, a := range ex.Args {
-			at := c.checkExpr(a, s)
-			fname := ""
-			if i < len(ex.ArgNames) {
-				fname = ex.ArgNames[i]
-			}
-			if fname == "" {
+		if fname != "" {
+			if _, ok := info.fields[fname]; !ok {
+				if hint := didYouMean(fname, info.fieldOrder); hint != "" {
+					c.errAt(a.GetSpan(), "struct %s has no field '%s' (did you mean '%s'?)", info.name, fname, hint)
+				} else {
+					c.errAt(a.GetSpan(), "struct %s has no field '%s'", info.name, fname)
+				}
 				continue
 			}
-			ft, ok := info.fields[fname]
-			if !ok {
-				c.errAt(a.GetSpan(), "struct %s has no field '%s'", info.name, fname)
+			if filled[fname] {
+				c.errAt(a.GetSpan(), "duplicate field '%s' in %s construction", fname, info.name)
 				continue
 			}
-			if ft.Kind == "typevar" {
-				seenTypeVars[ft.Name] = at
-			} else if !c.compatibleT(ft, at) {
-				c.errAt(a.GetSpan(), "field '%s': expected %s, got %s", fname, ft, at)
+		} else {
+			for posIdx < len(info.fieldOrder) && filled[info.fieldOrder[posIdx]] {
+				posIdx++
 			}
+			if posIdx >= len(info.fieldOrder) {
+				if len(info.fieldOrder) > 0 || len(info.fields) == 0 {
+					c.errAt(a.GetSpan(), "too many arguments for struct %s: it has %d field(s)", info.name, len(info.fieldOrder))
+				}
+				break
+			}
+			fname = info.fieldOrder[posIdx]
+		}
+		filled[fname] = true
+		ft := info.fields[fname]
+		if ft == nil {
+			continue
+		}
+		if ft.Kind == "typevar" {
+			seenTypeVars[ft.Name] = at
+		} else if !c.compatibleT(ft, at) {
+			c.errAt(a.GetSpan(), "field '%s': expected %s, got %s", fname, ft, at)
 		}
 	}
+	var missing []string
+	for _, fname := range info.fieldOrder {
+		if !filled[fname] {
+			missing = append(missing, "'"+fname+"'")
+		}
+	}
+	if len(missing) > 0 {
+		c.errAt(ex.GetSpan(), "missing field(s) %s in %s construction", strings.Join(missing, ", "), info.name)
+	}
+	c.checkArgAliasing(ex.Args, false, "struct literal")
+	var typeArgs []*VType
 	for _, g := range info.generics {
 		if tv, ok := seenTypeVars[g]; ok {
 			typeArgs = append(typeArgs, tv)
@@ -3281,11 +3519,19 @@ func (c *Checker) checkBuiltinCall(name string, argTypes []*VType, ex *CallExpr,
 func (c *Checker) checkMatch(ex *MatchExpr, s *scope) *VType {
 	st := c.checkExpr(ex.Scr, s)
 	var result *VType
+	savedPatRefs := c.patRefs
+	scrRefs := c.refsOf(ex.Scr)
+	movedBefore := c.snapMoved()
+	var movedAfter, movedDiverged map[*sym]Span
+	fallsThrough := false
 	for _, arm := range ex.Arms {
 		armScope := newScope(s)
+		c.moved = unionMoved(movedBefore, nil)
+		c.patRefs = scrRefs
 		for _, pat := range arm.Patterns {
 			c.bindPattern(pat, st, armScope)
 		}
+		c.patRefs = savedPatRefs
 		if arm.Guard != nil {
 			gt := c.checkExpr(arm.Guard, armScope)
 			if gt.Kind != "bool" && gt.Kind != "any" && gt.Kind != "typevar" {
@@ -3293,49 +3539,248 @@ func (c *Checker) checkMatch(ex *MatchExpr, s *scope) *VType {
 			}
 		}
 		bt := c.checkExpr(arm.Body, armScope)
+		// merge move state across arms; an arm that never falls through
+		// (return/break/continue/throw) contributes nothing
+		if exprDiverges(arm.Body) {
+			movedDiverged = unionMoved(movedDiverged, c.moved)
+		} else {
+			fallsThrough = true
+			movedAfter = unionMoved(movedAfter, c.moved)
+		}
 		if result == nil {
 			result = bt
 		} else {
 			result = unify(result, bt)
 		}
 	}
-	// Compile-time exhaustiveness check when matching on an enum
-	if st != nil && st.Kind == "enum" {
-		if einfo := c.enums[st.Name]; einfo != nil {
-			hasCatchAll := false
-			covered := map[string]bool{}
-			for _, arm := range ex.Arms {
-				if arm.Guard != nil {
-					continue // guarded arm may fail at runtime
-				}
-				for _, pat := range arm.Patterns {
-					switch pp := pat.(type) {
-					case *PatWildcard, *PatVar:
-						hasCatchAll = true
-					case *PatEnum:
-						if pp.EnumName == st.Name {
-							covered[pp.Variant] = true
-						}
-					}
-				}
-			}
-			if !hasCatchAll {
-				var missing []string
-				for _, vname := range einfo.variantOrder {
-					if !covered[vname] {
-						missing = append(missing, st.Name+"."+vname)
-					}
-				}
-				if len(missing) > 0 {
-					c.errAt(ex.GetSpan(), "non-exhaustive match on enum %s: missing %s", st.Name, strings.Join(missing, ", "))
-				}
-			}
-		}
+	if len(ex.Arms) == 0 {
+		c.moved = movedBefore
+	} else if fallsThrough {
+		c.moved = movedAfter
+	} else {
+		c.moved = movedDiverged
 	}
+	c.checkExhaustive(ex, st)
 	if result == nil {
 		return tVoid
 	}
 	return result
+}
+
+// patIrrefutable: the pattern matches every value of its type.
+func patIrrefutable(p Pattern) bool {
+	switch pp := p.(type) {
+	case *PatWildcard, *PatVar:
+		return true
+	case *PatTuple:
+		for _, el := range pp.Elems {
+			if !patIrrefutable(el) {
+				return false
+			}
+		}
+		return true
+	case *PatStruct:
+		for _, f := range pp.Fields {
+			if f.Pat != nil && !patIrrefutable(f.Pat) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// patsCover reports whether the patterns together match every value of type
+// t. It is conservative: when it cannot prove coverage it answers false.
+// missing (if non-nil) collects a description of what is not covered.
+func (c *Checker) patsCover(t *VType, pats []Pattern, missing *[]string, depth int) bool {
+	for _, p := range pats {
+		if patIrrefutable(p) {
+			return true
+		}
+	}
+	if t == nil || depth > 8 {
+		return false
+	}
+	if t.Kind == "ref" && t.Elem != nil {
+		t = t.Elem
+	}
+	note := func(m string) {
+		if missing != nil {
+			*missing = append(*missing, m)
+		}
+	}
+	switch t.Kind {
+	case "enum":
+		info := c.enums[t.Name]
+		if info == nil {
+			return false
+		}
+		ok := true
+		for _, vname := range info.variantOrder {
+			var rows [][]Pattern
+			seen := false
+			for _, p := range pats {
+				if pe, isEnum := p.(*PatEnum); isEnum && pe.EnumName == t.Name && pe.Variant == vname {
+					seen = true
+					rows = append(rows, pe.Args)
+				}
+			}
+			fts := info.variants[vname]
+			if !seen || (len(fts) > 0 && !c.rowsCover(fts, rows, depth+1)) {
+				note(t.Name + "." + vname)
+				ok = false
+			}
+		}
+		return ok
+	case "bool":
+		hasT, hasF := false, false
+		for _, p := range pats {
+			if pl, isLit := p.(*PatLiteral); isLit {
+				if bl, isBool := pl.Value.(*BoolLit); isBool {
+					if bl.Val {
+						hasT = true
+					} else {
+						hasF = true
+					}
+				}
+			}
+		}
+		if !hasT {
+			note("true")
+		}
+		if !hasF {
+			note("false")
+		}
+		return hasT && hasF
+	case "option":
+		hasNone := false
+		var inner []Pattern
+		for _, p := range pats {
+			switch pp := p.(type) {
+			case *PatLiteral:
+				if _, isNil := pp.Value.(*NilLit); isNil {
+					hasNone = true
+				}
+			case *PatSome:
+				inner = append(inner, pp.Inner)
+			}
+		}
+		someOK := len(inner) > 0 && c.patsCover(t.Elem, inner, nil, depth+1)
+		if !someOK {
+			note("some(_)")
+		}
+		if !hasNone {
+			note("none")
+		}
+		return someOK && hasNone
+	case "result":
+		var oks, errs []Pattern
+		for _, p := range pats {
+			switch pp := p.(type) {
+			case *PatOk:
+				oks = append(oks, pp.Inner)
+			case *PatErr:
+				errs = append(errs, pp.Inner)
+			}
+		}
+		okOK := len(oks) > 0 && c.patsCover(t.Elem, oks, nil, depth+1)
+		errOK := len(errs) > 0 && c.patsCover(t.Val, errs, nil, depth+1)
+		if !okOK {
+			note("ok(_)")
+		}
+		if !errOK {
+			note("err(_)")
+		}
+		return okOK && errOK
+	case "tuple":
+		var rows [][]Pattern
+		for _, p := range pats {
+			if pt, isTup := p.(*PatTuple); isTup && len(pt.Elems) == len(t.Params) {
+				rows = append(rows, pt.Elems)
+			}
+		}
+		return c.rowsCover(t.Params, rows, depth+1)
+	}
+	return false
+}
+
+// rowsCover: do the pattern rows cover every tuple of the given field types?
+// Conservative: it looks for one column whose patterns are exhaustive among
+// the rows that are irrefutable in every other column.
+func (c *Checker) rowsCover(types []*VType, rows [][]Pattern, depth int) bool {
+	for _, row := range rows {
+		all := len(row) == len(types)
+		for _, p := range row {
+			if !patIrrefutable(p) {
+				all = false
+				break
+			}
+		}
+		if all {
+			return true
+		}
+	}
+	for col := range types {
+		var colPats []Pattern
+		for _, row := range rows {
+			if len(row) != len(types) {
+				continue
+			}
+			rest := true
+			for i, p := range row {
+				if i != col && !patIrrefutable(p) {
+					rest = false
+					break
+				}
+			}
+			if rest {
+				colPats = append(colPats, row[col])
+			}
+		}
+		if len(colPats) > 0 && c.patsCover(types[col], colPats, nil, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkExhaustive reports a match that can fall through at run time.
+func (c *Checker) checkExhaustive(ex *MatchExpr, st *VType) {
+	if st == nil || len(ex.Arms) == 0 {
+		return
+	}
+	t := st
+	if t.Kind == "ref" && t.Elem != nil {
+		t = t.Elem
+	}
+	switch t.Kind {
+	case "enum", "bool", "option":
+	default:
+		// int/float/string and dynamic scrutinees are checked at run time
+		// (the existing suite relies on `match 5 { 1 => ... }` type-checking)
+		return
+	}
+	var pats []Pattern
+	for _, arm := range ex.Arms {
+		if arm.Guard != nil {
+			continue // a guarded arm may fail at run time
+		}
+		pats = append(pats, arm.Patterns...)
+	}
+	var missing []string
+	if c.patsCover(t, pats, &missing, 0) {
+		return
+	}
+	switch t.Kind {
+	case "enum":
+		if c.enums[t.Name] == nil {
+			return
+		}
+		c.errAt(ex.GetSpan(), "non-exhaustive match on enum %s: missing %s", t.Name, strings.Join(missing, ", "))
+	default:
+		c.errAt(ex.GetSpan(), "non-exhaustive match on %s: missing %s", st, strings.Join(missing, ", "))
+	}
 }
 
 func (c *Checker) bindPattern(pat Pattern, scrut *VType, s *scope) {
@@ -3345,7 +3790,11 @@ func (c *Checker) bindPattern(pat Pattern, scrut *VType, s *scope) {
 	switch pp := pat.(type) {
 	case *PatWildcard:
 	case *PatVar:
-		s.define(pp.Name, &sym{typ: scrut})
+		psy := &sym{typ: scrut, fnDepth: c.fnDepth}
+		if len(c.patRefs) > 0 && c.mayHoldRef(scrut, true) {
+			psy.refs = c.patRefs
+		}
+		s.define(pp.Name, psy)
 	case *PatLiteral:
 		c.checkExpr(pp.Value, s)
 	case *PatSome:
@@ -3444,4 +3893,1201 @@ func (c *Checker) bindPattern(pat Pattern, scrut *VType, s *scope) {
 			}
 		}
 	}
+}
+
+// ---------- Reference-escape analysis ----------
+
+// mayHoldRef reports whether a value of type t can contain a reference
+// (directly, inside a container/struct/tuple, or captured by a closure).
+// anyCounts decides how untyped (any/typevar) positions are treated.
+func (c *Checker) mayHoldRef(t *VType, anyCounts bool) bool {
+	if t != nil {
+		switch t.Kind {
+		case "int", "float", "bool", "string", "void", "none", "module", "structtype", "enumtype":
+			return false // fast path: no allocation for plain values
+		case "ref", "fn":
+			return true
+		case "any", "typevar", "iface":
+			return anyCounts
+		}
+	}
+	return c.mayHoldRefRec(t, anyCounts, map[string]bool{})
+}
+
+func (c *Checker) mayHoldRefRec(t *VType, anyCounts bool, seen map[string]bool) bool {
+	if t == nil {
+		return anyCounts
+	}
+	switch t.Kind {
+	case "ref", "fn":
+		return true
+	case "any", "typevar", "iface":
+		return anyCounts
+	case "list", "option", "chan", "set", "generator", "fixedarray":
+		return t.Elem != nil && c.mayHoldRefRec(t.Elem, anyCounts, seen)
+	case "map":
+		return c.mayHoldRefRec(t.Key, anyCounts, seen) || c.mayHoldRefRec(t.Val, anyCounts, seen)
+	case "result":
+		return c.mayHoldRefRec(t.Elem, anyCounts, seen) || c.mayHoldRefRec(t.Val, anyCounts, seen)
+	case "tuple":
+		for _, p := range t.Params {
+			if c.mayHoldRefRec(p, anyCounts, seen) {
+				return true
+			}
+		}
+		return false
+	case "struct":
+		if t.StructAny {
+			return anyCounts
+		}
+		for _, a := range t.TypeArgs {
+			if c.mayHoldRefRec(a, false, seen) {
+				return true
+			}
+		}
+		if seen[t.Name] {
+			return false
+		}
+		seen[t.Name] = true
+		if info := c.structs[t.Name]; info != nil {
+			for _, ft := range info.fields {
+				if c.mayHoldRefRec(ft, false, seen) {
+					return true
+				}
+			}
+		}
+		return false
+	case "enum":
+		for _, a := range t.TypeArgs {
+			if c.mayHoldRefRec(a, false, seen) {
+				return true
+			}
+		}
+		if seen["enum "+t.Name] {
+			return false
+		}
+		seen["enum "+t.Name] = true
+		if info := c.enums[t.Name]; info != nil {
+			for _, fts := range info.variants {
+				for _, ft := range fts {
+					if c.mayHoldRefRec(ft, false, seen) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func (c *Checker) refsOf(e Expr) []refRoot {
+	if e == nil || c.refs == nil {
+		return nil
+	}
+	return c.refs[e]
+}
+
+// mergeRefs unions two root sets (by symbol).
+func mergeRefs(a, b []refRoot) []refRoot {
+	if len(b) == 0 {
+		return a
+	}
+	out := append([]refRoot{}, a...)
+	for _, r := range b {
+		found := false
+		for i := range out {
+			if out[i].sym == r.sym {
+				out[i].mutable = out[i].mutable || r.mutable
+				out[i].reborrow = out[i].reborrow && r.reborrow
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// placeRoot returns the variable at the root of a place expression
+// (`x`, `x.f`, `x[i]`, `x[a:b]`, `*x`, and chains of those).
+// direct is true when the place is the bare variable itself.
+func placeRoot(e Expr) (root *VarExpr, direct bool, deref bool) {
+	switch ex := e.(type) {
+	case *VarExpr:
+		return ex, true, false
+	case *FieldExpr:
+		r, _, d := placeRoot(ex.Obj)
+		return r, false, d
+	case *IndexExpr:
+		r, _, d := placeRoot(ex.Obj)
+		return r, false, d
+	case *SliceExpr:
+		r, _, d := placeRoot(ex.Obj)
+		return r, false, d
+	case *UnaryExpr:
+		if ex.Op == "*" {
+			r, _, _ := placeRoot(ex.Expr)
+			return r, false, true
+		}
+	}
+	return nil, false, false
+}
+
+// isValueSym reports whether sy is an ordinary variable (not a builtin,
+// module, or type name) and so can be borrowed.
+func isValueSym(sy *sym) bool {
+	if sy == nil || sy.builtin {
+		return false
+	}
+	if sy.typ != nil {
+		switch sy.typ.Kind {
+		case "module", "structtype", "enumtype":
+			return false
+		}
+	}
+	return true
+}
+
+// borrowRoots computes what `&place` / `&mut place` points into.
+func (c *Checker) borrowRoots(place Expr, isMut bool, s *scope) []refRoot {
+	root, direct, deref := placeRoot(place)
+	if root == nil {
+		var out []refRoot
+		for _, r := range c.refsOf(place) {
+			r.mutable = r.mutable && isMut
+			out = append(out, r)
+		}
+		return out
+	}
+	sy, ok := s.lookup(root.Name)
+	if !ok || !isValueSym(sy) {
+		return nil
+	}
+	if !direct && (deref || (sy.typ != nil && sy.typ.Kind == "ref")) {
+		// reference derived through a reference: it points into whatever the
+		// root reference points into, and reborrows the root variable itself
+		out := []refRoot{{sym: sy, name: root.Name, mutable: isMut, reborrow: true}}
+		for _, r := range sy.refs {
+			r.mutable = r.mutable && isMut
+			out = mergeRefs(out, []refRoot{r})
+		}
+		return out
+	}
+	return []refRoot{{sym: sy, name: root.Name, mutable: isMut}}
+}
+
+func (c *Checker) stmtsTailRefs(stmts []Stmt) []refRoot {
+	if len(stmts) == 0 {
+		return nil
+	}
+	if es, ok := stmts[len(stmts)-1].(*ExprStmt); ok {
+		return c.refsOf(es.Expr)
+	}
+	return nil
+}
+
+// computeRefs returns the variables that the value of e may hold references
+// into, from the already-recorded root sets of its sub-expressions. It is
+// deliberately conservative: a call whose result type can carry a reference
+// is assumed to return references derived from any of its arguments.
+func (c *Checker) computeRefs(e Expr, rt *VType, s *scope) []refRoot {
+	switch e.(type) {
+	case *IntLit, *FloatLit, *StringLit, *BoolLit, *NilLit:
+		return nil
+	}
+	if !c.mayHoldRef(rt, true) {
+		return nil
+	}
+	switch ex := e.(type) {
+	case *VarExpr:
+		if sy, ok := s.lookup(ex.Name); ok {
+			return sy.refs
+		}
+	case *UnaryExpr:
+		if ex.Op == "&" || ex.Op == "&mut" {
+			return c.borrowRoots(ex.Expr, ex.Op == "&mut", s)
+		}
+		return c.refsOf(ex.Expr)
+	case *FieldExpr:
+		return c.refsOf(ex.Obj)
+	case *IndexExpr:
+		return c.refsOf(ex.Obj)
+	case *SliceExpr:
+		return c.refsOf(ex.Obj)
+	case *TryPropExpr:
+		return c.refsOf(ex.Expr)
+	case *RecvExpr:
+		return c.refsOf(ex.Ch)
+	case *AssignExpr:
+		return c.refsOf(ex.Value)
+	case *ListLit:
+		var out []refRoot
+		for _, el := range ex.Elems {
+			out = mergeRefs(out, c.refsOf(el))
+		}
+		return out
+	case *TupleLit:
+		var out []refRoot
+		for _, el := range ex.Elems {
+			out = mergeRefs(out, c.refsOf(el))
+		}
+		return out
+	case *DictLit:
+		var out []refRoot
+		for i := range ex.Keys {
+			out = mergeRefs(out, c.refsOf(ex.Keys[i]))
+			out = mergeRefs(out, c.refsOf(ex.Values[i]))
+		}
+		return out
+	case *CallExpr:
+		var out []refRoot
+		if fe, ok := ex.Fn.(*FieldExpr); ok {
+			out = mergeRefs(out, c.refsOf(fe.Obj))
+		} else {
+			out = mergeRefs(out, c.refsOf(ex.Fn))
+		}
+		for _, a := range ex.Args {
+			out = mergeRefs(out, c.refsOf(a))
+		}
+		return out
+	case *BinaryExpr:
+		return mergeRefs(c.refsOf(ex.Left), c.refsOf(ex.Right))
+	case *IfExpr:
+		return mergeRefs(c.stmtsTailRefs(ex.Then), c.stmtsTailRefs(ex.Else))
+	case *BlockExpr:
+		return c.stmtsTailRefs(ex.Stmts)
+	case *MatchExpr:
+		var out []refRoot
+		for _, a := range ex.Arms {
+			out = mergeRefs(out, c.refsOf(a.Body))
+		}
+		return out
+	case *FnExpr:
+		// captured references, stashed by checkFnExpr
+		return c.refsOf(ex)
+	}
+	return nil
+}
+
+func (c *Checker) setRefs(e Expr, roots []refRoot) {
+	if len(roots) == 0 {
+		if c.refs != nil {
+			delete(c.refs, e)
+		}
+		return
+	}
+	if c.refs == nil {
+		c.refs = map[Expr][]refRoot{}
+	}
+	c.refs[e] = roots
+}
+
+// bindRefs makes `holder` hold references into `roots`, registering the
+// corresponding borrows in scope `reg` (they last until that scope ends).
+func (c *Checker) bindRefs(holder *sym, roots []refRoot, reg *scope, pos Span, replace bool) {
+	if replace {
+		holder.refs = nil
+	}
+	if len(roots) == 0 {
+		return
+	}
+	holder.refs = mergeRefs(holder.refs, roots)
+	for _, r := range roots {
+		reg.addBorrow(r.sym, holder, r.mutable, pos)
+	}
+}
+
+// checkRefEscape rejects storing a reference into a variable that outlives
+// the referent (e.g. `r = &y` where y is declared in an inner block).
+func (c *Checker) checkRefEscape(holder *sym, roots []refRoot, span Span) {
+	if holder == nil || holder.scope == nil {
+		return
+	}
+	for _, r := range roots {
+		if r.reborrow || r.sym == nil || r.sym.scope == nil || r.sym == holder {
+			continue
+		}
+		if r.sym.scope != holder.scope && holder.scope.encloses(r.sym.scope) {
+			c.errAt(span, "cannot store a reference to '%s' in '%s': '%s' does not live long enough (dangling reference)", r.name, holder.name, r.name)
+			return
+		}
+	}
+}
+
+// checkDanglingReturn rejects returning a value that may reference a local
+// variable of the current function.
+func (c *Checker) checkDanglingReturn(e Expr, span Span) {
+	for _, r := range c.refsOf(e) {
+		if r.reborrow || r.sym == nil || r.sym.isParam || !isValueSym(r.sym) {
+			continue
+		}
+		if c.fnDepth == 0 || r.sym.fnDepth != c.fnDepth {
+			continue
+		}
+		if ue, ok := e.(*UnaryExpr); ok && (ue.Op == "&" || ue.Op == "&mut") {
+			c.errAt(span, "cannot return reference to local variable '%s' (dangling reference)", r.name)
+		} else if ve, ok := e.(*VarExpr); ok {
+			c.errAt(span, "cannot return reference '%s' pointing to local variable '%s' (dangling reference)", ve.Name, r.name)
+		} else {
+			c.errAt(span, "cannot return a value that references local variable '%s' (dangling reference)", r.name)
+		}
+		return
+	}
+}
+
+// checkArgAliasing enforces the aliasing-XOR-mutability rule across the
+// operands of one call / tuple / list / struct literal, comparing borrows by
+// the root variable of each borrowed place.
+func (c *Checker) checkArgAliasing(args []Expr, plainUses bool, where string) {
+	if len(args) < 2 {
+		return
+	}
+	mutB := map[string]bool{}
+	immB := map[string]bool{}
+	for _, arg := range args {
+		if ue, ok := arg.(*UnaryExpr); ok && (ue.Op == "&" || ue.Op == "&mut") {
+			root, _, _ := placeRoot(ue.Expr)
+			if root == nil {
+				continue
+			}
+			name := root.Name
+			if ue.Op == "&mut" {
+				if mutB[name] {
+					c.errAt(arg.GetSpan(), "cannot borrow '%s' as mutable more than once at a time", name)
+				} else if immB[name] {
+					c.errAt(arg.GetSpan(), "cannot borrow '%s' as mutable because it is also borrowed as immutable", name)
+				}
+				mutB[name] = true
+			} else {
+				if mutB[name] {
+					c.errAt(arg.GetSpan(), "cannot borrow '%s' as immutable because it is also borrowed as mutable", name)
+				}
+				immB[name] = true
+			}
+		} else if ve, ok := arg.(*VarExpr); ok && plainUses {
+			if mutB[ve.Name] {
+				c.errAt(arg.GetSpan(), "cannot use '%s' because it is also mutably borrowed in the same %s", ve.Name, where)
+			}
+			immB[ve.Name] = true
+		}
+	}
+}
+
+// mutatingMethods are built-in container methods that modify the receiver in place.
+var mutatingMethods = map[string]bool{
+	"push": true, "append": true, "pop": true, "insert": true, "clear": true,
+	"delete": true, "remove": true, "add": true, "set": true, "extend": true,
+}
+
+// storingMethods are built-in container methods that store their argument in the receiver.
+var storingMethods = map[string]bool{
+	"push": true, "append": true, "insert": true, "add": true, "set": true, "extend": true,
+}
+
+// ---------- Move analysis ----------
+
+func (c *Checker) isMoved(sy *sym) bool {
+	_, ok := c.moved[sy]
+	return ok
+}
+
+func (c *Checker) setMoved(sy *sym, span Span) {
+	if c.moved == nil {
+		c.moved = map[*sym]Span{}
+	}
+	if _, ok := c.moved[sy]; !ok {
+		c.moved[sy] = span
+	}
+}
+
+func (c *Checker) snapMoved() map[*sym]Span {
+	if len(c.moved) == 0 {
+		return nil
+	}
+	out := make(map[*sym]Span, len(c.moved))
+	for k, v := range c.moved {
+		out[k] = v
+	}
+	return out
+}
+
+func unionMoved(a, b map[*sym]Span) map[*sym]Span {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make(map[*sym]Span, len(a)+len(b))
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		if _, ok := out[k]; !ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// markMoved marks drop-typed variables moved by a group of expressions that
+// are evaluated together (e.g. the arguments of one call); naming the same
+// variable twice in the group is a double move.
+func (c *Checker) markMoved(exprs []Expr, s *scope) {
+	var seen map[*sym]bool
+	var rec func(e Expr)
+	rec = func(e Expr) {
+		switch ex := e.(type) {
+		case *VarExpr:
+			if sy, ok := s.lookup(ex.Name); ok && c.isDropType(sy.typ) {
+				if seen[sy] {
+					c.errAt(ex.GetSpan(), "use of moved value '%s'", ex.Name)
+				}
+				if seen == nil {
+					seen = map[*sym]bool{}
+				}
+				seen[sy] = true
+				c.setMoved(sy, ex.GetSpan())
+			}
+		case *ListLit:
+			for _, el := range ex.Elems {
+				rec(el)
+			}
+		case *TupleLit:
+			for _, el := range ex.Elems {
+				rec(el)
+			}
+		case *DictLit:
+			for i := range ex.Keys {
+				rec(ex.Keys[i])
+				rec(ex.Values[i])
+			}
+		}
+	}
+	for _, e := range exprs {
+		if e != nil {
+			rec(e)
+		}
+	}
+}
+
+// stmtsDiverge reports whether control never falls off the end of stmts
+// (syntactically: ends in return/break/continue/throw, possibly nested).
+func stmtsDiverge(stmts []Stmt) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	switch d := stmts[len(stmts)-1].(type) {
+	case *ReturnStmt, *BreakStmt, *ContinueStmt, *ThrowStmt:
+		return true
+	case *BlockStmt:
+		return stmtsDiverge(d.Stmts)
+	case *UnsafeStmt:
+		return stmtsDiverge(d.Body)
+	case *ExprStmt:
+		return exprDiverges(d.Expr)
+	}
+	return false
+}
+
+func exprDiverges(e Expr) bool {
+	switch ex := e.(type) {
+	case *IfExpr:
+		return ex.Else != nil && stmtsDiverge(ex.Then) && stmtsDiverge(ex.Else)
+	case *BlockExpr:
+		return stmtsDiverge(ex.Stmts)
+	}
+	return false
+}
+
+func (c *Checker) enterLoop(s *scope) *loopFrame {
+	f := &loopFrame{outer: s, before: c.snapMoved()}
+	c.loops = append(c.loops, f)
+	return f
+}
+
+// exitLoop finishes a loop body: a drop-typed variable declared outside the
+// loop that is (still) moved when the body ends or `continue`s would be moved
+// again by the next iteration.
+func (c *Checker) exitLoop(f *loopFrame) {
+	c.loops = c.loops[:len(c.loops)-1]
+	end := unionMoved(c.moved, f.contMoved)
+	for sy, sp := range end {
+		if _, was := f.before[sy]; was {
+			continue
+		}
+		if sy.scope != nil && sy.scope.encloses(f.outer) {
+			c.errAt(sp, "value '%s' moved in previous iteration of loop", sy.name)
+		}
+	}
+	c.moved = unionMoved(unionMoved(f.before, end), f.breakMoved)
+}
+
+// ---------- Definite-return analysis ----------
+
+// blockReturns reports whether every path through a function body (or a
+// branch in tail position) returns/throws or ends in a value expression.
+func (c *Checker) blockReturns(stmts []Stmt) bool {
+	if c.blockExits(stmts) {
+		return true
+	}
+	if len(stmts) == 0 {
+		return false
+	}
+	if es, ok := stmts[len(stmts)-1].(*ExprStmt); ok {
+		return c.exprYields(es.Expr, es)
+	}
+	return false
+}
+
+// blockExits: some statement of the block always returns/throws.
+func (c *Checker) blockExits(stmts []Stmt) bool {
+	for _, st := range stmts {
+		if c.stmtExits(st) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Checker) stmtExits(st Stmt) bool {
+	switch d := st.(type) {
+	case *ReturnStmt, *ThrowStmt:
+		return true
+	case *BlockStmt:
+		return c.blockExits(d.Stmts)
+	case *UnsafeStmt:
+		return c.blockExits(d.Body)
+	case *WhileStmt:
+		if bl, ok := d.Cond.(*BoolLit); ok && bl.Val {
+			return !stmtsBreak(d.Body)
+		}
+	case *TryStmt:
+		if d.Finally != nil && c.blockExits(d.Finally) {
+			return true
+		}
+		if !c.blockExits(d.Body) {
+			return false
+		}
+		return d.CatchBody == nil || c.blockExits(d.CatchBody)
+	case *ExprStmt:
+		return c.exprExits(d.Expr)
+	}
+	return false
+}
+
+func (c *Checker) exprExits(e Expr) bool {
+	switch ex := e.(type) {
+	case *IfExpr:
+		return ex.Else != nil && c.blockExits(ex.Then) && c.blockExits(ex.Else)
+	case *BlockExpr:
+		return c.blockExits(ex.Stmts)
+	case *MatchExpr:
+		if len(ex.Arms) == 0 {
+			return false
+		}
+		for _, a := range ex.Arms {
+			if !c.exprExits(a.Body) {
+				return false
+			}
+		}
+		return true
+	case *CallExpr:
+		// exit(...) / os.exit(...) never return
+		if ve, ok := ex.Fn.(*VarExpr); ok && ve.Name == "exit" {
+			return true
+		}
+		if fe, ok := ex.Fn.(*FieldExpr); ok && fe.Name == "exit" {
+			if ve, ok2 := fe.Obj.(*VarExpr); ok2 && ve.Name == "os" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// exprYields: an expression in tail position supplies the function's value
+// on every path (branches may also return/throw instead).
+func (c *Checker) exprYields(e Expr, es *ExprStmt) bool {
+	switch ex := e.(type) {
+	case *IfExpr:
+		return ex.Else != nil && c.blockReturns(ex.Then) && c.blockReturns(ex.Else)
+	case *BlockExpr:
+		return c.blockReturns(ex.Stmts)
+	case *MatchExpr:
+		if len(ex.Arms) == 0 {
+			return false
+		}
+		for _, a := range ex.Arms {
+			if !c.exprExits(a.Body) && !c.exprYields(a.Body, nil) {
+				return false
+			}
+		}
+		return true
+	}
+	if c.exprExits(e) {
+		return true
+	}
+	if es != nil && c.voidStmts[es] {
+		return false
+	}
+	return true
+}
+
+// stmtsBreak reports whether stmts contain a `break` belonging to the
+// enclosing loop (not to a nested loop or function).
+func stmtsBreak(stmts []Stmt) bool {
+	for _, st := range stmts {
+		switch d := st.(type) {
+		case *BreakStmt:
+			return true
+		case *BlockStmt:
+			if stmtsBreak(d.Stmts) {
+				return true
+			}
+		case *UnsafeStmt:
+			if stmtsBreak(d.Body) {
+				return true
+			}
+		case *TryStmt:
+			if stmtsBreak(d.Body) || stmtsBreak(d.CatchBody) || stmtsBreak(d.Finally) {
+				return true
+			}
+		case *ExprStmt:
+			if exprBreaks(d.Expr) {
+				return true
+			}
+		case *LetStmt:
+			if d.Value != nil && exprBreaks(d.Value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func exprBreaks(e Expr) bool {
+	switch ex := e.(type) {
+	case *IfExpr:
+		return stmtsBreak(ex.Then) || stmtsBreak(ex.Else)
+	case *BlockExpr:
+		return stmtsBreak(ex.Stmts)
+	case *MatchExpr:
+		for _, a := range ex.Arms {
+			if exprBreaks(a.Body) {
+				return true
+			}
+		}
+	case *AssignExpr:
+		return exprBreaks(ex.Value)
+	}
+	return false
+}
+
+// needsReturnValue: does a declared return type oblige every path to
+// produce a value?
+func needsReturnValue(t *VType) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case "void", "any", "none":
+		return false
+	}
+	return true
+}
+
+// checkImplicitReturnRefs applies the dangling-reference rule to a trailing
+// expression used as the function's implicit return value.
+func (c *Checker) checkImplicitReturnRefs(body []Stmt, declared, last *VType, span Span) {
+	if len(body) == 0 {
+		return
+	}
+	es, ok := body[len(body)-1].(*ExprStmt)
+	if !ok {
+		return
+	}
+	if declared != nil {
+		if declared.Kind == "void" || !c.mayHoldRef(declared, true) {
+			return
+		}
+	} else {
+		// no declared return type: only a trailing expression that plainly is
+		// a value (not a call or assignment made for its effect) is checked
+		switch es.Expr.(type) {
+		case *CallExpr, *AssignExpr:
+			return
+		}
+		if !c.mayHoldRef(last, false) {
+			return
+		}
+	}
+	c.checkDanglingReturn(es.Expr, es.Expr.GetSpan())
+}
+
+// storeRefsInto records that the variable at the root of `target` (a field
+// or element place, or a container receiving a pushed value) now holds the
+// references carried by `value`.
+func (c *Checker) storeRefsInto(target Expr, value Expr, s *scope, span Span) {
+	roots := c.refsOf(value)
+	if len(roots) == 0 {
+		return
+	}
+	root, _, _ := placeRoot(target)
+	if root == nil {
+		return
+	}
+	hsy, ok := s.lookup(root.Name)
+	if !ok || !isValueSym(hsy) || hsy.scope == nil {
+		return
+	}
+	c.checkRefEscape(hsy, roots, span)
+	c.bindRefs(hsy, roots, hsy.scope, span, false)
+}
+
+// checkPlaceMutation rejects mutating a field/element of (or calling a
+// mutating method on) a variable while it is borrowed.
+func (c *Checker) checkPlaceMutation(target Expr, s *scope, span Span, what string) {
+	root, direct, _ := placeRoot(target)
+	if root == nil {
+		return
+	}
+	rsy, ok := s.lookup(root.Name)
+	if !ok || !isValueSym(rsy) {
+		return
+	}
+	hasShared, hasMut := s.activeBorrows(rsy)
+	// an active &mut borrow is already reported when the place is evaluated
+	if hasShared && !hasMut {
+		if direct {
+			c.errAt(span, "cannot %s '%s' because it is borrowed", what, root.Name)
+		} else {
+			c.errAt(span, "cannot %s part of '%s' because it is borrowed", what, root.Name)
+		}
+	}
+}
+
+// ---------- Type-hole helpers ----------
+
+func isConcrete(t *VType) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case "any", "typevar", "iface":
+		return false
+	}
+	return true
+}
+
+// nonNumericKind: a statically known type no arithmetic operator accepts.
+func nonNumericKind(t *VType) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case "string", "bool", "list", "map", "set", "tuple", "fn", "none":
+		return true
+	}
+	return false
+}
+
+func cmpFamily(t *VType) string {
+	if t == nil {
+		return ""
+	}
+	switch t.Kind {
+	case "int", "float", "bigint", "decimal":
+		return "number"
+	case "string":
+		return "string"
+	case "bool":
+		return "bool"
+	case "list", "map", "set", "tuple", "fn":
+		return "uncomparable"
+	}
+	return ""
+}
+
+// binaryMismatch returns a diagnostic when both operand types are statically
+// known and every backend rejects the combination at run time ("" otherwise).
+func binaryMismatch(op string, lt, rt *VType) string {
+	if !isConcrete(lt) || !isConcrete(rt) {
+		return ""
+	}
+	switch op {
+	case "-", "*", "/", "%", "**":
+		if nonNumericKind(lt) || nonNumericKind(rt) {
+			return fmt.Sprintf("operator %s requires numbers, got %s and %s", op, lt, rt)
+		}
+	case "+":
+		if lt.Kind == "string" || rt.Kind == "string" {
+			return "" // reported by the string-concatenation rule
+		}
+		if lt.Kind == "list" && rt.Kind == "list" {
+			return ""
+		}
+		if nonNumericKind(lt) || nonNumericKind(rt) {
+			return fmt.Sprintf("operator + requires two numbers, two strings or two lists, got %s and %s", lt, rt)
+		}
+	case "<", "<=", ">", ">=":
+		lf, rf := cmpFamily(lt), cmpFamily(rt)
+		if lf == "" || rf == "" {
+			return ""
+		}
+		if lf != rf || lf == "uncomparable" {
+			return fmt.Sprintf("cannot compare %s with %s using %s", lt, rt, op)
+		}
+	}
+	return ""
+}
+
+// checkCompoundAssign type-checks `target op= value`.
+func (c *Checker) checkCompoundAssign(ex *AssignExpr, targetT, vt *VType, what string) {
+	if !isConcrete(targetT) || !isConcrete(vt) {
+		return
+	}
+	op := strings.TrimSuffix(ex.Op, "=")
+	if op == "+" && (targetT.Kind == "string") != (vt.Kind == "string") {
+		c.errAt(ex.GetSpan(), "operator += requires two numbers or two strings, got %s and %s", targetT, vt)
+		return
+	}
+	if msg := binaryMismatch(op, targetT, vt); msg != "" {
+		c.errAt(ex.GetSpan(), "%s (in '%s')", msg, ex.Op)
+		return
+	}
+	switch op {
+	case "+", "-", "*", "/", "%", "**":
+		if targetT.Kind == "int" && vt.Kind == "float" {
+			c.errAt(ex.GetSpan(), "type mismatch: '%s' would store a float in %s (int)", ex.Op, what)
+		}
+	}
+}
+
+func (c *Checker) noteMixed(e Expr, ts []*VType) {
+	if c.mixed == nil {
+		c.mixed = map[Expr][]*VType{}
+	}
+	c.mixed[e] = ts
+}
+
+// checkMixedAgainst re-checks a heterogeneous literal / `??` expression
+// (whose own type collapsed to any) against an annotated destination type.
+func (c *Checker) checkMixedAgainst(expected *VType, value Expr, span Span, what string) {
+	ets, ok := c.mixed[value]
+	if !ok || expected == nil {
+		return
+	}
+	switch v := value.(type) {
+	case *ListLit:
+		et := expected
+		if et.Kind == "option" && et.Elem != nil {
+			et = et.Elem
+		}
+		if (et.Kind != "list" && et.Kind != "fixedarray") || !isConcrete(et.Elem) {
+			return
+		}
+		for i, t := range ets {
+			if i < len(v.Elems) && isConcrete(t) && !c.compatibleT(et.Elem, t) {
+				c.errAt(v.Elems[i].GetSpan(), "list element %d: expected %s, got %s", i+1, et.Elem, t)
+			}
+		}
+	case *BinaryExpr:
+		if !isConcrete(expected) {
+			return
+		}
+		for _, t := range ets {
+			if isConcrete(t) && !c.compatibleT(expected, t) {
+				c.errAt(span, "type mismatch: cannot assign %s to %s of type %s", t, what, expected)
+			}
+		}
+	}
+}
+
+// fnCompatible compares function types. Parameters are compared only when
+// both signatures are fully typed; an untyped side stays permissive.
+func fnCompatible(expected, actual *VType) bool {
+	typed := func(t *VType) bool {
+		if t.Variadic {
+			return false
+		}
+		for _, p := range t.Params {
+			if !isConcrete(p) {
+				return false
+			}
+		}
+		return true
+	}
+	if typed(expected) && typed(actual) {
+		if len(expected.Params) != len(actual.Params) {
+			return false
+		}
+		for i := range expected.Params {
+			if !compatible(actual.Params[i], expected.Params[i]) && !compatible(expected.Params[i], actual.Params[i]) {
+				return false
+			}
+		}
+	}
+	if expected.Ret == nil || actual.Ret == nil {
+		return true
+	}
+	switch expected.Ret.Kind {
+	case "void", "any", "typevar":
+		return true
+	}
+	switch actual.Ret.Kind {
+	case "any", "typevar":
+		return true
+	}
+	return compatible(expected.Ret, actual.Ret)
+}
+
+func hasTypeVar(t *VType) bool {
+	if t == nil {
+		return false
+	}
+	if t.Kind == "typevar" {
+		return true
+	}
+	if hasTypeVar(t.Elem) || hasTypeVar(t.Key) || hasTypeVar(t.Val) {
+		return true
+	}
+	if t.Kind == "fn" || t.Kind == "tuple" {
+		for _, p := range t.Params {
+			if hasTypeVar(p) {
+				return true
+			}
+		}
+		if t.Kind == "fn" && hasTypeVar(t.Ret) {
+			return true
+		}
+	}
+	return false
+}
+
+// bindTypeVars matches a parameter type against an argument type, recording
+// what each type parameter stands for. On a conflict it returns the type
+// parameter's name and the two disagreeing types.
+func bindTypeVars(pt, at *VType, m map[string]*VType) (string, *VType, *VType) {
+	if pt == nil || at == nil || !isConcrete(at) || at.Kind == "none" {
+		return "", nil, nil
+	}
+	switch pt.Kind {
+	case "typevar":
+		prev, ok := m[pt.Name]
+		if !ok {
+			m[pt.Name] = at
+			return "", nil, nil
+		}
+		if compatible(prev, at) {
+			return "", nil, nil
+		}
+		if compatible(at, prev) {
+			m[pt.Name] = at
+			return "", nil, nil
+		}
+		return pt.Name, prev, at
+	case "list", "option", "chan", "set", "ref":
+		if at.Kind == pt.Kind {
+			return bindTypeVars(pt.Elem, at.Elem, m)
+		}
+		if pt.Kind == "option" {
+			return bindTypeVars(pt.Elem, at, m) // T auto-wraps to T?
+		}
+	case "map":
+		if at.Kind == "map" {
+			if tv, a, b := bindTypeVars(pt.Key, at.Key, m); tv != "" {
+				return tv, a, b
+			}
+			return bindTypeVars(pt.Val, at.Val, m)
+		}
+	case "tuple":
+		if at.Kind == "tuple" && len(at.Params) == len(pt.Params) {
+			for i := range pt.Params {
+				if tv, a, b := bindTypeVars(pt.Params[i], at.Params[i], m); tv != "" {
+					return tv, a, b
+				}
+			}
+		}
+	}
+	return "", nil, nil
+}
+
+// substTypeVarsDeep replaces bound type parameters anywhere in t; unbound
+// ones are left as they are (still permissive).
+func substTypeVarsDeep(t *VType, m map[string]*VType) *VType {
+	if t == nil || !hasTypeVar(t) {
+		return t
+	}
+	if t.Kind == "typevar" {
+		if r, ok := m[t.Name]; ok {
+			return r
+		}
+		return t
+	}
+	nt := *t
+	if t.Elem != nil {
+		nt.Elem = substTypeVarsDeep(t.Elem, m)
+	}
+	if t.Key != nil {
+		nt.Key = substTypeVarsDeep(t.Key, m)
+	}
+	if t.Val != nil {
+		nt.Val = substTypeVarsDeep(t.Val, m)
+	}
+	if t.Kind == "fn" || t.Kind == "tuple" {
+		nt.Params = make([]*VType, len(t.Params))
+		for i, p := range t.Params {
+			nt.Params[i] = substTypeVarsDeep(p, m)
+		}
+		if t.Ret != nil {
+			nt.Ret = substTypeVarsDeep(t.Ret, m)
+		}
+	}
+	return &nt
+}
+
+// bodyProducesValue reports whether a function body can produce a value:
+// it ends in an expression, contains `return <value>`, or propagates with `?`.
+func bodyProducesValue(body []Stmt) bool {
+	if len(body) == 0 {
+		return false
+	}
+	if _, ok := body[len(body)-1].(*ExprStmt); ok {
+		return true
+	}
+	found := false
+	walkFnBody(body, func(st Stmt) {
+		if rs, ok := st.(*ReturnStmt); ok && rs.Value != nil {
+			found = true
+		}
+	}, func(e Expr) {
+		if _, ok := e.(*TryPropExpr); ok {
+			found = true
+		}
+	})
+	return found
+}
+
+// walkFnBody visits every statement and expression of one function body,
+// without entering nested function declarations, closures or spawn blocks.
+func walkFnBody(stmts []Stmt, onStmt func(Stmt), onExpr func(Expr)) {
+	var walkE func(e Expr)
+	var walkS func(stmts []Stmt)
+	walkE = func(e Expr) {
+		if e == nil {
+			return
+		}
+		onExpr(e)
+		switch ex := e.(type) {
+		case *ListLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *TupleLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *DictLit:
+			for i := range ex.Keys {
+				walkE(ex.Keys[i])
+				walkE(ex.Values[i])
+			}
+		case *TryPropExpr:
+			walkE(ex.Expr)
+		case *BinaryExpr:
+			walkE(ex.Left)
+			walkE(ex.Right)
+		case *UnaryExpr:
+			walkE(ex.Expr)
+		case *CallExpr:
+			walkE(ex.Fn)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *IndexExpr:
+			walkE(ex.Obj)
+			walkE(ex.Index)
+		case *SliceExpr:
+			walkE(ex.Obj)
+			walkE(ex.Lo)
+			walkE(ex.Hi)
+		case *FieldExpr:
+			walkE(ex.Obj)
+		case *AssignExpr:
+			walkE(ex.Target)
+			walkE(ex.Value)
+		case *IfExpr:
+			walkE(ex.Cond)
+			walkS(ex.Then)
+			walkS(ex.Else)
+		case *BlockExpr:
+			walkS(ex.Stmts)
+		case *MatchExpr:
+			walkE(ex.Scr)
+			for _, a := range ex.Arms {
+				walkE(a.Guard)
+				walkE(a.Body)
+			}
+		case *RecvExpr:
+			walkE(ex.Ch)
+		}
+	}
+	walkS = func(stmts []Stmt) {
+		for _, st := range stmts {
+			onStmt(st)
+			switch d := st.(type) {
+			case *ExprStmt:
+				walkE(d.Expr)
+			case *LetStmt:
+				walkE(d.Value)
+			case *LetTupleStmt:
+				walkE(d.Value)
+			case *ReturnStmt:
+				walkE(d.Value)
+			case *ThrowStmt:
+				walkE(d.Value)
+			case *DeferStmt:
+				walkE(d.Expr)
+			case *YieldStmt:
+				walkE(d.Value)
+			case *BlockStmt:
+				walkS(d.Stmts)
+			case *UnsafeStmt:
+				walkS(d.Body)
+			case *WhileStmt:
+				walkE(d.Cond)
+				walkS(d.Body)
+			case *ForStmt:
+				walkE(d.Iter)
+				walkS(d.Body)
+			case *TryStmt:
+				walkS(d.Body)
+				walkS(d.CatchBody)
+				walkS(d.Finally)
+			}
+		}
+	}
+	walkS(stmts)
+}
+
+func (c *Checker) noteRefined(e Expr, t *VType) {
+	if t == nil {
+		return
+	}
+	if c.refined == nil {
+		c.refined = map[Expr]*VType{}
+	}
+	c.refined[e] = t
+}
+
+// refinedType returns the checking-only precise type of e when one was
+// recorded (see Checker.refined), else t.
+func (c *Checker) refinedType(e Expr, t *VType) *VType {
+	if c.refined != nil {
+		if rt, ok := c.refined[e]; ok {
+			return rt
+		}
+	}
+	return t
 }

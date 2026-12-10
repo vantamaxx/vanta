@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -171,7 +174,7 @@ func (t *transpiler) genBuiltinCall(name string, ex *CallExpr, span Span) (strin
 	case "contains":
 		return "vContains(" + raw(0) + ", " + raw(1) + ")", true
 	case "push":
-		return "(func() any { __l := " + raw(0) + "; __l.(*VList).Elems = append(__l.(*VList).Elems, " + raw(1) + "); return __l })()", true
+		return "vPush(" + raw(0) + ", " + raw(1) + ")", true
 	case "pop":
 		return "vCallMethod(" + raw(0) + ", \"pop\")", true
 	case "join":
@@ -407,6 +410,7 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 		}
 		return fmt.Sprintf("%s{Variant: %q, Fields: []any{%s}}", ei.goName, name, strings.Join(args, ", "))
 	}
+	recvCode = t.structRecv(recvCode, recvType)
 	if recvType.Kind == "enum" {
 		ei := t.enumInfoFor(recvType.Name, t.curMod.idx)
 		if ei != nil {
@@ -435,7 +439,21 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 				args := t.genCallArgs(ex, pts)
 				argStr := strings.Join(args, ", ")
 				if gi.pointer[name] && !isVarExpr(fe.Obj) {
-					return "(func() any { __r := " + recvCode + "; return __r." + goFieldName(name) + "(" + argStr + ") })()"
+					// self-mutating method on a non-variable receiver: call
+					// it on a copy; for an indexed element (whose Go value
+					// is not addressable at all) store the copy back
+					retGo, retKw, resDecl := "", "", ""
+					if sig.Ret != nil && sig.Ret.Kind != "void" {
+						retGo = " " + t.goType(sig.Ret)
+						retKw = "return __res"
+						resDecl = "__res := "
+					}
+					if ie, ok := fe.Obj.(*IndexExpr); ok && !fe.Optional {
+						st := t.goType(recvType)
+						return "(func()" + retGo + " { __o := any(" + t.genExpr(ie.Obj) + "); __i := any(" + t.genExpr(ie.Index) + "); __r := vAssert[" + st + "](vIndex(__o, __i)); " +
+							resDecl + "__r." + goFieldName(name) + "(" + argStr + "); vSetIndex(__o, __i, __r); " + retKw + " })()"
+					}
+					return "(func()" + retGo + " { __r := " + recvCode + "; " + resDecl + "__r." + goFieldName(name) + "(" + argStr + "); " + retKw + " })()"
 				}
 				return recvCode + "." + goFieldName(name) + "(" + argStr + ")"
 			}
@@ -936,6 +954,33 @@ func (t *transpiler) genStdlibCall(stdlib, name string, ex *CallExpr, span Span)
 
 // ---------- Fields ----------
 
+// structRecv adapts a receiver whose Go value is `any` (an indexed list or
+// map element, a dynamic call result, ...) to its concrete struct/enum type
+// so fields and methods can be selected on it.
+func (t *transpiler) structRecv(code string, typ *VType) string {
+	if typ == nil || (typ.Kind != "struct" && typ.Kind != "enum") || !isAnyReturningCall(code) {
+		return code
+	}
+	if gt := t.goType(typ); gt != "any" {
+		return "vAssert[" + gt + "](" + code + ")"
+	}
+	return code
+}
+
+// isAddressableExpr reports whether e is generated as an addressable Go
+// expression (a variable, or a field chain rooted at one), i.e. whether a
+// field of it can be assigned in place.
+func (t *transpiler) isAddressableExpr(e Expr) bool {
+	switch ex := e.(type) {
+	case *VarExpr:
+		return true
+	case *FieldExpr:
+		rt := t.effectiveRecvType(ex.Obj, t.typesOf(ex.Obj))
+		return rt != nil && rt.Kind == "struct" && t.isAddressableExpr(ex.Obj)
+	}
+	return false
+}
+
 // assertFor wraps an any-typed value with a Go type assertion when the
 // static type is a concrete struct (needed after VOption unwrapping).
 func (t *transpiler) assertFor(code string, typ *VType) string {
@@ -975,6 +1020,7 @@ func (t *transpiler) genField(ex *FieldExpr, span Span) string {
 		recvCode = t.convert("vDeref("+recvCode+")", tAny, recvType.Elem)
 		recvType = recvType.Elem
 	}
+	recvCode = t.structRecv(recvCode, recvType)
 	if t.curMod != nil && t.curMod.taints[ex] != 0 && recvType != nil && recvType.Kind == "struct" {
 		recvCode = "pArenaTouch(" + recvCode + ")"
 	}

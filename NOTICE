@@ -1,0 +1,18 @@
+Vanta Programming Language
+Copyright 2026 ihateSAS (https://github.com/ihateSAS) and the Vanta contributors.
+
+Vanta was created by ihateSAS. This product includes software developed as
+part of the Vanta project (https://github.com/vantamaxx/vanta).
+
+Licensed under the Apache License, Version 2.0 (see LICENSE). Redistributions,
+including modified versions and forks, must keep this NOTICE file.
+
+Version 1.0.0 and earlier were released under the MIT License and remain
+available under those terms. Later versions are licensed under Apache-2.0.
+
+"Vanta", "Vanta programming language" and the Vanta logo are trademarks of
+the Vanta project's creator. The Apache License does not grant permission to
+use them (see section 6 of the license). Rules for using the name, including
+for forks, are in TRADEMARKS.md.
+
+Documentation is licensed separately; see LICENSE-docs.md.

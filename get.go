@@ -1,6 +1,10 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,7 +14,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
+
+// secGitCloneTimeout bounds a single `git clone` run by `vanta get`.
+var secGitCloneTimeout = 5 * time.Minute
 
 // cmdGet fetches packages into vendor/ and records them in vanta.toml.
 // Sources: local directories (copied) or git URLs (cloned, shallow).
@@ -57,6 +65,17 @@ func cmdGet(args []string, stdout, stderr io.Writer) int {
 			rc = 1
 			continue
 		}
+		// The name becomes vendor/<name>; it must never be path-like ("..").
+		if verr := secValidPkgName(name); verr != nil {
+			fmt.Fprintf(stderr, "vanta get %s: %v\n", spec, verr)
+			rc = 1
+			continue
+		}
+		if verr := secValidSubdir(subdir); verr != nil {
+			fmt.Fprintf(stderr, "vanta get %s: %v\n", spec, verr)
+			rc = 1
+			continue
+		}
 		dest := filepath.Join(cwd, "vendor", name)
 		if !update {
 			if locked, ok := lockLookup(cwd, name); ok {
@@ -69,21 +88,10 @@ func cmdGet(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 		}
-		if err := fetchPackage(fetchSpec, dest, stderr); err != nil {
+		if err := secInstallPackage(fetchSpec, dest, subdir, stderr); err != nil {
 			fmt.Fprintf(stderr, "vanta get %s: %v\n", spec, err)
 			rc = 1
 			continue
-		}
-		if subdir != "" && subdir != "." {
-			inner := filepath.Join(dest, subdir)
-			if _, err := os.Stat(inner); err == nil {
-				if err := copyTree(inner, dest); err != nil {
-					fmt.Fprintf(stderr, "vanta get %s: promoting %s: %v\n", spec, subdir, err)
-					rc = 1
-					continue
-				}
-				os.RemoveAll(inner)
-			}
 		}
 		ver := ""
 		if isBareSpec(spec) {
@@ -125,47 +133,243 @@ func packageBaseName(spec string) string {
 	return strings.TrimSuffix(base, ".git")
 }
 
-func fetchPackage(spec, dest string, stderr io.Writer) error {
-	// local directory?
-	if st, err := os.Stat(spec); err == nil && st.IsDir() {
-		if _, err := os.Stat(dest); err == nil {
-			os.RemoveAll(dest)
-		}
-		return copyTree(spec, dest)
+// secPathContains reports whether child is parent or lies beneath it. Both
+// must be absolute, cleaned paths.
+func secPathContains(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
 	}
-	// git URL?
-	isURL := strings.Contains(spec, "://") || strings.HasPrefix(spec, "git@")
-	if isURL {
-		gitBin, err := exec.LookPath("git")
-		if err != nil {
-			return fmt.Errorf("git is required to fetch %s but was not found in PATH", spec)
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// secResolvePath returns the absolute, symlink-resolved form of p. Trailing
+// components that do not exist yet are kept as-is under the resolved prefix.
+func secResolvePath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	rest := ""
+	cur := abs
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(resolved, rest), nil
 		}
-		os.RemoveAll(dest)
-		cmd := exec.Command(gitBin, "clone", "--depth", "1", spec, dest)
-		cmd.Stdout = stderr
-		cmd.Stderr = stderr
-		if err := cmd.Run(); err != nil {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
+// secInstallPackage fetches spec and installs it at dest (vendor/<name>).
+//
+// Everything is assembled in a temp directory next to dest and renamed into
+// place at the end. The only directory ever deleted is that temp directory, so
+// neither a hostile registry entry nor an odd argument (`vanta get ..`,
+// `vanta get ./vendor/foo`) can remove user files, and a failed fetch leaves
+// any previously vendored copy untouched.
+func secInstallPackage(spec, dest, subdir string, stderr io.Writer) error {
+	if err := secValidSubdir(subdir); err != nil {
+		return err
+	}
+	vendorDir := filepath.Dir(dest)
+	if err := os.MkdirAll(vendorDir, 0755); err != nil {
+		return err
+	}
+	realVendor, err := secResolvePath(vendorDir)
+	if err != nil {
+		return err
+	}
+	realDest := filepath.Join(realVendor, filepath.Base(dest))
+
+	localSrc := ""
+	if st, serr := os.Stat(spec); serr == nil && st.IsDir() {
+		localSrc, err = secResolvePath(spec)
+		if err != nil {
 			return err
 		}
+		overlap := secPathContains(localSrc, realDest) || secPathContains(realDest, localSrc)
+		if !overlap {
+			// catches case-insensitive filesystems and hard-to-spot aliases
+			if si, e1 := os.Stat(localSrc); e1 == nil {
+				if di, e2 := os.Stat(realDest); e2 == nil && os.SameFile(si, di) {
+					overlap = true
+				}
+			}
+		}
+		if overlap {
+			return fmt.Errorf("refusing to fetch %s into %s: source and destination overlap", localSrc, realDest)
+		}
+	}
+
+	tmp, err := os.MkdirTemp(realVendor, ".vanta-get-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+
+	// 1. Fetch the raw source into the temp dir.
+	raw := filepath.Join(tmp, "raw")
+	if localSrc != "" {
+		raw = localSrc // copied (never modified) in step 2
+	} else if err := fetchPackage(spec, raw, stderr); err != nil {
+		return err
+	}
+
+	// 2. Copy to a clean tree: regular files and directories only, so no
+	// symlink from the fetched source can redirect later writes.
+	stage := filepath.Join(tmp, "pkg")
+	if err := copyTree(raw, stage); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(stage, 0755); err != nil {
+		return err
+	}
+
+	// 3. Promote the registry-declared subdirectory to the package root.
+	if subdir != "" && subdir != "." {
+		inner := filepath.Join(stage, filepath.FromSlash(subdir))
+		if st, serr := os.Lstat(inner); serr == nil {
+			realStage, err := filepath.EvalSymlinks(stage)
+			if err != nil {
+				return err
+			}
+			realInner, err := filepath.EvalSymlinks(inner)
+			if err != nil {
+				return err
+			}
+			if !st.IsDir() || realInner == realStage || !secPathContains(realStage, realInner) {
+				return fmt.Errorf("package subdirectory %q is not a directory inside the fetched package", subdir)
+			}
+			if err := copyTree(realInner, realStage); err != nil {
+				return fmt.Errorf("promoting %s: %v", subdir, err)
+			}
+			os.RemoveAll(realInner) // inside tmp, verified above
+		}
+	}
+
+	// 4. Swap into place. A previous copy is moved into the temp dir first so
+	// it can be restored if the final rename fails.
+	old := filepath.Join(tmp, "old")
+	hadOld := false
+	if _, serr := os.Lstat(realDest); serr == nil {
+		if err := os.Rename(realDest, old); err != nil {
+			return err
+		}
+		hadOld = true
+	}
+	if err := os.Rename(stage, realDest); err != nil {
+		if hadOld {
+			os.Rename(old, realDest)
+		}
+		return err
+	}
+	return nil
+}
+
+// secValidateGitSource checks a clone source before it is handed to git.
+// Only https://, ssh://, scp-style git@host:path and file:// URLs that point at
+// an existing local path are accepted; anything that git could read as an
+// option, or that selects another transport (ext::, http://, git://), is not.
+func secValidateGitSource(spec string) error {
+	if spec == "" || strings.HasPrefix(spec, "-") {
+		return fmt.Errorf("invalid package source %q", spec)
+	}
+	for _, r := range spec {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid package source %q: control characters are not allowed", spec)
+		}
+	}
+	switch {
+	case strings.HasPrefix(spec, "https://"), strings.HasPrefix(spec, "ssh://"):
+		rest := spec[strings.Index(spec, "://")+3:]
+		if rest == "" || strings.HasPrefix(rest, "-") || strings.HasPrefix(rest, "/") {
+			return fmt.Errorf("invalid package source %q", spec)
+		}
 		return nil
+	case strings.HasPrefix(spec, "git@"):
+		host, path, ok := strings.Cut(spec[len("git@"):], ":")
+		if !ok || host == "" || path == "" || strings.HasPrefix(host, "-") || strings.Contains(spec, "::") || strings.ContainsAny(spec, " \t") {
+			return fmt.Errorf("invalid package source %q: expected git@host:owner/repo", spec)
+		}
+		return nil
+	case strings.HasPrefix(spec, "file://"):
+		if _, err := os.Stat(strings.TrimPrefix(spec, "file://")); err != nil {
+			return fmt.Errorf("package source %q does not exist locally", spec)
+		}
+		return nil
+	}
+	return fmt.Errorf("unsupported package source %q: use https://, ssh://, git@host:path, or a local directory", spec)
+}
+
+// secGitClone runs a shallow, non-interactive, time-limited clone of an
+// already-validated source into dest.
+func secGitClone(source, dest string, stderr io.Writer) error {
+	if err := secValidateGitSource(source); err != nil {
+		return err
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		return fmt.Errorf("git is required to fetch %s but was not found in PATH", source)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), secGitCloneTimeout)
+	defer cancel()
+	// `--` ends option parsing: source and dest are always positional.
+	cmd := exec.CommandContext(ctx, gitBin, "clone", "--depth", "1", "--", source, dest)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=https:ssh:git:file")
+	cmd.Stdout = stderr
+	cmd.Stderr = stderr
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("git clone of %s timed out after %s", source, secGitCloneTimeout)
+		}
+		return fmt.Errorf("git clone of %s failed: %v", source, err)
+	}
+	return nil
+}
+
+// fetchPackage places the package named by spec at dest, which must not
+// exist yet (callers pass a path inside a fresh temp directory). It never
+// deletes anything.
+func fetchPackage(spec, dest string, stderr io.Writer) error {
+	if strings.HasPrefix(spec, "-") {
+		return fmt.Errorf("invalid package source %q", spec)
+	}
+	// local directory?
+	if st, err := os.Stat(spec); err == nil && st.IsDir() {
+		src, err := secResolvePath(spec)
+		if err != nil {
+			return err
+		}
+		realDest, err := secResolvePath(dest)
+		if err != nil {
+			return err
+		}
+		if secPathContains(src, realDest) || secPathContains(realDest, src) {
+			return fmt.Errorf("refusing to copy %s into %s: source and destination overlap", src, realDest)
+		}
+		return copyTree(src, dest)
+	}
+	// git URL?
+	if strings.Contains(spec, "://") || strings.HasPrefix(spec, "git@") {
+		return secGitClone(spec, dest, stderr)
 	}
 	// host-like path (contains a dot in first segment), e.g. example.com/pkg/repo
 	first := strings.Split(spec, "/")[0]
 	if strings.Contains(first, ".") {
-		url := "https://" + spec
-		gitBin, err := exec.LookPath("git")
-		if err != nil {
-			return fmt.Errorf("git is required to fetch %s but was not found in PATH", spec)
-		}
-		os.RemoveAll(dest)
-		cmd := exec.Command(gitBin, "clone", "--depth", "1", url, dest)
-		cmd.Stdout = stderr
-		cmd.Stderr = stderr
-		return cmd.Run()
+		return secGitClone("https://"+spec, dest, stderr)
 	}
 	return fmt.Errorf("bare package names need a registry: set VANTA_REGISTRY to an index file or URL")
 }
 
+// copyTree copies the regular files and directories under src into dest.
+// Symlinks and special files are skipped: following them would let a fetched
+// package read from, or write to, places outside its own tree.
 func copyTree(src, dest string) error {
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -184,6 +388,9 @@ func copyTree(src, dest string) error {
 		target := filepath.Join(dest, rel)
 		if d.IsDir() {
 			return os.MkdirAll(target, 0755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {

@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -6,6 +9,8 @@ import (
 	"math/big"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -86,7 +91,31 @@ type IFunc struct {
 
 // ---------- Interpreter ----------
 
-const maxCallDepth = 20000
+// maxCallDepth bounds Vanta call nesting in the tree-walking interpreter
+// so runaway recursion fails with a clean "stack overflow" error instead
+// of exhausting the Go stack (a fatal, uncatchable crash). Each Vanta
+// call costs roughly 9 KB of Go stack for a trivial body and over 40 KB
+// when the recursive call sits under several nested statements, so the
+// cap has to stay proportional to the Go stack limit: 20000 fits the
+// default 1 GB limit; on 64-bit targets raiseInterpStackLimit lifts the
+// limit to 2 GB and the cap to 40000 with the same safety margin.
+var maxCallDepth int64 = 20000
+
+var interpStackOnce sync.Once
+
+func raiseInterpStackLimit() {
+	interpStackOnce.Do(func() {
+		if strconv.IntSize < 64 {
+			return
+		}
+		const want = 2 << 30
+		if prev := debug.SetMaxStack(want); prev > want {
+			debug.SetMaxStack(prev) // never lower a larger limit
+			return
+		}
+		maxCallDepth = 40000
+	})
+}
 
 type Interpreter struct {
 	Globals      *Env
@@ -110,6 +139,7 @@ type Interpreter struct {
 }
 
 func NewInterpreter(out, errOut io.Writer, in io.Reader, args []string) *Interpreter {
+	raiseInterpStackLimit()
 	ctx := &CallCtx{Out: out, ErrOut: errOut, In: in, Args: args, LineReader: &lineReader{r: in}}
 	it := &Interpreter{
 		Methods:    map[string]map[string]*IFunc{},
@@ -428,7 +458,7 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 		if ce, ok := d.Value.(*CallExpr); ok {
 			if p, prepared := it.prepareCall(ce, env); prepared {
 				if fn, self, hasSelf, isTail := p.tailTarget(it); isTail {
-					panic(ctlTailCall{Fn: fn, Args: p.args, Self: self, HasSelf: hasSelf})
+					panic(ctlTailCall{Fn: fn, Args: p.args, Self: self, HasSelf: hasSelf, Span: d.GetSpan()})
 				}
 				panic(ctlReturn{Val: cloneFixedValue(it.executePrepared(p))})
 			}
@@ -465,12 +495,8 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 		}
 		ch := chv.(*VChan)
 		v := it.evalExpr(d.Value, env)
-		if genStop := envGenStop(env); genStop != nil {
-			select {
-			case ch.Ch <- v:
-			case <-genStop:
-				panic(ctlGenDone{})
-			}
+		if gen := envGen(env); gen != nil {
+			gen.yield(v)
 		} else {
 			ch.Ch <- v
 		}
@@ -597,7 +623,7 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 			if gen.IsClosed() {
 				break
 			}
-			v, open := <-gen.Ch
+			v, open := gen.Recv()
 			if !open {
 				if gen.Err != nil {
 					panic(gen.Err)
@@ -667,6 +693,31 @@ func (it *Interpreter) execLoopBodyEnv(body []Stmt, benv *Env) (out loopOutcome)
 	return out
 }
 
+// noTail runs f (a try/catch/finally body). A `return f(x)` inside it
+// must not be tail-call-optimised out of the try: the callee has to run
+// under the handler and before any finally block. A tail-call request
+// escaping f is therefore performed here as an ordinary call and turned
+// into a plain return.
+func (it *Interpreter) noTail(f func() Value) (result Value) {
+	var tail *ctlTailCall
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if t, ok := r.(ctlTailCall); ok {
+					tail = &t
+					return
+				}
+				panic(r)
+			}
+		}()
+		result = f()
+	}()
+	if tail != nil {
+		panic(ctlReturn{Val: cloneFixedValue(it.callIFunc(tail.Fn, tail.Args, tail.Self, tail.HasSelf, tail.Span))})
+	}
+	return result
+}
+
 func (it *Interpreter) execTry(d *TryStmt, env *Env) (result Value) {
 	var pending interface{}
 	func() {
@@ -682,7 +733,7 @@ func (it *Interpreter) execTry(d *TryStmt, env *Env) (result Value) {
 								pending = r2
 							}
 						}()
-						it.execStmts(d.CatchBody, cenv)
+						it.noTail(func() Value { return it.execStmts(d.CatchBody, cenv) })
 					} else {
 						pending = ve
 					}
@@ -691,10 +742,10 @@ func (it *Interpreter) execTry(d *TryStmt, env *Env) (result Value) {
 				}
 			}
 		}()
-		result = it.execBlock(d.Body, env)
+		result = it.noTail(func() Value { return it.execBlock(d.Body, env) })
 	}()
 	if d.Finally != nil {
-		it.execBlock(d.Finally, env)
+		it.noTail(func() Value { return it.execBlock(d.Finally, env) })
 	}
 	if pending != nil {
 		panic(pending)
@@ -750,6 +801,13 @@ func (it *Interpreter) execDefer(d *DeferStmt, env *Env) {
 	}
 	// no boundary (shouldn't happen: Globals is one): run now
 	thunk()
+}
+
+func envHasDefers(env *Env) bool {
+	env.mu.Lock()
+	n := len(env.defers)
+	env.mu.Unlock()
+	return n > 0
 }
 
 // runEnvDefers runs and clears an env's deferred calls (LIFO). Returns the
@@ -1743,10 +1801,10 @@ func (it *Interpreter) CallValue(fn Value, args []Value, span Span) (result Valu
 	return nil, rtErr(span, "cannot call %s", typeNameOf(fn))
 }
 
-func envGenStop(env *Env) chan struct{} {
-	if v, ok := env.get("__gen_stop"); ok {
-		if ch, ok := v.(chan struct{}); ok {
-			return ch
+func envGen(env *Env) *VGenerator {
+	if v, ok := env.get("__gen"); ok {
+		if g, ok := v.(*VGenerator); ok {
+			return g
 		}
 	}
 	return nil
@@ -1763,7 +1821,7 @@ func (it *Interpreter) callIFunc(f *IFunc, args []Value, self Value, hasSelf boo
 			panic(rtErr(span, "function %s expects %d argument(s), got %d", fnDisplayName(f), len(f.Params)-ai, len(args)))
 		}
 		ch := &VChan{Ch: make(chan Value)}
-		gen := &VGenerator{Ch: ch.Ch, Stop: make(chan struct{})}
+		gen := &VGenerator{Ch: ch.Ch, Stop: make(chan struct{}), Resume: make(chan struct{})}
 		go func() {
 			defer close(ch.Ch)
 			defer func() {
@@ -1781,7 +1839,9 @@ func (it *Interpreter) callIFunc(f *IFunc, args []Value, self Value, hasSelf boo
 					gen.Err = fmt.Errorf("%v", r)
 				}
 			}()
-			it.callIFuncInner(f, args, self, hasSelf, span, ch, gen.Stop)
+			// lazy start: the body does not run until the first value is requested
+			gen.awaitResume()
+			it.callIFuncInner(f, args, self, hasSelf, span, ch, gen)
 		}()
 		return gen
 	}
@@ -1801,7 +1861,7 @@ func memoArgsKey(args []Value) string {
 	return sb.String()
 }
 
-func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSelf bool, span Span, genCh *VChan, genStop chan struct{}) Value {
+func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSelf bool, span Span, genCh *VChan, gen *VGenerator) Value {
 	if f.Body == nil {
 		panic(rtErr(span, "extern function '%s' has no default implementation (use a native build with ffi.go)", fnDisplayName(f)))
 	}
@@ -1849,7 +1909,7 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 		callEnv.isFnBoundary = true
 		if genCh != nil {
 			callEnv.define("__gen_ch", genCh)
-			callEnv.define("__gen_stop", genStop)
+			callEnv.define("__gen", gen)
 		}
 		ai := 0
 		if curHasSelf && len(curFn.Params) > 0 && curFn.Params[0] == "self" {
@@ -1895,6 +1955,26 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 			}()
 			result = it.execStmts(curFn.Body, callEnv)
 		}()
+		// A tail call is not optimised when this frame still has work to do
+		// after the callee returns: pending defers, or `ensures` contracts
+		// to check against the result. The callee then runs here as an
+		// ordinary call. (A memoised callee also takes the ordinary path so
+		// its cache is consulted.)
+		if tail != nil && panicVal == nil && (len(curFn.Ensures) > 0 || tail.Fn.Memo || envHasDefers(callEnv)) {
+			t := tail
+			tail = nil
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						if ve, ok := r.(*VantaError); ok && ve.Trace == nil {
+							ve.Trace = it.traceSnapshot()
+						}
+						panicVal = r
+					}
+				}()
+				result = cloneFixedValue(it.callIFunc(t.Fn, t.Args, t.Self, t.HasSelf, t.Span))
+			}()
+		}
 		if panicVal == nil && tail == nil && len(curFn.Ensures) > 0 {
 			ensEnv := newEnv(callEnv)
 			ensEnv.define("result", result)
@@ -1907,8 +1987,8 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 		}
 		// deferred calls run LIFO on every exit path (return, error, throw),
 		// then drop() of remaining locals in reverse declaration order.
-		// On a tail call, the outgoing frame's defers/drops run before the
-		// replaced frame starts (matching VM frame-exit order).
+		// On a tail call, the outgoing frame's drops run before the replaced
+		// frame starts (matching VM frame-exit order).
 		if dp := runEnvDefers(callEnv); dp != nil && panicVal == nil {
 			panicVal = dp
 		}

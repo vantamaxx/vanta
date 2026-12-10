@@ -5,11 +5,12 @@ on:
     tags:
       - "v*"
 
+# Least privilege by default; only the publish job may write releases.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,7 +18,7 @@ jobs:
         with:
           go-version: "1.24"
       - name: Verify tests before release
-        run: go vet ./... && go test -race ./...
+        run: go vet ./... && go test -race -timeout 300s ./...
       - name: Build release archives
         env:
           TAG: ${{ github.ref_name }}
@@ -38,6 +39,27 @@ jobs:
             rm -rf "${STAGE}"
           done
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+      - name: Upload release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

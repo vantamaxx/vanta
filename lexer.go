@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -139,6 +142,9 @@ type Lexer struct {
 	pos     int // byte offset
 	line    int
 	linePos int // byte offset of line start
+	// previous-token state, used to lex tuple indices (`t.0.1`) as integers
+	prevKind     TokenKind
+	prevTupleIdx bool // previous token was an integer tuple index (`.0`)
 }
 
 func NewLexer(src, file string) *Lexer {
@@ -232,7 +238,28 @@ func (l *Lexer) skipWhitespaceAndComments() {
 	}
 }
 
+// NextToken returns the next token, tracking the previous token kind so that
+// digits following a member-access dot lex as an integer tuple index.
 func (l *Lexer) NextToken() Token {
+	t := l.nextToken()
+	l.prevTupleIdx = t.Kind == T_INT && (l.prevKind == T_DOT || l.prevKind == T_OPTCHAIN)
+	l.prevKind = t.Kind
+	return t
+}
+
+// endsValue reports whether the previous token can end an expression that a
+// following `.N` would index as a tuple (so `.N` is not a leading-dot float).
+func (l *Lexer) endsValue() bool {
+	switch l.prevKind {
+	case T_IDENT, T_RPAREN, T_RBRACK:
+		return true
+	case T_INT:
+		return l.prevTupleIdx
+	}
+	return false
+}
+
+func (l *Lexer) nextToken() Token {
 	l.skipWhitespaceAndComments()
 	st := l.span()
 	if l.eof() {
@@ -240,8 +267,16 @@ func (l *Lexer) NextToken() Token {
 	}
 	c := l.peek()
 
-	// Numbers
-	if isDigit(c) || (c == '.' && isDigit(l.peekAt(1))) {
+	// Tuple index after a member-access dot: `t.0`, `t.0.1` (never a float)
+	if isDigit(c) && (l.prevKind == T_DOT || l.prevKind == T_OPTCHAIN) {
+		start := l.pos
+		for !l.eof() && isDigit(l.peek()) {
+			l.advance()
+		}
+		return Token{Kind: T_INT, Lit: l.src[start:l.pos], Span: st}
+	}
+	// Numbers (a `.N` directly after a value is a tuple index, lexed as '.' + int)
+	if isDigit(c) || (c == '.' && isDigit(l.peekAt(1)) && !l.endsValue()) {
 		return l.scanNumber(st)
 	}
 	// Identifiers / keywords

@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -75,8 +78,7 @@ type VM struct {
 	ctx          *CallCtx
 	executedMods map[int]bool
 	depth        int
-	yieldCh      chan Value
-	genStop      chan struct{}
+	gen          *VGenerator   // non-nil in a generator's child VM
 	mu           *sync.RWMutex // non-nil only when the program uses spawn
 	dropped      map[*VStruct]bool
 	hasDrops     bool
@@ -248,8 +250,11 @@ func RunCompiledProgram(p *Program, stdin io.Reader, stdout, stderr io.Writer, p
 				code = 1
 				err = e
 			default:
+				// an unexpected Go panic (not a Vanta error) is a VM bug:
+				// report it as an internal error with the source position
+				// instead of a bare Go runtime message
 				code = 1
-				err = fmt.Errorf("%v", r)
+				err = vm.internalError(r)
 			}
 		}
 	}()
@@ -260,6 +265,29 @@ func RunCompiledProgram(p *Program, stdin io.Reader, stdout, stderr io.Writer, p
 		return 1, err2
 	}
 	return 0, nil
+}
+
+// internalError describes an unexpected Go panic that escaped the
+// dispatch loop, located at the instruction that was executing.
+func (vm *VM) internalError(r interface{}) error {
+	where := ""
+	if n := len(vm.frames); n > 0 {
+		f := &vm.frames[n-1]
+		if f.Closure != nil && f.Closure.Fn != nil && f.Closure.Fn.Chunk != nil {
+			sp := vm.spanAt(f)
+			name := f.Closure.Fn.Name
+			if name == "" {
+				name = "<main>"
+			}
+			if sp.File != "" {
+				where = fmt.Sprintf("%s:%d: ", sp.File, sp.Line)
+			} else if sp.Line > 0 {
+				where = fmt.Sprintf("line %d: ", sp.Line)
+			}
+			return fmt.Errorf("%sinternal VM error in %s: %v (this is a bug in Vanta, not in your program)", where, name, r)
+		}
+	}
+	return fmt.Errorf("internal VM error: %v (this is a bug in Vanta, not in your program)", r)
 }
 
 // CallValue invokes a callable value from a builtin (nested run).
@@ -797,18 +825,10 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			vm.push(it.next())
 		case OpYield:
 			v := vm.pop()
-			if vm.yieldCh == nil {
+			if vm.gen == nil {
 				panic(rtErr(span, "'yield' outside a generator function"))
 			}
-			if vm.genStop != nil {
-				select {
-				case vm.yieldCh <- v:
-				case <-vm.genStop:
-					panic(ctlGenDone{})
-				}
-			} else {
-				vm.yieldCh <- v
-			}
+			vm.gen.yield(v)
 		case OpClone:
 			v := vm.pop()
 			if arr, ok := v.(*VArray); ok && arr.Fixed > 0 {
@@ -860,6 +880,13 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				return r2, nil, true
 			}
 		case OpTailCall:
+			if len(f.Defers) > 0 {
+				// pending defers must run after the callee returns: make an
+				// ordinary call and fall through to the OpReturn that the
+				// compiler emits right after every OpTailCall
+				vm.doCall(instr.Arg, span)
+				break
+			}
 			r2, comp2 := vm.doTailCall(instr.Arg, stopFrames, span)
 			if comp2 {
 				return r2, nil, true
@@ -1605,7 +1632,7 @@ func (it *vmIterator) next() Value {
 		if it.gen.IsClosed() {
 			return nil
 		}
-		v, open := <-it.gen.Ch
+		v, open := it.gen.Recv()
 		if !open {
 			if it.gen.Err != nil {
 				panic(it.gen.Err)
@@ -1645,9 +1672,8 @@ func (it *vmIterator) next() Value {
 func (vm *VM) makeGenerator(cl *VMClosure, args []Value) Value {
 	child := vm.newChildVM()
 	ch := make(chan Value)
-	gen := &VGenerator{Ch: ch, Stop: make(chan struct{})}
-	child.yieldCh = ch
-	child.genStop = gen.Stop
+	gen := &VGenerator{Ch: ch, Stop: make(chan struct{}), Resume: make(chan struct{})}
+	child.gen = gen
 	go func() {
 		defer close(ch)
 		defer func() {
@@ -1664,6 +1690,8 @@ func (vm *VM) makeGenerator(cl *VMClosure, args []Value) Value {
 				gen.Err = fmt.Errorf("%v", r)
 			}
 		}()
+		// lazy start: the body does not run until the first value is requested
+		gen.awaitResume()
 		child.push(cl)
 		for _, a := range args {
 			child.push(a)

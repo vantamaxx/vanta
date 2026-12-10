@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -180,10 +183,11 @@ type UpvalueDesc struct {
 
 // finallyCtx tracks an enclosing try/finally for inlining on exit paths.
 type finallyCtx struct {
-	stmts      []Stmt
+	stmts      []Stmt // nil for a try without finally (handler-pop only)
 	popHandler bool
 	localCount int
 	scopeDepth int
+	loopDepth  int // len(c.loops) when the try was entered
 }
 
 type loopCtx struct {
@@ -680,7 +684,12 @@ func (c *Compiler) compileStmtsValue(stmts []Stmt, span Span) {
 
 // emitFinallyInline emits inline copies of enclosing finally blocks
 // (innermost first) for return/break/continue exit paths.
-func (c *Compiler) emitFinallyInline(span Span) {
+//
+// minLoopDepth limits the unwinding to tries entered inside the loop
+// being left: return passes 0 (leave every try in the function),
+// break/continue pass len(c.loops) so a try that encloses the loop is
+// left installed.
+func (c *Compiler) emitFinallyInline(span Span, minLoopDepth int) {
 	if len(c.finallyStack) == 0 {
 		return
 	}
@@ -689,9 +698,15 @@ func (c *Compiler) emitFinallyInline(span Span) {
 	savedDepth := c.scopeDepth
 	for i := len(savedStack) - 1; i >= 0; i-- {
 		fc := savedStack[i]
+		if fc.loopDepth < minLoopDepth {
+			break
+		}
 		c.finallyStack = append([]finallyCtx{}, savedStack[:i]...)
 		if fc.popHandler {
 			c.emit(OpPopHandler, 0, span)
+		}
+		if fc.stmts == nil {
+			continue
 		}
 		c.locals = append([]Local{}, savedLocals[:fc.localCount]...)
 		c.scopeDepth = fc.scopeDepth
@@ -819,14 +834,20 @@ func (c *Compiler) compileStmt(st Stmt) {
 					hasNamed = true
 				}
 			}
-			if !isField && !hasNamed && len(c.curEnsures) == 0 && !c.function.Memo {
+			// never inside a try: the callee must run under the handler
+			// and before any finally. (Pending defers are checked by the
+			// VM at run time, see OpTailCall.)
+			if !isField && !hasNamed && len(c.curEnsures) == 0 && !c.function.Memo &&
+				len(c.finallyStack) == 0 {
 				c.compileExpr(ce.Fn)
 				for _, a := range ce.Args {
 					c.compileExpr(a)
 					c.emit(OpClone, 0, span)
 				}
-				c.emitFinallyInline(span)
 				c.emit(OpTailCall, len(ce.Args), span)
+				// reached only when the VM declines the tail call because
+				// the frame has pending defers (it then makes a plain call)
+				c.emit(OpReturn, 0, span)
 				return
 			}
 		}
@@ -837,7 +858,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 		}
 		c.emit(OpClone, 0, span)
 		c.emitEnsuresChecks(span)
-		c.emitFinallyInline(span)
+		c.emitFinallyInline(span, 0)
 		c.emit(OpReturn, 0, span)
 	case *WhileStmt:
 		c.compileWhile(d, span)
@@ -848,7 +869,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 			c.fail(span, "'break' outside a loop")
 		}
 		ctx := c.loops[len(c.loops)-1]
-		c.emitFinallyInline(span)
+		c.emitFinallyInline(span, len(c.loops))
 		c.popLocalsAbove(ctx.entryCount, span)
 		j := c.emitJump(OpJump, span)
 		ctx.breaks = append(ctx.breaks, j)
@@ -857,7 +878,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 			c.fail(span, "'continue' outside a loop")
 		}
 		ctx := c.loops[len(c.loops)-1]
-		c.emitFinallyInline(span)
+		c.emitFinallyInline(span, len(c.loops))
 		c.popLocalsAbove(ctx.bodyCount, span)
 		if ctx.isFor {
 			j := c.emitJump(OpJump, span)
@@ -1026,13 +1047,11 @@ func (c *Compiler) compileTry(d *TryStmt, span Span) {
 	entryDepth := c.scopeDepth
 	handlerPos := c.emit(OpPushHandler, 0, span)
 	c.beginScope()
-	if hasFinally {
-		c.finallyStack = append(c.finallyStack, finallyCtx{stmts: d.Finally, popHandler: true, localCount: entryLocals, scopeDepth: entryDepth})
-	}
+	// always tracked, finally or not: every early exit (return/break/
+	// continue) out of the body must pop this try's handler
+	c.finallyStack = append(c.finallyStack, finallyCtx{stmts: d.Finally, popHandler: true, localCount: entryLocals, scopeDepth: entryDepth, loopDepth: len(c.loops)})
 	c.compileStmts(d.Body)
-	if hasFinally {
-		c.finallyStack = c.finallyStack[:len(c.finallyStack)-1]
-	}
+	c.finallyStack = c.finallyStack[:len(c.finallyStack)-1]
 	c.endScope(span)
 	c.emit(OpPopHandler, 0, span)
 	if hasFinally {
@@ -1049,13 +1068,11 @@ func (c *Compiler) compileTry(d *TryStmt, span Span) {
 		}
 		slot := c.addLocal(catchName)
 		c.locals[slot].Depth = c.scopeDepth
-		if hasFinally {
-			c.finallyStack = append(c.finallyStack, finallyCtx{stmts: d.Finally, popHandler: false, localCount: entryLocals, scopeDepth: entryDepth})
-		}
+		// tracked even without finally so `return f()` in a catch body is
+		// not tail-called (keeps "inside a try" uniform across backends)
+		c.finallyStack = append(c.finallyStack, finallyCtx{stmts: d.Finally, popHandler: false, localCount: entryLocals, scopeDepth: entryDepth, loopDepth: len(c.loops)})
 		c.compileStmts(d.CatchBody)
-		if hasFinally {
-			c.finallyStack = c.finallyStack[:len(c.finallyStack)-1]
-		}
+		c.finallyStack = c.finallyStack[:len(c.finallyStack)-1]
 		c.endScope(span)
 		if hasFinally {
 			c.compileFinallyBlock(d.Finally, span)

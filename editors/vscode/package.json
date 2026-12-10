@@ -4,7 +4,7 @@
   "description": "Syntax highlighting and language configuration for Vanta (.vanta, .vt)",
   "version": "1.0.0",
   "publisher": "vanta-lang",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.85.0"
   },

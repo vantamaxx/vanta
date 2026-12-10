@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -104,11 +107,29 @@ func (s *lspServer) serve() int {
 		if err := json.Unmarshal(body, &msg); err != nil {
 			continue
 		}
-		if s.handleMessage(&msg) {
+		if s.secHandleMessageSafe(&msg) {
 			return 0
 		}
 	}
 }
+
+// secHandleMessageSafe runs handleMessage and converts a panic in any handler
+// into a JSON-RPC InternalError (-32603) reply, so one bad request from the
+// editor cannot take the whole language server down.
+func (s *lspServer) secHandleMessageSafe(msg *lspMessage) (exitNow bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			exitNow = false
+			if len(msg.ID) > 0 {
+				s.sendMsg(lspMessage{ID: msg.ID, Error: &lspError{Code: -32603, Message: fmt.Sprintf("internal error handling %s: %v", msg.Method, r)}})
+			}
+		}
+	}()
+	return s.handleMessage(msg)
+}
+
+// secLSPMaxContentLength caps a single LSP message body (64 MiB).
+const secLSPMaxContentLength = 64 << 20
 
 func (s *lspServer) readMsg() ([]byte, error) {
 	contentLen := -1
@@ -121,12 +142,16 @@ func (s *lspServer) readMsg() ([]byte, error) {
 		if line == "" {
 			break
 		}
-		if strings.HasPrefix(strings.ToLower(line), "content-length:") {
-			v := strings.TrimSpace(line[len("content-length:"):])
-			n, err := strconv.Atoi(v)
-			if err == nil {
-				contentLen = n
+		name, value, ok := strings.Cut(line, ":")
+		if ok && strings.EqualFold(strings.TrimSpace(name), "Content-Length") {
+			n, err := strconv.Atoi(strings.TrimSpace(value))
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("invalid Content-Length %q", strings.TrimSpace(value))
 			}
+			if n > secLSPMaxContentLength {
+				return nil, fmt.Errorf("Content-Length %d exceeds the %d MiB limit", n, secLSPMaxContentLength>>20)
+			}
+			contentLen = n
 		}
 	}
 	if contentLen < 0 {
@@ -386,6 +411,9 @@ func wordAt(text string, pos lspPos) (word string, prefixBeforeDot string) {
 	if col > len(line) {
 		col = len(line)
 	}
+	if col < 0 {
+		col = 0
+	}
 	start := col
 	for start > 0 && isIdentByte(line[start-1]) {
 		start--
@@ -575,6 +603,12 @@ func (s *lspServer) handleFormatting(uri string) []lspTextEdit {
 	if doc == nil || doc.prog == nil {
 		return []lspTextEdit{}
 	}
+	// The formatter prints from the AST, which carries no comments. Until it
+	// can preserve them, formatting a commented file would delete every
+	// comment, so offer no edits instead.
+	if secSourceHasComments(doc.text) {
+		return []lspTextEdit{}
+	}
 	formatted := FormatProgram(doc.prog)
 	lines := strings.Split(doc.text, "\n")
 	endLine := len(lines)
@@ -587,4 +621,73 @@ func (s *lspServer) handleFormatting(uri string) []lspTextEdit {
 			NewText: formatted,
 		},
 	}
+}
+
+// secSourceHasComments reports whether src contains a // line comment or a
+// /* block comment */. It mirrors the lexer's handling of string literals, so
+// comment markers inside "..." strings, ${...} interpolations' nested strings
+// and `raw` strings are not mistaken for comments.
+func secSourceHasComments(src string) bool {
+	i, n := 0, len(src)
+	for i < n {
+		c := src[i]
+		switch {
+		case c == '/' && i+1 < n && (src[i+1] == '/' || src[i+1] == '*'):
+			return true
+		case c == '`':
+			i++
+			for i < n && src[i] != '`' {
+				i++
+			}
+			i++
+		case c == '"':
+			i++
+			for i < n && src[i] != '"' && src[i] != '\n' {
+				if src[i] == '\\' {
+					i += 2
+					continue
+				}
+				if src[i] == '$' && i+1 < n && src[i+1] == '{' {
+					// interpolation: skip to the matching brace, stepping
+					// over nested string literals exactly as the lexer does
+					i += 2
+					depth := 1
+					for i < n && depth > 0 {
+						switch src[i] {
+						case '{':
+							depth++
+							i++
+						case '}':
+							depth--
+							i++
+						case '"':
+							i++
+							for i < n && src[i] != '"' {
+								if src[i] == '\\' {
+									i++
+								}
+								i++
+							}
+							i++
+						case '/':
+							if i+1 < n && (src[i+1] == '/' || src[i+1] == '*') {
+								return true // comment inside an interpolated expression
+							}
+							i++
+						default:
+							i++
+						}
+					}
+					continue
+				}
+				i++
+			}
+			if i < n && src[i] == '"' {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return false
 }

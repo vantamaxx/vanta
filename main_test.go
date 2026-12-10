@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -881,6 +884,8 @@ func TestBareAndVendorImports(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, "lib"), 0755)
 	os.MkdirAll(filepath.Join(dir, "vendor", "vpkg"), 0755)
 	os.MkdirAll(filepath.Join(dir, "sub"), 0755)
+	// bare imports search upward only as far as the project root
+	os.WriteFile(filepath.Join(dir, "vanta.toml"), []byte("name = \"t\"\nversion = \"0.1.0\"\n"), 0644)
 	os.WriteFile(filepath.Join(dir, "lib", "util.vt"), []byte("fn greet() { return \"hi from lib\" }\n"), 0644)
 	os.WriteFile(filepath.Join(dir, "vendor", "vpkg", "vpkg.vt"), []byte("fn answer() { return 42 }\n"), 0644)
 	main := "import \"lib/util\"\nimport \"vpkg\"\nprint(util.greet())\nprint(vpkg.answer())\n"

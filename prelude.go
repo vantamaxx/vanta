@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 // nativePrelude is the Go runtime support code prepended to transpiled
@@ -198,7 +201,147 @@ func pRecoverMain() {
 			fmt.Fprintf(os.Stderr, "error: %s\n%s\n", vStr(ve.Val), pCleanTrace(tr))
 			os.Exit(1)
 		}
-		panic(r)
+		// unexpected Go panic: report it as a Vanta runtime error, not a
+		// goroutine dump
+		fmt.Fprintf(os.Stderr, "error: %s\n", pPanicMsg(r))
+		os.Exit(1)
+	}
+}
+
+// pPanicMsg renders a raw Go panic value as a Vanta runtime error message.
+func pPanicMsg(r any) string {
+	var msg string
+	switch e := r.(type) {
+	case VThrow:
+		return vStr(e.Val)
+	case error:
+		msg = e.Error()
+	case string:
+		msg = e
+	default:
+		msg = fmt.Sprint(r)
+	}
+	msg = strings.TrimPrefix(msg, "runtime error: ")
+	switch {
+	case msg == "integer divide by zero":
+		return "division by zero"
+	case msg == "negative shift amount":
+		return "negative shift count"
+	case strings.HasPrefix(msg, "invalid memory address or nil pointer dereference"):
+		return "unexpected none (nil) value"
+	case strings.HasPrefix(msg, "interface conversion:"):
+		return "type error: " + strings.TrimSpace(strings.TrimPrefix(msg, "interface conversion:"))
+	}
+	return msg
+}
+
+// vGenDone unwinds a generator body stopped via close(); try/catch never
+// intercepts it (finally blocks still run).
+type vGenDone struct{}
+
+// pCatchVal maps a recovered panic to the value bound by a Vanta catch
+// clause. ok is false for control panics that must keep unwinding.
+func pCatchVal(r any) (any, bool) {
+	switch e := r.(type) {
+	case VThrow:
+		return e.Val, true
+	case vGenDone:
+		return nil, false
+	}
+	return pPanicMsg(r), true
+}
+
+// Non-constant arithmetic helpers: the transpiler routes operations through
+// these so the Go compiler never folds (and rejects) literal-only
+// expressions; they evaluate at run time with wrapping int64 semantics.
+func nxI(v int64) int64     { return v }
+func nxF(v float64) float64 { return v }
+func nxDiv(a, b int64) int64 {
+	if b == 0 {
+		panic(pThrowVal("division by zero"))
+	}
+	if b == -1 {
+		return -a
+	}
+	return a / b
+}
+func nxMod(a, b int64) int64 {
+	if b == 0 {
+		panic(pThrowVal("modulo by zero"))
+	}
+	if b == -1 {
+		return 0
+	}
+	return a % b
+}
+func nxFDiv(a, b float64) float64 { return a / b }
+func nxFMod(a, b float64) float64 { return math.Mod(a, b) }
+func nxShl(a, b int64) int64 {
+	if b < 0 {
+		panic(pThrowVal("negative shift count"))
+	}
+	return a << uint64(b)
+}
+func nxShr(a, b int64) int64 {
+	if b < 0 {
+		panic(pThrowVal("negative shift count"))
+	}
+	return a >> uint64(b)
+}
+
+// vPush implements the push(list, value) builtin.
+func vPush(l any, v any) any {
+	lst, ok := vUnwrapRef(l).(*VList)
+	if !ok {
+		vThrowf("push list must be a list, got %s", vTypeName(l))
+	}
+	lst.Elems = append(lst.Elems, v)
+	return l
+}
+
+// vIterKeys returns a map's keys in iteration order (sorted, as keys()).
+func vIterKeys(v any) []any {
+	d, ok := v.(*VDict)
+	if !ok {
+		vThrowf("cannot iterate over %s", vTypeName(v))
+	}
+	return vSortedKeys(d)
+}
+
+// vIterator returns a pull function over the items a for-loop visits for a
+// dynamically typed collection (list elements, string characters, map keys,
+// generator values).
+func vIterator(v any) func() (any, bool) {
+	v = vUnwrapRef(v)
+	var items []any
+	switch c := v.(type) {
+	case *VGenerator:
+		return func() (any, bool) { return pGenNext(c) }
+	case *VList:
+		i := 0
+		return func() (any, bool) {
+			if i >= len(c.Elems) {
+				return nil, false
+			}
+			i++
+			return c.Elems[i-1], true
+		}
+	case string:
+		for _, r := range c {
+			items = append(items, string(r))
+		}
+	case *VDict:
+		items = vSortedKeys(c)
+	default:
+		vThrowf("cannot iterate over %s", vTypeName(v))
+	}
+	i := 0
+	return func() (any, bool) {
+		if i >= len(items) {
+			return nil, false
+		}
+		i++
+		return items[i-1], true
 	}
 }
 type vCtlRet struct{ V any }
@@ -227,6 +370,8 @@ func pParRange(lo, hi int64, incl bool, fn func(a, b int64)) {
 		return
 	}
 	var wg sync.WaitGroup
+	var firstErr any
+	var errMu sync.Mutex
 	chunk := (total + nw - 1) / nw
 	for w := int64(0); w < nw; w++ {
 		a := lo + w*chunk
@@ -240,10 +385,24 @@ func pParRange(lo, hi int64, incl bool, fn func(a, b int64)) {
 		wg.Add(1)
 		go func(s, e int64) {
 			defer wg.Done()
+			// a failing worker must not crash the process: re-raise its
+			// error on the calling goroutine, where try/catch can see it
+			defer func() {
+				if r := recover(); r != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = r
+					}
+					errMu.Unlock()
+				}
+			}()
 			fn(s, e)
 		}(a, b)
 	}
 	wg.Wait()
+	if firstErr != nil {
+		panic(firstErr)
+	}
 }
 
 func pDbg[T any](v T) T {
@@ -1141,7 +1300,7 @@ func vPInt(v any) any {
 	case int64:
 		return t
 	case float64:
-		return int64(t)
+		return pF2I(t)
 	case bool:
 		if t {
 			return int64(1)
@@ -1157,7 +1316,7 @@ func vPInt(v any) any {
 			return iv
 		}
 		if fv, err := strconv.ParseFloat(s, 64); err == nil {
-			return int64(fv)
+			return pF2I(fv)
 		}
 		vThrowf("cannot convert %q to int", t)
 	}
@@ -2099,7 +2258,7 @@ func vSpawn(fn func() any) *VFiber {
 				if ve, ok := r.(VThrow); ok {
 					f.err = ve.Val
 				} else {
-					f.err = fmt.Sprintf("%v", r)
+					f.err = pPanicMsg(r)
 				}
 			}
 		}()
@@ -2141,9 +2300,22 @@ func vIsList(v any) bool {
 var vRng = rand.New(rand.NewPCG(0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9))
 
 func pMathSqrt(v any) any    { return math.Sqrt(vAsFloat64(v)) }
-func pMathFloor(v any) any   { return int64(math.Floor(vAsFloat64(v))) }
-func pMathCeil(v any) any    { return int64(math.Ceil(vAsFloat64(v))) }
-func pMathRound(v any) any   { return int64(math.Round(vAsFloat64(v))) }
+func pMathFloor(v any) any   { return pF2I(math.Floor(vAsFloat64(v))) }
+func pMathCeil(v any) any    { return pF2I(math.Ceil(vAsFloat64(v))) }
+func pMathRound(v any) any   { return pF2I(math.Round(vAsFloat64(v))) }
+
+// pF2I: float -> int64, truncating, saturating, NaN -> 0 (same on every platform).
+func pF2I(f float64) int64 {
+	switch {
+	case f != f:
+		return 0
+	case f >= 9223372036854775808.0:
+		return math.MaxInt64
+	case f <= -9223372036854775808.0:
+		return math.MinInt64
+	}
+	return int64(f)
+}
 func pMathPow(a, b any) any  { return math.Pow(vAsFloat64(a), vAsFloat64(b)) }
 func pMathSin(v any) any     { return math.Sin(vAsFloat64(v)) }
 func pMathCos(v any) any     { return math.Cos(vAsFloat64(v)) }
@@ -2455,11 +2627,11 @@ func vCall(fn any, args ...any) any {
 		} else {
 			vThrowf("wrong number of arguments")
 		}
-		av := reflect.ValueOf(&a).Elem()
 		if a == nil {
 			in = append(in, reflect.Zero(pt))
 			continue
 		}
+		av := reflect.ValueOf(a)
 		if av.Type().AssignableTo(pt) {
 			in = append(in, av)
 		} else if av.Type().ConvertibleTo(pt) {
@@ -2823,10 +2995,47 @@ func pCleanTrace(s string) string {
 }
 
 type VGenerator struct {
-	Ch   chan any
-	Err  any
-	Stop chan struct{}
-	once sync.Once
+	Ch     chan any
+	Err    any
+	Stop   chan struct{}
+	Resume chan struct{} // consumer -> body: "produce the next value"
+	once   sync.Once
+	recvMu sync.Mutex
+}
+
+func pNewGen() *VGenerator {
+	return &VGenerator{Ch: make(chan any), Stop: make(chan struct{}), Resume: make(chan struct{})}
+}
+
+// awaitResume parks the generator body until the consumer asks for the next
+// value, so the body never runs ahead of its consumer.
+func (g *VGenerator) awaitResume() {
+	select {
+	case <-g.Resume:
+	case <-g.Stop:
+		panic(vGenDone{})
+	}
+}
+
+// pGenYield hands v to the consumer, then parks until the next request.
+func pGenYield(g *VGenerator, v any) {
+	select {
+	case g.Ch <- v:
+	case <-g.Stop:
+		panic(vGenDone{})
+	}
+	g.awaitResume()
+}
+
+// pGenFinish records how a generator body ended (r is its recovered panic).
+func pGenFinish(g *VGenerator, r any) {
+	switch e := r.(type) {
+	case nil, vGenDone:
+	case VThrow:
+		g.Err = e.Val
+	default:
+		g.Err = pPanicMsg(r)
+	}
 }
 
 func (g *VGenerator) Close() {
@@ -2951,7 +3160,19 @@ func pGenNext(v any) (any, bool) {
 		default:
 		}
 	}
-	val, ok := <-g.Ch
+	var val any
+	var ok bool
+	if g.Resume == nil {
+		val, ok = <-g.Ch
+	} else {
+		g.recvMu.Lock()
+		select {
+		case g.Resume <- struct{}{}:
+			val, ok = <-g.Ch
+		case val, ok = <-g.Ch:
+		}
+		g.recvMu.Unlock()
+	}
 	if !ok {
 		if g.Err != nil {
 			panic(pThrowVal(g.Err))

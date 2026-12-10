@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -122,7 +125,7 @@ func builtinValues() map[string]Value {
 		case int64:
 			return t, nil
 		case float64:
-			return int64(t), nil
+			return floatToIntSat(t), nil
 		case bool:
 			if t {
 				return int64(1), nil
@@ -133,7 +136,7 @@ func builtinValues() map[string]Value {
 				return iv, nil
 			}
 			if fv, err := strconv.ParseFloat(strings.TrimSpace(t), 64); err == nil {
-				return int64(fv), nil
+				return floatToIntSat(fv), nil
 			}
 			return nil, rtErr(Span{}, "cannot convert %q to int", t)
 		case *VBigInt:
@@ -833,6 +836,8 @@ var fiberMethods = map[string]bool{
 
 func isBuiltinMethodName(recv Value, name string) bool {
 	switch recv.(type) {
+	case nil:
+		return optionMethods[name]
 	case *VList:
 		return listMethods[name]
 	case string:
@@ -878,6 +883,10 @@ func isBuiltinMethodName(recv Value, name string) bool {
 // callBuiltinMethod handles list/string/map/option/result/fiber methods.
 // it may be nil (VM): fiber join handled for shared VFiber values anyway.
 func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *Interpreter) (Value, bool, error) {
+	// a bare `none` (nil) of type T? supports the same methods as some(..)
+	if recv == nil && optionMethods[name] {
+		recv = &VOption{Some: false}
+	}
 	switch r := recv.(type) {
 	case *VList:
 		switch name {
@@ -1800,7 +1809,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if r.IsClosed() {
 				return nil, true, nil
 			}
-			v, open := <-r.Ch
+			v, open := r.Recv()
 			if !open {
 				if r.Err != nil {
 					return nil, true, r.Err
@@ -1871,7 +1880,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 				if err != nil {
 					return nil, err
 				}
-				return int64(f(x)), nil
+				return floatToIntSat(f(x)), nil
 			})
 		}
 		i1("floor", math.Floor)

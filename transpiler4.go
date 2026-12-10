@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -479,35 +482,22 @@ func (t *transpiler) combineBinary(op, lc, rc string, lt, rt *VType) string {
 	switch op {
 	case "+":
 		if lt.Kind == "string" && rt.Kind == "string" {
-			return "(" + lc + " + " + rc + ")"
-		}
-		if lt.Kind == "int" && rt.Kind == "int" {
-			return "(" + t.numOperand(lc, lt, false) + " + " + t.numOperand(rc, rt, false) + ")"
+			return "(" + t.typedOperand(lc, lt) + " + " + t.typedOperand(rc, rt) + ")"
 		}
 		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
 			flt := lt.Kind == "float" || rt.Kind == "float"
-			return "(" + t.numOperand(lc, lt, flt) + " + " + t.numOperand(rc, rt, flt) + ")"
+			return nativeArithCode(op, t.numOperand(lc, lt, flt), t.numOperand(rc, rt, flt), flt, false)
 		}
 		return "vAdd(" + lc + ", " + rc + ")"
 	case "-", "*", "/", "%", "**":
-		if lt.Kind == "int" && rt.Kind == "int" && op != "**" {
-			if op == "/" || op == "%" {
-				msg := "division by zero"
-				if op == "%" {
-					msg = "modulo by zero"
-				}
-				return "(func() int64 { __a := " + t.numOperand(lc, lt, false) + "; __b := " + t.numOperand(rc, rt, false) + "; if __b == 0 { panic(pThrowVal(\"" + msg + "\")) }; return __a " + op + " __b })()"
-			}
-			return "(" + t.numOperand(lc, lt, false) + " " + op + " " + t.numOperand(rc, rt, false) + ")"
-		}
 		if isNumKind(lt.Kind) && isNumKind(rt.Kind) && op != "**" {
 			flt := lt.Kind == "float" || rt.Kind == "float"
-			return "(" + t.numOperand(lc, lt, flt) + " " + op + " " + t.numOperand(rc, rt, flt) + ")"
+			return nativeArithCode(op, t.numOperand(lc, lt, flt), t.numOperand(rc, rt, flt), flt, false)
 		}
 		return "vNumOp(" + strconv_Quote(op) + ", " + lc + ", " + rc + ")"
 	case "&", "|", "^", "<<", ">>":
 		if lt.Kind == "int" && rt.Kind == "int" {
-			return "(" + t.numOperand(lc, lt, false) + " " + op + " " + t.numOperand(rc, rt, false) + ")"
+			return nativeArithCode(op, t.numOperand(lc, lt, false), t.numOperand(rc, rt, false), false, false)
 		}
 		return "vBitOp(" + strconv_Quote(op) + ", " + lc + ", " + rc + ")"
 	}
@@ -544,6 +534,7 @@ func (t *transpiler) genTargetLoad(target Expr, span Span) (string, *VType) {
 			objCode = t.convert("vDeref("+objCode+")", tAny, rt.Elem)
 			rt = rt.Elem
 		}
+		objCode = t.structRecv(objCode, rt)
 		if rt != nil && rt.Kind == "struct" {
 			gi := t.structInfoFor(rt.Name, t.curMod.idx)
 			if gi != nil {
@@ -609,6 +600,20 @@ func (t *transpiler) genAssignStore(target Expr, valCode string, valType *VType,
 					if isRef {
 						tmp := t.temp()
 						t.emit(fmt.Sprintf("%s := %s; %s.%s = %s; vStoreRef(%s, %s)", tmp, objCode, tmp, f.goName, t.convert(valCode, valType, f.typ), rawObj, tmp))
+						return
+					}
+					if !t.isAddressableExpr(tgt.Obj) {
+						// the struct lives inside a container (list/map
+						// element, ...): update a copy and store it back
+						tmp := t.temp()
+						t.emit(fmt.Sprintf("%s := %s", tmp, t.structRecv(objCode, rt)))
+						t.emit(fmt.Sprintf("%s.%s = %s", tmp, f.goName, t.convert(valCode, valType, f.typ)))
+						switch tgt.Obj.(type) {
+						case *IndexExpr, *FieldExpr:
+							t.genAssignStore(tgt.Obj, tmp, rt, span)
+						default:
+							t.emit("_ = " + tmp)
+						}
 						return
 					}
 					t.emit(objCode + "." + f.goName + " = " + t.convert(valCode, valType, f.typ))

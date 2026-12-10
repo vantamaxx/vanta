@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -149,6 +152,10 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	if out == "" {
 		out = strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
 	}
+	if err := secCheckOutputNotSource(file, out); err != nil {
+		fmt.Fprintln(stderr, "vanta build:", err)
+		return 1
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		fmt.Fprintln(stderr, "vanta build:", err)
@@ -162,28 +169,34 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	var trailer [16]byte
 	binary.LittleEndian.PutUint64(trailer[:8], uint64(len(payload)))
 	copy(trailer[8:], trailerMagic)
-	f, err := os.Create(out)
+	// Write to a temp file beside the output and rename it into place, so a
+	// failed build never leaves a truncated executable (or clobbers a file).
+	f, err := os.CreateTemp(filepath.Dir(out), "."+filepath.Base(out)+".tmp-*")
 	if err != nil {
 		fmt.Fprintln(stderr, "vanta build:", err)
 		return 1
 	}
-	if _, err := f.Write(binBytes); err != nil {
-		f.Close()
+	tmpOut := f.Name()
+	for _, chunk := range [][]byte{binBytes, payload, trailer[:]} {
+		if _, err := f.Write(chunk); err != nil {
+			f.Close()
+			os.Remove(tmpOut)
+			fmt.Fprintln(stderr, "vanta build:", err)
+			return 1
+		}
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmpOut)
 		fmt.Fprintln(stderr, "vanta build:", err)
 		return 1
 	}
-	if _, err := f.Write(payload); err != nil {
-		f.Close()
+	if err := os.Chmod(tmpOut, 0755); err != nil {
+		os.Remove(tmpOut)
 		fmt.Fprintln(stderr, "vanta build:", err)
 		return 1
 	}
-	if _, err := f.Write(trailer[:]); err != nil {
-		f.Close()
-		fmt.Fprintln(stderr, "vanta build:", err)
-		return 1
-	}
-	f.Close()
-	if err := os.Chmod(out, 0755); err != nil {
+	if err := os.Rename(tmpOut, out); err != nil {
+		os.Remove(tmpOut)
 		fmt.Fprintln(stderr, "vanta build:", err)
 		return 1
 	}
@@ -241,6 +254,10 @@ func cmdBuildNative(args []string, stdout, stderr io.Writer) int {
 	}
 	if out == "" {
 		out = strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+	}
+	if err := secCheckOutputNotSource(file, out); err != nil {
+		fmt.Fprintln(stderr, "vanta build --native:", err)
+		return 1
 	}
 	dir, err := os.MkdirTemp("", "vanta-native-*")
 	if err != nil {
@@ -335,6 +352,10 @@ func cmdBuildOpt(args []string, stdout, stderr io.Writer) int {
 			out = base
 		}
 	}
+	if err := secCheckOutputNotSource(file, out); err != nil {
+		fmt.Fprintln(stderr, "vanta build --opt:", err)
+		return 1
+	}
 	if err := compileOptArtifact(string(data), file, absOut(out), opts); err != nil {
 		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), string(data)))
 		return 1
@@ -349,6 +370,22 @@ func cmdBuildOpt(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "built %s (%s, %s)\n", out, file, mode)
 	return 0
+}
+
+// secCheckOutputNotSource refuses a build whose output file is the source
+// file itself (e.g. `vanta build hello` for an extensionless source, or
+// `-o` pointing back at the input), which would destroy the source.
+func secCheckOutputNotSource(src, out string) error {
+	same := absOut(src) == absOut(out)
+	if !same {
+		si, err1 := os.Stat(src)
+		oi, err2 := os.Stat(out)
+		same = err1 == nil && err2 == nil && os.SameFile(si, oi)
+	}
+	if same {
+		return fmt.Errorf("output %s would overwrite the source file %s; choose a different name with -o <prog>", out, src)
+	}
+	return nil
 }
 
 func absOut(out string) string {

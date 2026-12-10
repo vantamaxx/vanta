@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -13,6 +16,47 @@ type Parser struct {
 	pos    int
 	file   string
 	errors []string
+	depth  int // current syntactic nesting depth (guards against stack overflow)
+	// parenMatch[i] is the index of the ')' matching the '(' at token i (lazy)
+	parenMatch []int
+}
+
+// maxParseDepth bounds expression/statement/type/pattern nesting so that
+// pathological inputs produce a diagnostic instead of overflowing the stack.
+const maxParseDepth = 2500
+
+// enter records one more level of nesting; pair with `defer p.leave()`.
+func (p *Parser) enter() {
+	p.depth++
+	if p.depth > maxParseDepth {
+		p.fail(p.peek(), "nesting too deep (limit is %d levels)", maxParseDepth)
+	}
+}
+
+func (p *Parser) leave() { p.depth-- }
+
+// expectTypeClose consumes the '>' that closes a generic argument list,
+// splitting a `>>`, `>=` or `>>=` token so `map<string, list<int>>` parses.
+func (p *Parser) expectTypeClose() {
+	if p.pos < len(p.toks) {
+		t := &p.toks[p.pos]
+		split := func(k TokenKind, lit string) {
+			t.Kind, t.Lit = k, lit
+			t.Span.Col++
+		}
+		switch t.Kind {
+		case T_SHR:
+			split(T_GT, ">")
+			return
+		case T_GTE:
+			split(T_ASSIGN, "=")
+			return
+		case T_SHREQ:
+			split(T_GTE, ">=")
+			return
+		}
+	}
+	p.expect(T_GT, "'>'")
 }
 
 func ParseSource(src, file string) ([]Stmt, error) {
@@ -134,6 +178,8 @@ func (p *Parser) parseBlock() []Stmt {
 }
 
 func (p *Parser) parseStatement() Stmt {
+	p.enter()
+	defer p.leave()
 	t := p.peek()
 	switch t.Kind {
 	case T_LET, T_CONST:
@@ -598,6 +644,8 @@ func (p *Parser) parseImport() Stmt {
 // ---- Types ----
 
 func (p *Parser) parseType() *TypeExpr {
+	p.enter()
+	defer p.leave()
 	var t *TypeExpr
 	tok := p.peek()
 	switch tok.Kind {
@@ -638,7 +686,7 @@ func (p *Parser) parseType() *TypeExpr {
 		}
 		p.expect(T_LT, "'<'")
 		inner := p.parseType()
-		p.expect(T_GT, "'>'")
+		p.expectTypeClose()
 		t = &TypeExpr{Kind: TypChan, Args: []*TypeExpr{inner}, Pos: tok.Span}
 	case T_LBRACK:
 		p.next()
@@ -696,7 +744,7 @@ func (p *Parser) parseType() *TypeExpr {
 					break
 				}
 			}
-			p.expect(T_GT, "'>'")
+			p.expectTypeClose()
 		}
 		// normalize list<T> / map<K,V>
 		if te.Name == "list" && len(te.Args) == 1 {
@@ -726,6 +774,8 @@ func (p *Parser) parseExpression() Expr {
 }
 
 func (p *Parser) parseAssign() Expr {
+	p.enter()
+	defer p.leave()
 	left := p.parsePipe()
 	// send: ch <- value
 	if p.at(T_RECEIVE) {
@@ -869,12 +919,16 @@ func (p *Parser) parseUnary() Expr {
 	t := p.peek()
 	switch t.Kind {
 	case T_MINUS, T_BANG, T_TILDE, T_STAR:
+		p.enter()
+		defer p.leave()
 		p.next()
 		e := p.parseUnary()
 		ue := &UnaryExpr{Op: t.Lit, Expr: e}
 		ue.Pos = t.Span
 		return ue
 	case T_BITAND:
+		p.enter()
+		defer p.leave()
 		p.next()
 		op := "&"
 		if p.match(T_MUT) {
@@ -885,6 +939,8 @@ func (p *Parser) parseUnary() Expr {
 		ue.Pos = t.Span
 		return ue
 	case T_RECEIVE:
+		p.enter()
+		defer p.leave()
 		p.next()
 		e := p.parseUnary()
 		re := &RecvExpr{Ch: e}
@@ -1124,7 +1180,7 @@ func (p *Parser) parsePrimary() Expr {
 		p.next()
 		if p.match(T_LT) {
 			_ = p.parseType()
-			p.expect(T_GT, "'>'")
+			p.expectTypeClose()
 		} else if p.match(T_LBRACK) {
 			_ = p.parseType()
 			p.expect(T_RBRACK, "']'")
@@ -1156,42 +1212,44 @@ func (p *Parser) parsePrimary() Expr {
 // tryArrowLambda checks for '(' params ')' '=>' starting at current '('.
 // On success consumes and returns FnExpr; on failure leaves parser untouched.
 func (p *Parser) tryArrowLambda() (Expr, bool) {
-	// scan tokens: '(' ... ')' then '=>'
-	depth := 0
-	i := p.pos
-	for i < len(p.toks) {
-		k := p.toks[i].Kind
-		if k == T_LPAREN {
-			depth++
-		} else if k == T_RPAREN {
-			depth--
-			if depth == 0 {
-				if i+1 < len(p.toks) && p.toks[i+1].Kind == T_FATARROW {
-					// parse as lambda
-					startTok := p.peek()
-					params := p.parseParams()
-					if p.at(T_ARROW) {
-						// (x) -> T => ... unlikely; consume type discard? support: parse and ignore ret type via parseType in lambda below
-						p.next()
-						_ = p.parseType()
-					}
-					p.expect(T_FATARROW, "'=>'")
-					bodyExpr := p.parseExpression()
-					fe := &FnExpr{IsArrow: true, Params: params}
-					fe.Pos = startTok.Span
-					rs := &ReturnStmt{Value: bodyExpr}
-					rs.Pos = bodyExpr.GetSpan()
-					fe.Body = []Stmt{rs}
-					return fe, true
-				}
-				return nil, false
+	// '(' ... matching ')' then '=>'
+	if p.parenMatch == nil {
+		// one linear pass: matching ')' index for every '(' (or -1)
+		p.parenMatch = make([]int, len(p.toks))
+		var stack []int
+		for i, tk := range p.toks {
+			p.parenMatch[i] = -1
+			if tk.Kind == T_LPAREN {
+				stack = append(stack, i)
+			} else if tk.Kind == T_RPAREN && len(stack) > 0 {
+				p.parenMatch[stack[len(stack)-1]] = i
+				stack = stack[:len(stack)-1]
 			}
-		} else if k == T_EOF {
-			return nil, false
 		}
-		i++
 	}
-	return nil, false
+	if p.pos >= len(p.toks) {
+		return nil, false
+	}
+	i := p.parenMatch[p.pos]
+	if i < 0 || i+1 >= len(p.toks) || p.toks[i+1].Kind != T_FATARROW {
+		return nil, false
+	}
+	// parse as lambda
+	startTok := p.peek()
+	params := p.parseParams()
+	if p.at(T_ARROW) {
+		// (x) -> T => ...: parse and discard the return type
+		p.next()
+		_ = p.parseType()
+	}
+	p.expect(T_FATARROW, "'=>'")
+	bodyExpr := p.parseExpression()
+	fe := &FnExpr{IsArrow: true, Params: params}
+	fe.Pos = startTok.Span
+	rs := &ReturnStmt{Value: bodyExpr}
+	rs.Pos = bodyExpr.GetSpan()
+	fe.Body = []Stmt{rs}
+	return fe, true
 }
 
 func (p *Parser) buildStringExpr(t Token) Expr {
@@ -1429,6 +1487,8 @@ func (p *Parser) parseMatchArm() MatchArm {
 }
 
 func (p *Parser) parsePattern() Pattern {
+	p.enter()
+	defer p.leave()
 	t := p.peek()
 	switch t.Kind {
 	case T_INT:

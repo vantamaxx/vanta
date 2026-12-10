@@ -1,13 +1,26 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"time"
 )
+
+// secHTTPMaxBody caps HTTP bodies read into memory by the http module (64 MiB).
+// A variable only so tests can lower it.
+var secHTTPMaxBody int64 = 64 << 20
+
+// secHTTPClient is used for http.get/http.post: unlike http.DefaultClient it
+// gives up on a stalled server instead of hanging the program forever.
+var secHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
 // Networking stdlib helpers shared by the interpreter and VM backends.
 // (The native backend has its own copies in the prelude.)
@@ -90,14 +103,17 @@ func httpDoRequest(method, url, body string, headers *VDict) (Value, error) {
 			}
 		}
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := secHTTPClient.Do(req)
 	if err != nil {
 		return nil, rtErr(Span{}, "http request failed: %v", err)
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, secHTTPMaxBody+1))
 	if err != nil {
 		return nil, rtErr(Span{}, "http: reading body: %v", err)
+	}
+	if int64(len(b)) > secHTTPMaxBody {
+		return nil, rtErr(Span{}, "http: response body exceeds %d MiB limit", secHTTPMaxBody>>20)
 	}
 	hdrs := newDict()
 	for k, vs := range resp.Header {
@@ -119,9 +135,17 @@ func httpListenMod(c *CallCtx, args []Value) (Value, error) {
 	handler := args[1]
 	hctxBase := c
 	mux := http.NewServeMux()
-	srv := &http.Server{Addr: addr, Handler: mux}
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
-		bodyBytes, _ := io.ReadAll(req.Body)
+		bodyBytes, rerr := io.ReadAll(http.MaxBytesReader(w, req.Body, secHTTPMaxBody))
+		if rerr != nil {
+			var tooBig *http.MaxBytesError
+			if errors.As(rerr, &tooBig) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			// other read errors keep the previous behaviour: handle what arrived
+		}
 		hdrs := newDict()
 		for k, vs := range req.Header {
 			if len(vs) > 0 {

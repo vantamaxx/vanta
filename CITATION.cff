@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use or write about Vanta, please cite it as below."
+title: "Vanta programming language"
+type: software
+authors:
+  - alias: ihateSAS
+    name: ihateSAS
+    website: "https://github.com/ihateSAS"
+repository-code: "https://github.com/vantamaxx/vanta"
+url: "https://github.com/vantamaxx/vanta"
+license: Apache-2.0
+version: 1.0.0
+date-released: "2026-12-09"
+keywords:
+  - programming language
+  - compiler
+  - interpreter

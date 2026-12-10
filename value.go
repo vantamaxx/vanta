@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -178,11 +181,59 @@ type VHTTPResponse struct {
 }
 
 // VGenerator is a suspended generator (yield) object.
+//
+// The generator body runs on its own goroutine but strictly alternates
+// with its consumer: it only advances (from its start, or past a yield)
+// after the consumer asks for the next value via Recv. Resume carries
+// that request; a nil Resume means a free-running producer.
 type VGenerator struct {
 	Ch       chan Value
 	Err      error
 	Stop     chan struct{}
+	Resume   chan struct{}
 	stopOnce sync.Once
+	recvMu   sync.Mutex
+}
+
+// Recv asks the generator for its next value and waits for it. ok is
+// false once the generator has finished (g.Err holds any failure).
+func (g *VGenerator) Recv() (v Value, ok bool) {
+	if g.Resume == nil {
+		v, ok = <-g.Ch
+		return v, ok
+	}
+	g.recvMu.Lock()
+	defer g.recvMu.Unlock()
+	select {
+	case g.Resume <- struct{}{}:
+		v, ok = <-g.Ch
+	case v, ok = <-g.Ch:
+	}
+	return v, ok
+}
+
+// awaitResume parks the generator body until the consumer requests the
+// next value; it unwinds the body with ctlGenDone if the generator is
+// closed first. Called on the generator's own goroutine.
+func (g *VGenerator) awaitResume() {
+	if g.Resume == nil {
+		return
+	}
+	select {
+	case <-g.Resume:
+	case <-g.Stop:
+		panic(ctlGenDone{})
+	}
+}
+
+// yield hands v to the consumer and then parks until the next request.
+func (g *VGenerator) yield(v Value) {
+	select {
+	case g.Ch <- v:
+	case <-g.Stop:
+		panic(ctlGenDone{})
+	}
+	g.awaitResume()
 }
 
 // Close signals the generator to stop at its next yield.
@@ -549,6 +600,7 @@ type ctlTailCall struct {
 	Args    []Value
 	Self    Value
 	HasSelf bool
+	Span    Span
 }
 type ctlBreak struct{}
 type ctlContinue struct{}
@@ -1565,4 +1617,20 @@ func valueReferences(root, target Value) bool {
 		return false
 	}
 	return visit(root)
+}
+
+// floatToIntSat converts a float to int64 the same way on every platform and
+// backend: truncate toward zero, saturate at the int64 range, NaN becomes 0.
+// A bare Go int64(f) conversion is implementation-defined when f is out of
+// range (it differs between amd64 and arm64).
+func floatToIntSat(f float64) int64 {
+	switch {
+	case f != f:
+		return 0
+	case f >= 9223372036854775808.0:
+		return math.MaxInt64
+	case f <= -9223372036854775808.0:
+		return math.MinInt64
+	}
+	return int64(f)
 }

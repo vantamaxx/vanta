@@ -1,3 +1,6 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
@@ -80,8 +83,9 @@ func runMain(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			} else if p, err := exec.LookPath("cc"); err == nil {
 				cc = p
 			}
-			fmt.Fprintf(stdout, "vanta %s\ncommit:  %s\nbuilt:   %s\nruntime: %s (%s/%s)\nopt-cc:  %s\n",
-				vantaVersion, vantaCommit, vantaBuildDate, runtime.Version(), runtime.GOOS, runtime.GOARCH, cc)
+			fmt.Fprintf(stdout, "vanta %s\ncommit:  %s\nbuilt:   %s\nruntime: %s (%s/%s)\nopt-cc:  %s\ncreator: %s\nlicense: %s\nhome:    %s\n",
+				vantaVersion, vantaCommit, vantaBuildDate, runtime.Version(), runtime.GOOS, runtime.GOARCH, cc,
+				vantaCreator, vantaLicense, vantaHomepage)
 			return 0
 		}
 		fmt.Fprintf(stdout, "vanta %s\n", vantaVersion)
@@ -98,6 +102,13 @@ func runMain(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 }
+
+// Attribution shown by `vanta version --verbose`. See NOTICE and TRADEMARKS.md.
+const (
+	vantaCreator  = "ihateSAS"
+	vantaLicense  = "Apache-2.0 (the name \"Vanta\" is a trademark, see TRADEMARKS.md)"
+	vantaHomepage = "https://github.com/vantamaxx/vanta"
+)
 
 const usageText = `Vanta — Python-simple. Rust-safe. Go-fast.
 
@@ -566,6 +577,16 @@ func cmdFmt(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err.Error())
 			rc = 1
 			continue
+		}
+		// The formatter prints from the AST, which carries no comments, so its
+		// output drops every comment in the file. Never write that back.
+		if secSourceHasComments(string(data)) {
+			if write {
+				fmt.Fprintf(stderr, "vanta fmt: %s: refusing to rewrite: the file contains comments, which the formatter cannot preserve yet (file left unchanged)\n", file)
+				rc = 1
+				continue
+			}
+			fmt.Fprintf(stderr, "vanta fmt: warning: %s contains comments, which the formatter cannot preserve yet; they are missing from the output below\n", file)
 		}
 		formatted := FormatProgram(prog)
 		if write {

@@ -9,6 +9,10 @@ interpreter, bytecode compiler + VM, Go native backend, **zero-GC Clang/LLVM
 formatter, doc generator, test runner, and standalone-binary builder — zero
 dependencies).
 
+Created by [ihateSAS](https://github.com/ihateSAS). Open source under
+[Apache-2.0](LICENSE); the name "Vanta" is a trademark, see
+[TRADEMARKS.md](TRADEMARKS.md).
+
 ```vanta
 let name = "world"
 print("hello ${name}!")                       // string interpolation
@@ -46,6 +50,7 @@ vanta fmt -w examples/hello.vt                               # canonical formatt
 vanta test examples/project                                  # isolated *_test.vt runner
 vanta doc examples/project/lib/mathx.vt                      # Markdown docs from ///
 vanta registry serve --dir ./reg --port 8787                 # self-hosted HTTP package registry
+                                                             # (localhost only; set VANTA_REGISTRY_TOKEN and --host to expose it)
 vanta publish --registry http://127.0.0.1:8787               # publish package (vanta.toml)
 vanta completion zsh                                         # bash / zsh / fish completions
 vanta bench                                                  # benchmark vs Rust / Node / Python 3
@@ -324,9 +329,9 @@ Run `vanta lsp` from any editor supporting LSP (VS Code, Neovim, Zed, Helix, Ema
 - Generics are erased on the interpreter/VM; the native Go backend emits
   real Go type parameters (zero-cost) for generic functions/structs.
   The checker is gradual (`any` is a deliberate escape hatch).
-- Ownership is enforced statically for `drop` types and `arena` lifetimes
-  (not arbitrary reference aliasing); `no_std`/kernel targets are out of
-  scope.
+- Ownership is enforced statically for `drop` types, `arena` lifetimes and
+  `&T` / `&mut T` borrows rooted in a variable; see the open issues below
+  for what the borrow checker does not yet catch.
 - Fixed-width int constructors wrap at construction; arithmetic is int64
   (arbitrary precision via `bigint`/`decimal`).
 - Native Go drops without stack unwinds: a `throw` unwinding past a native
@@ -336,6 +341,42 @@ Run `vanta lsp` from any editor supporting LSP (VS Code, Neovim, Zed, Helix, Ema
   with `vanta.lock` pinning.
 - Concurrent mutation of shared globals from fibers is synchronized in the
   VM/interpreter; in native Go builds, ordinary Go data-race rules apply.
+
+### Known open issues
+
+Found by differential testing of the four backends and an audit of the
+checker. These are bugs or unfinished design, not intended behavior:
+
+- **Struct and list copy semantics differ between backends.** The interpreter
+  and VM alias structs on assignment and when passed to functions; `--native`
+  and `--opt` copy them, and `--opt` also copies lists. A program that mutates
+  a struct or list through a second name can print different results per
+  backend.
+- **`let` is binding-immutable only.** `let xs = []` followed by
+  `xs.push(1)`, `xs[0] = 2` or `p.x = 3` is accepted.
+- **`par for` does not reject shared mutable state.** A loop body that
+  updates a shared variable is a data race and gives a different answer on
+  each backend. Writing to distinct indices of a list is fine.
+- **The borrow checker is lexical and conservative, and still has holes:**
+  copying a `&mut` out of a container, moving out of a list element or
+  through `*r`, moves inside closures, and user methods that mutate `self`
+  through `&T` are not caught. Under `--opt` these can still corrupt memory.
+- **Remaining type holes:** `if` expressions whose branches have different
+  types, field access on `T?`, unknown methods on builtin types, generic
+  struct fields, and unannotated functions all fall back to `any`.
+  Integer, string and float `match` without a catch-all is a run-time error.
+- **Map iteration order** for `for k in m` is unspecified on the interpreter
+  and VM, and sorted on `--native` and `--opt`. `keys()`, `values()` and
+  `entries()` are sorted everywhere.
+- **`--opt` does not support** `defer`, generators, nested functions,
+  iterating a string, or lambdas stored in lists; reading a missing map key
+  yields the zero value instead of `none`; `upper()`/`lower()` are ASCII-only.
+- **`vanta fmt` cannot preserve comments**, so `fmt -w` refuses files that
+  contain any.
+- **Packages:** `vanta.lock` records no commit or content hash, and a
+  registry entry can point at a local path. Only use registries you trust.
+- **`http.listen` handlers run concurrently** without synchronizing shared
+  dicts or lists.
 
 ## Release & Homebrew packaging
 
@@ -388,3 +429,22 @@ Run the tests:
 ```sh
 make test-race
 ```
+
+## License, credit and the Vanta name
+
+Vanta was created by [ihateSAS](https://github.com/ihateSAS).
+
+| What | Terms |
+|---|---|
+| Compiler, interpreter, runtime, tools, example programs | [Apache License 2.0](LICENSE). Keep [NOTICE](NOTICE) when you redistribute. |
+| Documentation, spec, research write-ups | [CC BY 4.0](LICENSE-docs.md): reuse with credit |
+| The name "Vanta" and any logo | Trademark, **not** covered by the code license: [TRADEMARKS.md](TRADEMARKS.md) |
+| Programs you write in Vanta | Yours. No license obligations. |
+
+You can use Vanta for anything, including commercial work, and you can fork
+it. A fork must keep the copyright and NOTICE credits, say what it changed,
+and use a different name. Version 1.0.0 was released under the MIT License.
+
+To cite Vanta, use the "Cite this repository" button on GitHub
+([CITATION.cff](CITATION.cff)). To contribute, see
+[CONTRIBUTING.md](CONTRIBUTING.md).

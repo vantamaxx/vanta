@@ -784,7 +784,7 @@ func (t *transpiler) genExpr(e Expr) string {
 			}
 			return "vBitNot(" + code + ")"
 		}
-		if et != nil && et.Kind == "bool" {
+		if et != nil && et.Kind == "bool" && !isAnyReturningCall(code) {
 			return "(!" + code + ")"
 		}
 		return "(!vTruthy(" + code + "))"

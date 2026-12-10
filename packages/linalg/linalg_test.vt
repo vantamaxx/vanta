@@ -1,0 +1,167 @@
+import "linalg"
+
+const TOL = 1e-9
+
+fn close(a: float, b: float) -> bool {
+    let d = a - b
+    return d < TOL && d > -TOL
+}
+
+fn test_vector_ops() {
+    let a = linalg.vec([1.0, 2.0, 3.0])
+    let b = linalg.vec([4.0, 5.0, 6.0])
+    assert(close(linalg.dot(a, b), 32.0))
+    assert(linalg.vapprox_eq(linalg.vadd(a, b), linalg.vec([5.0, 7.0, 9.0]), TOL))
+    assert(linalg.vapprox_eq(linalg.vsub(b, a), linalg.vfill(3, 3.0), TOL))
+    assert(linalg.vapprox_eq(linalg.vscale(a, 2.0), linalg.vec([2.0, 4.0, 6.0]), TOL))
+    assert(linalg.vapprox_eq(linalg.axpy(2.0, a, b), linalg.vec([6.0, 9.0, 12.0]), TOL))
+    assert_eq(len(linalg.vzeros(5)), 5)
+}
+
+fn test_norms() {
+    let v = linalg.vec([3.0, -4.0])
+    assert(close(linalg.norm(v), 5.0))
+    assert(close(linalg.norm1(v), 7.0))
+    assert(close(linalg.norm_inf(v), 4.0))
+    let m = linalg.from_list(2, 2, [1.0, 2.0, 2.0, 4.0])
+    assert(close(linalg.frobenius(m), 5.0))
+}
+
+fn test_construction_and_indexing() {
+    let m = linalg.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    assert_eq(m.rows, 2)
+    assert_eq(m.cols, 3)
+    assert(close(linalg.get(m, 1, 2), 6.0))
+    assert(linalg.vapprox_eq(linalg.row(m, 1), linalg.vec([4.0, 5.0, 6.0]), TOL))
+    assert(linalg.vapprox_eq(linalg.col(m, 0), linalg.vec([1.0, 4.0]), TOL))
+    let i3 = linalg.identity(3)
+    assert(close(linalg.trace(i3), 3.0))
+    let d = linalg.diag(linalg.vec([2.0, 3.0]))
+    assert(close(linalg.get(d, 1, 1), 3.0))
+    assert(close(linalg.get(d, 0, 1), 0.0))
+    let z = linalg.zeros(2, 4)
+    assert_eq(len(z.data), 8)
+    let f = linalg.fill(2, 2, 7.0)
+    assert(close(linalg.trace(f), 14.0))
+}
+
+fn test_with_and_set() {
+    let m = linalg.zeros(2, 2)
+    let m2 = linalg.with(m, 0, 1, 9.0)
+    assert(close(linalg.get(m2, 0, 1), 9.0))
+    assert(close(linalg.get(m, 0, 1), 0.0))
+    let mut p = linalg.identity(2)
+    linalg.set(&mut p, 1, 0, 5.0)
+    assert(close(linalg.get(p, 1, 0), 5.0))
+}
+
+fn test_add_sub_scale() {
+    let a = linalg.from_list(2, 2, [1.0, 2.0, 3.0, 4.0])
+    let b = linalg.identity(2)
+    assert(linalg.approx_eq(linalg.add(a, b), linalg.from_list(2, 2, [2.0, 2.0, 3.0, 5.0]), TOL))
+    assert(linalg.approx_eq(linalg.sub(a, b), linalg.from_list(2, 2, [0.0, 2.0, 3.0, 3.0]), TOL))
+    assert(linalg.approx_eq(linalg.scale(a, 0.5), linalg.from_list(2, 2, [0.5, 1.0, 1.5, 2.0]), TOL))
+}
+
+fn test_matmul_and_matvec() {
+    let a = linalg.from_list(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    let b = linalg.from_list(3, 2, [7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
+    let c = linalg.matmul(a, b)
+    assert_eq(c.rows, 2)
+    assert_eq(c.cols, 2)
+    assert(linalg.approx_eq(c, linalg.from_list(2, 2, [58.0, 64.0, 139.0, 154.0]), TOL))
+    let y = linalg.matvec(a, linalg.vec([1.0, 0.0, -1.0]))
+    assert(linalg.vapprox_eq(y, linalg.vec([-2.0, -2.0]), TOL))
+    assert(linalg.approx_eq(linalg.matmul(a, linalg.identity(3)), a, TOL))
+}
+
+fn test_transpose() {
+    let a = linalg.from_list(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    let t = linalg.transpose(a)
+    assert_eq(t.rows, 3)
+    assert_eq(t.cols, 2)
+    assert(linalg.approx_eq(t, linalg.from_list(3, 2, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]), TOL))
+    assert(linalg.approx_eq(linalg.transpose(t), a, TOL))
+}
+
+fn test_transpose_large_parallel() {
+    let n = 300
+    let mut xs: list<float> = []
+    for i in 0..(n * n) {
+        xs.push(float(i))
+    }
+    let a = linalg.from_list(n, n, xs)
+    let t = linalg.transpose(a)
+    assert(close(linalg.get(t, 7, 250), linalg.get(a, 250, 7)))
+    assert(linalg.approx_eq(linalg.transpose(t), a, TOL))
+}
+
+fn test_solve() {
+    // 2x + y - z = 8, -3x - y + 2z = -11, -2x + y + 2z = -3  =>  (2, 3, -1)
+    let a = linalg.from_rows([[2.0, 1.0, -1.0], [-3.0, -1.0, 2.0], [-2.0, 1.0, 2.0]])
+    let b = linalg.vec([8.0, -11.0, -3.0])
+    let x = linalg.solve(a, b).unwrap()
+    assert(linalg.vapprox_eq(x, linalg.vec([2.0, 3.0, -1.0]), 1e-9))
+    // residual check
+    assert(linalg.norm(linalg.vsub(linalg.matvec(a, x), b)) < 1e-9)
+}
+
+fn test_solve_needs_pivoting() {
+    // a zero in the top-left corner forces a row swap
+    let a = linalg.from_rows([[0.0, 1.0], [1.0, 0.0]])
+    let x = linalg.solve(a, linalg.vec([3.0, 4.0])).unwrap()
+    assert(linalg.vapprox_eq(x, linalg.vec([4.0, 3.0]), TOL))
+}
+
+fn test_singular() {
+    let a = linalg.from_rows([[1.0, 2.0], [2.0, 4.0]])
+    let r = linalg.solve(a, linalg.vec([1.0, 2.0]))
+    let msg = match r {
+        Ok(_) => "",
+        Err(e) => e,
+    }
+    assert_eq(msg, "linalg.solve: matrix is singular")
+    assert(close(linalg.det(a), 0.0))
+    assert(linalg.lu(a).singular)
+}
+
+fn test_determinant() {
+    assert(close(linalg.det(linalg.identity(4)), 1.0))
+    let a = linalg.from_rows([[1.0, 2.0], [3.0, 4.0]])
+    assert(close(linalg.det(a), -2.0))
+    let b = linalg.from_rows([[6.0, 1.0, 1.0], [4.0, -2.0, 5.0], [2.0, 8.0, 7.0]])
+    assert(close(linalg.det(b), -306.0))
+    // a single row swap flips the sign
+    let s = linalg.from_rows([[0.0, 1.0], [1.0, 0.0]])
+    assert(close(linalg.det(s), -1.0))
+}
+
+fn test_inverse() {
+    let a = linalg.from_rows([[4.0, 7.0], [2.0, 6.0]])
+    let inv = linalg.inverse(a).unwrap()
+    assert(linalg.approx_eq(linalg.matmul(a, inv), linalg.identity(2), 1e-12))
+    assert(linalg.inverse(linalg.zeros(2, 2)).is_err())
+}
+
+fn test_shape_errors_are_contracts() {
+    let a = linalg.zeros(2, 3)
+    let mut caught = ""
+    try {
+        let _ = linalg.matmul(a, a)
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("a.cols == b.rows"))
+    let mut caught2 = ""
+    try {
+        let _ = linalg.dot(linalg.vzeros(2), linalg.vzeros(3))
+    } catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("len(a) == len(b)"))
+}
+
+fn test_format() {
+    let m = linalg.from_list(2, 2, [1.0, 2.5, -3.0, 4.0])
+    assert_eq(linalg.format(m), "[1, 2.5]\n[-3, 4]")
+}

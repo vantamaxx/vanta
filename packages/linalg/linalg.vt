@@ -1,0 +1,483 @@
+// linalg: dense vectors and matrices over array<f64>.
+//
+// Vectors are plain `array<f64>` values; matrices are `Matrix` structs that
+// store their elements row-major in one `array<f64>`. Every operation returns
+// a fresh array, so results never alias their inputs. Shape mismatches are
+// contract violations (`requires`), which fail with a catchable error that
+// names the broken condition.
+//
+// The hot paths (`dot`, `matmul`, `add`, `sub`, `scale`, `axpy`) go through the
+// `simd` module, which is hardware-vectorised under `--opt`.
+
+import "array"
+import "math"
+import "simd"
+
+/// A dense row-major matrix: element (i, j) lives at data[i * cols + j].
+struct Matrix { rows: int, cols: int, data: array<f64> }
+
+/// The result of an LU factorisation with partial pivoting: P*A = L*U.
+/// `lu` packs L (unit diagonal, below) and U (on and above the diagonal);
+/// `perm[i]` is the original row now at row i; `sign` is det(P).
+struct LU { lu: Matrix, perm: array<i64>, sign: float, singular: bool }
+
+// ---------------------------------------------------------------- vectors
+
+/// A vector of n zeros.
+fn vzeros(n: int) -> array<f64>
+    requires n >= 0
+{
+    return vfill(n, 0.0)
+}
+
+/// A vector of n copies of x.
+fn vfill(n: int, x: float) -> array<f64>
+    requires n >= 0
+{
+    let mut out = array.f64([])
+    for _ in 0..n {
+        out.push(x)
+    }
+    return out
+}
+
+/// A vector from a list of floats.
+fn vec(xs: list<float>) -> array<f64> {
+    return array.f64(xs)
+}
+
+/// Element-wise a + b.
+fn vadd(a: array<f64>, b: array<f64>) -> array<f64>
+    requires len(a) == len(b)
+{
+    return simd.add(a, b)
+}
+
+/// Element-wise a - b.
+fn vsub(a: array<f64>, b: array<f64>) -> array<f64>
+    requires len(a) == len(b)
+{
+    return simd.sub(a, b)
+}
+
+/// k * a.
+fn vscale(a: array<f64>, k: float) -> array<f64> {
+    return simd.scale(a, k)
+}
+
+/// a * x + y (the BLAS axpy).
+fn axpy(a: float, x: array<f64>, y: array<f64>) -> array<f64>
+    requires len(x) == len(y)
+{
+    return simd.fma(x, vfill(len(x), a), y)
+}
+
+/// The dot product of a and b.
+fn dot(a: array<f64>, b: array<f64>) -> float
+    requires len(a) == len(b)
+{
+    return simd.dot(a, b)
+}
+
+/// The Euclidean (L2) norm.
+fn norm(a: array<f64>) -> float
+    ensures result >= 0.0
+{
+    return math.sqrt(simd.dot(a, a))
+}
+
+/// The L1 norm (sum of absolute values).
+fn norm1(a: array<f64>) -> float
+    ensures result >= 0.0
+{
+    let mut s = 0.0
+    for i in 0..len(a) {
+        s += fabs(a[i])
+    }
+    return s
+}
+
+/// The max norm (largest absolute value).
+fn norm_inf(a: array<f64>) -> float
+    ensures result >= 0.0
+{
+    let mut best = 0.0
+    for i in 0..len(a) {
+        let v = fabs(a[i])
+        if v > best {
+            best = v
+        }
+    }
+    return best
+}
+
+// ---------------------------------------------------------------- matrices
+
+/// An r x c matrix of zeros.
+fn zeros(r: int, c: int) -> Matrix
+    requires r >= 0 && c >= 0
+    ensures result.rows == r && result.cols == c
+{
+    return Matrix(rows: r, cols: c, data: vzeros(r * c))
+}
+
+/// An r x c matrix with every element x.
+fn fill(r: int, c: int, x: float) -> Matrix
+    requires r >= 0 && c >= 0
+{
+    return Matrix(rows: r, cols: c, data: vfill(r * c, x))
+}
+
+/// The n x n identity.
+fn identity(n: int) -> Matrix
+    requires n >= 0
+    ensures result.rows == n && result.cols == n
+{
+    let mut d = vzeros(n * n)
+    for i in 0..n {
+        d[i * n + i] = 1.0
+    }
+    return Matrix(rows: n, cols: n, data: d)
+}
+
+/// An r x c matrix from a row-major list of r * c floats.
+fn from_list(r: int, c: int, xs: list<float>) -> Matrix
+    requires r >= 0 && c >= 0
+    requires len(xs) == r * c
+{
+    return Matrix(rows: r, cols: c, data: array.f64(xs))
+}
+
+/// A matrix from a list of equally long rows.
+fn from_rows(rows: list<list<float>>) -> Matrix
+    requires len(rows) > 0
+{
+    let c = len(rows[0])
+    let mut d = array.f64([])
+    for r in rows {
+        if len(r) != c {
+            throw "linalg.from_rows: ragged rows (expected ${c} columns, got ${len(r)})"
+        }
+        for x in r {
+            d.push(x)
+        }
+    }
+    return Matrix(rows: len(rows), cols: c, data: d)
+}
+
+/// The n x n matrix with v on its diagonal.
+fn diag(v: array<f64>) -> Matrix {
+    let n = len(v)
+    let mut d = vzeros(n * n)
+    for i in 0..n {
+        d[i * n + i] = v[i]
+    }
+    return Matrix(rows: n, cols: n, data: d)
+}
+
+/// Element (i, j).
+fn get(m: Matrix, i: int, j: int) -> float
+    requires i >= 0 && i < m.rows
+    requires j >= 0 && j < m.cols
+{
+    return m.data[i * m.cols + j]
+}
+
+/// A copy of m with element (i, j) set to v.
+fn with(m: Matrix, i: int, j: int, v: float) -> Matrix
+    requires i >= 0 && i < m.rows
+    requires j >= 0 && j < m.cols
+{
+    let mut d = copy(m.data)
+    d[i * m.cols + j] = v
+    return Matrix(rows: m.rows, cols: m.cols, data: d)
+}
+
+/// Sets element (i, j) of m in place.
+fn set(m: &mut Matrix, i: int, j: int, v: float) -> void
+    requires i >= 0 && i < m.rows
+    requires j >= 0 && j < m.cols
+{
+    m.data[i * m.cols + j] = v
+}
+
+/// Row i as a vector.
+fn row(m: Matrix, i: int) -> array<f64>
+    requires i >= 0 && i < m.rows
+{
+    let mut out = array.f64([])
+    for j in 0..m.cols {
+        out.push(m.data[i * m.cols + j])
+    }
+    return out
+}
+
+/// Column j as a vector.
+fn col(m: Matrix, j: int) -> array<f64>
+    requires j >= 0 && j < m.cols
+{
+    let mut out = array.f64([])
+    for i in 0..m.rows {
+        out.push(m.data[i * m.cols + j])
+    }
+    return out
+}
+
+/// Element-wise a + b.
+fn add(a: Matrix, b: Matrix) -> Matrix
+    requires a.rows == b.rows && a.cols == b.cols
+{
+    return Matrix(rows: a.rows, cols: a.cols, data: simd.add(a.data, b.data))
+}
+
+/// Element-wise a - b.
+fn sub(a: Matrix, b: Matrix) -> Matrix
+    requires a.rows == b.rows && a.cols == b.cols
+{
+    return Matrix(rows: a.rows, cols: a.cols, data: simd.sub(a.data, b.data))
+}
+
+/// k * a.
+fn scale(a: Matrix, k: float) -> Matrix {
+    return Matrix(rows: a.rows, cols: a.cols, data: simd.scale(a.data, k))
+}
+
+/// The matrix product a * b.
+fn matmul(a: Matrix, b: Matrix) -> Matrix
+    requires a.cols == b.rows
+    ensures result.rows == a.rows && result.cols == b.cols
+{
+    return Matrix(rows: a.rows, cols: b.cols, data: simd.matmul(a.data, b.data, a.rows, a.cols, b.cols))
+}
+
+/// The matrix-vector product a * x.
+fn matvec(a: Matrix, x: array<f64>) -> array<f64>
+    requires a.cols == len(x)
+    ensures len(result) == a.rows
+{
+    return simd.matmul(a.data, x, a.rows, a.cols, 1)
+}
+
+/// The transpose of a. Large matrices are transposed on all cores.
+fn transpose(a: Matrix) -> Matrix
+    ensures result.rows == a.cols && result.cols == a.rows
+{
+    let r = a.rows
+    let c = a.cols
+    let src = a.data
+    let mut out = vzeros(r * c)
+    if r * c >= 65536 {
+        par for j in 0..c {
+            for i in 0..r {
+                out[j * r + i] = src[i * c + j]
+            }
+        }
+    } else {
+        for j in 0..c {
+            for i in 0..r {
+                out[j * r + i] = src[i * c + j]
+            }
+        }
+    }
+    return Matrix(rows: c, cols: r, data: out)
+}
+
+/// The sum of the diagonal.
+fn trace(a: Matrix) -> float
+    requires a.rows == a.cols
+{
+    let mut s = 0.0
+    for i in 0..a.rows {
+        s += a.data[i * a.cols + i]
+    }
+    return s
+}
+
+/// The Frobenius norm (square root of the sum of squared elements).
+fn frobenius(a: Matrix) -> float
+    ensures result >= 0.0
+{
+    return math.sqrt(simd.dot(a.data, a.data))
+}
+
+/// True when a and b have the same shape and every element differs by at most tol.
+fn approx_eq(a: Matrix, b: Matrix, tol: float) -> bool {
+    if a.rows != b.rows || a.cols != b.cols {
+        return false
+    }
+    for i in 0..len(a.data) {
+        if fabs(a.data[i] - b.data[i]) > tol {
+            return false
+        }
+    }
+    return true
+}
+
+/// True when the vectors have the same length and every element differs by at most tol.
+fn vapprox_eq(a: array<f64>, b: array<f64>, tol: float) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    for i in 0..len(a) {
+        if fabs(a[i] - b[i]) > tol {
+            return false
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------- LU
+
+/// Factorises the square matrix a as P*A = L*U with partial pivoting.
+/// A pivot smaller than 1e-12 marks the factorisation `singular`.
+fn lu(a: Matrix) -> LU
+    requires a.rows == a.cols
+{
+    let n = a.rows
+    let mut m = copy(a.data)
+    let mut perm = array.i64([])
+    for i in 0..n {
+        perm.push(i)
+    }
+    let mut sign = 1.0
+    let mut singular = false
+    for k in 0..n {
+        // choose the pivot: the largest |m[i][k]| for i >= k
+        let mut p = k
+        let mut best = fabs(m[k * n + k])
+        for i in (k + 1)..n {
+            let v = fabs(m[i * n + k])
+            if v > best {
+                best = v
+                p = i
+            }
+        }
+        if best < 1e-12 {
+            singular = true
+            continue
+        }
+        if p != k {
+            for j in 0..n {
+                let t = m[k * n + j]
+                m[k * n + j] = m[p * n + j]
+                m[p * n + j] = t
+            }
+            let tp = perm[k]
+            perm[k] = perm[p]
+            perm[p] = tp
+            sign = -sign
+        }
+        let pivot = m[k * n + k]
+        for i in (k + 1)..n {
+            let f = m[i * n + k] / pivot
+            m[i * n + k] = f
+            if f != 0.0 {
+                for j in (k + 1)..n {
+                    m[i * n + j] -= f * m[k * n + j]
+                }
+            }
+        }
+    }
+    return LU(lu: Matrix(rows: n, cols: n, data: m), perm: perm, sign: sign, singular: singular)
+}
+
+/// Solves L*U*x = P*b for an existing factorisation.
+fn lu_solve(f: LU, b: array<f64>) -> array<f64>
+    requires !f.singular
+    requires f.lu.rows == len(b)
+    ensures len(result) == len(b)
+{
+    let n = f.lu.rows
+    let m = f.lu.data
+    let mut x = vzeros(n)
+    // forward substitution: L*y = P*b (unit diagonal)
+    for i in 0..n {
+        let mut s = b[f.perm[i]]
+        for j in 0..i {
+            s -= m[i * n + j] * x[j]
+        }
+        x[i] = s
+    }
+    // back substitution: U*x = y
+    let mut i = n - 1
+    while i >= 0 {
+        let mut s = x[i]
+        for j in (i + 1)..n {
+            s -= m[i * n + j] * x[j]
+        }
+        x[i] = s / m[i * n + i]
+        i -= 1
+    }
+    return x
+}
+
+/// Solves a*x = b. Errors when a is singular.
+fn solve(a: Matrix, b: array<f64>) -> Result<array<f64>, string>
+    requires a.rows == a.cols
+    requires a.rows == len(b)
+{
+    let f = lu(a)
+    if f.singular {
+        return err("linalg.solve: matrix is singular")
+    }
+    return ok(lu_solve(f, b))
+}
+
+/// The determinant of the square matrix a.
+fn det(a: Matrix) -> float
+    requires a.rows == a.cols
+{
+    let f = lu(a)
+    if f.singular {
+        return 0.0
+    }
+    let n = a.rows
+    let mut d = f.sign
+    for i in 0..n {
+        d *= f.lu.data[i * n + i]
+    }
+    return d
+}
+
+/// The inverse of a. Errors when a is singular.
+fn inverse(a: Matrix) -> Result<Matrix, string>
+    requires a.rows == a.cols
+{
+    let f = lu(a)
+    if f.singular {
+        return err("linalg.inverse: matrix is singular")
+    }
+    let n = a.rows
+    let mut out = vzeros(n * n)
+    for j in 0..n {
+        let mut e = vzeros(n)
+        e[j] = 1.0
+        let x = lu_solve(f, e)
+        for i in 0..n {
+            out[i * n + j] = x[i]
+        }
+    }
+    return ok(Matrix(rows: n, cols: n, data: out))
+}
+
+// ---------------------------------------------------------------- output
+
+/// A multi-line rendering of m with each element printed by `str`.
+fn format(m: Matrix) -> string {
+    let mut lines: list<string> = []
+    for i in 0..m.rows {
+        let mut cells: list<string> = []
+        for j in 0..m.cols {
+            cells.push(str(m.data[i * m.cols + j]))
+        }
+        lines.push("[" + cells.join(", ") + "]")
+    }
+    return lines.join("\n")
+}
+
+fn fabs(x: float) -> float {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}

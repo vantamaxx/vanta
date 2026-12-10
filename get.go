@@ -279,10 +279,14 @@ func secInstallPackageVerified(spec, dest, subdir, expectedPreSHA, expectedPostS
 			if !st.IsDir() || realInner == realStage || !secPathContains(realStage, realInner) {
 				return "", fmt.Errorf("package subdirectory %q is not a directory inside the fetched package", subdir)
 			}
-			if err := copyTree(realInner, realStage); err != nil {
+			// Only the subdirectory becomes the package: the rest of the
+			// fetched tree (a monorepo's other packages and sources) is dropped.
+			promoted := filepath.Join(tmp, "promoted")
+			if err := copyTree(realInner, promoted); err != nil {
 				return "", fmt.Errorf("promoting %s: %v", subdir, err)
 			}
-			os.RemoveAll(realInner) // inside tmp, verified above
+			os.RemoveAll(realStage) // inside tmp, verified above
+			stage = promoted
 		}
 	}
 

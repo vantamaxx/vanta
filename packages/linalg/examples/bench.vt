@@ -1,0 +1,53 @@
+// A small linalg benchmark: matmul, LU solve, dot and transpose.
+// Not run by the tests. Fastest path (`--opt`, via the amalgamation tool):
+//
+//   vanta run tools/amalgamate.vt linalg.vt examples/bench.vt > /tmp/bench_opt.vt
+//   vanta run --opt /tmp/bench_opt.vt
+//
+// It also runs as is on the VM (`vanta run examples/bench.vt`) and natively
+// (`vanta build --native examples/bench.vt -o bench && ./bench`).
+import "linalg"
+import "time"
+
+// deterministic pseudo-random matrix entries in [-1, 1)
+fn lcg_matrix(n: int, seed: int) -> Matrix {  // struct names from imported modules are visible unqualified
+    let mut xs: list<float> = []
+    let mut s = seed
+    for _ in 0..(n * n) {
+        s = (s * 1103515245 + 12345) % 2147483648
+        xs.push(float(s) / 1073741824.0 - 1.0)
+    }
+    return linalg.from_list(n, n, xs)
+}
+
+let n = 256
+let a = lcg_matrix(n, 1)
+let b = lcg_matrix(n, 2)
+
+let t0 = time.now()
+let c = linalg.matmul(a, b)
+let t1 = time.now()
+print("matmul ${n}x${n}:      ${int((t1 - t0) * 1000.0)} ms  (trace ${linalg.trace(c)})")
+
+// make a well-conditioned system: A + n*I
+let well = linalg.add(a, linalg.scale(linalg.identity(n), float(n)))
+let rhs = linalg.vfill(n, 1.0)
+let t2 = time.now()
+let x = linalg.solve(well, rhs).unwrap()
+let t3 = time.now()
+let resid = linalg.norm(linalg.vsub(linalg.matvec(well, x), rhs))
+print("solve ${n}x${n} (LU):  ${int((t3 - t2) * 1000.0)} ms  (residual ${resid})")
+
+let big = linalg.vfill(1000000, 0.5)
+let t4 = time.now()
+let mut acc = 0.0
+for _ in 0..20 {
+    acc += linalg.dot(big, big)
+}
+let t5 = time.now()
+print("dot 1M x 20:         ${int((t5 - t4) * 1000.0)} ms  (sum ${acc})")
+
+let t6 = time.now()
+let t = linalg.transpose(lcg_matrix(512, 3))
+let t7 = time.now()
+print("transpose 512x512:   ${int((t7 - t6) * 1000.0)} ms  (${t.rows}x${t.cols})")

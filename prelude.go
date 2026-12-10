@@ -543,6 +543,12 @@ func pCopyAny(v any) any {
 			return x
 		}
 		return &VArray{Kind: x.Kind, Fixed: x.Fixed, I: append([]int64(nil), x.I...), F: append([]float64(nil), x.F...)}
+	case []float64: // unboxed array<f64>
+		return append([]float64{}, x...)
+	case []int64: // unboxed array<i64>
+		return append([]int64{}, x...)
+	case []byte: // unboxed array<u8>
+		return append([]byte{}, x...)
 	}
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Struct {
@@ -1033,6 +1039,52 @@ case *VSet:
 			return !bv.Some
 		}
 		return b == nil
+	case []float64: // unboxed array<f64>
+		bv, ok := b.([]float64)
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for i := range av {
+			if av[i] != bv[i] {
+				return false
+			}
+		}
+		return true
+	case []int64: // unboxed array<i64>
+		bv, ok := b.([]int64)
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for i := range av {
+			if av[i] != bv[i] {
+				return false
+			}
+		}
+		return true
+	case []byte: // unboxed array<u8>
+		bv, ok := b.([]byte)
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for i := range av {
+			if av[i] != bv[i] {
+				return false
+			}
+		}
+		return true
+	}
+	// user structs reached through an any value: compare field by field so that
+	// list/map fields compare by value, as on the other backends
+	if ra, rb := reflect.ValueOf(a), reflect.ValueOf(b); ra.IsValid() && rb.IsValid() && ra.Kind() == reflect.Struct && ra.Type() == rb.Type() {
+		for i := 0; i < ra.NumField(); i++ {
+			if !ra.Type().Field(i).IsExported() {
+				continue
+			}
+			if !vEqual(ra.Field(i).Interface(), rb.Field(i).Interface()) {
+				return false
+			}
+		}
+		return true
 	}
 	return a == b
 }
@@ -1209,6 +1261,10 @@ func vIndex(c, i any) any {
 	c = vUnwrapRef(c)
 	pCheckArenaOf(c)
 	switch o := c.(type) {
+	case []float64: // typed array<f64> struct field
+		return pIdxF64(o, i)
+	case []int64: // typed array<i64> struct field
+		return o[pIdxBounds(len(o), vAsInt64(i))]
 	case *VRawPtr:
 		pCheckArena(o.Buf.arena)
 		pos := o.Off + vAsInt64(i)
@@ -1320,6 +1376,10 @@ func vSetIndex(c, i, v any) any {
 	c = vUnwrapRef(c)
 	pCheckArenaOf(c)
 	switch o := c.(type) {
+	case []float64: // typed array<f64> struct field
+		return pSetIdxF64(o, i, v)
+	case []int64: // typed array<i64> struct field
+		return pSetIdxI64(o, i, v)
 	case *VRawPtr:
 		pCheckArena(o.Buf.arena)
 		pos := o.Off + vAsInt64(i)

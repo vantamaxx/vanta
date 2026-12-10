@@ -1,0 +1,193 @@
+import "router"
+import "json"
+import "http"
+
+fn ok_handler(body: string) -> fn(Request) -> Response {
+    return fn(req: Request) -> Response {
+        return router.text(200, body)
+    }
+}
+
+fn echo_params(req: Request) -> Response {
+    return router.json_response(200, req.params)
+}
+
+fn app() -> Router {
+    return router.new()
+        .get("/", ok_handler("home"))
+        .get("/users", ok_handler("list"))
+        .get("/users/me", ok_handler("me"))
+        .get("/users/:id", echo_params)
+        .delete("/users/:id", ok_handler("deleted"))
+        .get("/users/:id/posts/:post", echo_params)
+        .get("/static/*path", echo_params)
+        .post("/users", fn(req: Request) -> Response {
+            let v = json.parse(req.body)
+            return router.json_response(201, {"created": v["name"] ?? ""})
+        })
+        .get("/boom", fn(req: Request) -> Response {
+            throw "kaboom"
+        })
+}
+
+fn call(method: string, target: string) -> Response {
+    return router.dispatch(app(), router.request(method, target, ""))
+}
+
+fn test_literal_routes() {
+    assert(call("GET", "/").body == "home")
+    assert(call("GET", "/users").body == "list")
+    let r = call("GET", "/users/")
+    assert(r.status == 200 && r.body == "list")
+    assert((r.headers["Content-Type"] ?? "") == "text/plain; charset=utf-8")
+}
+
+fn test_params() {
+    let r = call("GET", "/users/42")
+    assert(r.status == 200)
+    let v = json.parse(r.body)
+    assert((v["id"] ?? "") == "42")
+    let r2 = call("GET", "/users/7/posts/hello")
+    let v2 = json.parse(r2.body)
+    assert((v2["id"] ?? "") == "7")
+    assert((v2["post"] ?? "") == "hello")
+}
+
+fn test_literal_beats_param() {
+    assert(call("GET", "/users/me").body == "me")
+}
+
+fn test_wildcard() {
+    let v = json.parse(call("GET", "/static/css/site.css").body)
+    assert((v["path"] ?? "") == "css/site.css")
+    let empty = json.parse(call("GET", "/static").body)
+    assert((empty["path"] ?? "x") == "")
+}
+
+fn test_not_found() {
+    let r = call("GET", "/nope")
+    assert(r.status == 404)
+    assert((r.headers["Content-Type"] ?? "") == "application/json")
+    let v = json.parse(r.body)
+    assert((v["error"] ?? "") == "not found: /nope")
+    assert(call("GET", "/users/1/2").status == 404)
+}
+
+fn test_method_not_allowed() {
+    let r = call("PATCH", "/users/9")
+    assert(r.status == 405)
+    assert((r.headers["Allow"] ?? "") == "GET, DELETE, HEAD")
+    assert(call("DELETE", "/users/9").body == "deleted")
+    let r2 = call("PUT", "/users")
+    assert(r2.status == 405)
+    assert((r2.headers["Allow"] ?? "") == "GET, POST, HEAD")
+}
+
+fn test_head_falls_back_to_get() {
+    let r = call("HEAD", "/users")
+    assert(r.status == 200)
+    assert(r.body == "")
+    assert((r.headers["Content-Type"] ?? "") == "text/plain; charset=utf-8")
+}
+
+fn test_json_body() {
+    let r = router.dispatch(app(), router.request("post", "/users", "{\"name\": \"ada\"}"))
+    assert(r.status == 201)
+    assert(r.body == "{\"created\":\"ada\"}")
+}
+
+fn test_handler_error_is_500() {
+    let r = call("GET", "/boom")
+    assert(r.status == 500)
+    let v = json.parse(r.body)
+    assert(str(v["error"] ?? "").contains("kaboom"))
+}
+
+fn test_query_and_headers() {
+    let req = router.with_header(router.request("GET", "/search?q=vanta+lang&page=2", ""), "X-Trace", "abc")
+    assert(req.path == "/search")
+    assert((req.query["q"] ?? "") == "vanta lang")
+    assert((req.query["page"] ?? "") == "2")
+    assert(router.header(req, "x-trace") == "abc")
+    assert(router.header(req, "missing") == "")
+}
+
+fn test_middleware_order() {
+    let mut trail: list<string> = []
+    let rt = router.new()
+        .get("/x", fn(req: Request) -> Response {
+            return router.text(200, "x:" + (req.headers["x-user"] ?? "anon"))
+        })
+        .use(fn(req: Request, next: fn(Request) -> Response) -> Response {
+            // outer: adds a header on the way in and on the way out
+            let resp = next(router.with_header(req, "X-User", "ada"))
+            return router.set_header(resp, "X-Outer", "1")
+        })
+        .use(fn(req: Request, next: fn(Request) -> Response) -> Response {
+            let resp = next(req)
+            return router.set_header(resp, "X-Inner", router.header(req, "x-user"))
+        })
+    let r = router.dispatch(rt, router.request("GET", "/x", ""))
+    assert(r.body == "x:ada")
+    assert((r.headers["X-Outer"] ?? "") == "1")
+    assert((r.headers["X-Inner"] ?? "") == "ada")
+    // middleware also wraps 404s
+    let r404 = router.dispatch(rt, router.request("GET", "/y", ""))
+    assert(r404.status == 404)
+    assert((r404.headers["X-Outer"] ?? "") == "1")
+}
+
+fn test_middleware_short_circuit() {
+    let rt = app().use(fn(req: Request, next: fn(Request) -> Response) -> Response {
+        if router.header(req, "authorization") == "" {
+            return router.json_response(401, {"error": "unauthorized"})
+        }
+        return next(req)
+    })
+    assert(router.dispatch(rt, router.request("GET", "/users", "")).status == 401)
+    let authed = router.with_header(router.request("GET", "/users", ""), "Authorization", "token")
+    assert(router.dispatch(rt, authed).body == "list")
+}
+
+fn test_require_json() {
+    let rt = app().use(router.require_json)
+    let plain = router.request("POST", "/users", "{\"name\": \"x\"}")
+    assert(router.dispatch(rt, plain).status == 415)
+    let typed = router.with_header(plain, "Content-Type", "application/json")
+    assert(router.dispatch(rt, typed).status == 201)
+}
+
+fn test_bad_patterns_rejected() {
+    let mut caught = 0
+    try {
+        router.new().get("users", ok_handler(""))
+    } catch e {
+        caught += 1
+    }
+    try {
+        router.new().get("/files/*rest/more", ok_handler(""))
+    } catch e {
+        caught += 1
+    }
+    assert(caught == 2)
+}
+
+fn test_split_path() {
+    assert(router.split_path("//a///b/") == ["a", "b"])
+    assert(len(router.split_path("/")) == 0)
+}
+
+// One end-to-end check through a real socket on an ephemeral port.
+fn test_integration_server() {
+    let srv = router.serve(app(), "127.0.0.1:0")
+    let base = "http://" + str(srv.addr())
+    let r = http.get(base + "/users/5")
+    assert(r.status == 200)
+    assert((json.parse(r.body)["id"] ?? "") == "5")
+    let created = http.post(base + "/users", "{\"name\": \"grace\"}", {"Content-Type": "application/json"})
+    assert(created.status == 201)
+    assert(created.body == "{\"created\":\"grace\"}")
+    let missing = http.get(base + "/nope")
+    assert(missing.status == 404)
+    srv.close()
+}

@@ -1443,6 +1443,12 @@ func (t *transpiler) genTailValue(stmts []Stmt, retType *VType, retGo string) {
 	}
 	last := stmts[len(stmts)-1]
 	if es, ok := last.(*ExprStmt); ok {
+		if et := t.typesOf(es.Expr); retGo != "" && et != nil && et.Kind == "void" {
+			// a trailing call of a void function has no value to return
+			t.genStmt(last)
+			t.emit("return " + zeroGo(t, retType))
+			return
+		}
 		if retGo != "" {
 			// return inside try needs ctl protocol handled by genReturnExpr
 			t.genReturnValue(es.Expr)

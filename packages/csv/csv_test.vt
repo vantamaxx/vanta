@@ -1,0 +1,121 @@
+import "csv"
+
+fn must(text: string) -> list<list<string>> {
+    return match csv.parse(text) {
+        Ok(rows) => rows,
+        Err(e) => {
+            throw "unexpected parse error: " + csv.error_string(e)
+        },
+    }
+}
+
+fn parse_error(text: string) -> string {
+    return match csv.parse(text) {
+        Ok(_) => "no error",
+        Err(e) => csv.error_string(e),
+    }
+}
+
+fn test_simple_records() {
+    assert_eq(must("a,b,c\r\n1,2,3\r\n"), [["a", "b", "c"], ["1", "2", "3"]])
+}
+
+fn test_lf_and_missing_final_newline() {
+    assert_eq(must("a,b\n1,2"), [["a", "b"], ["1", "2"]])
+}
+
+fn test_empty_input_and_empty_fields() {
+    assert_eq(must(""), [])
+    assert_eq(must(",,\n"), [["", "", ""]])
+    assert_eq(must("a,\n,b\n"), [["a", ""], ["", "b"]])
+    // an empty line is a record with one empty field
+    assert_eq(must("a\n\nb\n"), [["a"], [""], ["b"]])
+}
+
+fn test_quoted_fields() {
+    assert_eq(must("\"a,b\",c\n"), [["a,b", "c"]])
+    assert_eq(must("\"say \"\"hi\"\"\",x\n"), [["say \"hi\"", "x"]])
+    assert_eq(must("\"\",x\n"), [["", "x"]])
+}
+
+fn test_embedded_newlines() {
+    let rows = must("id,note\r\n1,\"line one\r\nline two\"\r\n2,plain\r\n")
+    assert_eq(len(rows), 3)
+    assert_eq(rows[1][1], "line one\r\nline two")
+    assert_eq(rows[2], ["2", "plain"])
+}
+
+fn test_errors_have_positions() {
+    assert_eq(parse_error("a,\"open\n"), "line 1, column 3: unterminated quoted field")
+    assert_eq(parse_error("ok\nab\"c\n"), "line 2, column 3: quote in unquoted field")
+    assert_eq(parse_error("\"x\"y\n"), "line 1, column 4: unexpected character after closing quote")
+}
+
+fn test_lenient_mode_keeps_stray_quotes() {
+    let mut opts = csv.defaults()
+    opts.strict = false
+    let rows = csv.parse_with("ab\"c,\"x\"y\n", opts).unwrap()
+    assert_eq(rows, [["ab\"c", "xy"]])
+}
+
+fn test_other_delimiters() {
+    let rows = csv.parse_with("a\tb\n\"x\ty\"\tz\n", csv.with_delimiter("\t")).unwrap()
+    assert_eq(rows, [["a", "b"], ["x\ty", "z"]])
+    let semi = csv.parse_with("1;2\n", csv.with_delimiter(";")).unwrap()
+    assert_eq(semi, [["1", "2"]])
+}
+
+fn test_bad_delimiter_is_a_contract_error() {
+    let mut caught = ""
+    try {
+        let _ = csv.with_delimiter("::")
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("len(d) == 1"))
+}
+
+fn test_header_maps() {
+    let rows = csv.parse_maps("name,age\nada,36\nalan,41\n").unwrap()
+    assert_eq(len(rows), 2)
+    assert_eq(rows[0]["name"], "ada")
+    assert_eq(rows[1]["age"], "41")
+    assert_eq(csv.parse_maps("").unwrap(), [])
+}
+
+fn test_header_errors() {
+    let dup = match csv.parse_maps("a,a\n1,2\n") {
+        Ok(_) => "",
+        Err(e) => csv.error_string(e),
+    }
+    assert_eq(dup, "line 1, column 2: duplicate column name \"a\"")
+    let short = match csv.parse_maps("a,b\n1\n") {
+        Ok(_) => "",
+        Err(e) => e.message,
+    }
+    assert_eq(short, "record 2 has 1 fields, header has 2")
+}
+
+fn test_write_quotes_only_when_needed() {
+    let out = csv.write([["a", "b,c", "say \"hi\""], ["line\nbreak", " pad", "x"]])
+    assert_eq(out, "a,\"b,c\",\"say \"\"hi\"\"\"\r\n\"line\nbreak\",\" pad\",x\r\n")
+}
+
+fn test_write_lf() {
+    let mut opts = csv.defaults()
+    opts.crlf = false
+    assert_eq(csv.write_with([["1", "2"], ["3", "4"]], opts), "1,2\n3,4\n")
+}
+
+fn test_round_trip() {
+    let rows = [["id", "text"], ["1", "plain"], ["2", "with, comma"], ["3", "multi\r\nline \"quoted\""], ["4", ""]]
+    assert_eq(must(csv.write(rows)), rows)
+}
+
+fn test_write_maps() {
+    let rows: list<map<string, string>> = [{"name": "ada", "lang": "vanta"}, {"name": "bob"}]
+    let out = csv.write_maps(["name", "lang"], rows)
+    assert_eq(out, "name,lang\r\nada,vanta\r\nbob,\r\n")
+    let back = csv.parse_maps(out).unwrap()
+    assert_eq(back[1]["lang"], "")
+}

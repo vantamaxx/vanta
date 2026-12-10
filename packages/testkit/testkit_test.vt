@@ -1,0 +1,139 @@
+import "testkit"
+
+struct User { name: string, age: int, tags: list<string> }
+
+/// The failure message of a helper call that is expected to fail.
+fn failure(f: fn() -> void) -> string {
+    let mut msg = ""
+    try {
+        f()
+    } catch e {
+        msg = str(e)
+    }
+    if msg == "" {
+        throw "expected the helper to fail"
+    }
+    return msg
+}
+
+fn test_eq_passes_on_deep_equality() {
+    testkit.eq([1, 2, [3, 4]], [1, 2, [3, 4]])
+    testkit.eq({"a": [1], "b": {"c": "d"}}, {"b": {"c": "d"}, "a": [1]})
+    testkit.eq(User(name: "ada", age: 36, tags: ["x"]), User(name: "ada", age: 36, tags: ["x"]))
+    testkit.eq((1, "a"), (1, "a"))
+    testkit.ne(1, 2)
+}
+
+fn test_diff_lists() {
+    assert_eq(testkit.diff([1, 2, 3], [1, 5, 3]), ["[1]: got 2, want 5"])
+    assert_eq(testkit.diff([1, 2, 3], [1]), ["[1]: unexpected element 2", "[2]: unexpected element 3"])
+    assert_eq(testkit.diff([1], [1, "x"]), ["[1]: missing element \"x\""])
+    assert_eq(testkit.diff([[1, 2]], [[1, 3]]), ["[0][1]: got 2, want 3"])
+    assert_eq(testkit.diff([1, 2], [1, 2]), [])
+}
+
+fn test_diff_maps() {
+    let d = testkit.diff({"a": 1, "b": 2, "z": 0}, {"a": 1, "b": 3, "c": 4})
+    assert_eq(len(d), 3)
+    assert(d.contains("[\"b\"]: got 2, want 3"))
+    assert(d.contains("[\"c\"]: missing key, want 4"))
+    assert(d.contains("[\"z\"]: unexpected key with value 0"))
+    let nested = testkit.diff({"user": {"name": "ada"}}, {"user": {"name": "bob"}})
+    assert_eq(nested, ["[\"user\"][\"name\"]: got \"ada\", want \"bob\""])
+}
+
+fn test_diff_types_and_scalars() {
+    assert_eq(testkit.diff("a", "b"), ["value: got \"a\", want \"b\""])
+    assert_eq(testkit.diff(1, "1"), ["value: got int 1, want string \"1\""])
+    assert_eq(testkit.diff([none], [3]), ["[0]: got none, want int 3"])
+}
+
+fn test_diff_structs() {
+    let a = User(name: "ada", age: 36, tags: ["x", "y"])
+    let b = User(name: "ada", age: 37, tags: ["x"])
+    let d = testkit.diff(a, b)
+    // field-level on backends that can encode structs as JSON, whole-value otherwise
+    assert(len(d) >= 1)
+    let text = d.join("\n")
+    assert(text.contains("age") || text.contains("37"))
+}
+
+fn test_diff_sets() {
+    let d = testkit.diff(set(1, 2), set(2, 3))
+    assert_eq(d, ["value: missing set element 3", "value: unexpected set element 1"])
+}
+
+fn test_eq_failure_message_lists_differences() {
+    let msg = failure(fn() -> void { testkit.eq([1, {"k": "v"}], [2, {"k": "w"}]) })
+    assert_eq(msg, "testkit.eq: values differ\n  [0]: got 1, want 2\n  [1][\"k\"]: got \"v\", want \"w\"")
+}
+
+fn test_approx() {
+    testkit.approx(0.1 + 0.2, 0.3, 1e-12)
+    testkit.approx_rel(1000000.0, 1000000.1, 1e-6)
+    testkit.approx_rel(0.0, 0.0, 0.0)
+    testkit.approx_list([1.0, 2.0000001], [1.0, 2.0], 1e-6)
+    assert(testkit.is_close(1.0, 1.05, 0.1))
+    assert(!testkit.is_close(1.0, 1.2, 0.1))
+    let msg = failure(fn() -> void { testkit.approx(1.0, 1.5, 0.1) })
+    assert(msg.starts_with("testkit.approx: got 1, want 1.5"))
+    let lmsg = failure(fn() -> void { testkit.approx_list([1.0, 2.0], [1.0, 2.5], 0.1) })
+    assert_eq(lmsg, "testkit.approx_list: [1]: got 2, want 2.5 (tolerance 0.1)")
+    let nmsg = failure(fn() -> void { testkit.approx_list([1.0], [1.0, 2.0], 0.1) })
+    assert_eq(nmsg, "testkit.approx_list: got 1 elements, want 2")
+}
+
+fn test_negative_tolerance_is_a_contract_error() {
+    let msg = failure(fn() -> void { testkit.approx(1.0, 1.0, -1.0) })
+    assert(msg.contains("tol >= 0.0"))
+}
+
+fn divide(a: int, b: int) -> int
+    requires b != 0
+{
+    return a / b
+}
+
+fn test_expect_error() {
+    let msg = testkit.expect_error(fn() -> void { throw "bad input" })
+    assert(msg.contains("bad input"))
+    testkit.expect_error_contains(fn() -> void {
+        let _ = divide(1, int("0")) // a runtime zero (a literal 0 is a static violation)
+    }, "b != 0")
+    testkit.expect_error_contains(fn() -> void {
+        let x: int? = none
+        let _ = x.unwrap()
+    }, "none")
+    let none_thrown = failure(fn() -> void { testkit.expect_error(fn() -> void {}) })
+    assert_eq(none_thrown, "testkit.expect_error: expected an error, but the call returned normally")
+    let wrong = failure(fn() -> void { testkit.expect_error_contains(fn() -> void { throw "abc" }, "xyz") })
+    assert(wrong.contains("does not contain \"xyz\""))
+}
+
+fn test_table_runs_every_case() {
+    let n = testkit.table([(2, 4), (3, 9), (4, 16)], fn(c: (int, int)) -> void {
+        testkit.eq(c.0 * c.0, c.1)
+    })
+    assert_eq(n, 3)
+}
+
+fn test_table_reports_all_failures() {
+    let msg = failure(fn() -> void {
+        testkit.table([1, 2, 3, 4], fn(x: int) -> void {
+            testkit.check(x % 2 == 1, "${x} is even")
+        })
+    })
+    assert(msg.starts_with("testkit.table: 2 of 4 cases failed"))
+    assert(msg.contains("case 1 (2): "))
+    assert(msg.contains("testkit.check: 2 is even"))
+    assert(msg.contains("case 3 (4): "))
+}
+
+fn test_check_and_contains() {
+    testkit.check(true, "never shown")
+    testkit.contains("hello world", "o w")
+    let msg = failure(fn() -> void { testkit.contains("abc", "z") })
+    assert_eq(msg, "testkit.contains: \"abc\" does not contain \"z\"")
+    let ne = failure(fn() -> void { testkit.ne([1], [1]) })
+    assert_eq(ne, "testkit.ne: both values are [1]")
+}

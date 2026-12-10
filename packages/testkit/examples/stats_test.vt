@@ -1,0 +1,39 @@
+// An example test suite written with testkit (run: vanta test examples).
+import "testkit"
+
+fn mean(xs: list<float>) -> float
+    requires len(xs) > 0
+{
+    let mut s = 0.0
+    for x in xs {
+        s += x
+    }
+    return s / float(len(xs))
+}
+
+fn normalize(xs: list<float>) -> list<float> {
+    let m = mean(xs)
+    let mut out: list<float> = []
+    for x in xs {
+        out.push(x - m)
+    }
+    return out
+}
+
+fn test_mean_table() {
+    let cases: list<(list<float>, float)> = [([1.0], 1.0), ([1.0, 2.0], 1.5), ([0.1, 0.2, 0.3], 0.2)]
+    let _ = testkit.table(cases, fn(c: (list<float>, float)) -> void {
+        testkit.approx(mean(c.0), c.1, 1e-12)
+    })
+}
+
+fn test_normalize() {
+    testkit.approx_list(normalize([1.0, 2.0, 3.0]), [-1.0, 0.0, 1.0], 1e-12)
+}
+
+fn test_mean_of_nothing_is_rejected() {
+    testkit.expect_error_contains(fn() -> void {
+        let empty: list<float> = []
+        let _ = mean(empty)
+    }, "len(xs) > 0")
+}

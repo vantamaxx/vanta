@@ -1,0 +1,727 @@
+// cli: command-line argument parsing.
+//
+// Build a `Command` with chained methods, then `parse` an argument list into
+// a `Parsed` value (or a `CliError`), or `run` it to print help/errors and
+// exit with the conventional status (0 for --help/--version, 2 for usage
+// errors).
+//
+//   let app = cli.command("greet", "Print a greeting")
+//       .flag_bool("shout", "s", "Upper-case the greeting")
+//       .flag_int("times", "n", 1, "How many times")
+//       .arg("name", "Who to greet")
+//   let p = cli.run(app, args)
+//   for _ in 0..p.get_int("times") { print("hello ${p.arg("name")}") }
+//
+// Supported syntax: `--name value`, `--name=value`, `-n value`, `-nvalue`,
+// `-n=value`, bundled short bools (`-abc`), `--no-<bool>`, `--` to end flag
+// parsing, subcommands (flags of enclosing commands stay valid after the
+// subcommand name), optional and variadic positionals, and `-h`/`--help`.
+
+/// The value type of a flag.
+enum Kind { Bool, Int, Float, Str }
+
+/// One flag. `short` is "" or a single character.
+struct Flag { name: string, short: string, kind: Kind, help: string, default: string, required: bool }
+
+/// One positional argument.
+struct Arg { name: string, help: string, required: bool, variadic: bool, default: string }
+
+/// A command (or subcommand) definition.
+struct Command {
+    name: string,
+    about: string,
+    version: string,
+    flags: list<Flag>,
+    args: list<Arg>,
+    subcommands: list<Command>,
+}
+
+/// The result of a successful parse.
+struct Parsed {
+    path: list<string>,
+    values: map<string, string>,
+    given: set<string>,
+    args: map<string, string>,
+    rest: list<string>,
+}
+
+/// Why parsing stopped. `code` is the exit status: 0 when help or the
+/// version was requested (`message` is then the text to print), 2 for a
+/// usage error. `command` is the full command path ("git remote add") and
+/// `usage` its help text.
+struct CliError { code: int, message: string, command: string, usage: string }
+
+/// A new command with no flags or arguments.
+fn command(name: string, about: string) -> Command
+    requires name != ""
+{
+    return Command(name: name, about: about, version: "", flags: [], args: [], subcommands: [])
+}
+
+fn kind_name(k: Kind) -> string {
+    return match k {
+        Kind.Bool => "bool",
+        Kind.Int => "int",
+        Kind.Float => "float",
+        Kind.Str => "string",
+    }
+}
+
+fn valid_short(s: string) -> bool {
+    return s == "" || (len(s) == 1 && s != "-" && s != "=")
+}
+
+impl Command {
+    /// True when this command defines a flag with this long name.
+    fn has_flag(self, name: string) -> bool {
+        for f in self.flags {
+            if f.name == name {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// True when this command defines a flag with this one-letter name.
+    fn has_short(self, short: string) -> bool {
+        for f in self.flags {
+            if short != "" && f.short == short {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// True when the last positional is variadic (nothing may follow it).
+    fn has_rest(self) -> bool {
+        let n = len(self.args)
+        return n > 0 && self.args[n - 1].variadic
+    }
+
+    fn add_flag(self, f: Flag) -> Command {
+        let mut c: Command = copy(self)
+        c.flags.push(f)
+        return c
+    }
+
+    /// A boolean flag (false unless given).
+    fn flag_bool(self, name: string, short: string, help: string) -> Command
+        requires name != "" && !self.has_flag(name)
+        requires valid_short(short) && !self.has_short(short)
+    {
+        return self.add_flag(Flag(name: name, short: short, kind: Kind.Bool, help: help, default: "false", required: false))
+    }
+
+    /// An integer flag with a default.
+    fn flag_int(self, name: string, short: string, default: int, help: string) -> Command
+        requires name != "" && !self.has_flag(name)
+        requires valid_short(short) && !self.has_short(short)
+    {
+        return self.add_flag(Flag(name: name, short: short, kind: Kind.Int, help: help, default: str(default), required: false))
+    }
+
+    /// A floating-point flag with a default.
+    fn flag_float(self, name: string, short: string, default: float, help: string) -> Command
+        requires name != "" && !self.has_flag(name)
+        requires valid_short(short) && !self.has_short(short)
+    {
+        return self.add_flag(Flag(name: name, short: short, kind: Kind.Float, help: help, default: str(default), required: false))
+    }
+
+    /// A string flag with a default ("" for none; see `Parsed.has`).
+    fn flag_str(self, name: string, short: string, default: string, help: string) -> Command
+        requires name != "" && !self.has_flag(name)
+        requires valid_short(short) && !self.has_short(short)
+    {
+        return self.add_flag(Flag(name: name, short: short, kind: Kind.Str, help: help, default: default, required: false))
+    }
+
+    /// Marks an already defined (non-bool) flag as required.
+    fn require(self, name: string) -> Command
+        requires self.has_flag(name)
+    {
+        let mut c: Command = copy(self)
+        for i in 0..len(c.flags) {
+            if c.flags[i].name == name {
+                c.flags[i].required = true
+            }
+        }
+        return c
+    }
+
+    fn add_arg(self, a: Arg) -> Command {
+        let mut c: Command = copy(self)
+        c.args.push(a)
+        return c
+    }
+
+    /// A required positional argument.
+    fn arg(self, name: string, help: string) -> Command
+        requires name != "" && !self.has_rest()
+        requires len(self.subcommands) == 0
+    {
+        for a in self.args {
+            if !a.required {
+                throw "cli: required argument <${name}> cannot follow optional argument [${a.name}]"
+            }
+        }
+        return self.add_arg(Arg(name: name, help: help, required: true, variadic: false, default: ""))
+    }
+
+    /// An optional positional argument with a default.
+    fn opt_arg(self, name: string, default: string, help: string) -> Command
+        requires name != "" && !self.has_rest()
+        requires len(self.subcommands) == 0
+    {
+        return self.add_arg(Arg(name: name, help: help, required: false, variadic: false, default: default))
+    }
+
+    /// Collects every remaining positional (zero or more) into `Parsed.rest`.
+    fn rest_args(self, name: string, help: string) -> Command
+        requires name != "" && !self.has_rest()
+        requires len(self.subcommands) == 0
+    {
+        return self.add_arg(Arg(name: name, help: help, required: false, variadic: true, default: ""))
+    }
+
+    /// Adds a subcommand. A command has either subcommands or positionals.
+    fn sub(self, s: Command) -> Command
+        requires len(self.args) == 0
+    {
+        for existing_any in self.subcommands {
+            let existing: Command = existing_any // recursive field elements check as `any`
+            if existing.name == s.name {
+                throw "cli: duplicate subcommand ${s.name}"
+            }
+        }
+        let mut c: Command = copy(self)
+        c.subcommands.push(s)
+        return c
+    }
+
+    /// Enables `--version`, which prints "<name> <v>".
+    fn with_version(self, v: string) -> Command {
+        let mut c: Command = copy(self)
+        c.version = v
+        return c
+    }
+}
+
+impl Parsed {
+    /// The value of a bool flag.
+    fn get_bool(self, name: string) -> bool
+        requires self.values.has(name)
+    {
+        return (self.values[name] ?? "false") == "true"
+    }
+
+    /// The value of an int flag.
+    fn get_int(self, name: string) -> int
+        requires self.values.has(name)
+    {
+        return int(self.values[name] ?? "0")
+    }
+
+    /// The value of a float flag.
+    fn get_float(self, name: string) -> float
+        requires self.values.has(name)
+    {
+        return float(self.values[name] ?? "0")
+    }
+
+    /// The value of a string flag (or any flag, as text).
+    fn get_str(self, name: string) -> string
+        requires self.values.has(name)
+    {
+        return self.values[name] ?? ""
+    }
+
+    /// True when the flag was given on the command line (not defaulted).
+    fn has(self, name: string) -> bool {
+        return self.given.contains(name)
+    }
+
+    /// A named positional argument (its default when an optional one is absent).
+    fn arg(self, name: string) -> string
+        requires self.args.has(name)
+    {
+        return self.args[name] ?? ""
+    }
+
+    /// The selected subcommand path below the root, e.g. "remote add"; "" if none.
+    fn command(self) -> string {
+        let mut parts: list<string> = []
+        for i in 1..len(self.path) {
+            parts.push(self.path[i])
+        }
+        return parts.join(" ")
+    }
+}
+
+// ------------------------------------------------------------------ parsing
+
+fn chain_path(chain: list<Command>) -> string {
+    let mut names: list<string> = []
+    for c in chain {
+        names.push(c.name)
+    }
+    return names.join(" ")
+}
+
+fn usage_error(chain: list<Command>, msg: string) -> CliError {
+    return CliError(code: 2, message: msg, command: chain_path(chain), usage: help_for(chain))
+}
+
+fn help_request(chain: list<Command>, text: string) -> CliError {
+    return CliError(code: 0, message: text, command: chain_path(chain), usage: help_for(chain))
+}
+
+fn find_long(chain: list<Command>, name: string) -> Flag? {
+    let mut i = len(chain) - 1
+    while i >= 0 {
+        for f in chain[i].flags {
+            if f.name == name {
+                return some(f)
+            }
+        }
+        i -= 1
+    }
+    return none
+}
+
+fn find_short(chain: list<Command>, short: string) -> Flag? {
+    let mut i = len(chain) - 1
+    while i >= 0 {
+        for f in chain[i].flags {
+            if f.short == short {
+                return some(f)
+            }
+        }
+        i -= 1
+    }
+    return none
+}
+
+fn all_flag_names(chain: list<Command>) -> list<string> {
+    let mut out: list<string> = ["help"]
+    for c in chain {
+        for f in c.flags {
+            out.push(f.name)
+        }
+    }
+    return out
+}
+
+/// Levenshtein distance between two short strings.
+fn edit_distance(a: string, b: string) -> int
+    ensures result >= 0
+{
+    let x = a.chars()
+    let y = b.chars()
+    let mut prev: list<int> = []
+    for j in 0..(len(y) + 1) {
+        prev.push(j)
+    }
+    for i in 1..(len(x) + 1) {
+        let mut cur: list<int> = [i]
+        for j in 1..(len(y) + 1) {
+            let cost = if x[i - 1] == y[j - 1] { 0 } else { 1 }
+            let best = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            cur.push(best)
+        }
+        prev = cur
+    }
+    return prev[len(y)]
+}
+
+/// The closest candidate within edit distance 2, or "".
+fn suggest(word: string, candidates: list<string>) -> string {
+    let mut best = ""
+    let mut best_d = 3
+    for c in candidates {
+        let d = edit_distance(word, c)
+        if d < best_d {
+            best_d = d
+            best = c
+        }
+    }
+    return best
+}
+
+fn hint(word: string, candidates: list<string>, prefix: string) -> string {
+    let s = suggest(word, candidates)
+    if s == "" {
+        return ""
+    }
+    return " (did you mean ${prefix}${s}?)"
+}
+
+fn looks_negative_number(a: string) -> bool {
+    if len(a) < 2 || !a.starts_with("-") {
+        return false
+    }
+    let c = a[1:2]
+    return (c >= "0" && c <= "9") || c == "."
+}
+
+/// Checks a flag value against the flag's kind; returns "" or an error message.
+fn validate(f: Flag, value: string) -> string {
+    let shown = if f.short != "" { "-${f.short}/--${f.name}" } else { "--${f.name}" }
+    // (an if-chain rather than a `match` statement: see docs/packages.md, friction log)
+    if f.kind == Kind.Int {
+        try {
+            let _ = int(value)
+        } catch e {
+            return "invalid value \"${value}\" for ${shown}: expected an integer"
+        }
+    } else if f.kind == Kind.Float {
+        try {
+            let _ = float(value)
+        } catch e {
+            return "invalid value \"${value}\" for ${shown}: expected a number"
+        }
+    } else if f.kind == Kind.Bool {
+        if value != "true" && value != "false" {
+            return "invalid value \"${value}\" for ${shown}: expected true or false"
+        }
+    }
+    return ""
+}
+
+fn normalize_bool(v: string) -> string {
+    let l = v.lower()
+    if l == "true" || l == "1" || l == "yes" || l == "on" {
+        return "true"
+    }
+    if l == "false" || l == "0" || l == "no" || l == "off" {
+        return "false"
+    }
+    return v
+}
+
+/// Parses argv (without the program name) against cmd.
+fn parse(cmd: Command, argv: list<string>) -> Result<Parsed, CliError> {
+    let mut chain: list<Command> = [cmd]
+    let mut path: list<string> = [cmd.name]
+    let mut values: map<string, string> = {}
+    let mut given: set<string> = set()
+    let mut positionals: list<string> = []
+    let mut only_pos = false
+    let mut i = 0
+    let n = len(argv)
+    while i < n {
+        let a = argv[i]
+        let cur = chain[len(chain) - 1]
+        if !only_pos && a == "--" {
+            only_pos = true
+            i += 1
+            continue
+        }
+        if !only_pos && a.starts_with("--") {
+            let body = a[2:]
+            let parts = body.split("=")
+            let name = parts[0]
+            let has_inline = len(parts) > 1
+            let inline = if has_inline { body[len(name) + 1:] } else { "" }
+            if name == "help" {
+                return err(help_request(chain, help_for(chain)))
+            }
+            if name == "version" && cmd.version != "" && !has_inline {
+                return err(help_request(chain, "${cmd.name} ${cmd.version}"))
+            }
+            let mut value = ""
+            let mut flag = find_long(chain, name)
+            if flag.is_none() && name.starts_with("no-") {
+                let base = find_long(chain, name[3:])
+                if base.is_some() && base.unwrap().kind == Kind.Bool && !has_inline {
+                    flag = base
+                    value = "false"
+                }
+            }
+            if flag.is_none() {
+                return err(usage_error(chain, "unknown flag --${name}" + hint(name, all_flag_names(chain), "--")))
+            }
+            let f = flag.unwrap()
+            if value == "" {
+                if f.kind == Kind.Bool {
+                    value = if has_inline { normalize_bool(inline) } else { "true" }
+                } else if has_inline {
+                    value = inline
+                } else if i + 1 < n {
+                    i += 1
+                    value = argv[i]
+                } else {
+                    return err(usage_error(chain, "flag --${name} needs a ${kind_name(f.kind)} value"))
+                }
+            }
+            let problem = validate(f, value)
+            if problem != "" {
+                return err(usage_error(chain, problem))
+            }
+            values[f.name] = value
+            given.add(f.name)
+            i += 1
+            continue
+        }
+        let short_flag = a.starts_with("-") && len(a) > 1 && !only_pos
+        if short_flag && !(looks_negative_number(a) && find_short(chain, a[1:2]).is_none()) {
+            let cs = a.chars()
+            let mut j = 1
+            while j < len(cs) {
+                let ch = cs[j]
+                let found = find_short(chain, ch)
+                if found.is_none() {
+                    if ch == "h" {
+                        return err(help_request(chain, help_for(chain)))
+                    }
+                    return err(usage_error(chain, "unknown flag -${ch} in ${a}"))
+                }
+                let f = found.unwrap()
+                if f.kind == Kind.Bool {
+                    values[f.name] = "true"
+                    given.add(f.name)
+                    j += 1
+                    continue
+                }
+                let mut value = a[j + 1:]
+                if value.starts_with("=") {
+                    value = value[1:]
+                }
+                if value == "" {
+                    if i + 1 < n {
+                        i += 1
+                        value = argv[i]
+                    } else {
+                        return err(usage_error(chain, "flag -${ch} needs a ${kind_name(f.kind)} value"))
+                    }
+                }
+                let problem = validate(f, value)
+                if problem != "" {
+                    return err(usage_error(chain, problem))
+                }
+                values[f.name] = value
+                given.add(f.name)
+                j = len(cs)
+            }
+            i += 1
+            continue
+        }
+        // a positional, or a subcommand name
+        if len(cur.subcommands) > 0 && len(positionals) == 0 {
+            let mut found = false
+            for s_any in cur.subcommands {
+                let s: Command = s_any // recursive field elements check as `any`
+                if s.name == a {
+                    chain.push(s)
+                    path.push(a)
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                let mut names: list<string> = []
+                for s_any in cur.subcommands {
+                    let s: Command = s_any // recursive field elements check as `any`
+                    names.push(s.name)
+                }
+                return err(usage_error(chain, "unknown command \"${a}\"" + hint(a, names, "")))
+            }
+            i += 1
+            continue
+        }
+        positionals.push(a)
+        i += 1
+    }
+
+    let leaf = chain[len(chain) - 1]
+    if len(leaf.subcommands) > 0 {
+        return err(usage_error(chain, "missing command"))
+    }
+    // positionals
+    let mut args: map<string, string> = {}
+    let mut rest: list<string> = []
+    let mut k = 0
+    for a in leaf.args {
+        if a.variadic {
+            while k < len(positionals) {
+                rest.push(positionals[k])
+                k += 1
+            }
+        } else if k < len(positionals) {
+            args[a.name] = positionals[k]
+            k += 1
+        } else if a.required {
+            return err(usage_error(chain, "missing argument <${a.name}>"))
+        } else {
+            args[a.name] = a.default
+        }
+    }
+    if k < len(positionals) {
+        return err(usage_error(chain, "unexpected argument \"${positionals[k]}\""))
+    }
+    // required flags and defaults
+    for c in chain {
+        for f in c.flags {
+            if !given.contains(f.name) {
+                if f.required {
+                    return err(usage_error(chain, "missing required flag --${f.name}"))
+                }
+                values[f.name] = f.default
+            }
+        }
+    }
+    return ok(Parsed(path: path, values: values, given: given, args: args, rest: rest))
+}
+
+/// Parses argv; on --help/--version prints the text and exits 0, on a usage
+/// error prints "error: ..." and a pointer to --help to stderr and exits 2.
+fn run(cmd: Command, argv: list<string>) -> Parsed {
+    let r = parse(cmd, argv)
+    if r.is_ok() {
+        return r.unwrap()
+    }
+    let e = match r {
+        Ok(_) => CliError(code: 0, message: "", command: "", usage: ""),
+        Err(x) => x,
+    }
+    if e.code == 0 {
+        print(e.message)
+    } else {
+        eprint("error: ${e.message}")
+        eprint("Run '${e.command} --help' for usage.")
+    }
+    exit(e.code)
+    throw "unreachable"
+}
+
+// ------------------------------------------------------------------ help
+
+fn pad(s: string, width: int) -> string {
+    if len(s) >= width {
+        return s
+    }
+    return s + " ".repeat(width - len(s))
+}
+
+fn flag_label(f: Flag) -> string {
+    let short = if f.short != "" { "-${f.short}, " } else { "    " }
+    let value = match f.kind {
+        Kind.Bool => "",
+        Kind.Int => " <int>",
+        Kind.Float => " <float>",
+        Kind.Str => " <string>",
+    }
+    return "${short}--${f.name}${value}"
+}
+
+fn flag_note(f: Flag) -> string {
+    if f.required {
+        return " (required)"
+    }
+    if f.kind == Kind.Bool || f.default == "" {
+        return ""
+    }
+    return " (default: ${f.default})"
+}
+
+/// The help text for the last command in chain (enclosing commands' flags
+/// are listed as global flags).
+fn help_for(chain: list<Command>) -> string
+    requires len(chain) > 0
+{
+    let leaf = chain[len(chain) - 1]
+    let mut names: list<string> = []
+    for c in chain {
+        names.push(c.name)
+    }
+    let full = names.join(" ")
+    let mut lines: list<string> = []
+    if leaf.about != "" {
+        lines.push("${full} - ${leaf.about}")
+    } else {
+        lines.push(full)
+    }
+    lines.push("")
+    let mut usage = "Usage: ${full} [flags]"
+    if len(leaf.subcommands) > 0 {
+        usage += " <command>"
+    }
+    for a in leaf.args {
+        if a.variadic {
+            usage += " [${a.name}...]"
+        } else if a.required {
+            usage += " <${a.name}>"
+        } else {
+            usage += " [${a.name}]"
+        }
+    }
+    lines.push(usage)
+
+    // collect rows first so every section aligns on one column
+    let mut width = 8
+    for s_any in leaf.subcommands {
+        let s: Command = s_any // recursive field elements check as `any`
+        width = max(width, len(s.name) + 2)
+    }
+    for a in leaf.args {
+        width = max(width, len(a.name) + 5)
+    }
+    for c in chain {
+        for f in c.flags {
+            width = max(width, len(flag_label(f)) + 2)
+        }
+    }
+
+    if len(leaf.subcommands) > 0 {
+        lines.push("")
+        lines.push("Commands:")
+        for s_any in leaf.subcommands {
+            let s: Command = s_any // recursive field elements check as `any`
+            lines.push("  " + pad(s.name, width) + s.about)
+        }
+    }
+    if len(leaf.args) > 0 {
+        lines.push("")
+        lines.push("Arguments:")
+        for a in leaf.args {
+            let label = if a.variadic { "${a.name}..." } else if a.required { "<${a.name}>" } else { "[${a.name}]" }
+            let note = if !a.required && !a.variadic && a.default != "" { " (default: ${a.default})" } else { "" }
+            lines.push("  " + pad(label, width) + a.help + note)
+        }
+    }
+    lines.push("")
+    lines.push("Flags:")
+    for f in leaf.flags {
+        lines.push("  " + pad(flag_label(f), width) + f.help + flag_note(f))
+    }
+    let help_short = if find_short(chain, "h").is_none() { "-h, " } else { "    " }
+    lines.push("  " + pad("${help_short}--help", width) + "Show this help")
+    if chain[0].version != "" && len(chain) == 1 {
+        lines.push("  " + pad("    --version", width) + "Show the version")
+    }
+    if len(chain) > 1 {
+        let mut globals: list<string> = []
+        for ci in 0..(len(chain) - 1) {
+            for f in chain[ci].flags {
+                globals.push("  " + pad(flag_label(f), width) + f.help + flag_note(f))
+            }
+        }
+        if len(globals) > 0 {
+            lines.push("")
+            lines.push("Global flags:")
+            for g in globals {
+                lines.push(g)
+            }
+        }
+    }
+    if len(leaf.subcommands) > 0 {
+        lines.push("")
+        lines.push("Run '${full} <command> --help' for more about a command.")
+    }
+    return lines.join("\n")
+}
+
+/// The help text for a command.
+fn help(cmd: Command) -> string {
+    return help_for([cmd])
+}

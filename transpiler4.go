@@ -208,6 +208,7 @@ func (t *transpiler) genExprStmtForm(e Expr) {
 	case *MatchExpr:
 		tmp := t.temp()
 		t.emit("var " + tmp + " any")
+		t.emit("_ = " + tmp) // statement form: the value is discarded
 		t.genMatchAssign(ex, tmp, tAny)
 	}
 }

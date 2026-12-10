@@ -1,0 +1,367 @@
+// router: an HTTP router on top of the `http` module.
+//
+//   let app = router.new()
+//       .get("/users/:id", fn(req: Request) -> Response {
+//           return router.json_response(200, {"id": req.params["id"] ?? ""})
+//       })
+//       .post("/files/*path", upload)
+//       .use(router.logger_middleware)
+//   let srv = router.serve(app, "127.0.0.1:8080")
+//
+// Patterns are matched segment by segment: a literal matches itself,
+// `:name` matches any one non-empty segment and `*name` (last only) matches
+// the rest of the path, possibly empty. When several routes match, the most
+// specific wins (literal > parameter > wildcard, left to right). A path that
+// matches some route but not with the request's method gets 405 with an
+// Allow header; no match at all gets 404. HEAD falls back to GET routes.
+// A handler that throws produces a 500 JSON error.
+//
+// `dispatch(router, request)` is a pure function from a `Request` to a
+// `Response`, so applications are tested without opening sockets.
+
+import "http"
+import "json"
+import "url"
+
+/// An incoming request. `params` holds the values bound by the route
+/// pattern; `query` the decoded query string.
+struct Request {
+    method: string,
+    path: string,
+    query: map<string, string>,
+    headers: map<string, string>,
+    body: string,
+    params: map<string, string>,
+}
+
+/// An outgoing response.
+struct Response { status: int, headers: map<string, string>, body: string }
+
+/// One registered route.
+struct Route { method: string, pattern: string, segs: list<string>, handler: fn(Request) -> Response }
+
+/// A route table plus a middleware chain (outermost first).
+struct Router {
+    routes: list<Route>,
+    middleware: list<fn(Request, fn(Request) -> Response) -> Response>,
+}
+
+// ------------------------------------------------------------ requests
+
+/// Splits a path into its non-empty segments. Cached: servers see the same
+/// few paths over and over.
+@memo(lru = 512)
+fn split_path(path: string) -> list<string> {
+    let mut out: list<string> = []
+    for s in path.split("/") {
+        if s != "" {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+fn decode_query(q: string) -> map<string, string> {
+    let mut out: map<string, string> = {}
+    if q == "" {
+        return out
+    }
+    let raw = url.decode_query(q)
+    for k in raw.keys() {
+        out[k] = str(raw[k] ?? "")
+    }
+    return out
+}
+
+/// A request for `target` ("/path?query"), with no headers.
+fn request(method: string, target: string, body: string) -> Request
+    requires method != ""
+    requires target.starts_with("/")
+{
+    let parts = target.split("?")
+    let path = parts[0]
+    let q = if len(parts) > 1 { target[len(path) + 1:] } else { "" }
+    return Request(method: method.upper(), path: path, query: decode_query(q), headers: {}, body: body, params: {})
+}
+
+/// A copy of req with one more header (names are case-insensitive; they are
+/// stored lower-case).
+fn with_header(req: Request, name: string, value: string) -> Request {
+    let mut r: Request = copy(req)
+    r.headers[name.lower()] = value
+    return r
+}
+
+/// The value of a header, or "" (case-insensitive).
+fn header(req: Request, name: string) -> string {
+    return req.headers[name.lower()] ?? ""
+}
+
+/// Converts a request from `http.listen` into a router `Request`.
+fn from_http(req) -> Request {
+    let mut headers: map<string, string> = {}
+    for k in req.headers.keys() {
+        headers[str(k).lower()] = str(req.headers[k] ?? "")
+    }
+    // the http module passes the path without its query string
+    return Request(method: req.method, path: req.path, query: {}, headers: headers, body: req.body, params: {})
+}
+
+// ------------------------------------------------------------ responses
+
+/// A response with a body and no headers.
+fn response(status: int, body: string) -> Response
+    requires status >= 100 && status <= 999
+{
+    return Response(status: status, headers: {}, body: body)
+}
+
+/// A text/plain response.
+fn text(status: int, body: string) -> Response
+    requires status >= 100 && status <= 999
+{
+    return Response(status: status, headers: {"Content-Type": "text/plain; charset=utf-8"}, body: body)
+}
+
+/// An application/json response with `value` encoded by the json module.
+fn json_response(status: int, value) -> Response
+    requires status >= 100 && status <= 999
+{
+    return Response(status: status, headers: {"Content-Type": "application/json"}, body: json.stringify(value))
+}
+
+/// A JSON error body: {"error": message, "status": status}.
+fn error_json(status: int, message: string) -> Response {
+    return json_response(status, {"error": message, "status": status})
+}
+
+/// A copy of resp with one more header.
+fn set_header(resp: Response, name: string, value: string) -> Response {
+    let mut r: Response = copy(resp)
+    r.headers[name] = value
+    return r
+}
+
+/// Converts a router `Response` into an `http.response` value.
+fn to_http(resp: Response) {
+    return http.response(resp.status, resp.body, resp.headers)
+}
+
+// ------------------------------------------------------------ building
+
+/// An empty router.
+fn new() -> Router {
+    return Router(routes: [], middleware: [])
+}
+
+fn valid_pattern(pattern: string) -> bool {
+    if !pattern.starts_with("/") {
+        return false
+    }
+    let segs = split_path(pattern)
+    for i in 0..len(segs) {
+        let s = segs[i]
+        if (s == ":" || s == "*") {
+            return false
+        }
+        if s.starts_with("*") && i != len(segs) - 1 {
+            return false
+        }
+    }
+    return true
+}
+
+impl Router {
+    /// Registers handler for method and pattern.
+    fn handle(self, method: string, pattern: string, handler: fn(Request) -> Response) -> Router
+        requires method != ""
+        requires valid_pattern(pattern)
+    {
+        let mut r: Router = copy(self)
+        r.routes.push(Route(method: method.upper(), pattern: pattern, segs: split_path(pattern), handler: handler))
+        return r
+    }
+
+    fn get(self, pattern: string, handler: fn(Request) -> Response) -> Router {
+        return self.handle("GET", pattern, handler)
+    }
+
+    fn post(self, pattern: string, handler: fn(Request) -> Response) -> Router {
+        return self.handle("POST", pattern, handler)
+    }
+
+    fn put(self, pattern: string, handler: fn(Request) -> Response) -> Router {
+        return self.handle("PUT", pattern, handler)
+    }
+
+    fn patch(self, pattern: string, handler: fn(Request) -> Response) -> Router {
+        return self.handle("PATCH", pattern, handler)
+    }
+
+    fn delete(self, pattern: string, handler: fn(Request) -> Response) -> Router {
+        return self.handle("DELETE", pattern, handler)
+    }
+
+    /// Adds a middleware. The first one added is the outermost: it sees the
+    /// request first and the response last.
+    fn use(self, mw: fn(Request, fn(Request) -> Response) -> Response) -> Router {
+        let mut r: Router = copy(self)
+        r.middleware.push(mw)
+        return r
+    }
+}
+
+// ------------------------------------------------------------ matching
+
+/// How well segs matches the route: -1 for no match, else a score where
+/// each literal segment counts 3, a parameter 2 and a wildcard 1, weighted
+/// so that earlier segments dominate.
+fn match_score(route: Route, segs: list<string>) -> int {
+    let n = len(route.segs)
+    let mut score = 0
+    for i in 0..n {
+        let p = route.segs[i]
+        if p.starts_with("*") {
+            return score * 4 + 1
+        }
+        if i >= len(segs) {
+            return -1
+        }
+        if p.starts_with(":") {
+            score = score * 4 + 2
+        } else if p == segs[i] {
+            score = score * 4 + 3
+        } else {
+            return -1
+        }
+    }
+    if len(segs) != n {
+        return -1
+    }
+    return score
+}
+
+fn bind_params(route: Route, segs: list<string>) -> map<string, string> {
+    let mut params: map<string, string> = {}
+    for i in 0..len(route.segs) {
+        let p = route.segs[i]
+        if p.starts_with("*") {
+            let mut rest: list<string> = []
+            for j in i..len(segs) {
+                rest.push(segs[j])
+            }
+            params[p[1:]] = rest.join("/")
+            return params
+        }
+        if p.starts_with(":") {
+            params[p[1:]] = segs[i]
+        }
+    }
+    return params
+}
+
+/// The index of the best route for method and path, or -1; `allowed` gets
+/// the methods of every route whose pattern matches the path.
+fn find_route(routes: list<Route>, method: string, segs: list<string>, allowed: &mut list<string>) -> int {
+    let mut best = -1
+    let mut best_score = -1
+    let mut fallback = -1
+    let mut fallback_score = -1
+    for i in 0..len(routes) {
+        let r = routes[i]
+        let s = match_score(r, segs)
+        if s < 0 {
+            continue
+        }
+        if !allowed.contains(r.method) {
+            allowed.push(r.method)
+        }
+        if r.method == method && s > best_score {
+            best = i
+            best_score = s
+        }
+        if method == "HEAD" && r.method == "GET" && s > fallback_score {
+            fallback = i
+            fallback_score = s
+        }
+    }
+    if best < 0 {
+        return fallback
+    }
+    return best
+}
+
+fn route_request(routes: list<Route>, req: Request) -> Response {
+    let segs = split_path(req.path)
+    let mut allowed: list<string> = []
+    let idx = find_route(routes, req.method, segs, &mut allowed)
+    if idx < 0 {
+        if len(allowed) == 0 {
+            return error_json(404, "not found: ${req.path}")
+        }
+        if allowed.contains("GET") && !allowed.contains("HEAD") {
+            allowed.push("HEAD")
+        }
+        let resp = error_json(405, "method ${req.method} not allowed for ${req.path}")
+        return set_header(resp, "Allow", allowed.join(", "))
+    }
+    let route = routes[idx]
+    let mut bound: Request = copy(req)
+    bound.params = bind_params(route, segs)
+    let h = route.handler
+    let resp = h(bound)
+    if req.method == "HEAD" {
+        let mut head: Response = copy(resp)
+        head.body = ""
+        return head
+    }
+    return resp
+}
+
+fn run_chain(mws: list<fn(Request, fn(Request) -> Response) -> Response>, i: int, routes: list<Route>, req: Request) -> Response {
+    if i >= len(mws) {
+        return route_request(routes, req)
+    }
+    let mw = mws[i]
+    return mw(req, fn(next_req: Request) -> Response {
+        return run_chain(mws, i + 1, routes, next_req)
+    })
+}
+
+/// Runs the middleware chain and the matching handler for req. Never
+/// throws: an error anywhere becomes a 500 JSON response.
+fn dispatch(rt: Router, req: Request) -> Response {
+    let mut resp = response(500, "")
+    try {
+        resp = run_chain(rt.middleware, 0, rt.routes, req)
+    } catch e {
+        resp = error_json(500, "internal server error: " + str(e))
+    }
+    return resp
+}
+
+/// Starts an HTTP server for rt on addr ("127.0.0.1:0" picks a free port;
+/// call `.addr()` on the result to find it, `.close()` to stop).
+fn serve(rt: Router, addr: string) {
+    return http.listen(addr, fn(raw) {
+        return to_http(dispatch(rt, from_http(raw)))
+    })
+}
+
+// ------------------------------------------------------------ middleware
+
+/// Logs one line per request to stderr: "GET /path -> 200".
+fn logger_middleware(req: Request, next: fn(Request) -> Response) -> Response {
+    let resp = next(req)
+    eprint("${req.method} ${req.path} -> ${resp.status}")
+    return resp
+}
+
+/// Answers requests whose Content-Type is not JSON with 415 when they carry
+/// a body; others pass through.
+fn require_json(req: Request, next: fn(Request) -> Response) -> Response {
+    if req.body != "" && !header(req, "content-type").starts_with("application/json") {
+        return error_json(415, "expected application/json")
+    }
+    return next(req)
+}

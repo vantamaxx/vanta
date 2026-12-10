@@ -2702,6 +2702,7 @@ func pF2I(f float64) int64 {
 	return int64(f)
 }
 func pMathPow(a, b any) any  { return math.Pow(vAsFloat64(a), vAsFloat64(b)) }
+func pMathAtan2(a, b any) any { return math.Atan2(vAsFloat64(a), vAsFloat64(b)) }
 func pMathSin(v any) any     { return math.Sin(vAsFloat64(v)) }
 func pMathCos(v any) any     { return math.Cos(vAsFloat64(v)) }
 func pMathTan(v any) any     { return math.Tan(vAsFloat64(v)) }

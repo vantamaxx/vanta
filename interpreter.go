@@ -1013,7 +1013,19 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 					},
 				}
 			}
-			cell := it.evalExpr(ex.Expr, env)
+			var cell Value
+			if ix, ok := ex.Expr.(*IndexExpr); ok {
+				obj, idx := it.evalExpr(ix.Obj, env), it.evalExpr(ix.Index, env)
+				if boundsOracle != nil {
+					boundsOracle(ix, obj, idx)
+				}
+				if r := elemRef(obj, idx, isMut, ix.GetSpan()); r != nil {
+					return r
+				}
+				cell = indexValue(obj, idx, ix.GetSpan())
+			} else {
+				cell = it.evalExpr(ex.Expr, env)
+			}
 			return &VRef{
 				Mut: isMut,
 				Get: func() Value { return cell },
@@ -1052,6 +1064,9 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 	case *IndexExpr:
 		obj := it.evalExpr(ex.Obj, env)
 		idx := it.evalExpr(ex.Index, env)
+		if boundsOracle != nil {
+			boundsOracle(ex, obj, idx)
+		}
 		return indexValue(obj, idx, ex.GetSpan())
 	case *SliceExpr:
 		obj := it.evalExpr(ex.Obj, env)
@@ -1299,6 +1314,9 @@ func (it *Interpreter) evalAssign(ex *AssignExpr, env *Env) Value {
 	case *IndexExpr:
 		obj := it.evalExpr(tgt.Obj, env)
 		idx := it.evalExpr(tgt.Index, env)
+		if boundsOracle != nil {
+			boundsOracle(tgt, obj, idx)
+		}
 		setIndexValue(obj, idx, val, ex.GetSpan())
 		return val
 	case *FieldExpr:
@@ -1326,12 +1344,22 @@ func (it *Interpreter) evalTarget(e Expr, env *Env) Value {
 			panic(rtErr(ex.GetSpan(), "cannot dereference %s", typeNameOf(rv)))
 		}
 	case *IndexExpr:
-		return indexValue(it.evalExpr(ex.Obj, env), it.evalExpr(ex.Index, env), ex.GetSpan())
+		obj, idx := it.evalExpr(ex.Obj, env), it.evalExpr(ex.Index, env)
+		if boundsOracle != nil {
+			boundsOracle(ex, obj, idx)
+		}
+		return indexValue(obj, idx, ex.GetSpan())
 	case *FieldExpr:
 		return it.evalField(ex, env)
 	}
 	panic(rtErr(e.GetSpan(), "invalid assignment target"))
 }
+
+// boundsOracle, when set (tests only), observes every list/array index the
+// interpreter evaluates, before the access is checked. The verifier's
+// soundness tests use it to catch an index the static verifier claimed to be
+// in range that is not.
+var boundsOracle func(ix *IndexExpr, obj, idx Value)
 
 func indexValue(obj, idx Value, span Span) Value {
 	obj = unwrapRef(obj)

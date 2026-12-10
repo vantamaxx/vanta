@@ -156,7 +156,6 @@ func transpileProgram(prog []Stmt, file string, testNames []string) (src string,
 		m := t.mods[qi]
 		t.prescanImports(m)
 	}
-	_ = mainMod
 	var gen strings.Builder
 	// per-module: structs, vars, fns, methods, init
 	for _, m := range t.mods {
@@ -191,6 +190,7 @@ func main() {
 		mb.WriteString("\tif __fails > 0 { os.Exit(1) }\n}\n")
 		gen.WriteString(mb.String())
 	}
+	bceFlushReport(mainMod.chk.Verify, "--native")
 	return nativePrelude + nativeOptionPrelude + nativePreludeParity + gen.String(), nil
 }
 

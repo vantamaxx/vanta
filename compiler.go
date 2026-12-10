@@ -139,6 +139,7 @@ const (
 	OpJumpIfBreakSig // peek: jump if a `break` signal (*VLoopSignal) left a match wrapper
 	OpJumpIfContSig  // peek: jump if a `continue` signal left a match wrapper
 	OpTruncStack     // arg=n: drop the temporaries above the frame's first n slots
+	OpMakeIndexRef   // arg=mut; pop index, pop container, push *VRef to the element
 )
 
 // ---------- Program ----------
@@ -1858,6 +1859,14 @@ func (c *Compiler) compileExprInner(e Expr) {
 					c.program.mutGlobals[idx] = true
 				}
 				c.emit(OpMakeGlobalRef, (idx<<1)|mutBit, span)
+				return
+			}
+			if ix, ok := ex.Expr.(*IndexExpr); ok {
+				// a reference to a list/array element reads and writes the
+				// element in place (see elemRef)
+				c.compileExpr(ix.Obj)
+				c.compileExpr(ix.Index)
+				c.emit(OpMakeIndexRef, mutBit, span)
 				return
 			}
 			c.compileExpr(ex.Expr)

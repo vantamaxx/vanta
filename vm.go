@@ -1373,6 +1373,21 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				Get: func() Value { return vm.getGlobal(gidx) },
 				Set: func(nv Value) { vm.setGlobal(gidx, nv) },
 			}))
+		case OpMakeIndexRef:
+			isMut := (instr.Arg & 1) == 1
+			idx := vm.pop()
+			obj := vm.pop()
+			f.IP = ip
+			if r := elemRef(obj, idx, isMut, vm.spanAtIP(f, ip)); r != nil {
+				vm.pushVal(vmObj(r))
+				break
+			}
+			cell := indexValue(obj, idx, vm.spanAtIP(f, ip))
+			vm.pushVal(vmObj(&VRef{
+				Mut: isMut,
+				Get: func() Value { return cell },
+				Set: func(nv Value) { cell = nv },
+			}))
 		case OpMakeCellRef:
 			isMut := (instr.Arg & 1) == 1
 			cell := vm.pop()

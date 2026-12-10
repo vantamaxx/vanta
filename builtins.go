@@ -1976,6 +1976,20 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 		})
 		members["max"] = builtinValues()["max"]
 		members["min"] = builtinValues()["min"]
+		members["atan2"] = bi("math.atan2", func(c *CallCtx, args []Value) (Value, error) {
+			if err := needArgs("atan2", args, 2); err != nil {
+				return nil, err
+			}
+			y, err := needNumFloat(args[0], "atan2 y")
+			if err != nil {
+				return nil, err
+			}
+			x, err := needNumFloat(args[1], "atan2 x")
+			if err != nil {
+				return nil, err
+			}
+			return math.Atan2(y, x), nil
+		})
 	case "strings":
 		s1 := func(n string, f func(string) string) {
 			members[n] = bi("strings."+n, func(c *CallCtx, args []Value) (Value, error) {

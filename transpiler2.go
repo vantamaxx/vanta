@@ -826,6 +826,11 @@ func (t *transpiler) genExprInner(e Expr) string {
 						isMut, vi.goName, vi.goName, t.convert("__v", tAny, vi.typ))
 				}
 			}
+			if ix, ok := ex.Expr.(*IndexExpr); ok {
+				if code := t.nativeElemRef(ix, isMut); code != "" {
+					return code
+				}
+			}
 			code := t.genExpr(ex.Expr)
 			return fmt.Sprintf("(func() *VRef { __cell := any(%s); return &VRef{Mut: %v, Get: func() any { return __cell }, Set: func(__v any) { __cell = __v }} })()", code, isMut)
 		}
@@ -869,6 +874,9 @@ func (t *transpiler) genExprInner(e Expr) string {
 			if ot := t.typesOf(ex.Obj); ot != nil && ot.Kind == "array" {
 				oc := t.genExpr(ex.Obj)
 				ic := t.genExpr(ex.Index)
+				if acc := t.nativeIndexRead(ex, oc, ic, ot.Name); acc != "" {
+					return acc
+				}
 				switch ot.Name {
 				case "i64":
 					return "pIdxI64(" + oc + ", " + ic + ")"

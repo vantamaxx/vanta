@@ -483,7 +483,7 @@ func (c *Checker) aliasMutate(x *sym, m int, wild bool, span Span, what string) 
 			if p.dOther < lo {
 				lo = p.dOther
 			}
-			if wild || m >= lo {
+			if (wild || m >= lo) && !c.aliasSlotStore {
 				c.poison(x, span, fmt.Sprintf("a value it holds more than once was modified through one of its places%s", what))
 			}
 			continue
@@ -500,7 +500,9 @@ func (c *Checker) aliasMutate(x *sym, m int, wild bool, span Span, what string) 
 				}
 			}
 		}
-		c.poison(p.other, span, fmt.Sprintf("the value it shares with '%s' was modified%s", x.name, what))
+		if !c.aliasSlotStore {
+			c.poison(p.other, span, fmt.Sprintf("the value it shares with '%s' was modified%s", x.name, what))
+		}
 		for _, f := range c.frames {
 			if _, isX := f.end(x); isX {
 				continue
@@ -599,7 +601,29 @@ func (c *Checker) aliasNoteMutation(place Expr, sy *sym, span Span, kind mutKind
 			return
 		}
 	}
+	if !viaRef && kind == mutPlace && listSlotStore(place, c.exprT) {
+		// Overwriting one element of a list writes into its shared
+		// buffer, which every name sharing the list sees on every
+		// backend (interp/VM/native share the object, --opt shares the
+		// buffer behind copied headers). Partners therefore stay
+		// usable; summary events and extShare errors are still raised.
+		c.aliasSlotStore = true
+		c.aliasMutate(sy, m, wild, span, how)
+		c.aliasSlotStore = false
+		return
+	}
 	c.aliasMutate(sy, m, wild, span, how)
+}
+
+// listSlotStore: place is x[i] (or a deeper place ending in [i]) where x has
+// list type, so the mutation only replaces one slot of the list's buffer.
+func listSlotStore(place Expr, types map[Expr]*VType) bool {
+	ix, ok := place.(*IndexExpr)
+	if !ok {
+		return false
+	}
+	t := types[ix.Obj]
+	return t != nil && t.Kind == "list"
 }
 
 // ---------- alias roots of expressions ----------
@@ -942,8 +966,8 @@ func (c *Checker) aliasAssign(ex *AssignExpr, s *scope) {
 		c.bindRoots(sy, rest, span)
 		return
 	}
-	if len(roots) == 0 {
-		return
+	if len(roots) == 0 || c.elem.swap[ex] {
+		return // (a recognised swap stores no value twice: see markSwaps)
 	}
 	root, _, _ := placeRoot(ex.Target)
 	if root == nil {

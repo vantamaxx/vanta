@@ -510,7 +510,7 @@ func (s *scope) addBorrowField(target, holder *sym, mutable bool, field string, 
 }
 
 func fieldsOverlap(a, b string) bool {
-	if a == "" || b == "" || a == b {
+	if a == "" || b == "" || a == b || isElemTok(a) || isElemTok(b) {
 		return true
 	}
 	return strings.HasPrefix(a, b+".") || strings.HasPrefix(b, a+".")
@@ -687,34 +687,36 @@ type Checker struct {
 	// option flow narrowing (option_sema.go): variables currently known to
 	// be present, uses of narrowed variables (-> the variable's option type),
 	// and names some function or closure assigns from outside its body
-	narrowed      map[*sym]*VType
-	narrowUses    map[Expr]*VType
-	capAssigned   map[string]bool
-	keepOption    Expr               // receiver of an option method: not narrowed
-	optCalls      map[*CallExpr]bool // o?.m() calls on an option receiver
-	fnScope       map[*FnDecl]*scope
-	modScope      map[*VType]*scope // imported file module -> its top-level scope
-	callResolved  bool              // the call being processed resolved to a checked body
-	patMoveBinds  int               // move-only pattern bindings created by the current match
-	spawnFrames   []*spawnFrame
-	fieldReadSym  *sym
-	fieldReadPath string
-	exprFnTargets map[Expr][]*sbTarget
-	stmtPos       map[Expr]bool
-	allowAnyIf    bool
-	fnParamHints  []*VType
-	LinkLibs      []string
-	Headers       []string
-	IncludeDirs   []string
-	Verify        *VerifyInfo
-	stdMods       map[*VType]bool // module types of imported stdlib modules (members are exact)
-	shadowDone    map[*ImportStmt]bool
-	patNameDone   map[*PatVar]bool
-	modTypes      map[string]*importedTypes // import alias -> the types it exports (qualified type names)
-	qualDone      map[*TypeExpr]bool
-	fibers        *fiberState     // spawn captures borrowed by live fibers (spawn_borrow.go)
-	externTypes   map[string]bool // opaque C handle types from `extern type Name`
-	externSig     int             // > 0 while resolving an extern fn signature
+	narrowed       map[*sym]*VType
+	narrowUses     map[Expr]*VType
+	capAssigned    map[string]bool
+	keepOption     Expr               // receiver of an option method: not narrowed
+	optCalls       map[*CallExpr]bool // o?.m() calls on an option receiver
+	fnScope        map[*FnDecl]*scope
+	modScope       map[*VType]*scope // imported file module -> its top-level scope
+	callResolved   bool              // the call being processed resolved to a checked body
+	patMoveBinds   int               // move-only pattern bindings created by the current match
+	spawnFrames    []*spawnFrame
+	fieldReadSym   *sym
+	fieldReadPath  string
+	exprFnTargets  map[Expr][]*sbTarget
+	stmtPos        map[Expr]bool
+	allowAnyIf     bool
+	fnParamHints   []*VType
+	LinkLibs       []string
+	Headers        []string
+	IncludeDirs    []string
+	Verify         *VerifyInfo
+	stdMods        map[*VType]bool // module types of imported stdlib modules (members are exact)
+	shadowDone     map[*ImportStmt]bool
+	patNameDone    map[*PatVar]bool
+	modTypes       map[string]*importedTypes // import alias -> the types it exports (qualified type names)
+	qualDone       map[*TypeExpr]bool
+	fibers         *fiberState     // spawn captures borrowed by live fibers (spawn_borrow.go)
+	externTypes    map[string]bool // opaque C handle types from `extern type Name`
+	externSig      int             // > 0 while resolving an extern fn signature
+	elem           elemState       // disjoint element borrows and swaps (disjoint.go)
+	aliasSlotStore bool            // aliasMutate: list element store, partners stay valid (alias.go)
 }
 
 func appendUniqueStr(dst []string, v string) []string {
@@ -783,6 +785,7 @@ func CheckAndCollect(prog []Stmt, file string) ([]string, map[Expr]*VType, map[P
 	if len(c.errors) == 0 {
 		c.Verify = runStaticVerifier(prog, c)
 	}
+	c.resolveElemConds(prog)
 	return c.errors, c.types, c.patTypes, c.taints, c
 }
 
@@ -817,6 +820,7 @@ func CheckProgramSeeded(prog []Stmt, file string, seeds map[string]*VType) []str
 	}
 	c.checkStmts(prog, global, true)
 	c.finishOwnership()
+	c.resolveElemConds(prog)
 	return c.errors
 }
 
@@ -957,6 +961,7 @@ func stdlibModuleType(name string) *VType {
 		m.Members["tau"] = tFloat
 		m.Members["max"] = anyFn(tAny)
 		m.Members["min"] = anyFn(tAny)
+		m.Members["atan2"] = fnType([]*VType{tAny, tAny}, tFloat)
 	case "strings":
 		for _, n := range []string{"upper", "lower", "trim", "trim_left", "trim_right", "reverse", "repeat", "replace"} {
 			m.Members[n] = anyFn(tString)
@@ -1637,6 +1642,7 @@ func (c *Checker) checkStmtSeq(stmts []Stmt, s *scope, allowNLL bool, wantVal bo
 			restores[j]()
 		}
 	}()
+	c.markSwaps(stmts)
 	for i, st := range stmts {
 		if !wantVal || i < len(stmts)-1 {
 			if es, ok := st.(*ExprStmt); ok {
@@ -2161,6 +2167,7 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 				c.mergeExternTypes(sub)
 				sub.checkTopLevelInitOrder(prog)
 				sub.finishOwnership()
+				sub.resolveElemConds(prog)
 				c.mutDirty = true
 				c.errors = append(c.errors, sub.errors...)
 				mt := &VType{Kind: "module", Name: alias, Members: exports}
@@ -2794,7 +2801,11 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			}
 			_, hasMut := s.activeBorrows(sy)
 			if c.fieldReadSym == sy {
-				_, hasMut = s.activeBorrowsForField(sy, c.fieldReadPath)
+				if isElemTok(c.fieldReadPath) {
+					_, hasMut = c.elemBorrowConflicts(s, sy, c.fieldReadPath, ex.GetSpan(), false)
+				} else {
+					_, hasMut = s.activeBorrowsForField(sy, c.fieldReadPath)
+				}
 			}
 			if hasMut {
 				c.errAt(ex.GetSpan(), "cannot use '%s' because it is mutably borrowed", ex.Name)
@@ -2882,12 +2893,18 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 					if !deref && (rsy.typ == nil || rsy.typ.Kind != "ref") {
 						bf = placeFieldPath(ex.Expr)
 					}
-					if hasShared, hasMut := s.activeBorrowsForField(rsy, bf); hasShared && !hasMut {
+					if tok := c.elemTokFor(ex.Expr, rsy); tok != "" {
+						if hasShared, hasMut := c.elemBorrowConflicts(s, rsy, tok, ex.GetSpan(), true); hasShared && !hasMut {
+							c.errAt(ex.GetSpan(), "cannot borrow '%s' as mutable because it is already borrowed", root.Name)
+						}
+					} else if hasShared, hasMut := s.activeBorrowsForField(rsy, bf); hasShared && !hasMut {
 						c.errAt(ex.GetSpan(), "cannot borrow '%s' as mutable because it is already borrowed", root.Name)
 					}
 				}
 			}
+			c.elem.place = c.elemPlaceOf(ex.Expr, s)
 			et := c.checkExpr(ex.Expr, s)
+			c.elem.place = nil
 			if isMut {
 				c.noteMutation(ex.Expr, s, ex.GetSpan(), mutBorrow, "")
 			}
@@ -2932,7 +2949,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		}
 		return t
 	case *IndexExpr:
-		ot := c.checkExpr(ex.Obj, s)
+		ot := c.checkIndexObj(ex, s)
 		if ot.Kind == "ref" {
 			ot = ot.Elem
 		}
@@ -5398,7 +5415,7 @@ func (c *Checker) borrowRoots(place Expr, isMut bool, s *scope) []refRoot {
 		}
 		return out
 	}
-	field := ""
+	field := c.elemTokFor(place, sy)
 	if !direct && !deref && (sy.typ == nil || sy.typ.Kind != "ref") && sy.typ != nil && sy.typ.Kind == "struct" {
 		if fp := placeFieldPath(place); fp != "" {
 			topField := fp

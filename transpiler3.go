@@ -986,6 +986,9 @@ func (t *transpiler) genStdlibCall(stdlib, name string, ex *CallExpr, span Span)
 		case "pow":
 			a, b := pair()
 			return "pMathPow(" + a + ", " + b + ")"
+		case "atan2":
+			a, b := pair()
+			return "pMathAtan2(" + a + ", " + b + ")"
 		case "sin":
 			return "pMathSin(" + raw(0) + ")"
 		case "cos":

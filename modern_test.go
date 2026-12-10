@@ -393,8 +393,7 @@ random.seed(12345)
 let r1 = random.rand()
 let r2 = random.randint(1, 10)
 
-let xs = [5, 1, 4, 2, 3]
-xs.sort()
+let xs = [5, 1, 4, 2, 3].sorted()
 
 let mut buf = array.i64([])
 for _ in 0..128 { buf.push(0) }

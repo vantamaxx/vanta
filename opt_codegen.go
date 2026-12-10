@@ -2678,6 +2678,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		out.WriteString(mainBody.String())
 		out.WriteString("    return 0;\n}\n")
 	}
+	bceFlushReport(chk.Verify, "--opt")
 	return out.String(), hdr.String(), nil
 }
 
@@ -4279,8 +4280,10 @@ func (g *optCodegen) genStmt(st Stmt) {
 		}
 		ct := g.cType(vt, span)
 		cn := cIdent(d.Name)
-		// Avoid C shadowing collision in same block
-		if _, exists := g.scopes[len(g.scopes)-1][d.Name]; exists {
+		// Avoid C shadowing collisions: in the same block, and with an outer
+		// variable of the same name, which C would put in scope in the
+		// initializer (`int64_t v_x = v_x;` reads the new, uninitialized x).
+		if optShadows(g.scopes, d.Name) {
 			cn = g.temp() + "_" + d.Name
 		}
 		var initCode string
@@ -5363,21 +5366,13 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 				oc = tmp
 			}
 			elemT := optElemType(ot)
-			place := fmt.Sprintf("%s.data[vrt_idx(%s, %s.len, %d)]", oc, ic, oc, optIdxKind(ot))
+			val = g.optElemAssignValue(ae, ot, elemT, val, span)
+			place := fmt.Sprintf("%s.data[%s]", oc, g.optIndexC(tgt, ot, oc, ic))
 			if ot.Kind == "rawbuf" {
 				g.emit(fmt.Sprintf("    v_check_raw_arena(%s);", oc))
 			}
 			if ae.Op == "=" {
-				rhs := val
-				switch {
-				case ot.Kind == "rawbuf" || (ot.Kind == "array" && ot.Name == "u8"):
-					rhs = "(uint8_t)(" + val + ")"
-				case elemT.Kind == "bool":
-					rhs = "(uint8_t)(" + val + ")"
-				default:
-					rhs = g.genExprAs(ae.Value, elemT, span)
-				}
-				g.emit(fmt.Sprintf("    %s = %s;", place, rhs))
+				g.emit(fmt.Sprintf("    %s = %s;", place, val))
 				return
 			}
 			pt := g.temp()
@@ -5761,7 +5756,7 @@ func (g *optCodegen) genExpr(e Expr) string {
 				g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(ot, span), tmp, oc))
 				oc = tmp
 			}
-			acc := fmt.Sprintf("(%s.data[vrt_idx(%s, %s.len, %d)])", oc, ic, oc, optIdxKind(ot))
+			acc := fmt.Sprintf("(%s.data[%s])", oc, g.optIndexC(ex, ot, oc, ic))
 			if ot.Kind == "rawbuf" {
 				return fmt.Sprintf("(v_check_raw_arena(%s), (int64_t)%s)", oc, acc)
 			}
@@ -7141,6 +7136,8 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 			return fmt.Sprintf("pow((double)(%s), (double)(%s))", arg(0), arg(1))
 		case "log":
 			return fmt.Sprintf("log((double)(%s))", arg(0))
+		case "log10":
+			return fmt.Sprintf("log10((double)(%s))", arg(0))
 		case "exp":
 			return fmt.Sprintf("exp((double)(%s))", arg(0))
 		case "atan2":

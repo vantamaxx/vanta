@@ -130,6 +130,7 @@ type Interpreter struct {
 	curDir       string
 	depth        atomic.Int64 // shared across fibers; approximate guard
 	importMu     sync.Mutex
+	loadingEnvs  sync.Map // *Env of each module whose body is executing under importMu
 	callMu       sync.Mutex
 	callStack    []string
 	constFns     map[string]*FnDecl
@@ -837,6 +838,11 @@ func runEnvDefers(env *Env) (firstPanic interface{}) {
 }
 
 func (it *Interpreter) loadModule(d *ImportStmt, env *Env) (Value, error) {
+	if _, nested := it.loadingEnvs.Load(env); nested {
+		// an import at the top level of a module being loaded: this goroutine
+		// already holds importMu (taking it again would deadlock)
+		return it.loadModuleLocked(d, env)
+	}
 	it.importMu.Lock()
 	defer it.importMu.Unlock()
 	return it.loadModuleLocked(d, env)
@@ -867,7 +873,9 @@ func (it *Interpreter) loadModuleLocked(d *ImportStmt, env *Env) (Value, error) 
 	savedGlobals := it.Globals
 	_ = savedGlobals
 	// execute module body in its own env; methods/structs registered globally by name on it
+	it.loadingEnvs.Store(modEnv, true)
 	it.execStmtsCatching(prog, modEnv)
+	it.loadingEnvs.Delete(modEnv)
 	members := modEnv.snapshot()
 	it.curDir = savedDir
 	mod := &VModule{Name: d.Alias, Members: members}
@@ -1879,7 +1887,7 @@ func memoArgsKey(args []Value) string {
 
 func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSelf bool, span Span, genCh *VChan, gen *VGenerator) Value {
 	if f.Body == nil {
-		panic(rtErr(span, "extern function '%s' has no default implementation (use a native build with ffi.go)", fnDisplayName(f)))
+		panic(rtErr(span, "%s", externNeedsCompiledBackend(fnDisplayName(f))))
 	}
 	if it.depth.Add(1) > maxCallDepth {
 		it.depth.Add(-1)
@@ -2016,6 +2024,9 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 			panicVal = dp
 		}
 		if tail != nil && panicVal == nil {
+			if tail.Fn.Body == nil {
+				panic(rtErr(tail.Span, "%s", externNeedsCompiledBackend(fnDisplayName(tail.Fn))))
+			}
 			curFn, curArgs, curSelf, curHasSelf = tail.Fn, tail.Args, tail.Self, tail.HasSelf
 			continue
 		}

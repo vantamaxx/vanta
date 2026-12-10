@@ -482,7 +482,16 @@ func (p *Parser) parseFnDecl() Stmt {
 // body-less `extern fn name(params) -> ret` (native ffi.go provides it).
 func (p *Parser) parseExternDecl() Stmt {
 	tok := p.next() // extern
-	p.expect(T_FN, "'fn' after 'extern'")
+	if p.at(T_IDENT) && p.peek().Lit == "type" {
+		// `extern type Name`: an opaque C handle type (a pointer to an
+		// incomplete C struct), recorded like the other linking directives.
+		p.next()
+		nameTok := p.expect(T_IDENT, "type name after 'extern type'")
+		s := &LinkDirectiveStmt{Kind: "type", Value: nameTok.Lit}
+		s.Pos = tok.Span
+		return s
+	}
+	p.expect(T_FN, "'fn' or 'type' after 'extern'")
 	nameTok := p.expect(T_IDENT, "function name")
 	d := &FnDecl{Name: nameTok.Lit, Extern: true}
 	d.Pos = tok.Span

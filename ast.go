@@ -376,10 +376,11 @@ type ImportStmt struct {
 	Alias string
 }
 
-// LinkDirectiveStmt records `@link("...")`, `@header("...")`, or `@include("...")`.
+// LinkDirectiveStmt records `@link("...")`, `@header("...")`, or `@include("...")`,
+// and `extern type Name` (Kind "type": an opaque C handle type).
 type LinkDirectiveStmt struct {
 	baseStmt
-	Kind  string // "link", "header", "include"
+	Kind  string // "link", "header", "include", "type"
 	Value string
 }
 

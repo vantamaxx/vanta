@@ -1,0 +1,32 @@
+// A tiny to-do list on SQLite.
+// Run from the repository root: vanta run --opt packages/sqlite/examples/todo.vt
+
+import "../sqlite.vt" as sqlite
+
+let db = sqlite.open(":memory:")
+db.exec("create table todo (id integer primary key, title text not null, done integer not null default 0)")
+
+let ins = db.prepare("insert into todo (title) values (?)")
+for title in ["write the bindings", "wrap them safely", "ship it"] {
+    ins.bind_text(1, title)
+    ins.step()
+    ins.reset()
+}
+print("inserted", db.last_insert_rowid(), "rows")
+
+db.exec("update todo set done = 1 where id <= 2")
+print("updated", db.changes(), "rows")
+
+let q = db.prepare("select id, title, done from todo order by id")
+while q.step() {
+    let mark = if q.column_int(2) == 1 { "x" } else { " " }
+    print("[${mark}] ${q.column_int(0)}. ${q.column_text(1)}")
+}
+print("open:", db.query_int("select count(*) from todo where done = 0"))
+
+try {
+    db.exec("insert into nowhere values (1)")
+} catch e {
+    print("error:", e)
+}
+print("sqlite", sqlite.version())

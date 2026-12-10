@@ -1,4 +1,4 @@
-# <img src="docs/img/logo.png" width="40" height="40" align="middle" alt="Vanta logo: a faceted letter V in dark grey with a purple edge."> Vanta
+# <img src="docs/img/logo.png" width="28" height="28" alt="Vanta logo: a faceted letter V in dark grey with a purple edge."> Vanta
 
 **Python-simple. Rust-safe. C/LLVM-fast.**
 

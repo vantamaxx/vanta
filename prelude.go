@@ -186,6 +186,7 @@ func vEnumMatch(v any, enumName, variant string) ([]any, bool) {
 type VThrow struct {
 	Val   any
 	Trace string
+	User  bool // raised by a Vanta throw statement (reported as "thrown: ...")
 }
 
 func pThrowVal(v any) VThrow {
@@ -199,7 +200,11 @@ func pRecoverMain() {
 			if tr == "" {
 				tr = string(debug.Stack())
 			}
-			fmt.Fprintf(os.Stderr, "error: %s\n%s\n", vStr(ve.Val), pCleanTrace(tr))
+			msg := vStr(ve.Val)
+			if ve.User {
+				msg = "thrown: " + msg
+			}
+			fmt.Fprintf(os.Stderr, "error: %s\n%s\n", msg, pCleanTrace(tr))
 			os.Exit(1)
 		}
 		// unexpected Go panic: report it as a Vanta runtime error, not a
@@ -689,6 +694,10 @@ func vTypeName(v any) string {
 		return "http-response"
 	case chan any:
 		return "chan"
+	case VCPtr:
+		return "cptr"
+	case vStructNamer:
+		return t.vStructName()
 	}
 	return fmt.Sprintf("%T", v)
 }
@@ -1207,6 +1216,9 @@ func vNumOp(op string, a, b any) any {
 			}
 		}
 	}
+	if !pIsNumeric(a) || !pIsNumeric(b) {
+		vThrowf("operator %s requires numbers, got %s and %s", op, vTypeName(a), vTypeName(b))
+	}
 	af, bf := vToFloat(a), vToFloat(b)
 	switch op {
 	case "+":
@@ -1260,7 +1272,7 @@ func vIndex(c, i any) any {
 	case []float64: // typed array<f64> struct field
 		return pIdxF64(o, i)
 	case []int64: // typed array<i64> struct field
-		return o[pIdxBounds(len(o), vAsInt64(i))]
+		return o[pIdxBounds(len(o), pIdxInt("array", i))]
 	case *VRawPtr:
 		pCheckArena(o.Buf.arena)
 		pos := o.Off + vAsInt64(i)
@@ -1270,7 +1282,7 @@ func vIndex(c, i any) any {
 		return int64(o.Buf.B[pos])
 	case *VRawBuf:
 		pCheckArena(o.arena)
-		idx := vAsInt64(i)
+		idx := pIdxInt("bytes", i)
 		if idx < 0 {
 			idx += int64(len(o.B))
 		}
@@ -1279,7 +1291,7 @@ func vIndex(c, i any) any {
 		}
 		return int64(o.B[idx])
 	case *VArray:
-		idx := vAsInt64(i)
+		idx := pIdxInt("array", i)
 		if idx < 0 {
 			idx += int64(o.Len())
 		}
@@ -1291,7 +1303,7 @@ func vIndex(c, i any) any {
 		}
 		return o.I[idx]
 	case *VList:
-		idx := vAsInt64(i)
+		idx := pIdxInt("list", i)
 		if idx < 0 {
 			idx += int64(len(o.Elems))
 		}
@@ -1300,7 +1312,7 @@ func vIndex(c, i any) any {
 		}
 		return o.Elems[idx]
 	case string:
-		idx := vAsInt64(i)
+		idx := pIdxInt("string", i)
 		r := []rune(o)
 		if idx < 0 {
 			idx += int64(len(r))
@@ -1948,6 +1960,13 @@ func vCallMethod(recv any, name string, args ...any) any {
 	recv = vUnwrapRef(recv)
 	pCheckArenaOf(recv)
 	switch r := recv.(type) {
+	case VCPtr:
+		switch name {
+		case "addr":
+			return r.Addr
+		case "is_null":
+			return r.Addr == 0
+		}
 	case chan any:
 		if name == "close" && len(args) == 0 {
 			vChanClose(r)
@@ -2543,7 +2562,7 @@ func vCallMethod(recv any, name string, args ...any) any {
 		switch name {
 		case "unwrap":
 			if !r.Ok {
-				panic(VThrow{Val: r.Val})
+				panic(pThrowUser(r.Val))
 			}
 			return r.Val
 		case "is_ok":
@@ -2829,6 +2848,17 @@ func vJSONFromValue(v any) (any, error) {
 			return map[string]any{"Ok": enc}, nil
 		}
 		return map[string]any{"Err": enc}, nil
+	case vFieldLister:
+		names, vals := t.vFieldList()
+		out := map[string]any{}
+		for i, f := range vals {
+			enc, err := vJSONFromValue(f)
+			if err != nil {
+				return nil, err
+			}
+			out[names[i]] = enc
+		}
+		return out, nil
 	}
 	return nil, fmt.Errorf("json.stringify cannot encode %s", vTypeName(v))
 }
@@ -3184,7 +3214,13 @@ func vGetProp(v any, name string) any {
 			return tp.Elems[idx]
 		}
 	}
-	vThrowf("%s has no field '%s'", vTypeName(v), name)
+	if sn, ok := v.(vStructNamer); ok {
+		vThrowf("struct %s has no field or method '%s'", sn.vStructName(), name)
+	}
+	if _, ok := v.(*VTuple); ok {
+		vThrowf("tuple has no field '%s'", name)
+	}
+	vThrowf("%s has no field or method '%s'", vTypeName(v), name)
 	return nil
 }
 
@@ -3841,6 +3877,8 @@ func pBytesOf(v any) []byte {
 	switch t := v.(type) {
 	case string:
 		return []byte(t)
+	case []byte: // unboxed array<u8>
+		return t
 	case *VRawBuf:
 		pCheckArena(t.arena)
 		return t.B
@@ -3940,12 +3978,19 @@ func pURLDecodeQuery(v any) any {
 
 func pProcRun(v any) any {
 	lst, ok := v.(*VList)
-	if !ok || len(lst.Elems) == 0 {
-		vThrowf("proc.run expects a non-empty list")
+	if !ok {
+		vThrowf("proc.run argument must be a list, got %s", vTypeName(v))
 	}
 	argv := make([]string, len(lst.Elems))
 	for i, e := range lst.Elems {
-		argv[i] = vAsString(e)
+		s, ok := e.(string)
+		if !ok {
+			vThrowf("proc.run argv element must be a string, got %s", vTypeName(e))
+		}
+		argv[i] = s
+	}
+	if len(argv) == 0 {
+		vThrowf("proc: empty command")
 	}
 	return pProcExec(argv)
 }
@@ -4021,7 +4066,7 @@ func pAssert(cond any, msg any) any {
 		if msg != nil {
 			m = vStr(msg)
 		}
-		panic(pThrowVal(m))
+		panic(pThrowUser(m))
 	}
 	return nil
 }
@@ -4031,7 +4076,7 @@ func pAssertEq(a, b, msg any) any {
 		if msg != nil {
 			m = vStr(msg)
 		}
-		panic(pThrowVal(m))
+		panic(pThrowUser(m))
 	}
 	return nil
 }
@@ -4041,7 +4086,7 @@ func pAssertNe(a, b, msg any) any {
 		if msg != nil {
 			m = vStr(msg)
 		}
-		panic(pThrowVal(m))
+		panic(pThrowUser(m))
 	}
 	return nil
 }

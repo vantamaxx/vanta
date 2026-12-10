@@ -110,7 +110,7 @@ func (t *transpiler) genMatchAssign(ex *MatchExpr, res string, rt *VType) {
 		t.emit("}")
 		t.popScope()
 	}
-	t.emit(fmt.Sprintf("if !%s { panic(VThrow{Val: \"match: non-exhaustive pattern match\"}) }", matched))
+	t.emit(fmt.Sprintf("if !%s { vThrowf(\"match is non-exhaustive: no pattern matched %%s\", vStr(%s)) }", matched, scrutT))
 }
 
 func (t *transpiler) genMatch(ex *MatchExpr, span Span) string {
@@ -467,8 +467,9 @@ func (t *transpiler) genAssignWithValue(ex *AssignExpr, valCode string, valTemp 
 		}
 		curT := t.temp()
 		newT := t.temp()
-		t.emit(fmt.Sprintf("var %s %s = %s", curT, t.goType(curType), t.convert(curCode, curType, curType)))
 		op := ex.Op[:len(ex.Op)-1]
+		curCode = t.compoundIndexLoad(op, curCode, curType, valType)
+		t.emit(fmt.Sprintf("var %s %s = %s", curT, t.goType(curType), t.convert(curCode, curType, curType)))
 		comb := t.combineBinary(op, curT, valCode, curType, valType)
 		t.emit(fmt.Sprintf("var %s %s = %s", newT, t.goType(resType), t.convert(comb, resType, resType)))
 		t.genAssignStore(ex.Target, newT, resType, span)
@@ -641,6 +642,10 @@ func (t *transpiler) genAssignStore(target Expr, valCode string, valType *VType,
 					return
 				}
 			}
+		}
+		if rt == nil || rt.Kind == "any" {
+			t.genDynFieldStore(tgt, rawObj, valCode, valType, span)
+			return
 		}
 		t.fail(span, "native backend: field assignment on %s is not supported", rt)
 	default:

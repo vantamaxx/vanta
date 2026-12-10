@@ -78,7 +78,7 @@ func (t *transpiler) genStmt(st Stmt) {
 		// package-level lets are pre-declared vars: assignment form
 		if vi := t.lookupVar(d.Name); vi != nil && t.isPackageVar(vi) {
 			if d.Value != nil {
-				t.emit(vi.goName + " = " + t.convert(t.genExpr(d.Value), t.typesOf(d.Value), vi.typ))
+				t.emit(vi.goName + " = " + t.convert(t.voidCallValue(d.Value, t.genExpr(d.Value)), t.typesOf(d.Value), vi.typ))
 				t.markMovedGo(d.Value)
 			}
 			return
@@ -88,7 +88,7 @@ func (t *transpiler) genStmt(st Stmt) {
 			t.emit("var " + goName + " " + t.goType(vt) + " = " + zeroGo(t, vt))
 			t.genValueAssignStmt(d.Value, goName, vt)
 		} else if d.Value != nil {
-			valCode := t.convert(t.genExpr(d.Value), t.typesOf(d.Value), vt)
+			valCode := t.convert(t.voidCallValue(d.Value, t.genExpr(d.Value)), t.typesOf(d.Value), vt)
 			t.markMovedGo(d.Value)
 			t.emit("var " + goName + " " + t.goType(vt) + " = " + valCode)
 		} else {
@@ -172,7 +172,7 @@ func (t *transpiler) genStmt(st Stmt) {
 		t.popScope()
 		t.emit("}")
 	case *ThrowStmt:
-		t.emit("panic(pThrowVal(" + t.genExpr(d.Value) + "))")
+		t.emit("panic(pThrowUser(" + t.genExpr(d.Value) + "))")
 	case *TryStmt:
 		t.genTry(d, span)
 	case *BlockStmt:
@@ -279,6 +279,11 @@ func (t *transpiler) genReturnStmt(d *ReturnStmt, span Span) {
 		return
 	}
 	if t.retGo == "" {
+		if d.Value != nil {
+			// `return expr` in a void function (an arrow callback used
+			// where no result is wanted): keep the expression's effects
+			t.emitDiscarded(code, d.Value)
+		}
 		if len(t.curEnsures) > 0 {
 			_ = t.emitGoEnsures("nil", tAny)
 		}
@@ -840,6 +845,9 @@ func (t *transpiler) genExprInner(e Expr) string {
 				return "nxNeg(" + code + ")"
 			}
 			if et != nil && et.Kind == "float" && !isAnyReturningCall(code) {
+				if fl, ok := ex.Expr.(*FloatLit); ok && fl.Val == 0 {
+					return "math.Copysign(0, -1)" // Go constants have no -0.0
+				}
 				return "(-" + code + ")"
 			}
 			return "vNeg(" + code + ")"
@@ -1290,7 +1298,13 @@ func (t *transpiler) genFnExpr(ex *FnExpr, span Span) string {
 		t.genCtx = nil
 	}
 	defer func() { t.genCtx = savedGenCtx }()
-	params := t.resolveParams(t.curMod, ex.Generics, ex.Params)
+	// a non-generic closure inside a generic function may name the
+	// enclosing function's type parameters
+	scopeGens := ex.Generics
+	if len(scopeGens) == 0 {
+		scopeGens = t.genCtx
+	}
+	params := t.resolveParams(t.curMod, scopeGens, ex.Params)
 	ft := t.typesOf(ex)
 	if ft != nil && ft.Kind == "fn" {
 		for i := range params {
@@ -1301,7 +1315,7 @@ func (t *transpiler) genFnExpr(ex *FnExpr, span Span) string {
 		}
 	}
 	inferred := t.inferReturnType(t.curMod, ex.Body)
-	retType := t.resolveRet(t.curMod, ex.Generics, ex.RetType, inferred)
+	retType := t.resolveRet(t.curMod, scopeGens, ex.RetType, inferred)
 	if ex.RetType == nil && (retType == nil || retType.Kind == "any") && ft != nil && ft.Kind == "fn" && ft.Ret != nil && ft.Ret.Kind != "any" && !hasTypeVar(ft.Ret) {
 		retType = ft.Ret
 	}
@@ -1383,7 +1397,7 @@ func (t *transpiler) genSpawn(ex *SpawnExpr, span Span) string {
 }
 
 func isAnyReturningCall(code string) bool {
-	for _, pfx := range []string{anyIIFEPrefix, "vPush(", "vCall(", "vNeg(", "vBitNot(", "vBitOp(", "vCallMethod(", "vIndex(", "vSlice(", "vCall1(", "vCall2(", "vNumOp(", "vAdd(", "vPInt(", "vPFloat(", "vAbs(", "vMinMax(", "pMath", "pStrings", "pJSON", "pIO", "pOS", "pTime", "pRandom", "pRe", "pDT", "pNet", "pHTTP", "vReadline(", "vFiberJoin("} {
+	for _, pfx := range []string{anyIIFEPrefix, "vGetProp(", "vJoinList(", "vPush(", "vCall(", "vNeg(", "vBitNot(", "vBitOp(", "vCallMethod(", "vIndex(", "vSlice(", "vCall1(", "vCall2(", "vNumOp(", "vAdd(", "vPInt(", "vPFloat(", "vAbs(", "vMinMax(", "pMath", "pStrings", "pJSON", "pIO", "pOS", "pTime", "pRandom", "pRe", "pDT", "pNet", "pHTTP", "vReadline(", "vFiberJoin("} {
 		if strings.HasPrefix(code, pfx) {
 			return true
 		}

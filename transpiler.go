@@ -191,7 +191,7 @@ func main() {
 		mb.WriteString("\tif __fails > 0 { os.Exit(1) }\n}\n")
 		gen.WriteString(mb.String())
 	}
-	return nativePrelude + nativeOptionPrelude + gen.String(), nil
+	return nativePrelude + nativeOptionPrelude + nativePreludeParity + gen.String(), nil
 }
 
 func (t *transpiler) fail(span Span, format string, args ...interface{}) {
@@ -911,6 +911,11 @@ func (t *transpiler) convert(code string, from, to *VType) string {
 	if to.Kind == "decimal" && from.Kind == "bigint" {
 		return "vDecimalFromBig(" + code + ")"
 	}
+	if to.Kind == "fn" && from.Kind == "fn" {
+		if c, ok := t.adaptFnValue(code, from, to); ok {
+			return c
+		}
+	}
 	if from.Kind == "none" {
 		if to.Kind == "option" {
 			return "nil"
@@ -972,7 +977,7 @@ func (t *transpiler) convert(code string, from, to *VType) string {
 		// Some generators produce `any`-typed Go values (vCallMethod,
 		// vIndex, prelude helpers, ...) even when the Vanta type is
 		// concrete: adapt with vAs* (primitives) or vAssert (composites).
-		for _, pfx := range []string{"vCallMethod(", "vIndex(", "vSlice(", "vCall1(", "vCall2(", "vSumList(", "vSortedList(", "vMapList(", "vFilterList(", "vReduceList(", "vNumOp(", "vAdd(", "vNeg(", "vPInt(", "vPFloat(", "vAbs(", "vMinMax(", "vContains(", "vKeysOf(", "vValuesOf(", "vJoinList(", "vSplitStr(", "vRangeList(", "pMath", "pStrings", "pJSON", "pIOReadFile", "pOS", "pTime", "pRandom", "pRe", "pDT", "pNet", "pHTTP", "pArray", "pURL", "pProc", "pCrypto", "pRandomBytes(", "pOS", "vReadline(", "vSpawn(", "vFiberJoin("} {
+		for _, pfx := range []string{"vGetProp(", "vCallMethod(", "vIndex(", "vSlice(", "vCall1(", "vCall2(", "vSumList(", "vSortedList(", "vMapList(", "vFilterList(", "vReduceList(", "vNumOp(", "vAdd(", "vNeg(", "vPInt(", "vPFloat(", "vAbs(", "vMinMax(", "vContains(", "vKeysOf(", "vValuesOf(", "vJoinList(", "vSplitStr(", "vRangeList(", "pMath", "pStrings", "pJSON", "pIOReadFile", "pOS", "pTime", "pRandom", "pRe", "pDT", "pNet", "pHTTP", "pArray", "pURL", "pProc", "pCrypto", "pRandomBytes(", "pOS", "vReadline(", "vSpawn(", "vFiberJoin("} {
 			if strings.HasPrefix(code, pfx) {
 				switch to.Kind {
 				case "int":
@@ -1041,10 +1046,13 @@ func (t *transpiler) genModuleDecls(m *nativeModule) string {
 			if i > 0 {
 				sb.WriteString(` + ", "`)
 			}
-			sb.WriteString(fmt.Sprintf(" + %q + vStr(s.%s)", f.vanta+": ", f.goName))
+			sb.WriteString(fmt.Sprintf(" + %q + vStrQ(s.%s)", f.vanta+": ", f.goName))
 		}
 		sb.WriteString(` + ")" }` + "\n")
 		out.WriteString(sb.String())
+		out.WriteString(fmt.Sprintf("func (s %s) vStructName() string { return %q }\n", recvT, sd.Name))
+		out.WriteString(genStructFieldList(recvT, gi))
+		out.WriteString(t.genStructWithField(recvT, gi))
 		arenaGuard := ""
 		if t.usesArena {
 			arenaGuard = "pCheckArena(s._arena); "
@@ -1123,7 +1131,12 @@ func (t *transpiler) genModuleDecls(m *nativeModule) string {
 		if impl, ok := st.(*ImplDecl); ok {
 			if gi := t.structs[fmt.Sprintf("%d:%s", m.idx, impl.TypeName)]; gi != nil {
 				for _, meth := range impl.Methods {
-					out.WriteString(t.genMethod(m, impl.TypeName, gi, meth))
+					if len(meth.Generics) > 0 {
+						// Go methods cannot have type parameters
+						out.WriteString(t.genGenericMethodFunc(m, impl.TypeName, gi, meth))
+					} else {
+						out.WriteString(t.genMethod(m, impl.TypeName, gi, meth))
+					}
 					out.WriteString("\n")
 				}
 			} else if ei := t.enums[fmt.Sprintf("%d:%s", m.idx, impl.TypeName)]; ei != nil {
@@ -1172,7 +1185,7 @@ func (t *transpiler) genInitFunc(m *nativeModule) string {
 				t.noteLitWant(d.Value, vi.typ)
 			}
 			if d.Value != nil {
-				t.emit(vi.goName + " = " + t.convert(t.genExpr(d.Value), m.types[d.Value], vi.typ))
+				t.emit(vi.goName + " = " + t.convert(t.voidCallValue(d.Value, t.genExpr(d.Value)), m.types[d.Value], vi.typ))
 				t.markMovedGo(d.Value)
 			}
 			t.registerDropVar(d.Name, vi.typ)
@@ -1570,10 +1583,15 @@ func (t *transpiler) genNamedFunc(m *nativeModule, d *FnDecl) string {
 	defer func() { t.genCtx = savedGenCtx }()
 	if d.Extern {
 		if t.hasFFI {
+			if d.Body == nil && !t.ffiDefines("Ext_"+goIdent(d.Name)) {
+				return t.genExternStub(m, d) // ffi.go covers only some externs
+			}
 			return "" // provided by ffi.go as Ext_<name>
 		}
 		if d.Body == nil {
-			t.fail(d.GetSpan(), "extern function '%s' has no default implementation and no ffi.go was found (C libraries named by @link/@header are linked by --opt: vanta run --opt / vanta build --opt)", d.Name)
+			// like the interpreter: the program builds and a call reports
+			// that the C function needs ffi.go or the --opt backend
+			return t.genExternStub(m, d)
 		}
 	}
 	params := t.resolveParams(m, d.Generics, d.Params)

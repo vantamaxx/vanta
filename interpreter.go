@@ -1259,6 +1259,16 @@ func (it *Interpreter) evalAssign(ex *AssignExpr, env *Env) Value {
 				} else {
 					panic(rtErr(ex.GetSpan(), "cannot add %s to string", typeNameOf(val)))
 				}
+			} else if cl, ok := cur.(*VList); ok {
+				// xs += ys concatenates into a new list, like xs = xs + ys
+				rl, ok := val.(*VList)
+				if !ok {
+					panic(rtErr(ex.GetSpan(), "operator + requires numbers, got list and %s", typeNameOf(val)))
+				}
+				out := &VList{}
+				out.Elems = append(out.Elems, cl.Snapshot()...)
+				out.Elems = append(out.Elems, rl.Snapshot()...)
+				val = out
 			} else {
 				val = must(numericBinary(op, cur, val, ex.GetSpan()))
 			}
@@ -1787,7 +1797,11 @@ func (it *Interpreter) evalCall(ex *CallExpr, env *Env) Value {
 		return v
 	}
 	p, _ := it.prepareCall(ex, env)
-	return it.executePrepared(p)
+	v := it.executePrepared(p)
+	if p.hasMethod {
+		it.dropTempReceiver(ex, p.recv, v, env)
+	}
+	return v
 }
 
 func constructStruct(stt *StructTypeVal, call *CallExpr, args []Value, span Span) Value {
@@ -2084,6 +2098,12 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 			panicVal = dp
 		}
 		dropRoots := []Value{result}
+		if curHasSelf {
+			// a by-value self receiver is borrowed from the caller, which
+			// keeps owning (and eventually drops) it; a temporary receiver
+			// is dropped by the caller after the call (see evalCall)
+			dropRoots = append(dropRoots, curSelf)
+		}
 		if tail != nil {
 			dropRoots = append(dropRoots, tail.Args...)
 			if tail.HasSelf {

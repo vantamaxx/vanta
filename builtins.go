@@ -93,7 +93,7 @@ func builtinValues() map[string]Value {
 		if err := needArgs("len", args, 1); err != nil {
 			return nil, err
 		}
-		switch t := args[0].(type) {
+		switch t := unwrapRef(args[0]).(type) {
 		case string:
 			return int64(len([]rune(t))), nil
 		case *VList:

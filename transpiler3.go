@@ -69,6 +69,9 @@ func (t *transpiler) genCall(ex *CallExpr, span Span) string {
 			if code, ok := t.genBuiltinCall(name, ex, span); ok {
 				return code
 			}
+			if code, ok := t.genParityBuiltinCall(name, ex); ok {
+				return code
+			}
 			t.fail(span, "native backend: undefined function '%s'", name)
 		}
 		// user function or closure variable
@@ -289,6 +292,9 @@ func (t *transpiler) adapter1(fnExpr Expr) string {
 	code := t.genExpr(fnExpr)
 	if ft != nil && ft.Kind == "fn" && len(ft.Params) >= 1 {
 		conv := t.convert("a", tAny, ft.Params[0])
+		if fnValueIsVoid(code, ft) {
+			return fmt.Sprintf("func(a any) any { (%s)(%s); return nil }", code, conv)
+		}
 		return fmt.Sprintf("func(a any) any { return (%s)(%s) }", code, conv)
 	}
 	return fmt.Sprintf("func(a any) any { return vCall1(%s, a) }", code)
@@ -300,6 +306,9 @@ func (t *transpiler) adapter2(fnExpr Expr) string {
 	if ft != nil && ft.Kind == "fn" && len(ft.Params) >= 2 {
 		c1 := t.convert("a", tAny, ft.Params[0])
 		c2 := t.convert("b", tAny, ft.Params[1])
+		if fnValueIsVoid(code, ft) {
+			return fmt.Sprintf("func(a, b any) any { (%s)(%s, %s); return nil }", code, c1, c2)
+		}
 		return fmt.Sprintf("func(a, b any) any { return (%s)(%s, %s) }", code, c1, c2)
 	}
 	return fmt.Sprintf("func(a, b any) any { return vCall2(%s, a, b) }", code)
@@ -528,6 +537,13 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 				if len(sig.Params) > 0 {
 					pts = sig.Params[1:]
 				}
+				// enum methods are not generic in Go: their type
+				// variables are any
+				erased := make([]*VType, len(pts))
+				for i := range pts {
+					erased[i] = t.eraseOuterTypeVars(pts[i])
+				}
+				pts = erased
 				args := t.genCallArgs(ex, pts)
 				return recvCode + "." + goFieldName(name) + "(" + strings.Join(args, ", ") + ")"
 			}
@@ -538,6 +554,9 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 		gi := t.structInfoFor(recvType.Name, t.curMod.idx)
 		if gi != nil {
 			if sig, ok := gi.methods[name]; ok {
+				if md := t.findMethodDecl(gi, name); md != nil && len(md.Generics) > 0 {
+					return t.genGenericMethodCall(gi, md, sig, recvCode, recvType, ex, fe, span)
+				}
 				var pts []*VType
 				if len(sig.Params) > 0 {
 					pts = sig.Params[1:]
@@ -579,6 +598,9 @@ func (t *transpiler) genMethodCallCore(recvCode string, recvType *VType, name st
 							resDecl + "__r." + goFieldName(name) + "(" + argStr + "); vSetIndex(__o, __i, __r); " + retKw + " })()"
 					}
 					return "(func()" + retGo + " { __r := " + recvCode + "; " + resDecl + "__r." + goFieldName(name) + "(" + argStr + "); " + retKw + " })()"
+				}
+				if c, ok := t.tempReceiverDropCall(gi, recvCode, recvType, name, argStr, sig, fe); ok {
+					return c
 				}
 				return recvCode + "." + goFieldName(name) + "(" + argStr + ")"
 			}
@@ -1261,6 +1283,9 @@ func (t *transpiler) fieldCore(recvCode string, recvType *VType, name string, sp
 	if recvType != nil && (recvType.Kind == "http-request" || recvType.Kind == "http-response") {
 		goNames := map[string]string{"method": "Method", "path": "Path", "headers": "Headers", "body": "Body", "status": "Status"}
 		if gn, ok := goNames[name]; ok {
+			if isAnyReturningCall(recvCode) || strings.HasPrefix(recvCode, "pHTTP") {
+				recvCode = "vAssert[" + t.goType(recvType) + "](" + recvCode + ")"
+			}
 			return recvCode + "." + gn
 		}
 	}

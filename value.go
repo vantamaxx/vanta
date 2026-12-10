@@ -1471,6 +1471,9 @@ func vantaStr(v Value) string {
 }
 
 func writeValueStr(sb *strings.Builder, v Value, quoted bool) {
+	// rendering a value reads it: freed-arena values are rejected like any
+	// other use (as --native does)
+	checkArenaOf(v, Span{})
 	switch t := v.(type) {
 	case nil:
 		sb.WriteString("none")

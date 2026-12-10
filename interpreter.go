@@ -236,7 +236,7 @@ func (it *Interpreter) Run(prog []Stmt, fileDir string) (err error) {
 			deferPanic = dp
 		}
 	}()
-	it.execStmts(prog, it.Globals)
+	it.execStmts(hoistTopLevelFns(prog), it.Globals)
 	return nil
 }
 
@@ -407,7 +407,7 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 		}
 		return nil
 	case *FnDecl:
-		fn := &IFunc{Name: d.Name, Body: fnBody(d.Body, d.Extern), Requires: d.Requires, Ensures: d.Ensures, Memo: d.Memo, MemoLimit: d.MemoLimit, MemoPolicy: d.MemoPolicy, Env: env, Span: d.GetSpan(), IsGenerator: ContainsYield(d.Body)}
+		fn := &IFunc{Name: d.Name, Body: fnBody(voidBody(d.Body, d.RetType), d.Extern), Requires: d.Requires, Ensures: d.Ensures, Memo: d.Memo, MemoLimit: d.MemoLimit, MemoPolicy: d.MemoPolicy, Env: env, Span: d.GetSpan(), IsGenerator: ContainsYield(d.Body)}
 		if d.Memo {
 			fn.MemoCache = NewVMemoCache(d.MemoLimit, d.MemoPolicy)
 		}
@@ -447,7 +447,7 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 			if m.Name == "drop" {
 				it.hasDropTypes.Store(true)
 			}
-			fn := &IFunc{Name: m.Name, Body: fnBody(m.Body, m.Extern), Requires: m.Requires, Ensures: m.Ensures, Memo: m.Memo, MemoLimit: m.MemoLimit, MemoPolicy: m.MemoPolicy, Env: env, Span: m.GetSpan(), IsGenerator: ContainsYield(m.Body)}
+			fn := &IFunc{Name: m.Name, Body: fnBody(voidBody(m.Body, m.RetType), m.Extern), Requires: m.Requires, Ensures: m.Ensures, Memo: m.Memo, MemoLimit: m.MemoLimit, MemoPolicy: m.MemoPolicy, Env: env, Span: m.GetSpan(), IsGenerator: ContainsYield(m.Body)}
 			if m.Memo {
 				fn.MemoCache = NewVMemoCache(m.MemoLimit, m.MemoPolicy)
 			}
@@ -639,7 +639,7 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 			return
 		}
 	}
-	iter := it.evalExpr(d.Iter, env)
+	iter := unwrapRef(it.evalExpr(d.Iter, env)) // auto-deref `for x in xs` over a &list
 	if gen, isGen := iter.(*VGenerator); isGen {
 		for {
 			if gen.IsClosed() {
@@ -695,6 +695,8 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 		}
 	case *VDict:
 		items = append(items, t.sortedKeys()...)
+	case *VArray:
+		items = t.Elems()
 	default:
 		if iter == nil {
 			return
@@ -908,7 +910,7 @@ func (it *Interpreter) loadModuleLocked(d *ImportStmt, env *Env) (Value, error) 
 	_ = savedGlobals
 	// execute module body in its own env; methods/structs registered globally by name on it
 	it.loadingEnvs.Store(modEnv, true)
-	it.execStmtsCatching(prog, modEnv)
+	it.execStmtsCatching(hoistTopLevelFns(prog), modEnv)
 	it.loadingEnvs.Delete(modEnv)
 	members := modEnv.snapshot()
 	it.curDir = savedDir
@@ -1076,7 +1078,7 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 	case *BlockExpr:
 		return it.execBlock(ex.Stmts, env)
 	case *FnExpr:
-		fn := &IFunc{Name: ex.Name, Body: fnBody(ex.Body, false), Env: env, Span: ex.GetSpan(), IsGenerator: ContainsYield(ex.Body)}
+		fn := &IFunc{Name: ex.Name, Body: fnBody(voidBody(ex.Body, ex.RetType), false), Env: env, Span: ex.GetSpan(), IsGenerator: ContainsYield(ex.Body)}
 		for _, prm := range ex.Params {
 			fn.Params = append(fn.Params, prm.Name)
 		}
@@ -1866,7 +1868,7 @@ func (it *Interpreter) CallValue(fn Value, args []Value, span Span) (result Valu
 	case *IFunc:
 		return it.callIFunc(f, args, nil, false, span), nil
 	case *VBuiltin:
-		return f.Fn(it.ctx, args)
+		return f.Fn(it.ctx, derefBuiltinArgs(f.Name, args))
 	case *VBoundMethod:
 		if f.IFn != nil {
 			return it.callIFunc(f.IFn, args, f.Recv, true, span), nil

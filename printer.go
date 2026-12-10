@@ -843,14 +843,18 @@ func (p *printer) typeStr(te *TypeExpr) string {
 		}
 		return res
 	case TypNamed:
+		name := te.Name
+		if te.Qual != "" {
+			name = te.Qual + "." + te.Name
+		}
 		if len(te.Args) > 0 {
 			args := []string{}
 			for _, a := range te.Args {
 				args = append(args, p.typeStr(a))
 			}
-			return te.Name + "<" + strings.Join(args, ", ") + ">"
+			return name + "<" + strings.Join(args, ", ") + ">"
 		}
-		return te.Name
+		return name
 	}
 	return "any"
 }
@@ -866,16 +870,16 @@ func exprPrec(e Expr) int {
 			return 1
 		case "|>":
 			return 2
-		case "??":
-			return 3
 		case "||":
-			return 4
+			return 3
 		case "&&":
-			return 5
+			return 4
 		case "==", "!=":
-			return 6
+			return 5
 		case "<", "<=", ">", ">=", "in":
-			return 7
+			return 6
+		case "??":
+			return 7 // tighter than comparison, looser than bitwise/arithmetic
 		case "|":
 			return 8
 		case "^":

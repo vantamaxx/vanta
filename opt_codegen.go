@@ -4563,6 +4563,9 @@ func (g *optCodegen) genStmt(st Stmt) {
 				return
 			}
 		}
+		if g.optForThroughRef(d) {
+			return
+		}
 		if g.optDataFor(d) {
 			return
 		}

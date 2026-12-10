@@ -44,7 +44,8 @@ var (
 	tError  = &VType{Kind: "error"}
 )
 
-func listOf(e *VType) *VType   { return &VType{Kind: "list", Elem: e} }
+func listOf(e *VType) *VType { return &VType{Kind: "list", Elem: e} }
+
 // optionOf is T?. Options do not nest: (T?)? is T? (see option_sema.go).
 func optionOf(e *VType) *VType {
 	if e != nil && (e.Kind == "option" || e.Kind == "none") {
@@ -431,9 +432,15 @@ type spawnFrame struct {
 
 // capturesScope reports whether a binding declared in sc is outside the spawn
 // body (so the fiber shares it with its spawner): declared in the scope the
-// spawn appears in or a scope nested in it, but not inside the body itself.
+// spawn appears in, a scope enclosing it, or a scope nested in it, but not
+// inside the body itself.
 func (sf *spawnFrame) capturesScope(sc *scope) bool {
-	return sf.outer.encloses(sc) && !sf.body.encloses(sc)
+	if sc == nil || sf.body.encloses(sc) {
+		return false
+	}
+	// also every enclosing block: a variable declared further out is just as
+	// shared with the fiber as one declared next to the spawn
+	return sf.outer.encloses(sc) || sc.encloses(sf.outer)
 }
 
 type sym struct {
@@ -658,33 +665,33 @@ type Checker struct {
 	mutDirty    bool
 	patNoMove   bool // pattern bindings of the current match cannot be moved out
 	// value semantics of aggregates and call summaries (see alias.go)
-	linkSyms      map[aliasLink]*sym
-	poisonSyms    map[*sym]*sym
-	poisonWhy     map[*sym]string
-	extShareSyms  map[*sym]*sym
-	extShareWhy   map[*sym]string
-	symSeq        int
-	aliasR        map[Expr][]aliasRoot // what each expression's value shares storage with
-	aliasSeen     map[Expr]int
-	aliasGen      int
-	patAlias      []aliasRoot // roots of the current match scrutinee
-	frames        []*aliasFrame
-	sbNext        *sbRequest
-	summaries     map[sumKey]*fnSummary
-	inlineSums    map[*FnExpr]*fnSummary
-	specCount     map[interface{}]int
-	sbDepth       int
-	sbCount       int
-	repassDepth   int
-	repassed      bool
+	linkSyms     map[aliasLink]*sym
+	poisonSyms   map[*sym]*sym
+	poisonWhy    map[*sym]string
+	extShareSyms map[*sym]*sym
+	extShareWhy  map[*sym]string
+	symSeq       int
+	aliasR       map[Expr][]aliasRoot // what each expression's value shares storage with
+	aliasSeen    map[Expr]int
+	aliasGen     int
+	patAlias     []aliasRoot // roots of the current match scrutinee
+	frames       []*aliasFrame
+	sbNext       *sbRequest
+	summaries    map[sumKey]*fnSummary
+	inlineSums   map[*FnExpr]*fnSummary
+	specCount    map[interface{}]int
+	sbDepth      int
+	sbCount      int
+	repassDepth  int
+	repassed     bool
 	// option flow narrowing (option_sema.go): variables currently known to
 	// be present, uses of narrowed variables (-> the variable's option type),
 	// and names some function or closure assigns from outside its body
-	narrowed    map[*sym]*VType
-	narrowUses  map[Expr]*VType
-	capAssigned map[string]bool
-	keepOption  Expr // receiver of an option method: not narrowed
-	optCalls    map[*CallExpr]bool // o?.m() calls on an option receiver
+	narrowed      map[*sym]*VType
+	narrowUses    map[Expr]*VType
+	capAssigned   map[string]bool
+	keepOption    Expr               // receiver of an option method: not narrowed
+	optCalls      map[*CallExpr]bool // o?.m() calls on an option receiver
 	fnScope       map[*FnDecl]*scope
 	modScope      map[*VType]*scope // imported file module -> its top-level scope
 	callResolved  bool              // the call being processed resolved to a checked body
@@ -700,6 +707,12 @@ type Checker struct {
 	Headers       []string
 	IncludeDirs   []string
 	Verify        *VerifyInfo
+	stdMods       map[*VType]bool // module types of imported stdlib modules (members are exact)
+	shadowDone    map[*ImportStmt]bool
+	patNameDone   map[*PatVar]bool
+	modTypes      map[string]*importedTypes // import alias -> the types it exports (qualified type names)
+	qualDone      map[*TypeExpr]bool
+	fibers        *fiberState     // spawn captures borrowed by live fibers (spawn_borrow.go)
 	externTypes   map[string]bool // opaque C handle types from `extern type Name`
 	externSig     int             // > 0 while resolving an extern fn signature
 }
@@ -1037,6 +1050,9 @@ func (c *Checker) resolveType(te *TypeExpr) *VType {
 	if te == nil {
 		return tAny
 	}
+	if te.Qual != "" {
+		c.checkQualifiedType(te)
+	}
 	switch te.Kind {
 	case TypList:
 		return listOf(c.resolveType(te.Args[0]))
@@ -1249,6 +1265,7 @@ func substTypeVars(t *VType, m map[string]*VType) *VType {
 
 // preRegisterstructs/fns in a stmt list into scope s (for forward refs)
 func (c *Checker) preRegister(stmts []Stmt, s *scope) {
+	c.checkModuleShadowing(stmts)
 	for _, st := range stmts {
 		if d, ok := st.(*LinkDirectiveStmt); ok && d.Kind == "type" {
 			c.recordExternType(d)
@@ -1658,6 +1675,7 @@ func (c *Checker) checkStmts(stmts []Stmt, s *scope, top bool) *VType {
 	if top {
 		c.collectCapturedAssigns(stmts)
 		c.preRegister(stmts, s)
+		c.checkTopLevelInitOrder(stmts)
 	}
 	return c.checkStmtSeq(stmts, s, true, false)
 }
@@ -1767,6 +1785,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		}
 		s.define(d.Name, sy)
 		if d.Value != nil {
+			c.bindFiberHolder(d.Value, sy)
 			c.markMovedExpr(d.Value, s)
 			c.aliasLet(sy, d.Value, d.GetSpan())
 			sy.fnTargets = c.fnTargetsOf(d.Value, s)
@@ -1859,7 +1878,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			if implGens := c.implGenerics(d); len(implGens) > 0 {
 				gens = append(append([]string{}, implGens...), m.Generics...)
 			}
-			retT := c.checkFnBody(m.Params, m.RetType, gens, m.Body, s, m.GetSpan())
+			retT := c.checkFnBody(c.typedSelfParams(d, m), m.RetType, gens, m.Body, s, m.GetSpan())
 			if m.RetType == nil && ContainsYield(m.Body) {
 				if einfo, isEnum := c.enums[d.TypeName]; isEnum {
 					if sig := einfo.methods[m.Name]; sig != nil {
@@ -1960,7 +1979,11 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		case "any", "typevar":
 			elemT = tAny
 		default:
-			c.errAt(d.GetSpan(), "cannot iterate over %s", it)
+			if et, ok := iterElemExtra(it); ok {
+				elemT = et
+			} else {
+				c.errAt(d.GetSpan(), "cannot iterate over %s", it)
+			}
 		}
 		bs := newScope(s)
 		lv := &sym{typ: elemT, fnDepth: c.fnDepth, bind: "for"}
@@ -2074,7 +2097,8 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 		}
 	}
 	if stdlibNames[d.Path] {
-		s.define(alias, &sym{typ: stdlibModuleType(d.Path)})
+		s.define(alias, &sym{typ: c.stdlibModule(d.Path)})
+		c.noteModuleTypes(alias, d.Path, nil)
 		return
 	}
 	// file module
@@ -2135,11 +2159,13 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 					c.drops[k] = v
 				}
 				c.mergeExternTypes(sub)
+				sub.checkTopLevelInitOrder(prog)
 				sub.finishOwnership()
 				c.mutDirty = true
 				c.errors = append(c.errors, sub.errors...)
 				mt := &VType{Kind: "module", Name: alias, Members: exports}
 				s.define(alias, &sym{typ: mt})
+				c.noteModuleTypes(alias, d.Path, exports)
 				c.noteModScope(mt, scope)
 				return
 			} else {
@@ -2273,7 +2299,8 @@ func (c *Checker) checkFnBody(params []Param, retType *TypeExpr, generics []stri
 		}
 		if len(body) > 0 {
 			if _, isExpr := body[len(body)-1].(*ExprStmt); isExpr {
-				if !c.compatibleT(declared, last) && last.Kind != "void" {
+				// in a `-> void` function a trailing expression is just a statement
+				if declared.Kind != "void" && !c.compatibleT(declared, last) && last.Kind != "void" {
 					c.errAt(span, "function should return %s, last expression has type %s", declared, last)
 				}
 			}
@@ -3052,6 +3079,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		for sy := range sf.moved {
 			c.setMoved(sy, ex.GetSpan())
 		}
+		c.openFiberBorrows(sf, ex, s)
 		return &VType{Kind: "fiber", Elem: spawnResultType(ex.Body, spawnRets, last)}
 	case *RecvExpr:
 		if root, _, _ := placeRoot(ex.Ch); root != nil {
@@ -3893,6 +3921,7 @@ func (c *Checker) fieldTypeOn(ot *VType, name string, span Span) *VType {
 				return mt
 			}
 		}
+		c.unknownModuleMember(ot, name, span)
 		return tAny
 	case "tuple":
 		var idx int
@@ -4124,9 +4153,13 @@ func (c *Checker) errBuiltinMember(ot *VType, name string, span Span) {
 }
 
 func (c *Checker) checkCall(ex *CallExpr, s *scope) *VType {
+	c.noteFiberJoin(ex, s)
 	// Special: struct construction  Name(...)
 	if ve, ok := ex.Fn.(*VarExpr); ok {
 		if info, isStruct := c.structs[ve.Name]; isStruct {
+			if _, inScope := s.lookup(ve.Name); !inScope {
+				c.unqualifiedModuleCtor(ve)
+			}
 			if _, shadowed := s.lookup(ve.Name); shadowed {
 				// unless the binding is the structtype marker, fall through to normal call
 				if sy, _ := s.lookup(ve.Name); sy != nil && sy.typ.Kind != "structtype" {
@@ -4726,6 +4759,9 @@ func (c *Checker) checkBuiltinCall(name string, argTypes []*VType, ex *CallExpr,
 	case "split":
 		return listOf(tString)
 	case "assert", "assert_eq", "assert_ne":
+		if name == "assert" {
+			c.checkAssertCond(argTypes, ex)
+		}
 		return tVoid
 	case "exit":
 		return tVoid
@@ -4770,6 +4806,7 @@ func (c *Checker) checkMatch(ex *MatchExpr, s *scope) *VType {
 		savedPatAlias := c.patAlias
 		c.patAlias = c.aliasOf(ex.Scr)
 		for _, pat := range arm.Patterns {
+			c.checkPatternNames(pat)
 			c.bindPattern(pat, st, armScope)
 		}
 		c.patAlias = savedPatAlias
@@ -5930,6 +5967,7 @@ func exprDiverges(e Expr) bool {
 func (c *Checker) enterLoop(s *scope) *loopFrame {
 	f := &loopFrame{outer: s, before: c.snapMoved()}
 	c.loops = append(c.loops, f)
+	c.fiberLoopStart(f)
 	return f
 }
 
@@ -5937,6 +5975,7 @@ func (c *Checker) enterLoop(s *scope) *loopFrame {
 // loop that is (still) moved when the body ends or `continue`s would be moved
 // again by the next iteration.
 func (c *Checker) exitLoop(f *loopFrame) {
+	c.fiberLoopEnd(f)
 	c.loops = c.loops[:len(c.loops)-1]
 	end := unionMoved(c.moved, f.contMoved)
 	for sy, sp := range end {
@@ -6999,6 +7038,7 @@ func (c *Checker) noteMutation(place Expr, s *scope, span Span, kind mutKind, wh
 			break
 		}
 	}
+	c.checkFiberBorrow(sy, span, kind, name)
 	// effects: the enclosing bodies that see this variable as an outer one
 	for _, f := range c.fxStack {
 		if sy.fnDepth < f.depth {
@@ -7126,6 +7166,7 @@ func (c *Checker) noteVarUse(ex *VarExpr, sy *sym, s *scope) {
 			}
 			continue
 		}
+		c.noteFiberCapture(sf, sy)
 		if c.aliasType(sy.typ) && !sf.shared[sy] {
 			sf.shared[sy] = true
 			c.markExtShare(sy, sf.span, "it was captured by spawn")

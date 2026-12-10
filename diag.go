@@ -148,8 +148,10 @@ func FormatDiagnostic(errLine, src string) string {
 	if !ok {
 		return errLine
 	}
-	if src == "" && file != "" && file != "<stdin>" && file != "<repl>" {
-		if b, err := os.ReadFile(file); err == nil {
+	if file != "" && file != "<stdin>" && file != "<repl>" && file != "<eval>" {
+		// src is the program being run or checked; an error located in
+		// another file (an imported module) shows that file's line.
+		if b, err := os.ReadFile(file); err == nil && (src == "" || string(b) != src) {
 			src = string(b)
 		}
 	}

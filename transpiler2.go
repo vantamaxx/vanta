@@ -419,6 +419,12 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 	// generic iteration
 	collCode := t.genExpr(d.Iter)
 	collT := t.typesOf(d.Iter)
+	if collT != nil && collT.Kind == "ref" && collT.Elem != nil {
+		// `for x in xs` with xs: &list<T> / &mut array<f64>: iterate the referent
+		inner := collT.Elem
+		collCode = t.convert("vDeref("+t.convert(collCode, collT, collT)+")", tAny, inner)
+		collT = inner
+	}
 	coll := t.temp()
 	collGoT := "any"
 	if collT != nil {
@@ -440,8 +446,32 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 	} else if collT != nil && collT.Kind == "map" {
 		elemT = collT.Key
 	}
+	if collT != nil && collT.Kind == "fixedarray" {
+		elemT = tInt
+		if collT.Name == "f64" {
+			elemT = tFloat
+		}
+	}
 	gt := t.goType(elemT)
 	switch {
+	case collT != nil && collT.Kind == "fixedarray":
+		idx := t.temp()
+		t.emit(fmt.Sprintf("for %s := 0; %s < %s.Len(); %s++ {", idx, idx, coll, idx))
+		t.pushScope()
+		t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: elemT})
+		valExpr := fmt.Sprintf("%s.I[%s]", coll, idx)
+		if collT.Name == "f64" {
+			valExpr = fmt.Sprintf("%s.F[%s]", coll, idx)
+		}
+		t.emit(fmt.Sprintf("var %s %s = %s", goIdent(d.Var), gt, valExpr))
+		if d.Var != "_" {
+			t.emit("_ = " + goIdent(d.Var))
+		}
+		t.enterLoop()
+		t.genStmts(d.Body)
+		t.leaveLoop()
+		t.popScope()
+		t.emit("}")
 	case collT != nil && collT.Kind == "array":
 		if t.usesArena {
 			idx := t.temp()
@@ -678,8 +708,14 @@ func (t *transpiler) enclosingLoopNeeds() (brk, cont bool) {
 func (t *transpiler) genExpr(e Expr) string {
 	code := t.genExprInner(e)
 	if w := e.DynWant(); w != nil {
-		if d := nativeDynDesc(w); d != "" {
-			return "vDynCheck(" + code + ", " + strconv.Quote(d) + ")"
+		// vDynCheck returns `any`; only wrap when the recorded static
+		// type is dynamic. A concrete recorded type means an earlier
+		// speculative check annotated the node, and the value already
+		// has the right Go type.
+		if et := t.typesOf(e); et == nil || et.Kind == "any" || et.Kind == "typevar" {
+			if d := nativeDynDesc(w); d != "" {
+				return "vDynCheck(" + code + ", " + strconv.Quote(d) + ")"
+			}
 		}
 	}
 	return code

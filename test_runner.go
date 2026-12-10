@@ -19,7 +19,12 @@ import (
 func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	mode := "vm"
 	var paths []string
-	for _, a := range args {
+	args, sep := dropArgSeparator(args)
+	for i, a := range args {
+		if sep >= 0 && i >= sep {
+			paths = append(paths, a) // after `--`: always a path
+			continue
+		}
 		switch a {
 		case "--interp":
 			mode = "interp"

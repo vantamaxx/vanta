@@ -761,6 +761,12 @@ func (p *Parser) parseType() *TypeExpr {
 	case T_IDENT:
 		p.next()
 		te := &TypeExpr{Kind: TypNamed, Name: tok.Lit, Pos: tok.Span}
+		if p.at(T_DOT) && p.peekAt(1).Kind == T_IDENT {
+			// module-qualified type name: geo.Point
+			p.next()
+			nameTok := p.next()
+			te.Qual, te.Name = tok.Lit, nameTok.Lit
+		}
 		if p.match(T_LT) {
 			for {
 				te.Args = append(te.Args, p.parseType())
@@ -830,10 +836,10 @@ func isPipeTarget(e Expr) bool {
 }
 
 func (p *Parser) parsePipe() Expr {
-	left := p.parseCoalesce()
+	left := p.parseOr()
 	for p.at(T_PIPE) {
 		opTok := p.next()
-		right := p.parseCoalesce()
+		right := p.parseOr()
 		if !isPipeTarget(right) {
 			p.fail(opTok, "pipe target must be a call or function")
 		}
@@ -853,11 +859,15 @@ func (p *Parser) parsePipe() Expr {
 	return left
 }
 
+// parseCoalesce parses `a ?? b`. It binds tighter than comparison and
+// equality (`m[k] ?? "" == "x"` is `(m[k] ?? "") == "x"`, as in Swift and
+// Kotlin) and looser than bitwise, range and arithmetic operators
+// (`a ?? b + 1` is `a ?? (b + 1)`). See the precedence table in VANTA_SPEC.md.
 func (p *Parser) parseCoalesce() Expr {
-	left := p.parseOr()
+	left := p.parseBitOr()
 	for p.at(T_COALESCE) {
 		opTok := p.next()
-		right := p.parseOr()
+		right := p.parseBitOr()
 		be := &BinaryExpr{Op: "??", Left: left, Right: right}
 		be.Pos = opTok.Span
 		left = be
@@ -873,7 +883,7 @@ func (p *Parser) parseEquality() Expr {
 	return p.parseBinaryLevelMany(p.parseComparison, []TokenKind{T_EQEQ, T_NOTEQ})
 }
 func (p *Parser) parseComparison() Expr {
-	return p.parseBinaryLevelMany(p.parseBitOr, []TokenKind{T_LT, T_LTE, T_GT, T_GTE, T_IN})
+	return p.parseBinaryLevelMany(p.parseCoalesce, []TokenKind{T_LT, T_LTE, T_GT, T_GTE, T_IN})
 }
 
 func (p *Parser) parseBitOr() Expr  { return p.parseBinaryLevel(p.parseBitXor, T_BAR) }

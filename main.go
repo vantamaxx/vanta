@@ -244,8 +244,17 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var file, evalCode string
 	hasEval := false
 	var progArgs []string
+	optsDone := false // a `--` before the file ends option parsing
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if file == "" && !hasEval && !optsDone && a == "--" {
+			optsDone = true
+			continue
+		}
+		if file == "" && !hasEval && optsDone {
+			file = a
+			continue
+		}
 		if file == "" && !hasEval && a == "--fast" {
 			fast = true
 			continue
@@ -274,6 +283,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		progArgs = append(progArgs, a)
 	}
+	progArgs = stripLeadingSeparator(progArgs)
 	if file == "" && !hasEval {
 		fmt.Fprint(stderr, "vanta run: missing file\n\n"+usageText)
 		return 2

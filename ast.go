@@ -305,6 +305,7 @@ const (
 type TypeExpr struct {
 	Kind    TypeExprKind
 	Name    string      // for TypNamed
+	Qual    string      // TypNamed written qualified (`geo.Point`): the module alias; Name is "Point"
 	Args    []*TypeExpr // generic args / list elem / map k,v / chan elem / option inner / ref inner
 	Mutable bool        // TypRef: &mut T when true, &T when false
 	Len     int         // TypFixedArray resolved length (checker-filled)

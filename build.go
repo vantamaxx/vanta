@@ -132,7 +132,12 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	opt := false
 	strictContracts := false
 	var rest []string
-	for _, a := range args {
+	args, sep := dropArgSeparator(args)
+	for i, a := range args {
+		if sep >= 0 && i >= sep {
+			rest = append(rest, a) // after `--`: positional
+			continue
+		}
 		if a == "--native" {
 			native = true
 			continue

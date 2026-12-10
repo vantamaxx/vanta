@@ -281,6 +281,7 @@ func (r *flatRenamer) fnDecl(d *FnDecl) {
 		r.bind(p.Name)
 		r.typeExpr(p.Type)
 	}
+	r.typeExpr(d.RetType)
 	for i := range d.Requires {
 		d.Requires[i] = r.expr(d.Requires[i])
 	}
@@ -297,6 +298,13 @@ func (r *flatRenamer) fnDecl(d *FnDecl) {
 func (r *flatRenamer) typeExpr(te *TypeExpr) {
 	if te == nil {
 		return
+	}
+	if dep, ok := r.aliases[te.Qual]; ok && te.Qual != "" {
+		// geo.Point: struct/enum names stay global when flattened
+		if !dep.types[te.Name] {
+			r.fail(te.Pos, "module '%s' has no type '%s'", te.Qual, te.Name)
+		}
+		te.Qual = ""
 	}
 	if te.LenName != "" && !r.bound(te.LenName) {
 		if nn, ok := r.top[te.LenName]; ok {
@@ -343,7 +351,24 @@ func (r *flatRenamer) stmt(st Stmt) {
 		for _, m := range d.Methods {
 			r.fnDecl(m)
 		}
-	case *InterfaceDecl, *StructDecl, *EnumDecl, *ImportStmt, *LinkDirectiveStmt, *BreakStmt, *ContinueStmt:
+	case *StructDecl:
+		for _, f := range d.Fields {
+			r.typeExpr(f.Type)
+		}
+	case *EnumDecl:
+		for _, v := range d.Variants {
+			for _, ft := range v.Fields {
+				r.typeExpr(ft)
+			}
+		}
+	case *InterfaceDecl:
+		for _, m := range d.Methods {
+			for _, p := range m.Params {
+				r.typeExpr(p.Type)
+			}
+			r.typeExpr(m.RetType)
+		}
+	case *ImportStmt, *LinkDirectiveStmt, *BreakStmt, *ContinueStmt:
 	case *ReturnStmt:
 		d.Value = r.expr(d.Value)
 	case *ThrowStmt:
@@ -470,6 +495,7 @@ func (r *flatRenamer) expr(e Expr) Expr {
 	case *CallExpr:
 		ex.Fn = r.expr(ex.Fn)
 		r.exprs(ex.Args)
+		r.typeExpr(ex.ChanElem)
 	case *IndexExpr:
 		ex.Obj = r.expr(ex.Obj)
 		ex.Index = r.expr(ex.Index)
@@ -495,6 +521,7 @@ func (r *flatRenamer) expr(e Expr) Expr {
 			r.bind(p.Name)
 			r.typeExpr(p.Type)
 		}
+		r.typeExpr(ex.RetType)
 		r.stmts(ex.Body)
 		r.pop()
 	case *MatchExpr:

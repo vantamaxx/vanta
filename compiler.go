@@ -134,8 +134,11 @@ const (
 	OpJumpIfLocalGeLocal
 	OpJumpIfLocalGtLocal
 	OpCallGlobal
-	OpCallOptMethod // like OpCallMethod, for an option method on an option receiver (checker: FieldExpr.OptRecv)
-	OpDynCheck      // arg=const idx of *VType; check/convert a dynamically typed value at a typed boundary
+	OpCallOptMethod  // like OpCallMethod, for an option method on an option receiver (checker: FieldExpr.OptRecv)
+	OpDynCheck       // arg=const idx of *VType; check/convert a dynamically typed value at a typed boundary
+	OpJumpIfBreakSig // peek: jump if a `break` signal (*VLoopSignal) left a match wrapper
+	OpJumpIfContSig  // peek: jump if a `continue` signal left a match wrapper
+	OpTruncStack     // arg=n: drop the temporaries above the frame's first n slots
 )
 
 // ---------- Program ----------
@@ -896,7 +899,7 @@ func CompileProgram(prog []Stmt, file, dir string) (result *Program, err error) 
 	c := newCompiler(p, nil, fnScript, "", Span{File: file}, "", file, dir)
 	c.isTop = true
 	c.locals = append(c.locals, Local{Name: "", Depth: 0}) // slot 0 = script closure
-	for _, st := range prog {
+	for _, st := range c.hoistForCompile(prog) {
 		c.compileStmt(st)
 	}
 	c.emit(OpNil, 0, Span{File: file})
@@ -966,7 +969,7 @@ func (p *Program) compileModuleFile(absPath string) (int, error) {
 		defer func() {
 			// compileErrors propagate via panic to CompileProgram's recover
 		}()
-		for _, st := range prog {
+		for _, st := range c.hoistForCompile(prog) {
 			c.compileStmt(st)
 		}
 		c.emit(OpNil, 0, Span{File: absPath})
@@ -1180,7 +1183,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 			params[i] = p.Name
 		}
 		slot := c.declareVar(d.Name)
-		fn := c.compileFunctionContracts(params, d.Body, d.Name, span, d.Requires, d.Ensures)
+		fn := c.compileFunctionContracts(params, voidBody(d.Body, d.RetType), d.Name, span, d.Requires, d.Ensures)
 		fn.Memo = d.Memo
 		fn.MemoLimit = d.MemoLimit
 		fn.MemoPolicy = d.MemoPolicy
@@ -1222,7 +1225,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 			for i, p := range m.Params {
 				params[i] = p.Name
 			}
-			fn := c.compileFunctionContracts(params, m.Body, m.Name, m.GetSpan(), m.Requires, m.Ensures)
+			fn := c.compileFunctionContracts(params, voidBody(m.Body, m.RetType), m.Name, m.GetSpan(), m.Requires, m.Ensures)
 			c.program.Methods[d.TypeName][m.Name] = fn
 		}
 	case *ImportStmt:
@@ -1287,6 +1290,9 @@ func (c *Compiler) compileStmt(st Stmt) {
 		}
 		ctx := c.loops[len(c.loops)-1]
 		c.emitFinallyInline(span, len(c.loops))
+		// a closure compiled later in the body may capture a local this
+		// break pops (it is not yet marked Captured): close them all here
+		c.emit(OpCloseKeep, ctx.entryCount, span)
 		c.popLocalsAbove(ctx.entryCount, span)
 		j := c.emitJump(OpJump, span)
 		ctx.breaks = append(ctx.breaks, j)
@@ -1296,6 +1302,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 		}
 		ctx := c.loops[len(c.loops)-1]
 		c.emitFinallyInline(span, len(c.loops))
+		c.emit(OpCloseKeep, ctx.bodyCount, span) // see BreakStmt
 		c.popLocalsAbove(ctx.bodyCount, span)
 		if ctx.isFor {
 			j := c.emitJump(OpJump, span)
@@ -1920,7 +1927,7 @@ func (c *Compiler) compileExprInner(e Expr) {
 		}
 		if ex.Name != "" {
 			slot := c.declareVar(ex.Name)
-			fn := c.compileFunctionMode(params, ex.Body, ex.Name, span, fnDepth)
+			fn := c.compileFunctionMode(params, voidBody(ex.Body, ex.RetType), ex.Name, span, fnDepth)
 			c.emitClosure(fn, span)
 			wasGlobal := c.scopeDepth == 0
 			c.defineVarFromStack(ex.Name, slot, span)
@@ -1929,7 +1936,7 @@ func (c *Compiler) compileExprInner(e Expr) {
 			}
 			return
 		}
-		fn := c.compileFunctionMode(params, ex.Body, "", span, fnDepth)
+		fn := c.compileFunctionMode(params, voidBody(ex.Body, ex.RetType), "", span, fnDepth)
 		c.emitClosure(fn, span)
 	case *MatchExpr:
 		if ex.Desugared {
@@ -1941,7 +1948,8 @@ func (c *Compiler) compileExprInner(e Expr) {
 		// appears (the parser-level checker still sees the MatchExpr).
 		// `return` statements inside arms target the enclosing function:
 		// they are rewritten to return a sentinel, unwrapped at this site.
-		inner := &MatchExpr{Scr: &VarExpr{Name: "__m_scrut"}, Arms: transformMatchArms(ex.Arms), Desugared: true}
+		arms, loopCtl := transformMatchArms(ex.Arms)
+		inner := &MatchExpr{Scr: &VarExpr{Name: "__m_scrut"}, Arms: arms, Desugared: true}
 		inner.Pos = span
 		if ve, ok := inner.Scr.(*VarExpr); ok {
 			ve.Pos = span
@@ -1960,6 +1968,12 @@ func (c *Compiler) compileExprInner(e Expr) {
 		c.compileExpr(call)
 		// sentinel check: result is on the stack
 		j1 := c.emitJump(OpJumpIfRet, span)
+		jb, jc := -1, -1
+		if loopCtl {
+			// `break` / `continue` in an arm, for a loop outside the match
+			jb = c.emitJump(OpJumpIfBreakSig, span)
+			jc = c.emitJump(OpJumpIfContSig, span)
+		}
 		jend := c.emitJump(OpJump, span)
 		c.patchJump(j1)
 		c.emit(OpUnwrapRet, 0, span)
@@ -1970,6 +1984,12 @@ func (c *Compiler) compileExprInner(e Expr) {
 			c.emit(OpCall, 1, span)
 		}
 		c.emit(OpReturn, 0, span)
+		if loopCtl {
+			c.patchJump(jb)
+			c.emitLoopSignalExit(true, span)
+			c.patchJump(jc)
+			c.emitLoopSignalExit(false, span)
+		}
 		c.patchJump(jend)
 	case *SpawnExpr:
 		c.program.HasSpawn = true
@@ -2343,13 +2363,25 @@ func (c *Compiler) compileAssign(ex *AssignExpr, span Span) {
 // transformMatchArms rewrites `return` statements in arm bodies to return a
 // VReturnSignal sentinel from the match wrapper IIFE (stopping at nested
 // function/match/spawn boundaries, which handle their own returns).
-func transformMatchArms(arms []MatchArm) []MatchArm {
-	out := make([]MatchArm, len(arms))
+// transformMatchArms rewrites the arms of a match compiled as a wrapper
+// function: `return v` becomes `return __vanta_ret(v)`, and a `break` or
+// `continue` that targets a loop outside the match becomes a return of a
+// loop signal (see vm_matchctl.go). loopCtl reports whether any arm has one.
+// transformMatchArms rewrites the arms of a match compiled as a wrapper
+// function: `return v` becomes `return __vanta_ret(v)`, and a `break` or
+// `continue` that targets a loop outside the match becomes a return of a
+// loop signal (see vm_matchctl.go). loopCtl reports whether any arm has one.
+func transformMatchArms(arms []MatchArm) (out []MatchArm, loopCtl bool) {
+	t := &armTransform{}
+	out = make([]MatchArm, len(arms))
 	for i, a := range arms {
 		out[i] = a
-		out[i].Body = transformReturnsInExpr(a.Body)
+		out[i].Body = t.expr(a.Body, 0)
+		if exprEscapesLoop(a.Body, 0) {
+			t.loopCtl = true
+		}
 	}
-	return out
+	return out, t.loopCtl
 }
 
 func makeRetSignalCall(val Expr, span Span) Expr {
@@ -2365,75 +2397,91 @@ func makeRetSignalCall(val Expr, span Span) Expr {
 	return call
 }
 
-func transformReturnsInStmts(stmts []Stmt) []Stmt {
+func (t *armTransform) stmts(stmts []Stmt, loops int) []Stmt {
 	out := make([]Stmt, len(stmts))
 	for i, st := range stmts {
-		out[i] = transformReturnInStmt(st)
+		out[i] = t.stmt(st, loops)
 	}
 	return out
 }
 
-func transformReturnInStmt(st Stmt) Stmt {
+func (t *armTransform) stmt(st Stmt, loops int) Stmt {
 	span := st.GetSpan()
 	switch d := st.(type) {
 	case *ReturnStmt:
 		cp := *d
 		cp.Value = makeRetSignalCall(d.Value, span)
 		return &cp
+	case *BreakStmt, *ContinueStmt:
+		if loops > 0 {
+			return st // targets a loop inside the arm
+		}
+		t.loopCtl = true
+		return makeLoopSignalReturn(st)
 	case *ExprStmt:
 		cp := *d
-		cp.Expr = transformReturnsInExpr(d.Expr)
+		cp.Expr = t.expr(d.Expr, loops)
+		if loops == 0 && exprEscapesLoop(d.Expr, 0) {
+			t.loopCtl = true // a nested match passes a loop signal through
+		}
 		return &cp
 	case *LetStmt:
 		cp := *d
 		if d.Value != nil {
-			cp.Value = transformReturnsInExpr(d.Value)
+			cp.Value = t.expr(d.Value, loops)
+			if loops == 0 && exprEscapesLoop(d.Value, 0) {
+				t.loopCtl = true
+			}
 		}
 		return &cp
 	case *BlockStmt:
 		cp := *d
-		cp.Stmts = transformReturnsInStmts(d.Stmts)
+		cp.Stmts = t.stmts(d.Stmts, loops)
 		return &cp
 	case *WhileStmt:
 		cp := *d
-		cp.Cond = transformReturnsInExpr(d.Cond)
-		cp.Body = transformReturnsInStmts(d.Body)
+		cp.Cond = t.expr(d.Cond, loops)
+		cp.Body = t.stmts(d.Body, loops+1)
 		return &cp
 	case *ForStmt:
 		cp := *d
-		cp.Iter = transformReturnsInExpr(d.Iter)
-		cp.Body = transformReturnsInStmts(d.Body)
+		cp.Iter = t.expr(d.Iter, loops)
+		cp.Body = t.stmts(d.Body, loops+1)
 		return &cp
 	case *TryStmt:
 		cp := *d
-		cp.Body = transformReturnsInStmts(d.Body)
+		cp.Body = t.stmts(d.Body, loops)
 		if d.CatchBody != nil {
-			cp.CatchBody = transformReturnsInStmts(d.CatchBody)
+			cp.CatchBody = t.stmts(d.CatchBody, loops)
 		}
 		if d.Finally != nil {
-			cp.Finally = transformReturnsInStmts(d.Finally)
+			cp.Finally = t.stmts(d.Finally, loops)
 		}
 		return &cp
 	case *ThrowStmt:
 		cp := *d
-		cp.Value = transformReturnsInExpr(d.Value)
+		cp.Value = t.expr(d.Value, loops)
+		return &cp
+	case *UnsafeStmt:
+		cp := *d
+		cp.Body = t.stmts(d.Body, loops)
 		return &cp
 	}
 	return st // FnDecl and others: boundary, unchanged
 }
 
-func transformReturnsInExpr(e Expr) Expr {
+func (t *armTransform) expr(e Expr, loops int) Expr {
 	switch ex := e.(type) {
 	case *BlockExpr:
 		cp := *ex
-		cp.Stmts = transformReturnsInStmts(ex.Stmts)
+		cp.Stmts = t.stmts(ex.Stmts, loops)
 		return &cp
 	case *IfExpr:
 		cp := *ex
-		cp.Cond = transformReturnsInExpr(ex.Cond)
-		cp.Then = transformReturnsInStmts(ex.Then)
+		cp.Cond = t.expr(ex.Cond, loops)
+		cp.Then = t.stmts(ex.Then, loops)
 		if ex.Else != nil {
-			cp.Else = transformReturnsInStmts(ex.Else)
+			cp.Else = t.stmts(ex.Else, loops)
 		}
 		return &cp
 	}

@@ -531,7 +531,7 @@ func (vm *VM) CallValue(fn Value, args []Value, span Span) (result Value, err er
 		vm.callFrame(f, len(args), nil, false)
 		return vm.runUntil(stop)
 	case *VBuiltin:
-		return f.Fn(vm.ctx, args)
+		return f.Fn(vm.ctx, derefBuiltinArgs(f.Name, args))
 	case *VBoundMethod:
 		if f.VMFn != nil {
 			cl := &VMClosure{Fn: f.VMFn}
@@ -1026,6 +1026,13 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				if _, ok := v.obj.(*VReturnSignal); ok {
 					ip += int(instr.Arg)
 				}
+			}
+		case OpTruncStack:
+			vm.closeUpvalues(slots + int(instr.Arg))
+			vm.stack = vm.stack[:slots+int(instr.Arg)]
+		case OpJumpIfBreakSig, OpJumpIfContSig:
+			if isLoopSignal(vm.stack[len(vm.stack)-1], instr.Op == OpJumpIfBreakSig) {
+				ip += int(instr.Arg)
 			}
 		case OpUnwrapRet:
 			n := len(vm.stack) - 1
@@ -2696,7 +2703,7 @@ func (vm *VM) doCall(argc int, span Span) {
 		} else {
 			vm.stack = vm.stack[:calleeIdx]
 		}
-		v, err := c.Fn(vm.ctx, args)
+		v, err := c.Fn(vm.ctx, derefBuiltinArgs(c.Name, args))
 		if err != nil {
 			panic(err)
 		}
@@ -3100,7 +3107,10 @@ type vmIterator struct {
 }
 
 func makeVMIterator(coll Value, span Span) *vmIterator {
+	coll = unwrapRef(coll) // `for x in xs` where xs is a &list / &mut array
 	switch c := coll.(type) {
+	case *VArray:
+		return &vmIterator{keys: c.Elems()}
 	case *VList:
 		return &vmIterator{list: c}
 	case string:

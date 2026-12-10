@@ -629,6 +629,7 @@ func builtinValues() map[string]Value {
 		}
 		return &VChan{Ch: make(chan Value, capacity)}, nil
 	})
+	addLoopCtlBuiltins(m)
 	m["__vanta_ret"] = bi("__vanta_ret", func(ctx *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("__vanta_ret", args, 1); err != nil {
 			return nil, err

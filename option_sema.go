@@ -311,6 +311,12 @@ func (c *Checker) noteDynBoundary(e Expr, from, to *VType) {
 	if e == nil || from == nil || to == nil || from.Kind != "any" {
 		return
 	}
+	if c.sbDepth > 0 {
+		// Inside an alias-analysis sandbox (runSandbox): dynWant lives on
+		// the shared AST, so annotating here would leak a speculative
+		// check's view (e.g. an untyped `self`) into the real program.
+		return
+	}
 	if !dynCheckable(to) {
 		return
 	}

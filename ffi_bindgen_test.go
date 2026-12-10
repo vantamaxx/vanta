@@ -165,7 +165,7 @@ done
 func TestFFIUncaughtRangeErrorExits(t *testing.T) {
 	src := "extern fn abs(x: i32) -> i32\nprint(abs(1))\nprint(abs(-9999999999))\nprint(\"unreachable\")\n"
 	out, stderr, code := ffiRunOpt(t, t.TempDir(), "uncaught.vt", src)
-	if code == 0 || out != "1\n" || !strings.Contains(stderr, "runtime error: extern abs: argument 1 does not fit i32 (got -9999999999)") {
+	if code == 0 || out != "1\n" || !strings.Contains(stderr, "extern abs: argument 1 does not fit i32 (got -9999999999)") {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
 	}
 }

@@ -1038,7 +1038,7 @@ const fiberDeepWant = `4000
 4000
 4000
 4000
-caught: stack overflow
-caught: stack overflow
+caught: stack overflow (call depth exceeded)
+caught: stack overflow (call depth exceeded)
 4000
 `

@@ -140,6 +140,18 @@ static inline void vrt_defer_run(VDeferNode** top) {
         if (fn) fn(arg);
     }
 }
+// Run nodes pushed after stop was saved (try/catch unwinding to a
+// handler inside the same function), preserving everything below it.
+static inline void vrt_defer_run_to(VDeferNode** top, VDeferNode* stop) {
+    while (*top && *top != stop) {
+        VDeferNode* n = *top;
+        *top = n->prev;
+        void (*fn)(void*) = n->fn;
+        void* arg = n->arg;
+        free(n);
+        if (fn) fn(arg);
+    }
+}
 
 // ---- Checked indexing: one unsigned compare on the hot path ----
 __attribute__((noinline, cold))
@@ -1993,6 +2005,19 @@ static inline %s %s_next(%s* g) {
 	return "int64_t"
 }
 
+// refAwareType is typeOf(e) except that a variable whose opt-internal
+// type is a reference (a by-ref `self`, where the checker still records
+// the struct type) reports the reference type, so field/index/method
+// codegen dereferences it.
+func (g *optCodegen) refAwareType(e Expr) *VType {
+	if ve, ok := e.(*VarExpr); ok {
+		if v := g.lookupVar(ve.Name); v != nil && v.typ != nil && v.typ.Kind == "ref" {
+			return v.typ
+		}
+	}
+	return g.typeOf(e)
+}
+
 // optAddrPlace reports whether e is a variable, field or list-element path
 // (an expression whose address can be taken in the generated C).
 func (g *optCodegen) optAddrPlace(e Expr) bool {
@@ -2277,7 +2302,7 @@ static inline int64_t v_ipow(int64_t base, int64_t exp) {
     return res;
 }
 static inline double v_pow_dyn(int64_t base, int64_t exp) {
-    if (exp < 0) return pow((double)base, (double)exp);
+    if (exp < 0) __builtin_trap();
     return (double)v_ipow(base, exp);
 }
 `
@@ -5105,6 +5130,11 @@ func (g *optCodegen) genTry(d *TryStmt) {
 		}
 	}
 	g.emit(fmt.Sprintf("    VTry %s; %s.prev = vrt_try_top; %s.call_depth = vrt_call_depth; vrt_try_top = &%s;", frame, frame, frame, frame))
+	dropSave := ""
+	if g.fnHasDrops {
+		dropSave = g.temp() + "_dsave"
+		g.emit(fmt.Sprintf("    VDeferNode* %s = __vdrop_top;", dropSave))
+	}
 	g.emit(fmt.Sprintf("    if (setjmp(%s.jb) == 0) {", frame))
 	g.pushScope()
 	g.tryFrames = append(g.tryFrames, optTryFrame{frameVar: frame, finally: d.Finally})
@@ -5115,6 +5145,11 @@ func (g *optCodegen) genTry(d *TryStmt) {
 	g.popScope()
 	g.emit(fmt.Sprintf("        vrt_try_top = %s.prev;", frame))
 	g.emit("    } else {")
+	if dropSave != "" {
+		// Drops for locals declared in the try body run before the
+		// catch body, exactly the nodes pushed since entry.
+		g.emit(fmt.Sprintf("        vrt_defer_run_to(&__vdrop_top, %s);", dropSave))
+	}
 	g.pushScope()
 	if d.CatchVar != "" && d.CatchVar != "_" {
 		cn := cIdent(d.CatchVar)
@@ -5553,7 +5588,7 @@ func (g *optCodegen) genParRange(d *ForStmt, lo, hi string, incl bool, span Span
 	g.emit(fmt.Sprintf("        %s %s[64]; long %s = 0;", ctxName, ctxsT, thsT))
 	g.emit(fmt.Sprintf("        for (long __w = 0; __w < %s; __w++) {", nwT))
 	g.emit(fmt.Sprintf("            int64_t __a = %s + __w * %s; int64_t __b = __a + %s; if (__b > %s) __b = %s; if (__a >= __b) break;", loT, chkT, chkT, endT, endT))
-	g.emit(fmt.Sprintf("            %s[%s].lo = __a; %s[%s].hi = __b;", ctxsT, thsT, ctxsT, thsT))
+	g.emit(fmt.Sprintf("            %s[%s].lo = __a; %s[%s].hi = __b; %s[%s].err_flag = 0;", ctxsT, thsT, ctxsT, thsT, ctxsT, thsT))
 	for i, name := range caps {
 		g.emit(fmt.Sprintf("            %s[%s].%s = %s;", ctxsT, thsT, cIdent(name), capVars[i].cName))
 	}
@@ -5620,7 +5655,7 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 		}
 	case *IndexExpr:
 		val := g.genExpr(ae.Value)
-		ot := g.typeOf(tgt.Obj)
+		ot := g.refAwareType(tgt.Obj)
 		oc := g.genExpr(tgt.Obj)
 		if ot.Kind == "ref" {
 			oc = "(*(" + oc + "))"
@@ -5680,7 +5715,7 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 		}
 		g.fail(span, "index assignment on %s not supported in --opt", ot)
 	case *FieldExpr:
-		ot := g.typeOf(tgt.Obj)
+		ot := g.refAwareType(tgt.Obj)
 		oc := g.genExpr(tgt.Obj)
 		if ot.Kind == "ref" {
 			oc = "(*(" + oc + "))"
@@ -6365,7 +6400,7 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 			}
 		}
 	}
-	rt := g.typeOf(ex.Obj)
+	rt := g.refAwareType(ex.Obj)
 	if rt.Kind == "enumtype" {
 		rt = &VType{Kind: "enumtype", Name: g.genEnumInstName(ex, rt.Name)}
 		info := g.enumInfos[rt.Name]
@@ -6419,7 +6454,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 		if c, ok := g.optOptionalCall(ex, fe, span); ok {
 			return c
 		}
-		rt := g.typeOf(fe.Obj)
+		rt := g.refAwareType(fe.Obj)
 		isRefRecv := false
 		rawRecv := ""
 		if rt.Kind == "ref" {
@@ -6482,6 +6517,11 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			if sig := info.methods[fe.Name]; sig != nil {
 				args := []string{""}
 				setBack := ""
+				// recvTmp: materialized temporary receiver of a drop
+				// type, dropped right after the call (the interpreter
+				// drops temporaries at the end of the full expression).
+				recvTmp := ""
+				recvIsTempDrop := !isRefRecv && g.structDrops[rt.Name] && !g.optAddrPlace(fe.Obj)
 				if g.selfByRef[rt.Name+"."+fe.Name] {
 					if isRefRecv || g.optAddrPlace(fe.Obj) {
 						args[0] = recvPtr()
@@ -6501,12 +6541,42 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 						tmp := g.temp()
 						g.emit(fmt.Sprintf("    S_%s %s = %s;", rt.Name, tmp, recvVal()))
 						args[0] = "&" + tmp
+						if recvIsTempDrop {
+							recvTmp = tmp
+						}
 					}
+				} else if recvIsTempDrop {
+					recvTmp = g.temp()
+					g.emit(fmt.Sprintf("    S_%s %s = %s;", rt.Name, recvTmp, recvVal()))
+					args[0] = recvTmp
 				} else {
 					args[0] = recvVal()
 				}
+				// finishCall evaluates the call into a temp (when the
+				// receiver is a drop-typed temporary) and drops the
+				// receiver before the surrounding expression continues.
+				finishCall := func(call string, retT *VType) string {
+					if recvTmp == "" {
+						return call
+					}
+					drop := fmt.Sprintf("S_%s_drop(%s);", rt.Name, recvTmp)
+					if retT == nil || retT.Kind == "void" {
+						g.emit("    " + call + ";")
+						g.emit("    " + drop)
+						return "((void)0)"
+					}
+					res := g.temp()
+					g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(retT, span), res, call))
+					g.emit("    " + drop)
+					return res
+				}
 				if setBack == "" {
 					if c, ok := g.covPolyMethodCall(rt.Name, fe.Name, args[0], ex, span); ok {
+						if recvTmp != "" {
+							if retT := g.covPolyTypeOf(ex); retT != nil {
+								return finishCall(c, retT)
+							}
+						}
 						return c
 					}
 				}
@@ -6529,7 +6599,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 					g.emit(setBack)
 					return res
 				}
-				return fmt.Sprintf("S_%s_%s(%s)", rt.Name, fe.Name, strings.Join(args, ", "))
+				return finishCall(fmt.Sprintf("S_%s_%s(%s)", rt.Name, fe.Name, strings.Join(args, ", ")), sig.Ret)
 			}
 			// Fallback to callable struct field (e.g. s.cb(x))
 			if fty := g.typeOf(ex.Fn); fty != nil && fty.Kind == "fn" {
@@ -6733,7 +6803,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			case "unwrap":
 				tmp := g.temp()
 				g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(rt, span), tmp, rc))
-				g.emit(fmt.Sprintf("    if (__builtin_expect(!%s.some, 0)) vrt_rt_error(\"called unwrap on none\");", tmp))
+				g.emit("    " + g.covPosSet(span) + fmt.Sprintf("if (__builtin_expect(!%s.some, 0)) vrt_rt_error(\"called unwrap on none\");", tmp))
 				return tmp + ".val"
 			case "unwrap_or":
 				tmp := g.temp()
@@ -7608,7 +7678,7 @@ func (g *optCodegen) genMatch(ex *MatchExpr, span Span) string {
 		g.emit("    }")
 	}
 	// No arm matched: throw like the interpreter, naming the scrutinee.
-	g.emit(fmt.Sprintf("    if (!%s) {", matchedTmp))
+	g.emit("    " + g.covPosSet(span) + fmt.Sprintf("if (!%s) {", matchedTmp))
 	if g.opts.Freestanding || st == nil || st.Kind == "any" {
 		g.emit(`        vrt_rt_error("match is non-exhaustive: no pattern matched");`)
 	} else {

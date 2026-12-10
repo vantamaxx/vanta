@@ -295,7 +295,7 @@ print(countdown(100000, 0))
 			t.Fatalf("opt(debug=%v) uncaught recursion: want exit>0 & 'stack overflow', got code=%d out=%q stderr=%q", debugInfo, codeU, outU, errU)
 		}
 		outC, errC, codeC := runAuditOpt(t, caught, debugInfo)
-		if codeC != 0 || outC != "caught: stack overflow\n42\n" {
+		if codeC != 0 || outC != "caught: stack overflow (call depth exceeded)\n42\n" {
 			t.Fatalf("opt(debug=%v) caught recursion: code=%d out=%q stderr=%q", debugInfo, codeC, outC, errC)
 		}
 		t.Run("deep_self_tail_recursion", func(t *testing.T) {

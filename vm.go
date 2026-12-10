@@ -358,7 +358,7 @@ func (vm *VM) pushFloat(f float64) {
 
 func (vm *VM) growAndPushVal(v vmVal) {
 	if len(vm.stack) >= 1<<24 {
-		panic(rtErr(Span{}, "stack overflow"))
+		panic(rtErr(Span{}, "stack overflow (call depth exceeded)"))
 	}
 	vm.stack = append(vm.stack, v)
 	if vm.openUpvalues != nil {
@@ -1673,7 +1673,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				if cl := vm.fastClosures[gidx]; cl != nil && cl.Fn.NumParams == argc {
 					if len(vm.frames) >= 1<<20 {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "stack overflow"))
+						panic(rtErr(vm.spanAtIP(f, ip), "stack overflow (call depth exceeded)"))
 					}
 					n := len(vm.stack)
 					base := n - argc
@@ -1743,7 +1743,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					if !c.Fn.IsGenerator && !c.Fn.Memo && !c.Fn.ExternNoBody && argc == c.Fn.NumParams {
 						if len(vm.frames) >= 1<<20 {
 							f.IP = ip
-							panic(rtErr(vm.spanAtIP(f, ip), "stack overflow"))
+							panic(rtErr(vm.spanAtIP(f, ip), "stack overflow (call depth exceeded)"))
 						}
 						f.IP = ip
 						fn := len(vm.frames)
@@ -2731,7 +2731,7 @@ func (vm *VM) doCall(argc int, span Span) {
 			return
 		}
 		if len(vm.frames) >= 1<<20 {
-			panic(rtErr(span, "stack overflow"))
+			panic(rtErr(span, "stack overflow (call depth exceeded)"))
 		}
 		vm.callFrame(c, argc, nil, false)
 	case *VBuiltin:
@@ -2755,7 +2755,7 @@ func (vm *VM) doCall(argc int, span Span) {
 			vm.stack[calleeIdx] = vmVal{}
 			vm.insertAt(calleeIdx+1, toVMVal(c.Recv))
 			if len(vm.frames) >= 1<<20 {
-				panic(rtErr(span, "stack overflow"))
+				panic(rtErr(span, "stack overflow (call depth exceeded)"))
 			}
 			cl := &VMClosure{Fn: c.VMFn}
 			vm.callFrame(cl, argc+1, nil, false)
@@ -2844,7 +2844,7 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 			}
 			vm.insertAt(recvIdx, vmVal{})
 			if len(vm.frames) >= 1<<20 {
-				panic(rtErr(span, "stack overflow"))
+				panic(rtErr(span, "stack overflow (call depth exceeded)"))
 			}
 			cl := &VMClosure{Fn: proto}
 			vm.callFrame(cl, argc+1, nil, false)
@@ -2859,7 +2859,7 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 			}
 			vm.insertAt(recvIdx, vmVal{})
 			if len(vm.frames) >= 1<<20 {
-				panic(rtErr(span, "stack overflow"))
+				panic(rtErr(span, "stack overflow (call depth exceeded)"))
 			}
 			cl := &VMClosure{Fn: proto}
 			vm.callFrame(cl, argc+1, nil, false)

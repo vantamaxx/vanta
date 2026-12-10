@@ -118,6 +118,8 @@ type CallExpr struct {
 	Args []Expr
 	// NamedArgs used for struct construction: FieldName[i] set when Name != ""
 	ArgNames []string
+	// ChanElem holds the element type annotation from `chan<T>(...)` / `chan[T](...)`.
+	ChanElem *TypeExpr
 }
 
 type IndexExpr struct {
@@ -314,16 +316,19 @@ type LetTupleStmt struct {
 
 type FnDecl struct {
 	baseStmt
-	Const    bool // declared `const fn`: compile-time evaluable
-	Extern   bool // declared `extern`: native builds may link ffi.go's Ext_<name>
-	Memo     bool // declared `memo fn`: automatically memoized pure function
-	Name     string
-	Params   []Param
-	RetType  *TypeExpr
-	Generics []string
-	Requires []Expr // precondition contracts (`requires <cond>`)
-	Ensures  []Expr // postcondition contracts (`ensures <cond>`, may reference `result`)
-	Body     []Stmt
+	Const      bool   // declared `const fn`: compile-time evaluable
+	Extern     bool   // declared `extern`: native builds may link ffi.go's Ext_<name>
+	Memo       bool   // declared `memo fn` / `@memo`: automatically memoized pure function
+	MemoLimit  int    // bounded cache capacity (0 = unbounded unless arena policy clears)
+	MemoPolicy string // "", "lru", or "arena"
+	CName      string // optional C symbol override from @cname("...")
+	Name       string
+	Params     []Param
+	RetType    *TypeExpr
+	Generics   []string
+	Requires   []Expr // precondition contracts (`requires <cond>`)
+	Ensures    []Expr // postcondition contracts (`ensures <cond>`, may reference `result`)
+	Body       []Stmt
 }
 
 type StructField struct {
@@ -371,6 +376,13 @@ type ImportStmt struct {
 	Alias string
 }
 
+// LinkDirectiveStmt records `@link("...")`, `@header("...")`, or `@include("...")`.
+type LinkDirectiveStmt struct {
+	baseStmt
+	Kind  string // "link", "header", "include"
+	Value string
+}
+
 type ReturnStmt struct {
 	baseStmt
 	Value Expr // may be nil
@@ -388,6 +400,7 @@ type ForStmt struct {
 	Iter     Expr
 	Body     []Stmt
 	Parallel bool // `par for` multi-core data-parallel loop
+	Gpu      bool // `@gpu par for` optional GPU offload
 }
 
 type BreakStmt struct{ baseStmt }
@@ -462,26 +475,27 @@ func (*PatTuple) patternNode()    {}
 func (*PatStruct) patternNode()   {}
 func (*PatEnum) patternNode()     {}
 
-func (*ExprStmt) stmtNode()      {}
-func (*LetStmt) stmtNode()       {}
-func (*LetTupleStmt) stmtNode()  {}
-func (*FnDecl) stmtNode()        {}
-func (*StructDecl) stmtNode()    {}
-func (*EnumDecl) stmtNode()      {}
-func (*ImplDecl) stmtNode()      {}
-func (*InterfaceDecl) stmtNode() {}
-func (*ImportStmt) stmtNode()    {}
-func (*ReturnStmt) stmtNode()    {}
-func (*WhileStmt) stmtNode()     {}
-func (*ForStmt) stmtNode()       {}
-func (*BreakStmt) stmtNode()     {}
-func (*ContinueStmt) stmtNode()  {}
-func (*ThrowStmt) stmtNode()     {}
-func (*DeferStmt) stmtNode()     {}
-func (*YieldStmt) stmtNode()     {}
-func (*UnsafeStmt) stmtNode()    {}
-func (*TryStmt) stmtNode()       {}
-func (*BlockStmt) stmtNode()     {}
+func (*ExprStmt) stmtNode()          {}
+func (*LetStmt) stmtNode()           {}
+func (*LetTupleStmt) stmtNode()      {}
+func (*FnDecl) stmtNode()            {}
+func (*StructDecl) stmtNode()        {}
+func (*EnumDecl) stmtNode()          {}
+func (*ImplDecl) stmtNode()          {}
+func (*InterfaceDecl) stmtNode()     {}
+func (*ImportStmt) stmtNode()        {}
+func (*LinkDirectiveStmt) stmtNode() {}
+func (*ReturnStmt) stmtNode()        {}
+func (*WhileStmt) stmtNode()         {}
+func (*ForStmt) stmtNode()           {}
+func (*BreakStmt) stmtNode()         {}
+func (*ContinueStmt) stmtNode()      {}
+func (*ThrowStmt) stmtNode()         {}
+func (*DeferStmt) stmtNode()         {}
+func (*YieldStmt) stmtNode()         {}
+func (*UnsafeStmt) stmtNode()        {}
+func (*TryStmt) stmtNode()           {}
+func (*BlockStmt) stmtNode()         {}
 
 // ContainsYield reports whether stmts contain a yield that belongs to this
 // function (stopping at nested FnExpr/SpawnExpr boundaries).

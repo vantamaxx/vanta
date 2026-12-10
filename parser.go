@@ -206,15 +206,30 @@ func (p *Parser) parseStatement() Stmt {
 			return p.parseFnDecl()
 		}
 		return p.parseExprStmt()
+	case T_AT:
+		return p.parseAttribute()
 	case T_IDENT:
-		// contextual `memo fn ...`
-		if t.Lit == "memo" && p.peekAt(1).Kind == T_FN && p.peekAt(2).Kind == T_IDENT {
-			p.next() // memo
-			d := p.parseFnDecl()
-			if fd, ok := d.(*FnDecl); ok {
-				fd.Memo = true
+		// contextual `memo fn ...` or `memo(lru=N) fn ...`
+		if t.Lit == "memo" {
+			if p.peekAt(1).Kind == T_FN && p.peekAt(2).Kind == T_IDENT {
+				p.next() // memo
+				d := p.parseFnDecl()
+				if fd, ok := d.(*FnDecl); ok {
+					fd.Memo = true
+				}
+				return d
 			}
-			return d
+			if p.peekAt(1).Kind == T_LPAREN && p.memoHasFnAfterArgs() {
+				p.next() // memo
+				limit, policy := p.parseMemoArgs()
+				d := p.parseFnDecl()
+				if fd, ok := d.(*FnDecl); ok {
+					fd.Memo = true
+					fd.MemoLimit = limit
+					fd.MemoPolicy = policy
+				}
+				return d
+			}
 		}
 		// contextual `par for ...`
 		if t.Lit == "par" && p.peekAt(1).Kind == T_FOR {
@@ -1178,11 +1193,12 @@ func (p *Parser) parsePrimary() Expr {
 	case T_CHAN_KW:
 		// chan<T>(buffer?) / chan[T](buffer?) constructor -> __make_chan(buffer?)
 		p.next()
+		var chanElem *TypeExpr
 		if p.match(T_LT) {
-			_ = p.parseType()
+			chanElem = p.parseType()
 			p.expectTypeClose()
 		} else if p.match(T_LBRACK) {
-			_ = p.parseType()
+			chanElem = p.parseType()
 			p.expect(T_RBRACK, "']'")
 		}
 		p.expect(T_LPAREN, "'(' after chan")
@@ -1198,7 +1214,7 @@ func (p *Parser) parsePrimary() Expr {
 		p.expect(T_RPAREN, "')'")
 		ve := &VarExpr{Name: "__make_chan"}
 		ve.Pos = t.Span
-		ce := &CallExpr{Fn: ve, Args: args}
+		ce := &CallExpr{Fn: ve, Args: args, ChanElem: chanElem}
 		ce.Pos = t.Span
 		return ce
 	case T_MINUS:
@@ -1694,6 +1710,130 @@ func (p *Parser) parsePattern() Pattern {
 	}
 	p.fail(t, "expected pattern, found %q", t.Lit)
 	return nil
+}
+
+func (p *Parser) memoHasFnAfterArgs() bool {
+	i := p.pos + 1 // points at '('
+	if i >= len(p.toks) || p.toks[i].Kind != T_LPAREN {
+		return false
+	}
+	depth := 0
+	for i < len(p.toks) {
+		switch p.toks[i].Kind {
+		case T_LPAREN:
+			depth++
+		case T_RPAREN:
+			depth--
+			if depth == 0 {
+				return i+1 < len(p.toks) && p.toks[i+1].Kind == T_FN
+			}
+		case T_EOF:
+			return false
+		}
+		i++
+	}
+	return false
+}
+
+func (p *Parser) parseMemoArgs() (int, string) {
+	limit := 0
+	policy := ""
+	p.expect(T_LPAREN, "'('")
+	for !p.at(T_RPAREN) && !p.at(T_EOF) {
+		keyTok := p.expect(T_IDENT, "memo option (lru, max, or arena)")
+		switch keyTok.Lit {
+		case "lru", "max":
+			policy = "lru"
+			if p.match(T_ASSIGN) || p.match(T_COLON) {
+				numTok := p.expect(T_INT, "integer cache capacity")
+				v, err := strconv.ParseInt(strings.ReplaceAll(numTok.Lit, "_", ""), 10, 64)
+				if err != nil || v <= 0 {
+					p.fail(numTok, "memo cache capacity must be a positive integer")
+				}
+				limit = int(v)
+			}
+		case "arena":
+			policy = "arena"
+			if p.match(T_ASSIGN) || p.match(T_COLON) {
+				numTok := p.expect(T_INT, "integer cache capacity")
+				v, err := strconv.ParseInt(strings.ReplaceAll(numTok.Lit, "_", ""), 10, 64)
+				if err != nil || v <= 0 {
+					p.fail(numTok, "memo arena capacity must be a positive integer")
+				}
+				limit = int(v)
+			}
+		default:
+			p.fail(keyTok, "unknown memo policy %q (expected lru, max, or arena)", keyTok.Lit)
+		}
+		if !p.match(T_COMMA) {
+			break
+		}
+	}
+	p.expect(T_RPAREN, "')'")
+	return limit, policy
+}
+
+func (p *Parser) parseAttribute() Stmt {
+	atTok := p.next() // '@'
+	nameTok := p.expect(T_IDENT, "attribute name after '@'")
+	switch nameTok.Lit {
+	case "memo":
+		limit := 0
+		policy := ""
+		if p.at(T_LPAREN) {
+			limit, policy = p.parseMemoArgs()
+		}
+		if p.at(T_CONST) {
+			p.fail(p.peek(), "@memo cannot be combined with const")
+		}
+		if !p.at(T_FN) {
+			p.fail(p.peek(), "@memo must precede a function declaration")
+		}
+		d := p.parseFnDecl()
+		if fd, ok := d.(*FnDecl); ok {
+			fd.Memo = true
+			fd.MemoLimit = limit
+			fd.MemoPolicy = policy
+		}
+		return d
+	case "gpu":
+		isPar := false
+		if p.at(T_IDENT) && p.peek().Lit == "par" && p.peekAt(1).Kind == T_FOR {
+			p.next()
+			isPar = true
+		}
+		if !p.at(T_FOR) {
+			p.fail(p.peek(), "@gpu must precede `par for` or `for`")
+		}
+		st := p.parseStatement()
+		if fs, ok := st.(*ForStmt); ok {
+			_ = isPar
+			fs.Parallel = true
+			fs.Gpu = true
+		}
+		return st
+	case "link", "header", "include":
+		p.expect(T_LPAREN, "'('")
+		strTok := p.expect(T_STRING, "string literal argument")
+		p.expect(T_RPAREN, "')'")
+		s := &LinkDirectiveStmt{Kind: nameTok.Lit, Value: strTok.Lit}
+		s.Pos = atTok.Span
+		return s
+	case "cname":
+		p.expect(T_LPAREN, "'('")
+		strTok := p.expect(T_STRING, "C symbol name string")
+		p.expect(T_RPAREN, "')'")
+		st := p.parseStatement()
+		fd, ok := st.(*FnDecl)
+		if !ok {
+			p.fail(nameTok, "@cname must precede a function declaration")
+		}
+		fd.CName = strTok.Lit
+		return fd
+	default:
+		p.fail(nameTok, "unknown attribute @%s", nameTok.Lit)
+		return nil
+	}
 }
 
 func (p *Parser) parsePatternLitNumber(minusTok Token) Pattern {

@@ -331,11 +331,21 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func cmdCheck(args []string, stdout, stderr io.Writer) int {
-	if len(args) < 1 {
+	verify := false
+	file := ""
+	for _, a := range args {
+		if a == "--verify" {
+			verify = true
+			continue
+		}
+		if file == "" {
+			file = a
+		}
+	}
+	if file == "" {
 		fmt.Fprintln(stderr, "vanta check: missing file")
 		return 2
 	}
-	file := args[0]
 	data, err := os.ReadFile(file)
 	if err != nil {
 		fmt.Fprintln(stderr, "vanta check:", err)
@@ -346,12 +356,22 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), string(data)))
 		return 1
 	}
-	errs := CheckProgram(prog, file)
+	errs, _, _, _, chk := CheckAndCollect(prog, file)
 	if len(errs) > 0 {
 		for _, e := range errs {
 			fmt.Fprintln(stderr, FormatDiagnostic(e, string(data)))
 		}
 		return 1
+	}
+	if verify && chk != nil && chk.Verify != nil {
+		if len(chk.Verify.StaticViolations) > 0 {
+			for _, v := range chk.Verify.StaticViolations {
+				fmt.Fprintln(stderr, FormatDiagnostic(v, string(data)))
+			}
+			return 1
+		}
+		fmt.Fprintf(stdout, "%s: ok (%s)\n", file, chk.Verify.Summary())
+		return 0
 	}
 	fmt.Fprintf(stdout, "%s: ok\n", file)
 	return 0

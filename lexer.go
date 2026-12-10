@@ -103,6 +103,7 @@ const (
 	T_COALESCE // ??
 	T_OPTCHAIN // ?.
 	T_RECEIVE  // <-
+	T_AT       // @
 	T_SINGLEQ_STRING_UNUSED
 )
 
@@ -447,6 +448,8 @@ func (l *Lexer) nextToken() Token {
 		return mk(T_DOT, ".")
 	case ',':
 		return mk(T_COMMA, ",")
+	case '@':
+		return mk(T_AT, "@")
 	case ';':
 		return mk(T_SEMI, ";")
 	case ':':

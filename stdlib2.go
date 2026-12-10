@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -580,6 +581,87 @@ func simdModule() map[string]Value {
 			out[i] = a[i] + b[i]
 		}
 		return &VArray{Kind: "i64", I: out}, nil
+	})
+	members["div"] = binF64("div", func(x, y float64) float64 { return x / y })
+	members["min"] = binF64("min", math.Min)
+	members["max"] = binF64("max", math.Max)
+	unaryF64 := func(name string, op func(x float64) float64) Value {
+		return bi("simd."+name, func(c *CallCtx, args []Value) (Value, error) {
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, err
+			}
+			a, err := simdF64Slice(args[0], name)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]float64, len(a))
+			for i, x := range a {
+				out[i] = op(x)
+			}
+			return &VArray{Kind: "f64", F: out}, nil
+		})
+	}
+	members["sqrt"] = unaryF64("sqrt", math.Sqrt)
+	members["exp"] = unaryF64("exp", math.Exp)
+	members["relu"] = unaryF64("relu", func(x float64) float64 {
+		if x > 0 {
+			return x
+		}
+		return 0
+	})
+	members["matmul"] = bi("simd.matmul", func(c *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("matmul", args, 5); err != nil {
+			return nil, err
+		}
+		a, err := simdF64Slice(args[0], "matmul")
+		if err != nil {
+			return nil, err
+		}
+		b, err := simdF64Slice(args[1], "matmul")
+		if err != nil {
+			return nil, err
+		}
+		m, err := needInt(args[2], "matmul rows")
+		if err != nil {
+			return nil, err
+		}
+		k, err := needInt(args[3], "matmul inner")
+		if err != nil {
+			return nil, err
+		}
+		n, err := needInt(args[4], "matmul cols")
+		if err != nil {
+			return nil, err
+		}
+		mk, ok1 := checkedMul64(m, k)
+		kn, ok2 := checkedMul64(k, n)
+		mn, ok3 := checkedMul64(m, n)
+		if m < 0 || k < 0 || n < 0 || !ok1 || !ok2 || !ok3 || int64(len(a)) != mk || int64(len(b)) != kn || mn > int64(1)<<40 {
+			return nil, rtErr(Span{}, "simd.matmul: shape mismatch")
+		}
+		out := make([]float64, m*n)
+		mi, ki, ni := int(m), int(k), int(n)
+		for i := 0; i < mi; i++ {
+			aRow := a[i*ki : (i+1)*ki]
+			cRow := out[i*ni : (i+1)*ni]
+			for p := 0; p < ki; p++ {
+				av := aRow[p]
+				if av == 0 {
+					continue
+				}
+				bRow := b[p*ni : (p+1)*ni]
+				for j := 0; j < ni; j++ {
+					cRow[j] += av * bRow[j]
+				}
+			}
+		}
+		return &VArray{Kind: "f64", F: out}, nil
+	})
+	members["backend"] = bi("simd.backend", func(c *CallCtx, args []Value) (Value, error) {
+		return "go-runtime", nil
+	})
+	members["gpu_available"] = bi("simd.gpu_available", func(c *CallCtx, args []Value) (Value, error) {
+		return false, nil
 	})
 	return members
 }

@@ -1173,7 +1173,7 @@ func (t *transpiler) genInitFunc(m *nativeModule) string {
 				vi := m.globals[name]
 				t.emit(vi.goName + " = " + t.convert(fmt.Sprintf("vTupleGet(%s, %d)", tmp, i), tAny, vi.typ))
 			}
-		case *FnDecl, *StructDecl, *EnumDecl, *ImplDecl:
+		case *FnDecl, *StructDecl, *EnumDecl, *ImplDecl, *LinkDirectiveStmt:
 			// hoisted: nothing at init time
 		case *ImportStmt:
 			t.emit(t.importInitCall(d))
@@ -1596,14 +1596,13 @@ func (t *transpiler) genNamedFunc(m *nativeModule, d *FnDecl) string {
 		ktype := fmt.Sprintf("struct{ %s }", strings.Join(kfields, "; "))
 		retTypeStr := strings.TrimSpace(retGo)
 		memoVar := "__memo_" + fnGoName
-		memoMu := "__memoMu_" + fnGoName
-		return fmt.Sprintf("var %s = map[%s]%s{}\nvar %s sync.RWMutex\nfunc %s(%s)%s {\n\t__mk := %s{%s}\n\t%s.RLock()\n\tif __mv, __ok := %s[__mk]; __ok { %s.RUnlock(); return __mv }\n\t%s.RUnlock()\n\t__mr := (func()%s {\n%s})()\n\t%s.Lock()\n\t%s[__mk] = __mr\n\t%s.Unlock()\n\treturn __mr\n}\n",
-			memoVar, ktype, retTypeStr, memoMu,
+		return fmt.Sprintf("var %s = pNewMemoCache[%s, %s](%d, %q, %q)\nfunc %s(%s)%s {\n\t__mk := %s{%s}\n\tif __mv, __ok := %s.Get(__mk); __ok { return __mv }\n\t__mr := (func()%s {\n%s})()\n\t%s.Put(__mk, __mr)\n\treturn __mr\n}\n",
+			memoVar, ktype, retTypeStr, d.MemoLimit, d.MemoPolicy, fnGoName,
 			fnGoName, strings.Join(ps, ", "), retGo,
 			ktype, strings.Join(kvals, ", "),
-			memoMu, memoVar, memoMu, memoMu,
+			memoVar,
 			retGo, body,
-			memoMu, memoVar, memoMu)
+			memoVar)
 	}
 	return fmt.Sprintf("func %s%s(%s)%s {\n%s}\n", fnGoName, genDecl, strings.Join(ps, ", "), retGo, body)
 }

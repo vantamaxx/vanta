@@ -656,6 +656,8 @@ func (p *printer) stmt(st Stmt) {
 			s += " as " + d.Alias
 		}
 		p.line(s)
+	case *LinkDirectiveStmt:
+		p.line("@" + d.Kind + "(" + strconv.Quote(d.Value) + ")")
 	case *ReturnStmt:
 		if d.Value != nil {
 			p.line("return " + p.expr(d.Value, 0))
@@ -670,6 +672,9 @@ func (p *printer) stmt(st Stmt) {
 		pfx := ""
 		if d.Parallel {
 			pfx = "par "
+		}
+		if d.Gpu {
+			pfx = "@gpu " + pfx
 		}
 		p.sb.WriteString(p.indent() + pfx + "for " + d.Var + " in " + p.expr(d.Iter, 0) + " ")
 		p.blockAt(d.Body, d.Pos.Line, d.Pos.Col)
@@ -723,15 +728,27 @@ func (p *printer) stmt(st Stmt) {
 }
 
 func (p *printer) writeFnDecl(d *FnDecl) {
+	if d.CName != "" {
+		p.line("@cname(" + strconv.Quote(d.CName) + ")")
+	}
 	pfx := ""
 	if d.Const {
 		pfx = "const "
 	} else if d.Memo {
-		pfx = "memo "
+		if d.MemoLimit > 0 {
+			p.line("@memo(lru=" + strconv.Itoa(d.MemoLimit) + ")")
+		} else if d.MemoPolicy != "" {
+			p.line("@memo(" + d.MemoPolicy + ")")
+		} else {
+			pfx = "memo "
+		}
 	} else if d.Extern {
 		pfx = "extern "
 	}
 	p.line(pfx + p.fnHeader(d.Name, d.Generics, d.Params, d.RetType))
+	if d.Extern && d.Body == nil {
+		return
+	}
 	p.removeLastNewline()
 	for _, req := range d.Requires {
 		p.sb.WriteString("\n" + p.indent() + "    requires " + p.expr(req, 0))
@@ -964,6 +981,16 @@ func (p *printer) exprInner(e Expr) string {
 		}
 		if s, ok := p.comprehension(ex); ok {
 			return s
+		}
+		if ve, ok := ex.Fn.(*VarExpr); ok && ve.Name == "__make_chan" {
+			parts := make([]string, len(ex.Args))
+			for i, a := range ex.Args {
+				parts[i] = p.expr(a, 0)
+			}
+			if ex.ChanElem != nil {
+				return "chan<" + p.typeStr(ex.ChanElem) + ">(" + strings.Join(parts, ", ") + ")"
+			}
+			return "chan(" + strings.Join(parts, ", ") + ")"
 		}
 		fn := p.expr(ex.Fn, 15)
 		parts := []string{}

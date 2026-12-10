@@ -768,6 +768,36 @@ func builtinValues() map[string]Value {
 		time.Sleep(time.Duration(f * float64(time.Second)))
 		return nil, nil
 	})
+	m["memo_stats"] = bi("memo_stats", func(ctx *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("memo_stats", args, 1); err != nil {
+			return nil, err
+		}
+		if fn, ok := args[0].(*IFunc); ok && fn.MemoCache != nil {
+			return fn.MemoCache.Stats(), nil
+		}
+		if ctx != nil && ctx.MemoCacheOf != nil {
+			if mc := ctx.MemoCacheOf(args[0]); mc != nil {
+				return mc.Stats(), nil
+			}
+		}
+		return nil, rtErr(Span{}, "memo_stats expects a @memo / memo fn function")
+	})
+	m["memo_clear"] = bi("memo_clear", func(ctx *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("memo_clear", args, 1); err != nil {
+			return nil, err
+		}
+		if fn, ok := args[0].(*IFunc); ok && fn.MemoCache != nil {
+			fn.MemoCache.Clear()
+			return nil, nil
+		}
+		if ctx != nil && ctx.MemoCacheOf != nil {
+			if mc := ctx.MemoCacheOf(args[0]); mc != nil {
+				mc.Clear()
+				return nil, nil
+			}
+		}
+		return nil, rtErr(Span{}, "memo_clear expects a @memo / memo fn function")
+	})
 	return m
 }
 

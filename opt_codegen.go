@@ -704,6 +704,113 @@ static inline VVec_i64 v_simd_add_i64(VVec_i64 av, VVec_i64 bv) {
     return out;
 }
 
+static inline VVec_f64 v_simd_div(VVec_f64 av, VVec_f64 bv) {
+    if (av.len != bv.len) vrt_rt_error("simd.div: length mismatch");
+    int64_t n = av.len;
+    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    const double* restrict a = av.data;
+    const double* restrict b = bv.data;
+    double* restrict o = out.data;
+    #pragma clang loop vectorize(enable) interleave(enable)
+    for (int64_t i = 0; i < n; i++) o[i] = a[i] / b[i];
+    return out;
+}
+
+static inline VVec_f64 v_simd_min(VVec_f64 av, VVec_f64 bv) {
+    if (av.len != bv.len) vrt_rt_error("simd.min: length mismatch");
+    int64_t n = av.len;
+    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    const double* restrict a = av.data;
+    const double* restrict b = bv.data;
+    double* restrict o = out.data;
+    #pragma clang loop vectorize(enable) interleave(enable)
+    for (int64_t i = 0; i < n; i++) o[i] = a[i] < b[i] ? a[i] : b[i];
+    return out;
+}
+
+static inline VVec_f64 v_simd_max(VVec_f64 av, VVec_f64 bv) {
+    if (av.len != bv.len) vrt_rt_error("simd.max: length mismatch");
+    int64_t n = av.len;
+    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    const double* restrict a = av.data;
+    const double* restrict b = bv.data;
+    double* restrict o = out.data;
+    #pragma clang loop vectorize(enable) interleave(enable)
+    for (int64_t i = 0; i < n; i++) o[i] = a[i] > b[i] ? a[i] : b[i];
+    return out;
+}
+
+static inline VVec_f64 v_simd_sqrt(VVec_f64 av) {
+    int64_t n = av.len;
+    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    const double* restrict a = av.data;
+    double* restrict o = out.data;
+    #pragma clang loop vectorize(enable) interleave(enable)
+    for (int64_t i = 0; i < n; i++) o[i] = sqrt(a[i]);
+    return out;
+}
+
+static inline VVec_f64 v_simd_exp(VVec_f64 av) {
+    int64_t n = av.len;
+    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    const double* restrict a = av.data;
+    double* restrict o = out.data;
+    #pragma clang loop vectorize(enable) interleave(enable)
+    for (int64_t i = 0; i < n; i++) o[i] = exp(a[i]);
+    return out;
+}
+
+static inline VVec_f64 v_simd_relu(VVec_f64 av) {
+    int64_t n = av.len;
+    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    const double* restrict a = av.data;
+    double* restrict o = out.data;
+    #pragma clang loop vectorize(enable) interleave(enable)
+    for (int64_t i = 0; i < n; i++) o[i] = a[i] > 0.0 ? a[i] : 0.0;
+    return out;
+}
+
+static inline VVec_f64 v_simd_matmul(VVec_f64 av, VVec_f64 bv, int64_t m, int64_t k, int64_t n) {
+    int64_t mk, kn, sz;
+    if (m < 0 || k < 0 || n < 0 || __builtin_mul_overflow(m, k, &mk) || __builtin_mul_overflow(k, n, &kn) ||
+        __builtin_mul_overflow(m, n, &sz) || av.len != mk || bv.len != kn || sz > ((int64_t)1 << 40))
+        vrt_rt_error("simd.matmul: shape mismatch");
+    VVec_f64 out = {(double*)calloc((size_t)(sz > 0 ? sz : 1), sizeof(double)), sz, sz};
+    const double* restrict a = av.data;
+    const double* restrict b = bv.data;
+    double* restrict c = out.data;
+    for (int64_t i = 0; i < m; i++) {
+        const double* restrict ar = a + i * k;
+        double* restrict cr = c + i * n;
+        for (int64_t p = 0; p < k; p++) {
+            double aval = ar[p];
+            if (aval == 0.0) continue;
+            const double* restrict br = b + p * n;
+            #pragma clang loop vectorize(enable) interleave(enable)
+            for (int64_t j = 0; j < n; j++) {
+                cr[j] += aval * br[j];
+            }
+        }
+    }
+    return out;
+}
+
+static inline VStr v_simd_backend(void) {
+#ifdef V_GPU_METAL
+    return v_str_lit("metal-gpu", 9);
+#else
+    return v_str_lit("llvm-simd", 9);
+#endif
+}
+
+static inline bool v_simd_gpu_available(void) {
+#ifdef V_GPU_METAL
+    return v_metal_available();
+#else
+    return false;
+#endif
+}
+
 // ---- Raw Byte Buffers ----
 typedef struct {
     uint8_t* data;
@@ -2292,7 +2399,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			}
 			g.curRequires, g.curEnsures, g.curFnName = d.Requires, d.Ensures, d.Name
 			if d.Memo {
-				g.emitMemoFnDef("fn_"+d.Name, d.Params, g.fnSigs[d.Name], d.Body, d.GetSpan())
+				g.emitMemoFnDef("fn_"+d.Name, d.Params, g.fnSigs[d.Name], d.Body, d.GetSpan(), d.MemoLimit, d.MemoPolicy)
 			} else {
 				g.emitFnDef("fn_"+d.Name, d.Params, g.fnSigs[d.Name], d.Body, d.GetSpan(), false)
 			}
@@ -2329,7 +2436,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 	var mainStmts []Stmt
 	for _, st := range prog {
 		switch d := st.(type) {
-		case *FnDecl, *StructDecl, *EnumDecl, *ImplDecl, *ImportStmt, *InterfaceDecl:
+		case *FnDecl, *StructDecl, *EnumDecl, *ImplDecl, *ImportStmt, *InterfaceDecl, *LinkDirectiveStmt:
 			continue
 		case *LetStmt:
 			if g.topConsts[d.Name] {
@@ -3680,11 +3787,14 @@ func (g *optCodegen) genLambda(ex *FnExpr, span Span) string {
 	return fmt.Sprintf("(%s){%s, %s}", fnC, cName, envTmp)
 }
 
-func (g *optCodegen) emitMemoFnDef(cName string, params []Param, sig *VType, body []Stmt, span Span) {
+func (g *optCodegen) emitMemoFnDef(cName string, params []Param, sig *VType, body []Stmt, span Span, limit int, policy string) {
+	if policy == "arena" && limit <= 0 {
+		limit = 4096
+	}
 	implName := cName + "__impl"
 	g.emitFnDef(implName, params, sig, body, span, false)
 	retC := g.cType(sig.Ret, span)
-	var ps, args, entryFields, cmpParts, hashParts, storeParts []string
+	var ps, args, entryFields, cmpParts, hashParts, storeParts, rehashParts []string
 	for i, p := range params {
 		pt := sig.Params[i]
 		pc := g.cType(pt, p.Pos)
@@ -3697,12 +3807,16 @@ func (g *optCodegen) emitMemoFnDef(cName string, params []Param, sig *VType, bod
 		switch pt.Kind {
 		case "int":
 			hashParts = append(hashParts, fmt.Sprintf("h ^= (uint64_t)(%s) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);", cn))
+			rehashParts = append(rehashParts, fmt.Sprintf("h ^= (uint64_t)(src->k%d) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);", i))
 		case "bool":
 			hashParts = append(hashParts, fmt.Sprintf("h ^= (uint64_t)(%s ? 1 : 0) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);", cn))
+			rehashParts = append(rehashParts, fmt.Sprintf("h ^= (uint64_t)(src->k%d ? 1 : 0) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);", i))
 		case "float":
 			hashParts = append(hashParts, fmt.Sprintf("{ uint64_t _b = 0; memcpy(&_b, &%s, 8); h ^= _b + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); }", cn))
+			rehashParts = append(rehashParts, fmt.Sprintf("{ uint64_t _b = 0; memcpy(&_b, &src->k%d, 8); h ^= _b + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); }", i))
 		case "string":
 			hashParts = append(hashParts, fmt.Sprintf("for (int64_t _i = 0; _i < %s.len; _i++) h = h * 1099511628211ULL ^ (uint8_t)%s.data[_i];", cn, cn))
+			rehashParts = append(rehashParts, fmt.Sprintf("for (int64_t _i = 0; _i < src->k%d.len; _i++) h = h * 1099511628211ULL ^ (uint8_t)src->k%d.data[_i];", i, i))
 		default:
 			hashParts = append(hashParts, fmt.Sprintf("h ^= (uint64_t)sizeof(%s);", cn))
 		}
@@ -3712,77 +3826,234 @@ func (g *optCodegen) emitMemoFnDef(cName string, params []Param, sig *VType, bod
 		cmpParts = []string{"true"}
 	}
 	tblType := cName + "__MEntry"
-	fmt.Fprintf(&g.fnDefs, `typedef struct { uint8_t used; %s %s val; } %s;
-static %s* %s__tbl = NULL;
-static size_t %s__cap = 0;
-static size_t %s__len = 0;
-static void %s__rehash(size_t ncap) {
-    %s* nt = (%s*)calloc(ncap, sizeof(%s));
-    if (%s__tbl) {
-        for (size_t i = 0; i < %s__cap; i++) {
-            if (!%s__tbl[i].used) continue;
-            uint64_t h = 1469598103934665603ULL;
-            %s* src = &%s__tbl[i];
-            (void)src;
-`, strings.Join(entryFields, " "), retC, tblType,
-		tblType, cName, cName, cName, cName,
-		tblType, tblType, tblType, cName, cName, cName, tblType, cName)
-	for i, p := range params {
-		pt := sig.Params[i]
-		_ = p
-		switch pt.Kind {
-		case "int":
-			fmt.Fprintf(&g.fnDefs, "            h ^= (uint64_t)(src->k%d) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);\n", i)
-		case "bool":
-			fmt.Fprintf(&g.fnDefs, "            h ^= (uint64_t)(src->k%d ? 1 : 0) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);\n", i)
-		case "float":
-			fmt.Fprintf(&g.fnDefs, "            { uint64_t _b = 0; memcpy(&_b, &src->k%d, 8); h ^= _b + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); }\n", i)
-		case "string":
-			fmt.Fprintf(&g.fnDefs, "            for (int64_t _i = 0; _i < src->k%d.len; _i++) h = h * 1099511628211ULL ^ (uint8_t)src->k%d.data[_i];\n", i, i)
-		}
+	muLock, muUnlock, muDecl := "", "", ""
+	if !g.opts.Freestanding {
+		muDecl = fmt.Sprintf("static pthread_mutex_t %s__mu = PTHREAD_MUTEX_INITIALIZER;\n", cName)
+		muLock = fmt.Sprintf("pthread_mutex_lock(&%s__mu);", cName)
+		muUnlock = fmt.Sprintf("pthread_mutex_unlock(&%s__mu);", cName)
 	}
-	fmt.Fprintf(&g.fnDefs, `            size_t idx = (size_t)(h & (ncap - 1));
+	fmt.Fprintf(&g.fnDefs, `static int64_t %s__hits = 0;
+static int64_t %s__misses = 0;
+static int64_t %s__evictions = 0;
+static int64_t %s__len = 0;
+static int64_t %s__limit = %d;
+%s`, cName, cName, cName, cName, cName, limit, muDecl)
+
+	htCap := 16
+	for htCap < limit*4 {
+		htCap *= 2
+	}
+	repl := strings.NewReplacer(
+		"@FN@", cName,
+		"@IMPL@", implName,
+		"@RET@", retC,
+		"@TBL@", tblType,
+		"@FIELDS@", strings.Join(entryFields, " "),
+		"@PS@", strings.Join(ps, ", "),
+		"@ARGS@", strings.Join(args, ", "),
+		"@HASH@", strings.Join(hashParts, "\n    "),
+		"@REHASH@", strings.Join(rehashParts, "\n            "),
+		"@CMP@", strings.Join(cmpParts, " && "),
+		"@STORE@", strings.Join(storeParts, " "),
+		"@LIMIT@", fmt.Sprintf("%d", limit),
+		"@HTCAP@", fmt.Sprintf("%d", htCap),
+		"@LOCK@", muLock,
+		"@UNLOCK@", muUnlock,
+	)
+
+	if limit > 0 && policy != "arena" {
+		g.fnDefs.WriteString(repl.Replace(`typedef struct { uint8_t used; @FIELDS@ @RET@ val; uint64_t hash; int64_t prev; int64_t next; } @TBL@;
+static @TBL@* @FN@__nodes = NULL;
+static int64_t* @FN@__ht = NULL;
+static int64_t @FN@__head = -1;
+static int64_t @FN@__tail = -1;
+static int64_t @FN@__tombs = 0;
+static const size_t @FN@__htcap = @HTCAP@;
+static void @FN@__init(void) {
+    if (@FN@__nodes) return;
+    @FN@__nodes = (@TBL@*)calloc((size_t)@LIMIT@, sizeof(@TBL@));
+    @FN@__ht = (int64_t*)calloc(@FN@__htcap, sizeof(int64_t));
+}
+static void @FN@__rehash_ht(void) {
+    memset(@FN@__ht, 0, @FN@__htcap * sizeof(int64_t));
+    @FN@__tombs = 0;
+    size_t mask = @FN@__htcap - 1;
+    for (int64_t i = 0; i < @LIMIT@; i++) {
+        if (!@FN@__nodes[i].used) continue;
+        size_t idx = (size_t)(@FN@__nodes[i].hash & mask);
+        while (@FN@__ht[idx] > 0) idx = (idx + 1) & mask;
+        @FN@__ht[idx] = i + 1;
+    }
+}
+static void @FN@__move_front(int64_t slot) {
+    if (@FN@__head == slot) return;
+    int64_t p = @FN@__nodes[slot].prev, n = @FN@__nodes[slot].next;
+    if (p >= 0) @FN@__nodes[p].next = n;
+    if (n >= 0) @FN@__nodes[n].prev = p;
+    if (@FN@__tail == slot) @FN@__tail = p;
+    @FN@__nodes[slot].prev = -1;
+    @FN@__nodes[slot].next = @FN@__head;
+    if (@FN@__head >= 0) @FN@__nodes[@FN@__head].prev = slot;
+    @FN@__head = slot;
+    if (@FN@__tail < 0) @FN@__tail = slot;
+}
+static void @FN@__clear(void) {
+    @LOCK@
+    if (@FN@__nodes) memset(@FN@__nodes, 0, (size_t)@LIMIT@ * sizeof(@TBL@));
+    if (@FN@__ht) memset(@FN@__ht, 0, @FN@__htcap * sizeof(int64_t));
+    @FN@__len = 0; @FN@__tombs = 0; @FN@__head = -1; @FN@__tail = -1;
+    @UNLOCK@
+}
+static @RET@ @FN@(@PS@) {
+    uint64_t h = 1469598103934665603ULL;
+    @HASH@
+    @LOCK@
+    @FN@__init();
+    size_t mask = @FN@__htcap - 1;
+    size_t idx = (size_t)(h & mask);
+    for (size_t probe = 0; probe < @FN@__htcap; probe++) {
+        int64_t hv = @FN@__ht[idx];
+        if (hv == 0) break;
+        if (hv > 0) {
+            @TBL@* e = &@FN@__nodes[hv - 1];
+            if (@CMP@) {
+                @RET@ val = e->val;
+                @FN@__hits++;
+                @FN@__move_front(hv - 1);
+                @UNLOCK@
+                return val;
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
+    @FN@__misses++;
+    @UNLOCK@
+    @RET@ res = @IMPL@(@ARGS@);
+    @LOCK@
+    @FN@__init();
+    idx = (size_t)(h & mask);
+    for (size_t probe = 0; probe < @FN@__htcap; probe++) {
+        int64_t hv = @FN@__ht[idx];
+        if (hv == 0) break;
+        if (hv > 0) {
+            @TBL@* e = &@FN@__nodes[hv - 1];
+            if (@CMP@) {
+                e->val = res;
+                @FN@__move_front(hv - 1);
+                @UNLOCK@
+                return res;
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
+    int64_t slot = -1;
+    if (@FN@__len < @LIMIT@) {
+        slot = @FN@__len++;
+    } else {
+        slot = @FN@__tail;
+        if (slot < 0) slot = 0;
+        if (@FN@__nodes[slot].used) {
+            size_t eidx = (size_t)(@FN@__nodes[slot].hash & mask);
+            for (size_t probe = 0; probe < @FN@__htcap; probe++) {
+                if (@FN@__ht[eidx] == slot + 1) { @FN@__ht[eidx] = -1; @FN@__tombs++; break; }
+                eidx = (eidx + 1) & mask;
+            }
+            int64_t p = @FN@__nodes[slot].prev, n = @FN@__nodes[slot].next;
+            if (p >= 0) @FN@__nodes[p].next = n; else @FN@__head = n;
+            if (n >= 0) @FN@__nodes[n].prev = p; else @FN@__tail = p;
+            @FN@__evictions++;
+        }
+    }
+    if ((size_t)(@FN@__len + @FN@__tombs) * 4 >= @FN@__htcap * 3) @FN@__rehash_ht();
+    @TBL@* e = &@FN@__nodes[slot];
+    e->used = 1; e->hash = h; e->prev = -1; e->next = @FN@__head;
+    @STORE@
+    e->val = res;
+    if (@FN@__head >= 0) @FN@__nodes[@FN@__head].prev = slot;
+    @FN@__head = slot;
+    if (@FN@__tail < 0) @FN@__tail = slot;
+    idx = (size_t)(h & mask);
+    while (@FN@__ht[idx] > 0) idx = (idx + 1) & mask;
+    if (@FN@__ht[idx] < 0 && @FN@__tombs > 0) @FN@__tombs--;
+    @FN@__ht[idx] = slot + 1;
+    @UNLOCK@
+    return res;
+}
+`))
+		return
+	}
+
+	g.fnDefs.WriteString(repl.Replace(`typedef struct { uint8_t used; @FIELDS@ @RET@ val; } @TBL@;
+static @TBL@* @FN@__tbl = NULL;
+static size_t @FN@__cap = 0;
+static void @FN@__rehash(size_t ncap) {
+    @TBL@* nt = (@TBL@*)calloc(ncap, sizeof(@TBL@));
+    if (@FN@__tbl) {
+        for (size_t i = 0; i < @FN@__cap; i++) {
+            if (!@FN@__tbl[i].used) continue;
+            uint64_t h = 1469598103934665603ULL;
+            @TBL@* src = &@FN@__tbl[i];
+            (void)src;
+            @REHASH@
+            size_t idx = (size_t)(h & (ncap - 1));
             while (nt[idx].used) idx = (idx + 1) & (ncap - 1);
             nt[idx] = *src;
         }
-        free(%s__tbl);
+        free(@FN@__tbl);
     }
-    %s__tbl = nt;
-    %s__cap = ncap;
+    @FN@__tbl = nt;
+    @FN@__cap = ncap;
 }
-static %s %s(%s) {
-    if (%s__cap == 0) %s__rehash(1024);
+static void @FN@__clear(void) {
+    @LOCK@
+    if (@FN@__tbl) memset(@FN@__tbl, 0, @FN@__cap * sizeof(@TBL@));
+    @FN@__len = 0;
+    @UNLOCK@
+}
+static @RET@ @FN@(@PS@) {
     uint64_t h = 1469598103934665603ULL;
-    %s
-    size_t mask = %s__cap - 1;
+    @HASH@
+    @LOCK@
+    if (@FN@__cap == 0) @FN@__rehash(1024);
+    size_t mask = @FN@__cap - 1;
     size_t idx = (size_t)(h & mask);
-    while (%s__tbl[idx].used) {
-        %s* e = &%s__tbl[idx];
-        if (%s) return e->val;
+    while (@FN@__tbl[idx].used) {
+        @TBL@* e = &@FN@__tbl[idx];
+        if (@CMP@) {
+            @RET@ val = e->val;
+            @FN@__hits++;
+            @UNLOCK@
+            return val;
+        }
         idx = (idx + 1) & mask;
     }
-    %s res = %s(%s);
-    if ((%s__len + 1) * 2 >= %s__cap) %s__rehash(%s__cap * 2);
-    mask = %s__cap - 1;
+    @FN@__misses++;
+    @UNLOCK@
+    @RET@ res = @IMPL@(@ARGS@);
+    @LOCK@
+    if (@FN@__cap == 0) @FN@__rehash(1024);
+    if (@FN@__limit > 0 && @FN@__len >= @FN@__limit) {
+        memset(@FN@__tbl, 0, @FN@__cap * sizeof(@TBL@));
+        @FN@__evictions += @FN@__len;
+        @FN@__len = 0;
+    }
+    if ((size_t)(@FN@__len + 1) * 2 >= @FN@__cap) @FN@__rehash(@FN@__cap * 2);
+    mask = @FN@__cap - 1;
     idx = (size_t)(h & mask);
-    while (%s__tbl[idx].used) idx = (idx + 1) & mask;
-    %s* e = &%s__tbl[idx];
+    while (@FN@__tbl[idx].used) {
+        @TBL@* e = &@FN@__tbl[idx];
+        if (@CMP@) { e->val = res; @UNLOCK@ return res; }
+        idx = (idx + 1) & mask;
+    }
+    @TBL@* e = &@FN@__tbl[idx];
     e->used = 1;
-    %s
+    @STORE@
     e->val = res;
-    %s__len++;
+    @FN@__len++;
+    @UNLOCK@
     return res;
 }
-`, cName, cName, cName,
-		retC, cName, strings.Join(ps, ", "),
-		cName, cName,
-		strings.Join(hashParts, "\n    "),
-		cName, cName, tblType, cName, strings.Join(cmpParts, " && "),
-		retC, implName, strings.Join(args, ", "),
-		cName, cName, cName, cName,
-		cName, cName, tblType, cName,
-		strings.Join(storeParts, " "),
-		cName)
+`))
 }
 
 func (g *optCodegen) emitOptEnsures(tmp string, retT *VType) {
@@ -6248,6 +6519,34 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s;", ct, tA, a0, ct, tB, a1))
 				return fmt.Sprintf("(%s > %s ? %s : %s)", tA, tB, tA, tB)
 			}
+		case "memo_stats":
+			if len(ex.Args) == 1 {
+				if ve, ok := ex.Args[0].(*VarExpr); ok {
+					if v := g.lookupVar(ve.Name); v != nil && v.isDirectFn {
+						mc := g.cType(mapOf(tString, tInt), span)
+						mt := g.temp()
+						g.emit(fmt.Sprintf("    %s %s = %s_new();", mc, mt, mc))
+						for _, fld := range []struct{ k, sym string }{
+							{"hits", v.cName + "__hits"},
+							{"misses", v.cName + "__misses"},
+							{"evictions", v.cName + "__evictions"},
+							{"size", v.cName + "__len"},
+							{"limit", v.cName + "__limit"},
+						} {
+							g.emit(fmt.Sprintf("    %s_set(&%s, v_str_lit(%q, %dLL), %s);", mc, mt, fld.k, len(fld.k), fld.sym))
+						}
+						return mt
+					}
+				}
+			}
+		case "memo_clear":
+			if len(ex.Args) == 1 {
+				if ve, ok := ex.Args[0].(*VarExpr); ok {
+					if v := g.lookupVar(ve.Name); v != nil && v.isDirectFn {
+						return fmt.Sprintf("%s__clear()", v.cName)
+					}
+				}
+			}
 		}
 		// Generic function call -> compile-time monomorphization!
 		if gd, isGen := g.genericFns[name]; isGen {
@@ -6491,6 +6790,24 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 			return fmt.Sprintf("v_simd_dot_i64(%s, %s)", arg(0), arg(1))
 		case "add_i64":
 			return fmt.Sprintf("v_simd_add_i64(%s, %s)", arg(0), arg(1))
+		case "div":
+			return fmt.Sprintf("v_simd_div(%s, %s)", arg(0), arg(1))
+		case "min":
+			return fmt.Sprintf("v_simd_min(%s, %s)", arg(0), arg(1))
+		case "max":
+			return fmt.Sprintf("v_simd_max(%s, %s)", arg(0), arg(1))
+		case "sqrt":
+			return fmt.Sprintf("v_simd_sqrt(%s)", arg(0))
+		case "exp":
+			return fmt.Sprintf("v_simd_exp(%s)", arg(0))
+		case "relu":
+			return fmt.Sprintf("v_simd_relu(%s)", arg(0))
+		case "matmul":
+			return fmt.Sprintf("v_simd_matmul(%s, %s, %s, %s, %s)", arg(0), arg(1), arg(2), arg(3), arg(4))
+		case "backend":
+			return "v_simd_backend()"
+		case "gpu_available":
+			return "v_simd_gpu_available()"
 		}
 	case "array":
 		switch name {

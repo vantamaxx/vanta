@@ -266,6 +266,20 @@ func (t *transpiler) genBuiltinCall(name string, ex *CallExpr, span Span) (strin
 		return "pDbg(" + raw(0) + ")", true
 	case "copy":
 		return t.convert("pCopyAny(any("+raw(0)+"))", tAny, t.typesOf(ex)), true
+	case "memo_stats":
+		if ve, ok := ex.Args[0].(*VarExpr); ok {
+			if vi := t.lookupVar(ve.Name); vi != nil {
+				return fmt.Sprintf("pMemoStats(%q)", vi.goName), true
+			}
+		}
+		return `pMemoStats("")`, true
+	case "memo_clear":
+		if ve, ok := ex.Args[0].(*VarExpr); ok {
+			if vi := t.lookupVar(ve.Name); vi != nil {
+				return fmt.Sprintf("pMemoClear(%q)", vi.goName), true
+			}
+		}
+		return "", true
 	}
 	return "", false
 }
@@ -739,6 +753,27 @@ func (t *transpiler) genStdlibCall(stdlib, name string, ex *CallExpr, span Span)
 		case "add_i64":
 			a, b := pair()
 			return "pSimdAddI64(" + a + ", " + b + ")"
+		case "div":
+			a, b := pair()
+			return "pSimdDiv(" + a + ", " + b + ")"
+		case "min":
+			a, b := pair()
+			return "pSimdMin(" + a + ", " + b + ")"
+		case "max":
+			a, b := pair()
+			return "pSimdMax(" + a + ", " + b + ")"
+		case "sqrt":
+			return "pSimdSqrt(" + raw(0) + ")"
+		case "exp":
+			return "pSimdExp(" + raw(0) + ")"
+		case "relu":
+			return "pSimdRelu(" + raw(0) + ")"
+		case "matmul":
+			return "pSimdMatmul(" + raw(0) + ", " + raw(1) + ", " + raw(2) + ", " + raw(3) + ", " + raw(4) + ")"
+		case "backend":
+			return "pSimdBackend()"
+		case "gpu_available":
+			return "pSimdGpuAvailable()"
 		}
 	case "url":
 		switch name {

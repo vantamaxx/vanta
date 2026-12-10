@@ -213,8 +213,8 @@ func (t *transpiler) genStmt(st Stmt) {
 				t.emit("_ = " + goN)
 			}
 		}
-	case *InterfaceDecl:
-		// erased: interface-typed values are `any` holding a struct value
+	case *InterfaceDecl, *LinkDirectiveStmt:
+		// erased: interface-typed values are `any` holding a struct value; link directives apply in --opt
 	case *StructDecl, *EnumDecl, *ImplDecl:
 		t.fail(span, "struct/enum/impl declarations inside functions are not supported by the native backend")
 	default:
@@ -869,7 +869,9 @@ func (t *transpiler) genExpr(e Expr) string {
 		if ct := t.typesOf(ex.Ch); ct == nil || ct.Kind != "chan" {
 			chCode = "vAssert[chan any](" + chCode + ")"
 		}
-		return "(<-" + chCode + ")"
+		// native channels carry any; `chan<T>` gives the receive a static
+		// type, so convert back to it
+		return t.convert("(<-"+chCode+")", tAny, t.typesOf(ex))
 	}
 	t.fail(span, "native backend: unhandled expression %T", e)
 	return "nil"

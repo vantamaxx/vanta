@@ -85,9 +85,52 @@ func readEmbeddedProgram() *Program {
 	return p
 }
 
+func checkStrictContracts(args []string, stderr io.Writer) bool {
+	file := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-o" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		file = a
+		break
+	}
+	if file == "" {
+		return true
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return true
+	}
+	prog, err := ParseSource(string(data), file)
+	if err != nil {
+		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), string(data)))
+		return false
+	}
+	errs, _, _, _, chk := CheckAndCollect(prog, file)
+	if len(errs) > 0 {
+		for _, e := range errs {
+			fmt.Fprintln(stderr, FormatDiagnostic(e, string(data)))
+		}
+		return false
+	}
+	if chk != nil && chk.Verify != nil && len(chk.Verify.StaticViolations) > 0 {
+		for _, sv := range chk.Verify.StaticViolations {
+			fmt.Fprintln(stderr, FormatDiagnostic(sv, string(data)))
+		}
+		return false
+	}
+	return true
+}
+
 func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	native := false
 	opt := false
+	strictContracts := false
 	var rest []string
 	for _, a := range args {
 		if a == "--native" {
@@ -98,7 +141,14 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 			opt = true
 			continue
 		}
+		if a == "--strict-contracts" {
+			strictContracts = true
+			continue
+		}
 		rest = append(rest, a)
+	}
+	if strictContracts && !checkStrictContracts(rest, stderr) {
+		return 1
 	}
 	if opt {
 		return cmdBuildOpt(rest, stdout, stderr)

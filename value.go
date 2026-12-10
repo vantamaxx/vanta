@@ -794,6 +794,137 @@ type VBoundMethod struct {
 	VMFn *VMFunction // VM method, may be nil
 }
 
+// memoEntry is one entry inside VMemoCache's doubly-linked LRU list.
+type memoEntry struct {
+	key        string
+	val        Value
+	prev, next *memoEntry
+}
+
+// VMemoCache stores memoized function results with optional LRU or arena
+// eviction policies and hit/miss/eviction statistics.
+type VMemoCache struct {
+	mu        sync.Mutex
+	Limit     int
+	Policy    string // "", "lru", or "arena"
+	Hits      int64
+	Misses    int64
+	Evictions int64
+	entries   map[string]*memoEntry
+	head      *memoEntry // most recently used
+	tail      *memoEntry // least recently used
+}
+
+func NewVMemoCache(limit int, policy string) *VMemoCache {
+	if policy == "arena" && limit <= 0 {
+		limit = 4096
+	}
+	return &VMemoCache{
+		Limit:   limit,
+		Policy:  policy,
+		entries: map[string]*memoEntry{},
+	}
+}
+
+func (mc *VMemoCache) moveFront(e *memoEntry) {
+	if mc.head == e {
+		return
+	}
+	if e.prev != nil {
+		e.prev.next = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	}
+	if mc.tail == e {
+		mc.tail = e.prev
+	}
+	e.prev = nil
+	e.next = mc.head
+	if mc.head != nil {
+		mc.head.prev = e
+	}
+	mc.head = e
+	if mc.tail == nil {
+		mc.tail = e
+	}
+}
+
+func (mc *VMemoCache) Get(key string) (Value, bool) {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if mc.entries == nil {
+		mc.entries = map[string]*memoEntry{}
+	}
+	if e, ok := mc.entries[key]; ok {
+		mc.Hits++
+		mc.moveFront(e)
+		return e.val, true
+	}
+	mc.Misses++
+	return nil, false
+}
+
+func (mc *VMemoCache) Put(key string, val Value) {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if mc.entries == nil {
+		mc.entries = map[string]*memoEntry{}
+	}
+	if e, ok := mc.entries[key]; ok {
+		e.val = val
+		mc.moveFront(e)
+		return
+	}
+	if mc.Limit > 0 && len(mc.entries) >= mc.Limit {
+		if mc.Policy == "arena" {
+			mc.Evictions += int64(len(mc.entries))
+			mc.entries = map[string]*memoEntry{}
+			mc.head = nil
+			mc.tail = nil
+		} else if mc.tail != nil {
+			old := mc.tail
+			mc.tail = old.prev
+			if mc.tail != nil {
+				mc.tail.next = nil
+			} else {
+				mc.head = nil
+			}
+			delete(mc.entries, old.key)
+			mc.Evictions++
+		}
+	}
+	e := &memoEntry{key: key, val: val, next: mc.head}
+	if mc.head != nil {
+		mc.head.prev = e
+	}
+	mc.head = e
+	if mc.tail == nil {
+		mc.tail = e
+	}
+	mc.entries[key] = e
+}
+
+func (mc *VMemoCache) Clear() {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	mc.entries = map[string]*memoEntry{}
+	mc.head = nil
+	mc.tail = nil
+}
+
+func (mc *VMemoCache) Stats() *VDict {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	d := newDict()
+	d.M["hits"] = mc.Hits
+	d.M["misses"] = mc.Misses
+	d.M["evictions"] = mc.Evictions
+	d.M["size"] = int64(len(mc.entries))
+	d.M["limit"] = int64(mc.Limit)
+	return d
+}
+
 // CallCtx carries host services to builtins.
 type CallCtx struct {
 	Out    io.Writer
@@ -806,6 +937,8 @@ type CallCtx struct {
 	// the HTTP server to invoke handlers concurrently). Nil for the
 	// interpreter, where Call is already concurrency-safe.
 	SpawnCtx func() *CallCtx
+	// MemoCacheOf returns the VM memo cache for a closure value (when running on VM).
+	MemoCacheOf func(fn Value) *VMemoCache
 	// for input/readline buffering
 	LineReader *lineReader
 }

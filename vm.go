@@ -100,6 +100,8 @@ type VMFunction struct {
 	IsGenerator  bool
 	ExternNoBody bool
 	Memo         bool
+	MemoLimit    int
+	MemoPolicy   string
 	NumParams    int
 	Chunk        *Chunk
 	UpvalCnt     int
@@ -159,8 +161,8 @@ type VM struct {
 	hasDrops     bool
 	isChild      bool
 	droppedMu    *sync.Mutex
-	memoMu       sync.Mutex
-	memoCaches   map[*VMFunction]map[string]Value
+	memoMu       *sync.Mutex
+	memoCaches   map[*VMFunction]*VMemoCache
 }
 
 func vmFastClosure(v vmVal) *VMClosure {
@@ -226,6 +228,8 @@ func (vm *VM) newChildVM() *VM {
 		ctx:          &childCtx,
 		executedMods: make(map[int]bool, len(vm.executedMods)),
 		mu:           vm.mu,
+		memoMu:       vm.memoMu,
+		memoCaches:   vm.memoCaches,
 	}
 	for k, v := range vm.executedMods {
 		child.executedMods[k] = v
@@ -233,13 +237,36 @@ func (vm *VM) newChildVM() *VM {
 	childCtx.Call = func(fn Value, a []Value) (Value, error) {
 		return child.CallValue(fn, a, Span{})
 	}
+	childCtx.MemoCacheOf = func(fn Value) *VMemoCache {
+		return child.memoCacheOf(fn)
+	}
 	return child
+}
+
+func (vm *VM) memoCacheOf(fn Value) *VMemoCache {
+	cl, ok := fn.(*VMClosure)
+	if !ok || cl.Fn == nil || !cl.Fn.Memo {
+		return nil
+	}
+	vm.memoMu.Lock()
+	defer vm.memoMu.Unlock()
+	if vm.memoCaches == nil {
+		vm.memoCaches = map[*VMFunction]*VMemoCache{}
+	}
+	c := vm.memoCaches[cl.Fn]
+	if c == nil {
+		c = NewVMemoCache(cl.Fn.MemoLimit, cl.Fn.MemoPolicy)
+		vm.memoCaches[cl.Fn] = c
+	}
+	return c
 }
 
 func NewVM(p *Program, ctx *CallCtx) *VM {
 	vm := &VM{
 		dropped:      map[*VStruct]bool{},
 		droppedMu:    &sync.Mutex{},
+		memoMu:       &sync.Mutex{},
+		memoCaches:   map[*VMFunction]*VMemoCache{},
 		program:      p,
 		frames:       make([]callFrame, 0, 64),
 		stack:        make([]vmVal, 0, 2048),
@@ -270,6 +297,9 @@ func NewVM(p *Program, ctx *CallCtx) *VM {
 	}
 	ctx.Call = func(fn Value, a []Value) (Value, error) {
 		return vm.CallValue(fn, a, Span{})
+	}
+	ctx.MemoCacheOf = func(fn Value) *VMemoCache {
+		return vm.memoCacheOf(fn)
 	}
 	ctx.SpawnCtx = func() *CallCtx {
 		return vm.newChildVM().ctx
@@ -2578,19 +2608,18 @@ func (vm *VM) doCall(argc int, span Span) {
 			mkey := memoArgsKey(args)
 			vm.memoMu.Lock()
 			if vm.memoCaches == nil {
-				vm.memoCaches = map[*VMFunction]map[string]Value{}
+				vm.memoCaches = map[*VMFunction]*VMemoCache{}
 			}
 			cache := vm.memoCaches[c.Fn]
 			if cache == nil {
-				cache = map[string]Value{}
+				cache = NewVMemoCache(c.Fn.MemoLimit, c.Fn.MemoPolicy)
 				vm.memoCaches[c.Fn] = cache
 			}
-			if val, hit := cache[mkey]; hit {
-				vm.memoMu.Unlock()
+			vm.memoMu.Unlock()
+			if val, hit := cache.Get(mkey); hit {
 				vm.push(val)
 				return
 			}
-			vm.memoMu.Unlock()
 			stop := len(vm.frames)
 			vm.pushVal(vmObj(c))
 			for _, a := range args {
@@ -2601,9 +2630,7 @@ func (vm *VM) doCall(argc int, span Span) {
 			if err != nil {
 				panic(err)
 			}
-			vm.memoMu.Lock()
-			cache[mkey] = res
-			vm.memoMu.Unlock()
+			cache.Put(mkey, res)
 			vm.push(res)
 			return
 		}

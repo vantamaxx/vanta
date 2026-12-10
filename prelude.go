@@ -4466,5 +4466,255 @@ func pSimdAddI64(av, bv any) []int64 {
 	}
 	return out
 }
+func pSimdDiv(av, bv any) []float64 {
+	a, b := pSimdF64Slice(av), pSimdF64Slice(bv)
+	if len(a) != len(b) {
+		vThrowf("simd.div: length mismatch")
+	}
+	out := make([]float64, len(a))
+	for i := range a {
+		out[i] = a[i] / b[i]
+	}
+	return out
+}
+func pSimdMin(av, bv any) []float64 {
+	a, b := pSimdF64Slice(av), pSimdF64Slice(bv)
+	if len(a) != len(b) {
+		vThrowf("simd.min: length mismatch")
+	}
+	out := make([]float64, len(a))
+	for i := range a {
+		out[i] = math.Min(a[i], b[i])
+	}
+	return out
+}
+func pSimdMax(av, bv any) []float64 {
+	a, b := pSimdF64Slice(av), pSimdF64Slice(bv)
+	if len(a) != len(b) {
+		vThrowf("simd.max: length mismatch")
+	}
+	out := make([]float64, len(a))
+	for i := range a {
+		out[i] = math.Max(a[i], b[i])
+	}
+	return out
+}
+func pSimdSqrt(av any) []float64 {
+	a := pSimdF64Slice(av)
+	out := make([]float64, len(a))
+	for i, x := range a {
+		out[i] = math.Sqrt(x)
+	}
+	return out
+}
+func pSimdExp(av any) []float64 {
+	a := pSimdF64Slice(av)
+	out := make([]float64, len(a))
+	for i, x := range a {
+		out[i] = math.Exp(x)
+	}
+	return out
+}
+func pSimdRelu(av any) []float64 {
+	a := pSimdF64Slice(av)
+	out := make([]float64, len(a))
+	for i, x := range a {
+		if x > 0 {
+			out[i] = x
+		}
+	}
+	return out
+}
+func pSimdMatmul(av, bv, mv, kv, nv any) []float64 {
+	a, b := pSimdF64Slice(av), pSimdF64Slice(bv)
+	m64, k64, n64 := vAsInt64(mv), vAsInt64(kv), vAsInt64(nv)
+	// a dimension above 2^31 cannot match a real slice length, so rejecting
+	// it here also keeps the products below from overflowing
+	const dimMax = int64(1) << 31
+	if m64 < 0 || k64 < 0 || n64 < 0 || m64 > dimMax || k64 > dimMax || n64 > dimMax ||
+		int64(len(a)) != m64*k64 || int64(len(b)) != k64*n64 || m64*n64 > int64(1)<<40 {
+		vThrowf("simd.matmul: shape mismatch")
+	}
+	m, k, n := int(m64), int(k64), int(n64)
+	out := make([]float64, m*n)
+	for i := 0; i < m; i++ {
+		aRow := a[i*k : (i+1)*k]
+		cRow := out[i*n : (i+1)*n]
+		for p := 0; p < k; p++ {
+			av := aRow[p]
+			if av == 0 {
+				continue
+			}
+			bRow := b[p*n : (p+1)*n]
+			for j := 0; j < n; j++ {
+				cRow[j] += av * bRow[j]
+			}
+		}
+	}
+	return out
+}
+func pSimdBackend() string     { return "native-go" }
+func pSimdGpuAvailable() bool { return false }
+
+// Bounded LRU/Arena Memo Cache for native builds
+type pMemoNode[K comparable, V any] struct {
+	key        K
+	val        V
+	prev, next *pMemoNode[K, V]
+}
+
+type pMemoCache[K comparable, V any] struct {
+	mu        sync.Mutex
+	limit     int
+	policy    string
+	hits      int64
+	misses    int64
+	evictions int64
+	entries   map[K]*pMemoNode[K, V]
+	head      *pMemoNode[K, V]
+	tail      *pMemoNode[K, V]
+}
+
+var (
+	pMemoRegMu     sync.Mutex
+	pMemoStatsMap  = map[string]func() map[string]int64{}
+	pMemoClearMap  = map[string]func(){}
+)
+
+func pNewMemoCache[K comparable, V any](limit int, policy, fnName string) *pMemoCache[K, V] {
+	if policy == "arena" && limit <= 0 {
+		limit = 4096
+	}
+	c := &pMemoCache[K, V]{
+		limit:   limit,
+		policy:  policy,
+		entries: map[K]*pMemoNode[K, V]{},
+	}
+	pMemoRegMu.Lock()
+	pMemoStatsMap[fnName] = c.stats
+	pMemoClearMap[fnName] = c.clear
+	pMemoRegMu.Unlock()
+	return c
+}
+
+func (c *pMemoCache[K, V]) moveFront(n *pMemoNode[K, V]) {
+	if c.head == n {
+		return
+	}
+	if n.prev != nil {
+		n.prev.next = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	}
+	if c.tail == n {
+		c.tail = n.prev
+	}
+	n.prev = nil
+	n.next = c.head
+	if c.head != nil {
+		c.head.prev = n
+	}
+	c.head = n
+	if c.tail == nil {
+		c.tail = n
+	}
+}
+
+func (c *pMemoCache[K, V]) Get(k K) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n, ok := c.entries[k]; ok {
+		c.hits++
+		c.moveFront(n)
+		return n.val, true
+	}
+	c.misses++
+	var zero V
+	return zero, false
+}
+
+func (c *pMemoCache[K, V]) Put(k K, v V) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n, ok := c.entries[k]; ok {
+		n.val = v
+		c.moveFront(n)
+		return
+	}
+	if c.limit > 0 && len(c.entries) >= c.limit {
+		if c.policy == "arena" {
+			c.evictions += int64(len(c.entries))
+			c.entries = map[K]*pMemoNode[K, V]{}
+			c.head = nil
+			c.tail = nil
+		} else if c.tail != nil {
+			old := c.tail
+			c.tail = old.prev
+			if c.tail != nil {
+				c.tail.next = nil
+			} else {
+				c.head = nil
+			}
+			delete(c.entries, old.key)
+			c.evictions++
+		}
+	}
+	n := &pMemoNode[K, V]{key: k, val: v, next: c.head}
+	if c.head != nil {
+		c.head.prev = n
+	}
+	c.head = n
+	if c.tail == nil {
+		c.tail = n
+	}
+	c.entries[k] = n
+}
+
+func (c *pMemoCache[K, V]) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = map[K]*pMemoNode[K, V]{}
+	c.head = nil
+	c.tail = nil
+}
+
+func (c *pMemoCache[K, V]) stats() map[string]int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return map[string]int64{
+		"hits":      c.hits,
+		"misses":    c.misses,
+		"evictions": c.evictions,
+		"size":      int64(len(c.entries)),
+		"limit":     int64(c.limit),
+	}
+}
+
+// pMemoStats returns a Vanta map<string, int>, the same shape as the other
+// backends, so it prints and indexes the same way.
+func pMemoStats(name string) *VDict {
+	pMemoRegMu.Lock()
+	fn := pMemoStatsMap[name]
+	pMemoRegMu.Unlock()
+	st := map[string]int64{"hits": 0, "misses": 0, "evictions": 0, "size": 0, "limit": 0}
+	if fn != nil {
+		st = fn()
+	}
+	d := vNewDict()
+	for k, v := range st {
+		d.M[k] = v
+	}
+	return d
+}
+
+func pMemoClear(name string) {
+	pMemoRegMu.Lock()
+	fn := pMemoClearMap[name]
+	pMemoRegMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
 
 `

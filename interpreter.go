@@ -84,7 +84,9 @@ type IFunc struct {
 	Requires    []Expr
 	Ensures     []Expr
 	Memo        bool
-	MemoCache   map[string]Value
+	MemoLimit   int
+	MemoPolicy  string
+	MemoCache   *VMemoCache
 	Env         *Env
 	Span        Span
 	IsGenerator bool
@@ -391,9 +393,9 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 		}
 		return nil
 	case *FnDecl:
-		fn := &IFunc{Name: d.Name, Body: d.Body, Requires: d.Requires, Ensures: d.Ensures, Memo: d.Memo, Env: env, Span: d.GetSpan(), IsGenerator: ContainsYield(d.Body)}
+		fn := &IFunc{Name: d.Name, Body: d.Body, Requires: d.Requires, Ensures: d.Ensures, Memo: d.Memo, MemoLimit: d.MemoLimit, MemoPolicy: d.MemoPolicy, Env: env, Span: d.GetSpan(), IsGenerator: ContainsYield(d.Body)}
 		if d.Memo {
-			fn.MemoCache = map[string]Value{}
+			fn.MemoCache = NewVMemoCache(d.MemoLimit, d.MemoPolicy)
 		}
 		for _, prm := range d.Params {
 			fn.Params = append(fn.Params, prm.Name)
@@ -431,9 +433,9 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 			if m.Name == "drop" {
 				it.hasDropTypes.Store(true)
 			}
-			fn := &IFunc{Name: m.Name, Body: m.Body, Requires: m.Requires, Ensures: m.Ensures, Memo: m.Memo, Env: env, Span: m.GetSpan(), IsGenerator: ContainsYield(m.Body)}
+			fn := &IFunc{Name: m.Name, Body: m.Body, Requires: m.Requires, Ensures: m.Ensures, Memo: m.Memo, MemoLimit: m.MemoLimit, MemoPolicy: m.MemoPolicy, Env: env, Span: m.GetSpan(), IsGenerator: ContainsYield(m.Body)}
 			if m.Memo {
-				fn.MemoCache = map[string]Value{}
+				fn.MemoCache = NewVMemoCache(m.MemoLimit, m.MemoPolicy)
 			}
 			for _, prm := range m.Params {
 				fn.Params = append(fn.Params, prm.Name)
@@ -454,6 +456,8 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 			alias = strings.TrimSuffix(base, filepath.Ext(base))
 		}
 		env.define(alias, mod)
+		return nil
+	case *LinkDirectiveStmt:
 		return nil
 	case *ReturnStmt:
 		if ce, ok := d.Value.(*CallExpr); ok {
@@ -1902,12 +1906,9 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 	var memoKey string
 	if curFn.Memo && curFn.MemoCache != nil {
 		memoKey = memoArgsKey(curArgs)
-		it.mu.Lock()
-		if cached, hit := curFn.MemoCache[memoKey]; hit {
-			it.mu.Unlock()
+		if cached, hit := curFn.MemoCache.Get(memoKey); hit {
 			return cached
 		}
-		it.mu.Unlock()
 		memoFn = curFn
 	}
 	var result Value
@@ -2022,9 +2023,7 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 			panic(panicVal)
 		}
 		if memoFn != nil {
-			it.mu.Lock()
-			memoFn.MemoCache[memoKey] = result
-			it.mu.Unlock()
+			memoFn.MemoCache.Put(memoKey, result)
 		}
 		return result
 	}

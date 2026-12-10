@@ -829,6 +829,8 @@ func scanProgramFlags(p *Program, prog []Stmt) {
 					p.HasDrops = true
 					p.HasFixedArrays = true
 				}
+			case *LinkDirectiveStmt:
+				// metadata directive only
 			case *ReturnStmt:
 				scanExpr(d.Value)
 			case *WhileStmt:
@@ -1150,6 +1152,8 @@ func (c *Compiler) compileStmt(st Stmt) {
 		slot := c.declareVar(d.Name)
 		fn := c.compileFunctionContracts(params, d.Body, d.Name, span, d.Requires, d.Ensures)
 		fn.Memo = d.Memo
+		fn.MemoLimit = d.MemoLimit
+		fn.MemoPolicy = d.MemoPolicy
 		if d.Extern && d.Body == nil {
 			fn.ExternNoBody = true
 		}
@@ -1193,6 +1197,8 @@ func (c *Compiler) compileStmt(st Stmt) {
 		}
 	case *ImportStmt:
 		c.compileImport(d, span)
+	case *LinkDirectiveStmt:
+		// C linking directive handled by --opt build
 	case *ReturnStmt:
 		if c.fnType == fnScript {
 			c.fail(span, "'return' outside a function")

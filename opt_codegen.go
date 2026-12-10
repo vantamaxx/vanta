@@ -1333,6 +1333,7 @@ type optCodegen struct {
 	inGenerator     bool
 	genStructName   string
 	usesUnicodeCase bool
+	data            *optDataState // json / strings / datetime / url / crypto (opt_stdlib_data.go)
 }
 
 var cKeywords = map[string]bool{
@@ -1426,6 +1427,9 @@ func (g *optCodegen) typeOf(e Expr) *VType {
 }
 
 func (g *optCodegen) typeOfRaw(e Expr) *VType {
+	if t := g.optDataTypeOf(e); t != nil {
+		return t
+	}
 	// int ** <negative literal> is a float, as in the interpreter (2 ** -1 == 0.5).
 	if be, ok := e.(*BinaryExpr); ok && be.Op == "**" {
 		if cv, isConst := optIntConst(be.Right); isConst && cv < 0 {
@@ -1627,6 +1631,9 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 func (g *optCodegen) cType(t *VType, span Span) string {
 	if t == nil {
 		g.fail(span, "missing static type (annotate or use --native)")
+	}
+	if c := g.optDataCType(t); c != "" {
+		return c
 	}
 	switch t.Kind {
 	case "int":
@@ -2014,6 +2021,9 @@ func (g *optCodegen) copyFn(t *VType, span Span) string {
 }
 
 func (g *optCodegen) zeroC(t *VType, span Span) string {
+	if c := g.optDataZero(t); c != "" {
+		return c
+	}
 	switch t.Kind {
 	case "int":
 		return "0LL"
@@ -2044,6 +2054,9 @@ func (g *optCodegen) zeroC(t *VType, span Span) string {
 func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
 	if to == nil || from == nil || to.Kind == "void" || to.Kind == "any" {
 		return code
+	}
+	if c, ok := g.optDataConvert(code, from, to, span); ok {
+		return c
 	}
 	if from.Kind == "int" && to.Kind == "float" {
 		return "((double)(" + code + "))"
@@ -2312,7 +2325,9 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			case "math", "simd", "raw", "arena", "time", "os", "io", "array", "random":
 				g.defineVar(alias, &optVar{cName: alias, isMod: d.Path})
 			default:
-				g.fail(d.GetSpan(), "module %q is not yet supported in --opt (use --native)", d.Path)
+				if !g.optDataImport(alias, d.Path, d.GetSpan()) {
+					g.fail(d.GetSpan(), "module %q is not yet supported in --opt (use --native)", d.Path)
+				}
 			}
 		case *LetStmt:
 			if d.Const && d.Value != nil {
@@ -2480,6 +2495,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		if g.usesUnicodeCase {
 			out.WriteString(emitUnicodeCaseRuntime())
 		}
+		out.WriteString(g.optDataRuntime())
 	}
 	out.WriteString("\n// ---- User types ----\n")
 	out.WriteString(g.typeDecls.String())
@@ -4424,6 +4440,9 @@ func (g *optCodegen) genStmt(st Stmt) {
 				return
 			}
 		}
+		if g.optDataFor(d) {
+			return
+		}
 		// Map key iteration: for k in m
 		itT := g.typeOf(d.Iter)
 		if itT.Kind == "map" {
@@ -5386,6 +5405,9 @@ func (g *optCodegen) arithC(op, lc, rc string, lt, rt *VType, rightE Expr, span 
 }
 
 func (g *optCodegen) genCond(e Expr) string {
+	if c, ok := g.optDataCond(e); ok {
+		return c
+	}
 	if ie, mt := g.optMapIndexExpr(e); mt != nil {
 		span := e.GetSpan()
 		mc := g.cType(mt, span)
@@ -5442,6 +5464,9 @@ func (g *optCodegen) eqExpr(lc, rc string, t *VType, span Span) string {
 }
 
 func (g *optCodegen) genExpr(e Expr) string {
+	if c, ok := g.optDataExpr(e); ok {
+		return c
+	}
 	span := e.GetSpan()
 	switch ex := e.(type) {
 	case *IntLit:
@@ -6898,7 +6923,7 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 }
 
 func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, span Span, quoted bool) {
-	if t == nil {
+	if t == nil || g.optDataPrint(w, code, t, quoted) {
 		return
 	}
 	switch t.Kind {

@@ -197,7 +197,7 @@ func (t *transpiler) genBuiltinCall(name string, ex *CallExpr, span Span) (strin
 		if len(ex.Args) == 0 {
 			return "make(chan any)", true
 		}
-		return "make(chan any, " + convArg(0, tInt) + ")", true
+		return "vMakeChan(" + convArg(0, tInt) + ")", true
 	case "int8":
 		return "pWrapInt(" + raw(0) + ", 8, false)", true
 	case "int16":

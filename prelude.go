@@ -1852,6 +1852,14 @@ func vSortedList(l any) any {
 	return out
 }
 
+// vMakeChan creates a channel with the given buffer capacity.
+func vMakeChan(capacity int64) chan any {
+	if capacity < 0 {
+		vThrowf("chan capacity must be >= 0")
+	}
+	return make(chan any, capacity)
+}
+
 // vChanSend sends on a channel; sending on a closed channel is a catchable error.
 func vChanSend(c chan any, v any) {
 	func() {

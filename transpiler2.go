@@ -969,7 +969,9 @@ func (t *transpiler) genBinary(ex *BinaryExpr, span Span) string {
 		if lt == nil || lt.Kind != "chan" {
 			chCode = "vAssert[chan any](" + chCode + ")"
 		}
-		return "(func() any { vChanSend(" + chCode + ", " + rc() + "); return nil })()"
+		code := "(func() any { vChanSend(" + chCode + ", " + rc() + "); return nil })()"
+		t.markMovedGo(ex.Right) // the receiver owns a sent value with a destructor
+		return code
 	case "+":
 		if lt.Kind == "string" && rt.Kind == "string" {
 			return "(" + tl() + " + " + tr() + ")"

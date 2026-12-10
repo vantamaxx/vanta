@@ -3520,7 +3520,10 @@ func (c *Checker) methodTypeOn(rt *VType, name string) *VType {
 	case "fiber":
 		switch name {
 		case "join", "await", "wait":
-			if rt.Elem != nil && rt.Elem.Kind != "void" {
+			if rt.Elem != nil && rt.Elem.Kind == "void" {
+				return fnType(nil, tNone) // the body produces no value
+			}
+			if rt.Elem != nil {
 				return fnType(nil, rt.Elem)
 			}
 			return fnType(nil, tAny)

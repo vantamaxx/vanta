@@ -2,7 +2,7 @@
   "name": "vanta-lang",
   "displayName": "Vanta Programming Language",
   "description": "Syntax highlighting and language configuration for Vanta (.vanta, .vt)",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": "vanta-lang",
   "license": "Apache-2.0",
   "engines": {

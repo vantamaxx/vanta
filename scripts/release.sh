@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.0.0}"
+VERSION="${1:-1.1.0}"
 OWNER="${2:-OWNER}"
 TARBALL="dist/vanta-${VERSION}.tar.gz"
 

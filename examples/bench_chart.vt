@@ -1,0 +1,143 @@
+// bench_chart.vt: draws the benchmark figure in the README.
+//
+// The numbers are the best of five `vanta bench` runs (whole-process wall
+// time, seconds) on an Apple Silicon laptop, 2026-12-09, with rustc 1.100 -O,
+// Node 24 and CPython 3.14. Re-measure with `vanta bench`, paste the new
+// numbers below, then regenerate both files from the repository root:
+//
+//   vanta run examples/bench_chart.vt
+//
+// Output: docs/img/bench-light.svg and docs/img/bench-dark.svg
+
+import "io"
+import "math"
+
+struct Theme {
+    surface: string, text: string, muted: string, grid: string,
+    vanta: string, rust: string, node: string, python: string
+}
+
+let names = [
+    "fib(28), naive recursion",
+    "Sieve of Eratosthenes to 200k",
+    "Numeric loop, 20M iterations",
+    "Build + join 300k strings",
+    "Dot product, 2M floats x 20 *",
+    "Mandelbrot 1000x600 **"
+]
+// seconds: [vanta --opt, rust -O, node, python3]
+let times = [
+    [0.004, 0.005, 0.053, 0.050],
+    [0.004, 0.004, 0.060, 0.029],
+    [0.015, 0.019, 0.051, 0.652],
+    [0.006, 0.018, 0.078, 0.052],
+    [0.019, 0.032, 0.099, 1.941],
+    [0.033, 0.087, 0.271, 3.068]
+]
+
+const W = 860.0
+const X0 = 268.0        // left edge of the plot
+const X1 = 742.0        // right edge of the plot
+const TOP = 128.0       // y of the first row
+const ROW = 46.0
+const DECADES = 4.0     // 1 ms .. 10 s
+
+fn fmt1(v: float) -> string {
+    let t = math.round(v * 10.0)
+    return str(t / 10) + "." + str(t % 10)
+}
+
+fn xpos(secs: float) -> string {
+    let d = math.log(secs * 1000.0) / math.log(10.0)
+    return fmt1(X0 + (X1 - X0) * d / DECADES)
+}
+
+fn label(secs: float) -> string {
+    if secs < 1.0 {
+        return str(math.round(secs * 1000.0)) + " ms"
+    }
+    return fmt1(secs) + " s"
+}
+
+fn text(x: string, y: string, size: string, fill: string, anchor: string, weight: string, body: string) -> string {
+    return "<text x=\"" + x + "\" y=\"" + y + "\" font-size=\"" + size + "\" fill=\"" + fill + "\" text-anchor=\"" + anchor + "\" font-weight=\"" + weight + "\">" + body + "</text>\n"
+}
+
+// One marker per runtime. Shape repeats the colour so identity never depends
+// on colour alone.
+fn marker(kind: int, cx: string, cy: float, th: Theme) -> string {
+    let ring = " stroke=\"" + th.surface + "\" stroke-width=\"2\""
+    let y = fmt1(cy)
+    if kind == 0 {
+        return "<circle cx=\"" + cx + "\" cy=\"" + y + "\" r=\"7\" fill=\"" + th.vanta + "\"" + ring + "/>\n"
+    }
+    if kind == 1 {
+        return "<rect x=\"-5.5\" y=\"-5.5\" width=\"11\" height=\"11\" transform=\"translate(" + cx + " " + y + ")\" fill=\"" + th.rust + "\"" + ring + "/>\n"
+    }
+    if kind == 2 {
+        return "<path d=\"M0 -7 L7 5.5 L-7 5.5 Z\" transform=\"translate(" + cx + " " + y + ")\" fill=\"" + th.node + "\"" + ring + "/>\n"
+    }
+    return "<path d=\"M0 -7.5 L7.5 0 L0 7.5 L-7.5 0 Z\" transform=\"translate(" + cx + " " + y + ")\" fill=\"" + th.python + "\"" + ring + "/>\n"
+}
+
+fn render(th: Theme) -> string {
+    let rows = len(names)
+    let bottom = TOP + ROW * float(rows) - ROW / 2.0
+    let h = bottom + 96.0
+    let mut s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + fmt1(W) + " " + fmt1(h) + "\" width=\"860\" font-family=\"-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif\" role=\"img\" aria-label=\"Benchmark: time to finish six small programs in Vanta, Rust, Node and Python\">\n"
+    s += "<rect width=\"100%\" height=\"100%\" rx=\"10\" fill=\"" + th.surface + "\"/>\n"
+    s += text("28", "40", "19", th.text, "start", "600", "Time to finish six small programs")
+    s += text("28", "62", "13", th.muted, "start", "400", "Lower is better. Log scale: each gridline is 10x slower. Best of 5 runs, whole process, Apple Silicon.")
+
+    // legend
+    let labels = ["Vanta --opt", "Rust -O", "Node 24", "Python 3.14"]
+    let lx = [28.0, 160.0, 262.0, 364.0]
+    for k in 0..4 {
+        s += marker(k, fmt1(lx[k] + 7.0), 87.0, th)
+        s += text(fmt1(lx[k] + 22.0), "91.5", "13", th.text, "start", "400", labels[k])
+    }
+    s += text(fmt1(X1 + 86.0), "91.5", "12", th.muted, "end", "400", "Vanta time")
+
+    // grid and axis ticks
+    let ticks = ["1 ms", "10 ms", "100 ms", "1 s", "10 s"]
+    for d in 0..5 {
+        let gx = fmt1(X0 + (X1 - X0) * float(d) / DECADES)
+        s += "<line x1=\"" + gx + "\" x2=\"" + gx + "\" y1=\"" + fmt1(TOP - 22.0) + "\" y2=\"" + fmt1(bottom) + "\" stroke=\"" + th.grid + "\" stroke-width=\"1\"/>\n"
+        s += text(gx, fmt1(bottom + 18.0), "12", th.muted, "middle", "400", ticks[d])
+    }
+
+    for i in 0..rows {
+        let cy = TOP + ROW * float(i)
+        let t = times[i]
+        s += text("28", fmt1(cy + 4.5), "13", th.text, "start", "400", names[i])
+        // span from fastest to slowest
+        let mut lo = t[0]
+        let mut hi = t[0]
+        for k in 0..4 {
+            if t[k] < lo { lo = t[k] }
+            if t[k] > hi { hi = t[k] }
+        }
+        s += "<line x1=\"" + xpos(lo) + "\" x2=\"" + xpos(hi) + "\" y1=\"" + fmt1(cy) + "\" y2=\"" + fmt1(cy) + "\" stroke=\"" + th.grid + "\" stroke-width=\"2\"/>\n"
+        // slowest first so the Vanta marker is drawn on top; two lanes keep
+        // near-equal times from hiding each other
+        s += marker(3, xpos(t[3]), cy + 5.0, th)
+        s += marker(2, xpos(t[2]), cy - 5.0, th)
+        s += marker(1, xpos(t[1]), cy + 5.0, th)
+        s += marker(0, xpos(t[0]), cy - 5.0, th)
+        s += text(fmt1(X1 + 86.0), fmt1(cy + 4.5), "13", th.text, "end", "600", label(t[0]))
+    }
+
+    s += text("28", fmt1(bottom + 52.0), "12", th.muted, "start", "400", "* Vanta calls its built-in simd.dot; the others use a plain loop.")
+    s += text("28", fmt1(bottom + 70.0), "12", th.muted, "start", "400", "** Vanta uses par for on all cores; Rust, Node and Python run single-threaded.")
+    s += "</svg>\n"
+    return s
+}
+
+let light = Theme(surface: "#ffffff", text: "#191919", muted: "#666666", grid: "#e4e4e4",
+    vanta: "#257de0", rust: "#f47230", node: "#00b894", python: "#8a8a8a")
+let dark = Theme(surface: "#191919", text: "#efefef", muted: "#9c9c9c", grid: "#333333",
+    vanta: "#338ced", rust: "#e76624", node: "#00a888", python: "#8a8a8a")
+
+io.write_file("docs/img/bench-light.svg", render(light))
+io.write_file("docs/img/bench-dark.svg", render(dark))
+print("wrote docs/img/bench-light.svg and docs/img/bench-dark.svg")

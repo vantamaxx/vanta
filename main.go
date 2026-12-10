@@ -15,7 +15,7 @@ import (
 )
 
 var (
-	vantaVersion   = "1.0.0"
+	vantaVersion   = "1.1.0"
 	vantaCommit    = "dev"
 	vantaBuildDate = "unknown"
 )

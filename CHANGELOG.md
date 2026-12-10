@@ -4,7 +4,11 @@ All notable changes to the Vanta programming language are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-09
+
+### Added
+- README benchmark chart, drawn by `examples/bench_chart.vt`, with
+  re-measured numbers.
 
 ### Changed
 - **License:** Vanta is now licensed under the Apache License 2.0 (1.0.0 was
@@ -56,6 +60,9 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ran before the callee. `ensures` contracts were skipped on tail calls.
   Option methods now work on `none`. Interpreter recursion limit raised to
   40000.
+- **All backends:** `int(float)`, `math.floor`, `math.ceil` and `math.round`
+  saturate at the int64 range identically on every platform (previously the
+  result for out-of-range values differed between Intel and ARM).
 - **`--opt`:** every list, array, string and raw-buffer access is
   bounds-checked (previously out-of-range reads returned garbage and writes
   corrupted memory). Integer division by zero, overflow, shifts and

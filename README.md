@@ -13,6 +13,21 @@ Created by [ihateSAS](https://github.com/ihateSAS). Open source under
 [Apache-2.0](LICENSE); the name "Vanta" is a trademark, see
 [TRADEMARKS.md](TRADEMARKS.md).
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/bench-dark.svg">
+    <img src="docs/img/bench-light.svg" width="860" alt="Benchmark chart: on six small programs, Vanta --opt finishes in 4 to 33 ms, level with or ahead of Rust -O, and well ahead of Node and Python. Full numbers are in the Benchmarks table below.">
+  </picture>
+</p>
+
+<p align="center">
+  <img src="docs/img/galaxy-merger.svg" width="860" alt="Four frames of a simulated collision between two galaxies of 512 stars each: approach, first passage, tidal bridges, merged core.">
+  <br>
+  <sub>Two galaxies colliding: a 1,024-body gravity simulation computed and drawn by one Vanta program
+  (<a href="research/nbody_research.vanta">source</a>, <a href="research/report.md">write-up</a>).
+  The chart above is drawn by <a href="examples/bench_chart.vt">a Vanta program</a> too.</sub>
+</p>
+
 ```vanta
 let name = "world"
 print("hello ${name}!")                       // string interpolation
@@ -292,18 +307,36 @@ All backends share one semantics (the test suite verifies identical output acros
 
 ## Benchmarks
 
-Measured with `vanta bench` on Apple Silicon (Apple Clang 21 `-O3 -mcpu=native`, `rustc 1.100 -O`, Go 1.27, Node 24, CPython 3.13; 1 unmeasured warmup for freshly compiled native binaries to exclude macOS AMFI first-launch overhead). All implementations produce byte-identical output (verified by the bench harness).
+Measured with `vanta bench` on an Apple Silicon laptop (Apple Clang `-O3
+-mcpu=native`, `rustc 1.100 -O`, Go 1.27, Node 24, CPython 3.14). Each cell is
+the best of five runs of the whole process, in seconds, so the smallest
+numbers are mostly process start-up. Every implementation prints the same
+result (checked by the harness). Lowest time per row in bold.
 
-| benchmark | **vanta-opt** | rust (`-O`) | vanta-nat | vanta-vm | interp | node | python3 |
+| benchmark | vanta `--opt` | rust `-O` | vanta `--native` | vanta VM | vanta interp | node | python3 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| fib(28) naive recursion | **0.003s** | **0.003s** | 0.005s | 0.073s | 0.684s | 0.102s | 0.049s |
-| sieve to 200k | 0.003s | **0.002s** | 0.014s | 0.053s | 0.140s | 0.033s | 0.010s |
-| numeric loop, 20M iters | **0.009s** | 0.011s | 0.030s | 1.193s | 2.981s | 0.034s | 0.980s |
-| string build 300k + join | **0.005s** | 0.015s | 0.032s | 0.063s | 0.117s | 0.042s | 0.029s |
-| SIMD dot product 2M f64 × 20 | **0.016s** | 0.029s | 0.057s | 0.466s | 0.884s | 0.055s | 1.058s |
-| Mandelbrot 1000×600 (`par for` vs seq) | **0.019s** | 0.057s | 0.029s | 7.784s | 6.133s | 0.080s | 1.914s |
+| fib(28) naive recursion | **0.004** | 0.005 | 0.008 | 0.121 | 1.428 | 0.053 | 0.050 |
+| sieve to 200k | **0.004** | **0.004** | 0.021 | 0.087 | 0.261 | 0.060 | 0.029 |
+| numeric loop, 20M iters | **0.015** | 0.019 | 0.054 | 1.506 | 3.935 | 0.051 | 0.652 |
+| string build 300k + join | **0.006** | 0.018 | 0.038 | 0.078 | 0.186 | 0.078 | 0.052 |
+| dot product 2M f64 × 20 (Vanta: `simd.dot`) | **0.019** | 0.032 | 0.106 | 0.983 | 1.415 | 0.099 | 1.941 |
+| Mandelbrot 1000×600 (Vanta: `par for`, others sequential) | **0.033** | 0.087 | 0.047 | 20.293 | 16.962 | 0.271 | 3.068 |
 
-With usage-based empty-list inference (`let is_prime = []` + `.push(true)` automatically compiles to unboxed `uint8_t*`), bump-arena string formatting, hardware-vectorized `simd` kernels, and first-class multi-core `par for` pthreads, `vanta --opt` ties or beats `rustc -O` across compute, strings (3.0× faster), SIMD (1.8× faster), and parallel workloads (3.0× faster than sequential Rust, 100× faster than Python) — while keeping Python-simple syntax.
+How to read this:
+
+- **`--opt` is in the same class as `rustc -O`** on these small kernels,
+  ahead of Node, and far ahead of CPython.
+- **Two rows are not like-for-like.** The dot product uses Vanta's built-in
+  `simd.dot` against a plain loop in the other languages, and Mandelbrot uses
+  `par for` on all cores against single-threaded code. They show what one
+  keyword buys you, not that the compiler beats LLVM-compiled Rust.
+- **The default `vanta run` (bytecode VM) is slow on tight loops**, slower
+  than CPython on the numeric loop and Mandelbrot. Use `--opt` or `--native`
+  for compute-heavy code.
+- These are micro-benchmarks. They say nothing about large programs.
+
+Reproduce with `vanta bench`; redraw the chart with
+`vanta run examples/bench_chart.vt`.
 
 ## Built-in Language Server (`vanta lsp`)
 
@@ -381,7 +414,7 @@ checker. These are bugs or unfinished design, not intended behavior:
 ## Release & Homebrew packaging
 
 - Formula: `packaging/homebrew/vanta.rb` (installs `vanta`, `docs/vanta.1` man page, and `bash`/`zsh`/`fish` completions)
-- Release helper: `./scripts/release.sh 1.0.0 vantamaxx`
+- Release helper: `./scripts/release.sh 1.1.0 vantamaxx`
 - GitHub Actions: `.github/workflows/ci.yml` (macOS + Linux `-race` CI) and `.github/workflows/release.yml` (tagged `v*` cross-compiled release archives + `SHA256SUMS.txt`)
 - Editor & GitHub Linguist support: `editors/vscode/` TextMate grammar, `.gitattributes`, and `editors/linguist-grammar.yml`
 

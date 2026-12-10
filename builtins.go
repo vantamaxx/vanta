@@ -1797,6 +1797,9 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 	case *VGenerator:
 		switch name {
 		case "next":
+			if r.IsClosed() {
+				return nil, true, nil
+			}
 			v, open := <-r.Ch
 			if !open {
 				if r.Err != nil {

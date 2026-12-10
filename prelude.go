@@ -2944,6 +2944,13 @@ func pDecimalOf(v any) any {
 
 func pGenNext(v any) (any, bool) {
 	g := v.(*VGenerator)
+	if g.Stop != nil {
+		select {
+		case <-g.Stop:
+			return nil, false
+		default:
+		}
+	}
 	val, ok := <-g.Ch
 	if !ok {
 		if g.Err != nil {

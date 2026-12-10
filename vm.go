@@ -1602,6 +1602,9 @@ func makeVMIterator(coll Value, span Span) *vmIterator {
 
 func (it *vmIterator) next() Value {
 	if it.gen != nil {
+		if it.gen.IsClosed() {
+			return nil
+		}
 		v, open := <-it.gen.Ch
 		if !open {
 			if it.gen.Err != nil {

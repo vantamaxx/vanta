@@ -594,6 +594,9 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 	iter := it.evalExpr(d.Iter, env)
 	if gen, isGen := iter.(*VGenerator); isGen {
 		for {
+			if gen.IsClosed() {
+				break
+			}
 			v, open := <-gen.Ch
 			if !open {
 				if gen.Err != nil {

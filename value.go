@@ -192,6 +192,19 @@ func (g *VGenerator) Close() {
 	}
 }
 
+// IsClosed reports whether Close() has already been called on this generator.
+func (g *VGenerator) IsClosed() bool {
+	if g.Stop == nil {
+		return false
+	}
+	select {
+	case <-g.Stop:
+		return true
+	default:
+		return false
+	}
+}
+
 // ctlGenDone unwinds a generator stopped via Close.
 type ctlGenDone struct{}
 

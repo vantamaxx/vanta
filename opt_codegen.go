@@ -1350,6 +1350,7 @@ type optCodegen struct {
 	gen             *optGenState  // monomorphized generics (opt_generics.go)
 	usesFibers      bool          // spawn / chan / fiber: run main on the fiber scheduler (opt_fiber.go)
 	data            *optDataState // json / strings / datetime / url / crypto (opt_stdlib_data.go)
+	sys             *optSys       // re / net / http / proc state (opt_sys_codegen.go)
 }
 
 var cKeywords = map[string]bool{
@@ -1445,6 +1446,9 @@ func (g *optCodegen) typeOf(e Expr) *VType {
 
 func (g *optCodegen) typeOfRaw(e Expr) *VType {
 	if t := g.optDataTypeOf(e); t != nil {
+		return t
+	}
+	if t := g.sysTypeOf(e); t != nil {
 		return t
 	}
 	// int ** <negative literal> is a float, as in the interpreter (2 ** -1 == 0.5).
@@ -1653,6 +1657,9 @@ func (g *optCodegen) cType(t *VType, span Span) string {
 		g.fail(span, "missing static type (annotate or use --native)")
 	}
 	if c := g.optDataCType(t); c != "" {
+		return c
+	}
+	if c := g.sysCType(t); c != "" {
 		return c
 	}
 	if g.gen != nil && (t.Kind == "struct" || t.Kind == "enum" || t.Kind == "typevar") {
@@ -2092,6 +2099,9 @@ func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
 	if c, ok := g.optDataConvert(code, from, to, span); ok {
 		return c
 	}
+	if c, ok := g.sysConvert(code, from, to, span); ok {
+		return c
+	}
 	if from.Kind == "int" && to.Kind == "float" {
 		return "((double)(" + code + "))"
 	}
@@ -2373,7 +2383,9 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			case "math", "simd", "raw", "arena", "time", "os", "io", "array", "random":
 				g.defineVar(alias, &optVar{cName: alias, isMod: d.Path})
 			default:
-				if !g.optDataImport(alias, d.Path, d.GetSpan()) {
+				if g.sysUseModule(d) {
+					g.defineVar(alias, &optVar{cName: alias, isMod: d.Path})
+				} else if !g.optDataImport(alias, d.Path, d.GetSpan()) {
 					g.fail(d.GetSpan(), "module %q is not yet supported in --opt (use --native)", d.Path)
 				}
 			}
@@ -2567,6 +2579,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			out.WriteString(optFiberRuntime)
 		}
 		out.WriteString(g.optDataRuntime())
+		out.WriteString(g.sysRuntimeC())
 	}
 	out.WriteString("\n// ---- User types ----\n")
 	out.WriteString(g.typeDecls.String())
@@ -2636,6 +2649,9 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 }
 
 func (g *optCodegen) inferParamFromCalls(fnName string, idx int) *VType {
+	if t := g.sysParamType(fnName, idx); t != nil {
+		return t
+	}
 	var found *VType
 	var walkE func(Expr)
 	var walkS func([]Stmt)
@@ -3299,6 +3315,9 @@ static inline VStr v_str_lower(VStr s) { return v_str_case(s, 1); }
 }
 
 func (g *optCodegen) inferRetType(body []Stmt) *VType {
+	if t := g.sysRetType(body); t != nil {
+		return t
+	}
 	if ContainsYield(body) {
 		var elem *VType
 		var walkY func([]Stmt)
@@ -5579,6 +5598,9 @@ func (g *optCodegen) genExpr(e Expr) string {
 		return c
 	}
 	span := e.GetSpan()
+	if c, ok := g.sysGenExpr(e); ok {
+		return c
+	}
 	switch ex := e.(type) {
 	case *IntLit:
 		return strconv.FormatInt(ex.Val, 10) + "LL"
@@ -5953,7 +5975,7 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 		tmp := g.temp()
 		optT := lt
 		g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(optT, span), tmp, g.genExpr(ex.Left)))
-		return fmt.Sprintf("(%s.some ? %s.val : %s)", tmp, tmp, g.genExpr(ex.Right))
+		return fmt.Sprintf("(%s.some ? %s.val : %s)", tmp, tmp, g.genExprAs(ex.Right, lt.Elem, span))
 	}
 	lc := g.genExpr(ex.Left)
 	rc := g.genExpr(ex.Right)
@@ -6028,6 +6050,9 @@ func enumVariantIndex(info *enumInfo, name string) int {
 func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 	if ve, ok := ex.Fn.(*VarExpr); ok && ve.Name == "__make_chan" {
 		return g.genMakeChan(ex, span)
+	}
+	if c, ok := g.sysGenCall(ex, span); ok {
+		return c
 	}
 	// Method / module / enum variant constructor calls
 	if fe, ok := ex.Fn.(*FieldExpr); ok {
@@ -7063,6 +7088,9 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 
 func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, span Span, quoted bool) {
 	if t == nil || g.optDataPrint(w, code, t, quoted) {
+		return
+	}
+	if g.sysPrint(w, code, t, span, quoted) {
 		return
 	}
 	t = g.genPrintType(t)

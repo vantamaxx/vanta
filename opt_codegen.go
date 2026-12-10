@@ -47,6 +47,15 @@ const optRuntimeHeader = `#if defined(__APPLE__)
 #include <unistd.h>
 #include <setjmp.h>
 
+// One print statement writes its whole line at once when fibers run in parallel.
+#ifdef VRT_FIBERS
+#define VRT_PRINT_LOCK() flockfile(stdout)
+#define VRT_PRINT_UNLOCK() funlockfile(stdout)
+#else
+#define VRT_PRINT_LOCK() ((void)0)
+#define VRT_PRINT_UNLOCK() ((void)0)
+#endif
+
 // ---- Strings (value slice: zero-copy pass & O(1) byte len) ----
 typedef struct {
     const char* data;
@@ -6368,12 +6377,14 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				}
 				codes[i] = g.genExpr(a)
 				argTypes[i] = g.typeOf(a)
-				if at := argTypes[i]; len(ex.Args) > 1 && !optPure(a) && codes[i] != "" && at != nil && at.Kind != "void" && at.Kind != "none" && at.Kind != "any" {
+				// (a lone argument too: a fiber must not park while it holds stdout)
+				if at := argTypes[i]; !optPure(a) && codes[i] != "" && at != nil && at.Kind != "void" && at.Kind != "none" && at.Kind != "any" {
 					tmp := g.temp()
 					g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(at, span), tmp, codes[i]))
 					codes[i] = tmp
 				}
 			}
+			g.emit("    VRT_PRINT_LOCK();")
 			for i := range ex.Args {
 				if i > 0 {
 					g.emit("    putchar(' ');")
@@ -6387,6 +6398,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				}
 			}
 			g.emit("    putchar('\\n');")
+			g.emit("    VRT_PRINT_UNLOCK();")
 			return ""
 		case "__vanta_str", "str":
 			if _, mt := g.optMapIndexExpr(ex.Args[0]); mt != nil && (mt.Val == nil || mt.Val.Kind != "option") {
@@ -7237,6 +7249,9 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
 	} else {
 		args = []string{"-O3", "-std=c11", "-fwrapv", optNativeArchFlag(runtime.GOARCH), "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
+	}
+	if os.Getenv("VANTA_OPT_TSAN") != "" {
+		args = optTSanArgs(outPath, cFile)
 	}
 	cmd := exec.Command(cc, args...)
 	out, err := cmd.CombinedOutput()

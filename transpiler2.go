@@ -969,7 +969,14 @@ func (t *transpiler) genBinary(ex *BinaryExpr, span Span) string {
 		if lt == nil || lt.Kind != "chan" {
 			chCode = "vAssert[chan any](" + chCode + ")"
 		}
-		code := "(func() any { vChanSend(" + chCode + ", " + rc() + "); return nil })()"
+		var val string
+		if lt != nil && lt.Kind == "chan" && lt.Elem != nil && lt.Elem.Kind != "any" {
+			// store the value as the channel's element type (e.g. wrap T in T?)
+			val = t.convert(rc(), t.typesOf(ex.Right), lt.Elem)
+		} else {
+			val = rc()
+		}
+		code := "(func() any { vChanSend(" + chCode + ", " + val + "); return nil })()"
 		t.markMovedGo(ex.Right) // the receiver owns a sent value with a destructor
 		return code
 	case "+":

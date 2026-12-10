@@ -231,3 +231,10 @@ func optFiberMain(mainBody string) string {
 	return "\nstatic void vrt_main_body(void) {\n" + mainBody + "}\n" +
 		"\nint main(int argc, char** argv) {\n    (void)argc; (void)argv;\n    vrt_sched_main(vrt_main_body);\n}\n"
 }
+
+// optTSanArgs are the clang arguments for a test build under ThreadSanitizer
+// (VANTA_OPT_TSAN=1). The fiber runtime detects the sanitizer and announces
+// every stack switch through its fiber API.
+func optTSanArgs(outPath, cFile string) []string {
+	return []string{"-g", "-O1", "-std=c11", "-fwrapv", "-ffp-contract=off", "-fsanitize=thread", "-fno-omit-frame-pointer", "-pthread", "-o", outPath, cFile, "-lm"}
+}

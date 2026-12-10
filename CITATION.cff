@@ -3,9 +3,9 @@ message: "If you use or write about Vanta, please cite it as below."
 title: "Vanta programming language"
 type: software
 authors:
-  - alias: ihateSAS
-    name: ihateSAS
-    website: "https://github.com/ihateSAS"
+  - name: Daniel Huang
+    alias: ihateSAS
+    website: "https://djhuang.cv"
 repository-code: "https://github.com/vantamaxx/vanta"
 url: "https://github.com/vantamaxx/vanta"
 license: Apache-2.0

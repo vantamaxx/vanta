@@ -1013,6 +1013,24 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 					},
 				}
 			}
+			if fe, ok := ex.Expr.(*FieldExpr); ok {
+				// &p.x: a place reference into the struct, so writes
+				// through it land on the field (not a detached copy).
+				obj := it.evalExpr(fe.Obj, env)
+				return &VRef{
+					Mut: isMut,
+					Get: func() Value {
+						o := unwrapRef(obj)
+						if st, ok := o.(*VStruct); ok {
+							if idx, ok := st.Type.FieldIdx[fe.Name]; ok {
+								return st.Fields[idx]
+							}
+						}
+						return it.evalField(fe, env)
+					},
+					Set: func(nv Value) { setFieldValue(obj, fe.Name, nv, fe.GetSpan()) },
+				}
+			}
 			var cell Value
 			if ix, ok := ex.Expr.(*IndexExpr); ok {
 				obj, idx := it.evalExpr(ix.Obj, env), it.evalExpr(ix.Index, env)

@@ -1388,6 +1388,29 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				Get: func() Value { return cell },
 				Set: func(nv Value) { cell = nv },
 			}))
+		case OpMatchFail:
+			scrut := vm.pop()
+			f.IP = ip
+			panic(rtErr(vm.spanAtIP(f, ip), "match is non-exhaustive: no pattern matched %s", vantaStr(scrut)))
+		case OpMakeFieldRef:
+			isMut := (instr.Arg & 1) == 1
+			fname := consts[int(instr.Arg>>1)].obj.(string)
+			obj := vm.pop()
+			f.IP = ip
+			span := vm.spanAtIP(f, ip)
+			vm.pushVal(vmObj(&VRef{
+				Mut: isMut,
+				Get: func() Value {
+					o := unwrapRef(obj)
+					if st, ok := o.(*VStruct); ok {
+						if idx, ok := st.Type.FieldIdx[fname]; ok {
+							return st.Fields[idx]
+						}
+					}
+					panic(rtErr(span, "%s has no field '%s'", typeNameOf(o), fname))
+				},
+				Set: func(nv Value) { setFieldValue(obj, fname, nv, span) },
+			}))
 		case OpMakeCellRef:
 			isMut := (instr.Arg & 1) == 1
 			cell := vm.pop()

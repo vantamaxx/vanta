@@ -963,6 +963,14 @@ static inline int64_t v_ipow(int64_t base, int64_t exp) {
     }
     return res;
 }
+// Dynamic int pow: a negative exponent yields a float, matching the
+// interpreter (checkedPow64 path). Used when the exponent's sign is not
+// known at compile time; the C type is double and int contexts truncate
+// exactly like the const-negative case above.
+static inline double v_pow_dyn(int64_t base, int64_t exp) {
+    if (exp < 0) return pow((double)base, (double)exp);
+    return (double)v_ipow(base, exp);
+}
 
 // ---- Fast SplitMix64 + Xoshiro256** PRNG ----
 static uint64_t v_rng_s[4] = {
@@ -2217,6 +2225,10 @@ static inline int64_t v_ipow(int64_t base, int64_t exp) {
         }
     }
     return res;
+}
+static inline double v_pow_dyn(int64_t base, int64_t exp) {
+    if (exp < 0) return pow((double)base, (double)exp);
+    return (double)v_ipow(base, exp);
 }
 `
 
@@ -5215,7 +5227,7 @@ func (g *optCodegen) genParRange(d *ForStmt, lo, hi string, incl bool, span Span
 
 	caps := g.collectOptCaptures(d.Body, d.Var)
 	var structFields []string
-	structFields = append(structFields, "int64_t lo;", "int64_t hi;")
+	structFields = append(structFields, "int64_t lo;", "int64_t hi;", "VStr err_msg;", "const char* err_kind;", "int err_flag;")
 	capVars := make([]*optVar, len(caps))
 	for i, name := range caps {
 		v := g.lookupVar(name)
@@ -5263,7 +5275,10 @@ func (g *optCodegen) genParRange(d *ForStmt, lo, hi string, incl bool, span Span
 	g.inGuardedFn = savedGuarded
 	g.tcoFnName = savedTcoFn
 
-	fmt.Fprintf(&g.parDefs, "static void* %s(void* __arg) {\n    %s* __ctx = (%s*)__arg;\n%s    return NULL;\n}\n\n",
+	// The worker installs its own try frame: a raise inside the body is
+	// recorded into this chunk's ctx slot instead of exiting the process,
+	// and the launcher re-raises it on the main thread after the join.
+	fmt.Fprintf(&g.parDefs, "static void* %s(void* __arg) {\n    %s* __ctx = (%s*)__arg;\n    VTry __ptry; __ptry.prev = vrt_try_top; __ptry.call_depth = vrt_call_depth; vrt_try_top = &__ptry;\n    if (setjmp(__ptry.jb) == 0) {\n%s        vrt_try_top = __ptry.prev;\n        return NULL;\n    }\n    __ctx->err_msg = v_exc_msg; __ctx->err_kind = vrt_exc_kind; __ctx->err_flag = 1;\n    return NULL;\n}\n\n",
 		fnName, ctxName, ctxName, wb.String())
 
 	// Emit launcher at call site
@@ -5292,6 +5307,7 @@ func (g *optCodegen) genParRange(d *ForStmt, lo, hi string, incl bool, span Span
 	g.emit(fmt.Sprintf("            %s++;", thsT))
 	g.emit("        }")
 	g.emit(fmt.Sprintf("        v_par_run(%s, %s, sizeof(%s), %s);", fnName, ctxsT, ctxName, thsT))
+	g.emit(fmt.Sprintf("        for (long __w = 0; __w < %s; __w++) { if (%s[__w].err_flag) vrt_raise(%s[__w].err_msg, %s[__w].err_kind); }", thsT, ctxsT, ctxsT, ctxsT))
 	g.emit("      } }")
 }
 
@@ -5551,7 +5567,13 @@ func (g *optCodegen) arithC(op, lc, rc string, lt, rt *VType, rightE Expr, span 
 			if isConst && cv < 0 {
 				return fmt.Sprintf("pow((double)(%s), (double)(%s))", lc, rc)
 			}
-			return fmt.Sprintf("v_ipow(%s, %s)", lc, rc)
+			if isConst {
+				return fmt.Sprintf("v_ipow(%s, %s)", lc, rc)
+			}
+			// Sign unknown: a negative exponent yields a float at run
+			// time, like the interpreter. v_pow_dyn returns double;
+			// int contexts truncate via the usual C conversion.
+			return fmt.Sprintf("v_pow_dyn(%s, %s)", lc, rc)
 		}
 		return fmt.Sprintf("pow((double)(%s), (double)(%s))", lc, rc)
 	case "&", "|", "^":
@@ -7325,6 +7347,15 @@ func (g *optCodegen) genMatch(ex *MatchExpr, span Span) string {
 		}
 		g.emit("    }")
 	}
+	// No arm matched: throw like the interpreter, naming the scrutinee.
+	g.emit(fmt.Sprintf("    if (!%s) {", matchedTmp))
+	if g.opts.Freestanding || st == nil || st.Kind == "any" {
+		g.emit(`        vrt_rt_error("match is non-exhaustive: no pattern matched");`)
+	} else {
+		valStr := g.covStrOf(scrTmp, st, span)
+		g.emit(fmt.Sprintf("        vrt_raise(v_str_concat(v_str_lit(\"match is non-exhaustive: no pattern matched \", 44), %s), \"runtime error: \");", valStr))
+	}
+	g.emit("    }")
 	if rt.Kind == "void" {
 		return ""
 	}

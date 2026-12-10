@@ -308,13 +308,24 @@ func (c *Checker) noteOptionMethod(fe *FieldExpr, recv *VType) {
 // noteDynBoundary marks e (of static type from) when it flows into a place of
 // static type to and its value is only known at run time.
 func (c *Checker) noteDynBoundary(e Expr, from, to *VType) {
-	if e == nil || from == nil || to == nil || from.Kind != "any" {
+	if e == nil || from == nil || to == nil {
 		return
 	}
 	if c.sbDepth > 0 {
 		// Inside an alias-analysis sandbox (runSandbox): dynWant lives on
 		// the shared AST, so annotating here would leak a speculative
 		// check's view (e.g. an untyped `self`) into the real program.
+		return
+	}
+	if from.Kind == "int" && to.Kind == "float" {
+		// Numeric widening: an int value landing in a float-typed place
+		// must become a float64 there, or later int/int arithmetic
+		// (e.g. `v / 2` inside the callee) computes in integers on the
+		// interpreter and VM while --opt/--native convert.
+		setDynWant(e, to)
+		return
+	}
+	if from.Kind != "any" {
 		return
 	}
 	if !dynCheckable(to) {

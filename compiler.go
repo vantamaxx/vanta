@@ -140,6 +140,8 @@ const (
 	OpJumpIfContSig  // peek: jump if a `continue` signal left a match wrapper
 	OpTruncStack     // arg=n: drop the temporaries above the frame's first n slots
 	OpMakeIndexRef   // arg=mut; pop index, pop container, push *VRef to the element
+	OpMatchFail      // pop scrutinee; throw "match is non-exhaustive: no pattern matched <v>"
+	OpMakeFieldRef   // arg=(nameConst<<1)|mut; pop obj, push *VRef to the named field
 )
 
 // ---------- Program ----------
@@ -1869,6 +1871,13 @@ func (c *Compiler) compileExprInner(e Expr) {
 				c.emit(OpMakeIndexRef, mutBit, span)
 				return
 			}
+			if fe, ok := ex.Expr.(*FieldExpr); ok {
+				// a reference to a struct field reads/writes the field
+				// in place on the struct value
+				c.compileExpr(fe.Obj)
+				c.emit(OpMakeFieldRef, c.nameConstant(fe.Name)<<1|mutBit, span)
+				return
+			}
 			c.compileExpr(ex.Expr)
 			c.emit(OpMakeCellRef, mutBit, span)
 			return
@@ -2785,8 +2794,7 @@ func (c *Compiler) compileMatch(ex *MatchExpr, span Span) {
 	for _, jf := range failEndJumps {
 		c.patchJumpTo(jf, c.here())
 	}
-	c.emit(OpConstant, c.makeConstant("match: non-exhaustive pattern match"), span)
-	c.emit(OpThrow, 0, span)
+	c.emit(OpMatchFail, 0, span)
 	// success landings: [scrut, value]
 	for _, ej := range endJumps {
 		c.patchJumpTo(ej, c.here())

@@ -23,7 +23,14 @@ type optError struct{ msg string }
 
 func (e optError) Error() string { return e.msg }
 
-const optRuntimeHeader = `#include <stdio.h>
+const optRuntimeHeader = `#if defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#elif !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>

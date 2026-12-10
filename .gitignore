@@ -1,6 +1,7 @@
 # Build outputs
 /vanta
 /dist/
+/examples/out.json
 *.o
 *.a
 *.so

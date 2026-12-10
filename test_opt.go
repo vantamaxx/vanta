@@ -20,13 +20,7 @@ func runOptTests(src, file string, tests []string, stdout, stderr io.Writer) (pa
 	if len(tests) == 0 {
 		return 0, 0
 	}
-	var h strings.Builder
-	h.WriteString(src)
-	h.WriteString("\n// ---- vanta test --opt harness ----\n")
-	for _, name := range tests {
-		label := cQuoteVanta(file + "::" + name)
-		fmt.Fprintf(&h, "try {\n    %s()\n    print(\"PASS \" + %s)\n} catch __vt_err {\n    print(\"FAIL \" + %s + \":\", __vt_err)\n}\n", name, label, label)
-	}
+	harness := optTestHarness(src, file, tests)
 	tmp, err := os.MkdirTemp("", "vanta-test-opt-*")
 	if err != nil {
 		fmt.Fprintf(stderr, "FAIL %s: %v\n", file, err)
@@ -34,7 +28,7 @@ func runOptTests(src, file string, tests []string, stdout, stderr io.Writer) (pa
 	}
 	defer os.RemoveAll(tmp)
 	bin := filepath.Join(tmp, "prog")
-	if err := compileOptBinary(h.String(), file, bin); err != nil {
+	if err := compileOptBinary(harness, file, bin); err != nil {
 		fmt.Fprintf(stderr, "FAIL %s: --opt build: %v\n", file, err)
 		return 0, len(tests)
 	}
@@ -67,6 +61,19 @@ func runOptTests(src, file string, tests []string, stdout, stderr io.Writer) (pa
 		f += len(tests) - (p + f)
 	}
 	return p, f
+}
+
+// optTestHarness appends a driver to a test file's source that calls each
+// test function inside try/catch and prints PASS / FAIL lines.
+func optTestHarness(src, file string, tests []string) string {
+	var h strings.Builder
+	h.WriteString(src)
+	h.WriteString("\n// ---- vanta test --opt harness ----\n")
+	for _, name := range tests {
+		label := cQuoteVanta(file + "::" + name)
+		fmt.Fprintf(&h, "try {\n    %s()\n    print(\"PASS \" + %s)\n} catch __vt_err {\n    print(\"FAIL \" + %s + \":\", __vt_err)\n}\n", name, label, label)
+	}
+	return h.String()
 }
 
 // cQuoteVanta quotes s as a Vanta string literal (no interpolation).

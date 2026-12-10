@@ -1352,6 +1352,7 @@ type optCodegen struct {
 	usesFibers      bool          // spawn / chan / fiber: run main on the fiber scheduler (opt_fiber.go)
 	data            *optDataState // json / strings / datetime / url / crypto (opt_stdlib_data.go)
 	sys             *optSys       // re / net / http / proc state (opt_sys_codegen.go)
+	cov             *optCovState  // builtins / equality / sets / str() coverage (opt_cover*.go)
 }
 
 var cKeywords = map[string]bool{
@@ -1590,6 +1591,9 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 			}
 		}
 	}
+	if t := g.covTypeOf(e); t != nil {
+		return t
+	}
 	if t, ok := g.types[e]; ok && t != nil && t.Kind != "any" && !(t.Kind == "list" && (t.Elem == nil || t.Elem.Kind == "any")) {
 		return t
 	}
@@ -1761,6 +1765,9 @@ func (g *optCodegen) cType(t *VType, span Span) string {
 		}
 		name := fmt.Sprintf("VMap_%d", len(g.emittedMaps)+1)
 		g.emittedMaps[key] = name
+		if g.covMapOfIncomplete(name, kc, vc, vt, fmt.Sprintf("%s, %s, %s, %s, %s, %s", name, kc, vc, hashFn, eqFn, strings.Replace(hashFn, "v_hash_", "vrt_kcmp_", 1))) {
+			return name
+		}
 		fmt.Fprintf(&g.typeDecls, "DEFINE_VMAP(%s, %s, %s, %s, %s, %s)\n", name, kc, vc, hashFn, eqFn, strings.Replace(hashFn, "v_hash_", "vrt_kcmp_", 1))
 		return name
 	case "fn":
@@ -1921,6 +1928,9 @@ static inline %s %s_next(%s* g) {
 		g.emittedRes[key] = name
 		fmt.Fprintf(&g.typeDecls, "typedef struct { bool ok; %s ok_val; %s err_val; } %s;\n", okC, errC, name)
 		return name
+	}
+	if c := g.covCType(t, span); c != "" {
+		return c
 	}
 	g.fail(span, "type %s is not yet supported in --opt (use --native)", t.String())
 	return "int64_t"
@@ -2089,6 +2099,8 @@ func (g *optCodegen) zeroC(t *VType, span Span) string {
 		return fmt.Sprintf("(%s){NULL, NULL}", g.cType(t, span))
 	case "struct", "enum", "tuple", "option", "result":
 		return fmt.Sprintf("(%s){0}", g.cType(t, span))
+	case "set":
+		return g.covSetZero(t, span)
 	}
 	return "0"
 }
@@ -2102,6 +2114,9 @@ func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
 	}
 	if c, ok := g.sysConvert(code, from, to, span); ok {
 		return c
+	}
+	if from.Kind == "ref" && to.Kind != "ref" && from.Elem != nil && (to.Kind == "struct" || to.Kind == "enum") && from.Elem.String() == to.String() {
+		return "(*(" + code + "))" // a by-reference receiver copied into a value
 	}
 	if from.Kind == "int" && to.Kind == "float" {
 		return "((double)(" + code + "))"
@@ -2287,7 +2302,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 	g.ffiInit(prog)
 
 	// 1. Emit struct and enum type declarations
-	for _, st := range prog {
+	for _, st := range g.covTypeDeclOrder(prog) {
 		switch d := st.(type) {
 		case *StructDecl:
 			if len(d.Generics) > 0 {
@@ -2299,12 +2314,14 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				// for the first time emits its own definition
 				g.cType(info.fields[fname], d.GetSpan())
 			}
-			fmt.Fprintf(&g.typeDecls, "typedef struct S_%s {\n", d.Name)
+			g.covTypeComplete(d.Name)
+			fmt.Fprintf(&g.typeDecls, "struct S_%s {\n", d.Name)
 			for _, fname := range info.fieldOrder {
 				ft := info.fields[fname]
 				fmt.Fprintf(&g.typeDecls, "    %s %s;\n", g.cType(ft, d.GetSpan()), cIdent(fname))
 			}
-			fmt.Fprintf(&g.typeDecls, "} S_%s;\n", d.Name)
+			fmt.Fprintf(&g.typeDecls, "};\n")
+			g.genFlushVecFns(d.Name)
 			// print helper for struct
 			fmt.Fprintf(&g.fnDefs, "static inline void v_print_S_%s(S_%s s) {\n    fputs(\"%s(\", stdout);\n", d.Name, d.Name, d.Name)
 			for i, fname := range info.fieldOrder {
@@ -2325,7 +2342,8 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 					g.cType(ft, d.GetSpan())
 				}
 			}
-			fmt.Fprintf(&g.typeDecls, "typedef struct E_%s {\n    int tag;\n    union {\n", d.Name)
+			g.covTypeComplete(d.Name)
+			fmt.Fprintf(&g.typeDecls, "struct E_%s {\n    int tag;\n    union {\n", d.Name)
 			for vi, vname := range info.variantOrder {
 				fts := info.variants[vname]
 				if len(fts) == 0 {
@@ -2337,7 +2355,8 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				}
 				fmt.Fprintf(&g.typeDecls, "} v%d;\n", vi)
 			}
-			fmt.Fprintf(&g.typeDecls, "        int _pad;\n    } u;\n} E_%s;\n", d.Name)
+			fmt.Fprintf(&g.typeDecls, "        int _pad;\n    } u;\n};\n")
+			g.genFlushVecFns(d.Name)
 			// print & equality helpers for enum
 			fmt.Fprintf(&g.fnDefs, "static inline void v_print_E_%s(E_%s e) {\n    switch (e.tag) {\n", d.Name, d.Name)
 			for vi, vname := range info.variantOrder {
@@ -2414,6 +2433,9 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				g.genericFns[d.Name] = d
 				continue
 			}
+			if g.covPolyDecl(d, prog) {
+				continue
+			}
 			sig := chk.fnSigOfDecl(d, "")
 			// Infer unannotated parameter types from call sites if available
 			for i, p := range d.Params {
@@ -2465,6 +2487,9 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 					sig.Params[0] = refOf(selfT, true)
 					g.selfByRef[d.TypeName+"."+m.Name] = true
 				}
+				if g.covPolyMethodDecl(d.TypeName, m, sig, prog) {
+					continue
+				}
 				retC := g.cType(sig.Ret, m.GetSpan())
 				var ps []string
 				for i, p := range m.Params {
@@ -2475,11 +2500,13 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		}
 	}
 
+	g.covHoistGlobals(prog)
+
 	// 3. Emit function and method bodies
 	for _, st := range prog {
 		switch d := st.(type) {
 		case *FnDecl:
-			if len(d.Generics) > 0 {
+			if len(d.Generics) > 0 || g.covIsPoly(d) {
 				continue // monomorphized on demand at call sites
 			}
 			if isCExtern(d) {
@@ -2505,7 +2532,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				selfT = &VType{Kind: "enum", Name: d.TypeName}
 			}
 			for _, m := range d.Methods {
-				if len(m.Generics) > 0 {
+				if len(m.Generics) > 0 || g.covIsPolyMethod(d.TypeName, m) {
 					continue
 				}
 				sig := chk.fnSigOfDecl(m, d.TypeName)
@@ -2575,13 +2602,14 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		if g.usesFibers {
 			out.WriteString(optFiberPrologue)
 		}
-		out.WriteString(optRuntimeHeader)
+		out.WriteString(g.covHeader())
 		if g.usesUnicodeCase {
 			out.WriteString(emitUnicodeCaseRuntime())
 		}
 		if g.usesFibers {
 			out.WriteString(optFiberRuntime)
 		}
+		out.WriteString(g.covRuntime(mainBody.String()))
 		out.WriteString(g.optDataRuntime())
 		out.WriteString(g.sysRuntimeC())
 	}
@@ -2597,6 +2625,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 	if !opts.Freestanding {
 		out.WriteString("\n// ---- Parallel loop workers ----\n")
 		out.WriteString(g.parDefs.String())
+		out.WriteString(g.covTrailer())
 	}
 
 	var hdr strings.Builder
@@ -3598,7 +3627,7 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 		}
 		for _, req := range g.curRequires {
 			msg := fmt.Sprintf("contract violation in %s: requires failed: %s", g.curFnName, contractExprText(req))
-			g.emit(fmt.Sprintf("        if (__builtin_expect(!(%s), 0)) vrt_contract_fail(%s, %dLL);", g.genCond(req), cQuote(msg), len(msg)))
+			g.emit(fmt.Sprintf("        if (__builtin_expect(!(%s), 0)) { %svrt_contract_fail(%s, %dLL); }", g.genCond(req), g.covPosSet(req.GetSpan()), cQuote(msg), len(msg)))
 		}
 		for _, st := range body {
 			g.genStmt(st)
@@ -3732,7 +3761,7 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 	}
 	if g.optBodyCanCall(body) {
 		g.inGuardedFn = true
-		g.emit("    if (__builtin_expect(++vrt_call_depth > VRT_MAX_CALL_DEPTH, 0)) { vrt_call_depth--; vrt_rt_error(\"stack overflow\"); }")
+		g.emit("    if (__builtin_expect(++vrt_call_depth > VRT_MAX_CALL_DEPTH, 0)) { vrt_call_depth--; vrt_rt_error(\"stack overflow (call depth exceeded)\"); }")
 	}
 	hasDefer := optBodyHasDefer(body)
 	if hasDefer {
@@ -3767,7 +3796,7 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 	g.cur = &bodyBuf
 	for _, req := range g.curRequires {
 		msg := fmt.Sprintf("contract violation in %s: requires failed: %s", g.curFnName, contractExprText(req))
-		g.emit(fmt.Sprintf("    if (__builtin_expect(!(%s), 0)) vrt_contract_fail(%s, %dLL);", g.genCond(req), cQuote(msg), len(msg)))
+		g.emit(fmt.Sprintf("    if (__builtin_expect(!(%s), 0)) { %svrt_contract_fail(%s, %dLL); }", g.genCond(req), g.covPosSet(req.GetSpan()), cQuote(msg), len(msg)))
 	}
 	endedWithReturn := false
 	for idx, st := range body {
@@ -4199,7 +4228,7 @@ func (g *optCodegen) emitOptEnsures(tmp string, retT *VType) {
 	g.scopes[len(g.scopes)-1]["result"] = &optVar{cName: tmp, typ: retT}
 	for _, ens := range g.curEnsures {
 		msg := fmt.Sprintf("contract violation in %s: ensures failed: %s", g.curFnName, contractExprText(ens))
-		g.emit(fmt.Sprintf("    if (__builtin_expect(!(%s), 0)) vrt_contract_fail(%s, %dLL);", g.genCond(ens), cQuote(msg), len(msg)))
+		g.emit(fmt.Sprintf("    if (__builtin_expect(!(%s), 0)) { %svrt_contract_fail(%s, %dLL); }", g.genCond(ens), g.covPosSet(ens.GetSpan()), cQuote(msg), len(msg)))
 	}
 	g.popScope()
 }
@@ -4217,6 +4246,7 @@ func (g *optCodegen) genStmt(st Stmt) {
 	if g.debugInfo && span.Line > 0 {
 		g.emit(fmt.Sprintf("#line %d %q", span.Line, g.srcFile))
 	}
+	g.covStmtPos(st)
 	switch d := st.(type) {
 	case *ExprStmt:
 		if ae, ok := d.Expr.(*AssignExpr); ok {
@@ -4236,6 +4266,9 @@ func (g *optCodegen) genStmt(st Stmt) {
 			g.emit("    " + code + ";")
 		}
 	case *LetStmt:
+		if g.covGlobalLet(d, span) || g.covNoneLet(d, span) || g.covTypeLet(d, span) {
+			return
+		}
 		var vt *VType
 		if d.Type != nil {
 			vt = g.genResolveType(d.Type)
@@ -5260,6 +5293,9 @@ func (g *optCodegen) genParRange(d *ForStmt, lo, hi string, incl bool, span Span
 }
 
 func (g *optCodegen) genIfStmt(ie *IfExpr) {
+	if g.covStaticIf(ie) {
+		return
+	}
 	g.emit("    if (" + g.genCond(ie.Cond) + ") {")
 	g.pushScope()
 	for _, s := range ie.Then {
@@ -5596,6 +5632,9 @@ func (g *optCodegen) eqExpr(lc, rc string, t *VType, span Span) string {
 		}
 		return "(" + strings.Join(parts, " && ") + ")"
 	}
+	if c, ok := g.covEq(lc, rc, t, span); ok {
+		return c
+	}
 	g.fail(span, "equality on %s not yet supported in --opt", t)
 	return "false"
 }
@@ -5783,6 +5822,9 @@ func (g *optCodegen) genExpr(e Expr) string {
 		}
 		tmp := g.temp()
 		g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(rt, span), tmp, g.zeroC(rt, span)))
+		if g.covStaticIfValue(ex, tmp, rt) {
+			return tmp
+		}
 		g.emit("    if (" + g.genCond(ex.Cond) + ") {")
 		g.pushScope()
 		g.genStmtsAssign(ex.Then, tmp, rt)
@@ -5911,6 +5953,9 @@ func (g *optCodegen) genStmtsAssign(stmts []Stmt, target string, targetT *VType)
 func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 	if ex.Op == "<-" {
 		return g.genSend(ex, span)
+	}
+	if c, ok := g.covBinary(ex, span); ok {
+		return c
 	}
 	lt := g.typeOf(ex.Left)
 	rt := g.typeOf(ex.Right)
@@ -6091,6 +6136,9 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 	if c, ok := g.sysGenCall(ex, span); ok {
 		return c
 	}
+	if c, ok := g.covGenCall(ex, span); ok {
+		return c
+	}
 	// Method / module / enum variant constructor calls
 	if fe, ok := ex.Fn.(*FieldExpr); ok {
 		if ve, ok2 := fe.Obj.(*VarExpr); ok2 {
@@ -6186,6 +6234,11 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 					}
 				} else {
 					args[0] = recvVal()
+				}
+				if setBack == "" {
+					if c, ok := g.covPolyMethodCall(rt.Name, fe.Name, args[0], ex, span); ok {
+						return c
+					}
 				}
 				for i, a := range ex.Args {
 					var pt *VType = tAny
@@ -7137,6 +7190,9 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 		return
 	}
 	t = g.genPrintType(t)
+	if g.covPrint(w, code, t, span, quoted) {
+		return
+	}
 	switch t.Kind {
 	case "ref":
 		g.emitPrintValue(w, "(*("+code+"))", t.Elem, span, quoted)

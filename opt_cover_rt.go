@@ -1,0 +1,527 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// C runtime for opt_cover.go.
+
+// optCovRedirect is injected right after the runtime header's #includes:
+// every write the generated program makes to stdout goes through `stdout`,
+// putchar or printf, and those are rerouted to vrt_out_redirect while it is
+// set (str() capture, eprint).
+const optCovRedirect = `
+// ---- output redirection: str() capture and eprint (opt_cover_rt.go) ----
+static inline FILE* vrt_real_stdout(void) { return stdout; }
+static VRT_COV_TLS FILE* vrt_out_redirect = NULL;
+#undef stdout
+#define stdout (vrt_out_redirect ? vrt_out_redirect : vrt_real_stdout())
+#undef putchar
+#define putchar(c) fputc((c), stdout)
+#undef printf
+#define printf(...) fprintf(stdout, __VA_ARGS__)
+#include <strings.h>
+static void vrt_conv_fail(const char* s, int64_t n, const char* to);
+// Source position ("file:line:col") of the statement being executed, for
+// the message of an uncaught error.
+static VRT_COV_TLS const char* vrt_pos = NULL;
+static void vrt_report_uncaught(const char* data, int64_t len, const char* kind);
+static void vrt_print_str_q_uni(const char* s, int64_t n);
+`
+
+// covHeader is the core runtime header with the redirection block injected.
+func (g *optCodegen) covHeader() string {
+	h := optRuntimeHeader
+	const inc = "#include <setjmp.h>\n"
+	// A program that never runs Vanta code on two threads keeps the
+	// redirection target and the statement position in plain globals (a
+	// thread-local costs a call per function on Darwin).
+	tls := "#define VRT_COV_TLS\n"
+	if g.usesFibers || g.parDefs.Len() > 0 || len(g.emittedGens) > 0 || g.sys != nil || g.ffi != nil && len(g.ffi.used) > 0 {
+		tls = "#define VRT_COV_TLS _Thread_local\n"
+	}
+	if i := strings.Index(h, inc); i >= 0 {
+		h = h[:i+len(inc)] + tls + optCovRedirect + h[i+len(inc):]
+	}
+	// uncaught errors: "file:line:col: message" like the interpreter
+	h = strings.Replace(h, "    fflush(stdout);\n    fprintf(stderr, \"%s%.*s\\n\", uncaught_prefix, (int)msg.len, msg.data);\n    exit(1);", "    vrt_report_uncaught(msg.data, msg.len, uncaught_prefix);\n    exit(1);", 1)
+	// int(string): the interpreter's message names the string
+	h = strings.Replace(h, `vrt_rt_error("cannot convert string to int");`, `vrt_conv_fail(s.data, s.len, "int");`, 1)
+	// quoted strings with non-ASCII bytes follow Go's strconv.Quote
+	h = strings.Replace(h, "static void vrt_print_str_q(VStr s) {\n", "static void vrt_print_str_q(VStr s) {\n    for (int64_t k = 0; k < s.len; k++) if ((unsigned char)s.data[k] >= 0x80) { vrt_print_str_q_uni(s.data, s.len); return; }\n", 1)
+	// list.sort() returns a sorted copy and leaves the receiver alone
+	h = strings.Replace(h, "static inline VVec_i64 v_vec_i64_sort(VVec_i64 v) {\n", "static inline VVec_i64 v_vec_i64_sort(VVec_i64 v) {\n    v = VVec_i64_slice(v, 0, 0, false, false);\n", 1)
+	h = strings.Replace(h, "static inline VVec_f64 v_vec_f64_sort(VVec_f64 v) {\n", "static inline VVec_f64 v_vec_f64_sort(VVec_f64 v) {\n    v = VVec_f64_slice(v, 0, 0, false, false);\n", 1)
+	return h
+}
+
+// covRuntime is emitted after the core runtime header.
+func (g *optCodegen) covRuntime(mainBody string) string {
+	var b strings.Builder
+	b.WriteString(optCovRuntimeC)
+	b.WriteString("\n// ---- Go strconv.Quote for quoted strings with non-ASCII bytes ----\n")
+	uni := g.cov != nil && g.cov.quoteUni
+	if !uni {
+		for _, code := range []string{mainBody, g.fnDefs.String(), g.copyDefs.String(), g.typeDecls.String(), g.parDefs.String()} {
+			if strings.Contains(code, "vrt_print_str_q") || strings.Contains(code, "v_print_vec_str") || strings.Contains(code, "vrt_s2i") || strings.Contains(code, "vrt_s2f") {
+				uni = true
+				break
+			}
+		}
+	}
+	if uni {
+		b.WriteString("static const uint32_t vcov_print_ranges[][2] = {\n")
+		for _, r := range optGoPrintRanges() {
+			fmt.Fprintf(&b, "    {0x%x, 0x%x},\n", r[0], r[1])
+		}
+		b.WriteString("};\n#define VCOV_NPRINT ((int)(sizeof(vcov_print_ranges) / sizeof(vcov_print_ranges[0])))\n")
+	} else {
+		b.WriteString("static const uint32_t vcov_print_ranges[1][2] = {{0xa1, 0xa1}};\n#define VCOV_NPRINT 0\n")
+	}
+	b.WriteString(optCovQuoteC)
+	return b.String()
+}
+
+// covTrailer is emitted at the very end: the function-name table used to
+// print function values.
+func (g *optCodegen) covTrailer() string {
+	var b strings.Builder
+	b.WriteString("\n// ---- function names for printing fn values (opt_cover_rt.go) ----\n")
+	var keys []string
+	for k := range g.emittedThunks {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	b.WriteString("static const struct { void* fn; const char* name; } vrt_fn_names[] = {\n")
+	for _, k := range keys {
+		name := strings.TrimPrefix(k, "fn_")
+		fmt.Fprintf(&b, "    {(void*)%s, %s},\n", g.emittedThunks[k], cQuote(name))
+	}
+	b.WriteString("    {NULL, NULL}\n};\n")
+	b.WriteString(`static void vrt_print_fn(void* p) {
+    for (int i = 0; vrt_fn_names[i].fn; i++) {
+        if (vrt_fn_names[i].fn == p) { fputs("<fn ", stdout); fputs(vrt_fn_names[i].name, stdout); putchar('>'); return; }
+    }
+    fputs("<fn anonymous>", stdout);
+}
+`)
+	return b.String()
+}
+
+const optCovRuntimeC = `
+// ==== --opt coverage runtime (opt_cover_rt.go) ====
+static void vrt_print_fn(void* p);
+
+// str() of any value: its print code runs into a memory stream.
+typedef struct { FILE* f; FILE* saved; char* p; size_t n; } VCap;
+static void vrt_capture_begin(VCap* c) {
+    c->p = NULL;
+    c->n = 0;
+    c->f = open_memstream(&c->p, &c->n);
+    if (!c->f) vrt_die("out of memory");
+    c->saved = vrt_out_redirect;
+    vrt_out_redirect = c->f;
+}
+static VStr vrt_capture_end(VCap* c) {
+    vrt_out_redirect = c->saved;
+    fclose(c->f);
+    char* p = (char*)v_arena_alloc_raw(&v_str_arena, c->n + 1);
+    if (c->n > 0) memcpy(p, c->p, c->n);
+    p[c->n] = '\0';
+    free(c->p);
+    return v_str_lit(p, (int64_t)c->n);
+}
+
+// Uncaught error report. Errors of operators (indexing, arithmetic), throw
+// statements and contracts carry the source position, as on the
+// interpreter; errors raised inside builtin functions do not.
+static void vrt_report_uncaught(const char* data, int64_t len, const char* kind) {
+    fflush(stdout);
+    bool pos = vrt_pos != NULL;
+    if (kind[0] == '\x01') { pos = false; kind++; }
+    const char* k = kind;
+    if (strcmp(kind, "runtime error: ") == 0) {
+        static const char* const positioned[] = {"list index out of range", "integer overflow", "division by zero", "modulo by zero",
+            "string index out of range", "stack overflow", "index out of range", "array index out of range", "negative shift", NULL};
+        bool p = false;
+        for (int i = 0; positioned[i]; i++) {
+            size_t n = strlen(positioned[i]);
+            if ((size_t)len >= n && memcmp(data, positioned[i], n) == 0) { p = true; break; }
+        }
+        pos = pos && p;
+        k = "";
+    } else if (strcmp(kind, "uncaught exception: ") == 0) {
+        k = "thrown: ";
+    }
+    if (pos) fprintf(stderr, "%s: ", vrt_pos);
+    fprintf(stderr, "%s%.*s\n", k, (int)len, data);
+}
+
+static VStr vrt_getenv(VStr name) {
+    char* n = (char*)malloc((size_t)name.len + 1);
+    memcpy(n, name.data, (size_t)name.len);
+    n[name.len] = 0;
+    const char* v = getenv(n);
+    free(n);
+    if (!v) return v_str_lit("", 0);
+    size_t len = strlen(v);
+    char* c = (char*)malloc(len + 1);
+    memcpy(c, v, len + 1);
+    return v_str_lit(c, (int64_t)len);
+}
+
+static void vrt_exit(int64_t code) {
+    fflush(stdout);
+    fflush(stderr);
+    exit((int)code);
+}
+
+static void vrt_sleep(double secs) {
+    if (!(secs > 0)) return;
+#ifdef VRT_FIBERS
+    if (vrt_fiber_sleep(secs)) return;
+#endif
+    struct timespec ts;
+    ts.tv_sec = (time_t)secs;
+    ts.tv_nsec = (long)((secs - (double)ts.tv_sec) * 1e9);
+    while (nanosleep(&ts, &ts) != 0) {}
+}
+
+// three-way comparisons for sort / sorted (the interpreter's compareVals)
+static inline int vrt_cmp_i64v(int64_t a, int64_t b) { return (a > b) - (a < b); }
+static inline int vrt_cmp_f64v(double a, double b) { return (a > b) - (a < b); }
+static inline int vrt_cmp_strv(VStr a, VStr b) { int r = v_str_cmp(a, b); return (r > 0) - (r < 0); }
+static inline int vrt_cmp_boolv(uint8_t a, uint8_t b) { return (a != 0) - (b != 0); }
+static int vrt_cmp_i64v_q(const void* a, const void* b) { return vrt_cmp_i64v(*(const int64_t*)a, *(const int64_t*)b); }
+static int vrt_cmp_f64v_q(const void* a, const void* b) { return vrt_cmp_f64v(*(const double*)a, *(const double*)b); }
+static int vrt_cmp_strv_q(const void* a, const void* b) { return vrt_cmp_strv(*(const VStr*)a, *(const VStr*)b); }
+static int vrt_cmp_boolv_q(const void* a, const void* b) { return vrt_cmp_boolv(*(const uint8_t*)a, *(const uint8_t*)b); }
+
+// stable merge sort (the interpreter sorts with sort.SliceStable)
+static void vrt_msort_rec(char* a, char* tmp, int64_t n, size_t sz, int (*cmp)(const void*, const void*)) {
+    if (n < 2) return;
+    if (n <= 12) {
+        for (int64_t i = 1; i < n; i++) {
+            memcpy(tmp, a + (size_t)i * sz, sz);
+            int64_t j = i;
+            while (j > 0 && cmp(a + (size_t)(j - 1) * sz, tmp) > 0) { memcpy(a + (size_t)j * sz, a + (size_t)(j - 1) * sz, sz); j--; }
+            memcpy(a + (size_t)j * sz, tmp, sz);
+        }
+        return;
+    }
+    int64_t h = n / 2;
+    vrt_msort_rec(a, tmp, h, sz, cmp);
+    vrt_msort_rec(a + (size_t)h * sz, tmp, n - h, sz, cmp);
+    if (cmp(a + (size_t)(h - 1) * sz, a + (size_t)h * sz) <= 0) return;
+    memcpy(tmp, a, (size_t)n * sz);
+    int64_t i = 0, j = h, k = 0;
+    while (i < h && j < n) {
+        if (cmp(tmp + (size_t)j * sz, tmp + (size_t)i * sz) < 0) { memcpy(a + (size_t)k * sz, tmp + (size_t)j * sz, sz); j++; }
+        else { memcpy(a + (size_t)k * sz, tmp + (size_t)i * sz, sz); i++; }
+        k++;
+    }
+    while (i < h) { memcpy(a + (size_t)k * sz, tmp + (size_t)i * sz, sz); i++; k++; }
+    while (j < n) { memcpy(a + (size_t)k * sz, tmp + (size_t)j * sz, sz); j++; k++; }
+}
+static void vrt_msort(void* data, int64_t n, size_t sz, int (*cmp)(const void*, const void*)) {
+    if (n < 2) return;
+    char* tmp = (char*)malloc((size_t)n * sz);
+    if (!tmp) vrt_die("out of memory");
+    vrt_msort_rec((char*)data, tmp, n, sz, cmp);
+    free(tmp);
+}
+`
+
+// optCovQuoteC: Go's strconv.Quote (quoted strings in printed lists, maps,
+// structs and conversion error messages) and float(string).
+const optCovQuoteC = `
+static bool vcov_is_print(int32_t r) {
+    if (r < 0x80) return r >= 0x20 && r < 0x7F;
+    int lo = 0, hi = VCOV_NPRINT - 1;
+    uint32_t u = (uint32_t)r;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (u < vcov_print_ranges[mid][0]) hi = mid - 1;
+        else if (u > vcov_print_ranges[mid][1]) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
+// Go utf8.DecodeRune (invalid -> U+FFFD width 1)
+static int32_t vcov_rune(const unsigned char* s, int64_t n, int* size) {
+    unsigned char c0 = s[0];
+    if (c0 < 0x80) { *size = 1; return c0; }
+    if (c0 < 0xC2 || c0 > 0xF4) { *size = 1; return 0xFFFD; }
+    unsigned char lo = 0x80, hi = 0xBF;
+    int sz;
+    if (c0 < 0xE0) sz = 2;
+    else if (c0 < 0xF0) { sz = 3; if (c0 == 0xE0) lo = 0xA0; else if (c0 == 0xED) hi = 0x9F; }
+    else { sz = 4; if (c0 == 0xF0) lo = 0x90; else if (c0 == 0xF4) hi = 0x8F; }
+    if (n < sz) { *size = 1; return 0xFFFD; }
+    if (s[1] < lo || s[1] > hi) { *size = 1; return 0xFFFD; }
+    if (sz == 2) { *size = 2; return ((int32_t)(c0 & 0x1F) << 6) | (s[1] & 0x3F); }
+    if (s[2] < 0x80 || s[2] > 0xBF) { *size = 1; return 0xFFFD; }
+    if (sz == 3) { *size = 3; return ((int32_t)(c0 & 0x0F) << 12) | ((int32_t)(s[1] & 0x3F) << 6) | (s[2] & 0x3F); }
+    if (s[3] < 0x80 || s[3] > 0xBF) { *size = 1; return 0xFFFD; }
+    *size = 4;
+    return ((int32_t)(c0 & 0x07) << 18) | ((int32_t)(s[1] & 0x3F) << 12) | ((int32_t)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+}
+static void vcov_quote_to(FILE* f, const char* data, int64_t n) {
+    static const char hx[] = "0123456789abcdef";
+    const unsigned char* s = (const unsigned char*)data;
+    fputc('"', f);
+    int64_t i = 0;
+    while (i < n) {
+        int sz = 1;
+        int32_t r = s[i];
+        if (r >= 0x80) r = vcov_rune(s + i, n - i, &sz);
+        if (sz == 1 && r == 0xFFFD) {
+            fputc('\\', f); fputc('x', f); fputc(hx[s[i] >> 4], f); fputc(hx[s[i] & 0xF], f);
+            i++;
+            continue;
+        }
+        if (r == '"' || r == '\\') { fputc('\\', f); fputc((int)r, f); }
+        else if (vcov_is_print(r)) fwrite(s + i, 1, (size_t)sz, f);
+        else {
+            switch (r) {
+            case '\a': fputs("\\a", f); break;
+            case '\b': fputs("\\b", f); break;
+            case '\f': fputs("\\f", f); break;
+            case '\n': fputs("\\n", f); break;
+            case '\r': fputs("\\r", f); break;
+            case '\t': fputs("\\t", f); break;
+            case '\v': fputs("\\v", f); break;
+            default:
+                if (r < ' ' || r == 0x7F) { fputs("\\x", f); fputc(hx[(r >> 4) & 0xF], f); fputc(hx[r & 0xF], f); }
+                else if (r < 0x10000) { fputs("\\u", f); for (int k = 12; k >= 0; k -= 4) fputc(hx[(r >> k) & 0xF], f); }
+                else { fputs("\\U", f); for (int k = 28; k >= 0; k -= 4) fputc(hx[(r >> k) & 0xF], f); }
+            }
+        }
+        i += sz;
+    }
+    fputc('"', f);
+}
+static void vrt_print_str_q_uni(const char* s, int64_t n) { vcov_quote_to(stdout, s, n); }
+
+// "cannot convert \"x\" to int" (the interpreter quotes with %q)
+__attribute__((noinline, cold, noreturn))
+static void vrt_conv_fail(const char* s, int64_t n, const char* to) {
+    char* p = NULL;
+    size_t len = 0;
+    FILE* f = open_memstream(&p, &len);
+    if (!f) vrt_die("out of memory");
+    fputs("cannot convert ", f);
+    vcov_quote_to(f, s, n);
+    fprintf(f, " to %s", to);
+    fclose(f);
+    char* m = (char*)v_arena_alloc_raw(&v_str_arena, len + 1);
+    memcpy(m, p, len);
+    m[len] = '\0';
+    free(p);
+    vrt_raise(v_str_lit(m, (int64_t)len), "runtime error: ");
+}
+
+// float(string): Go's strconv.ParseFloat(strings.TrimSpace(s), 64)
+static bool vcov_is_space(unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
+static double vrt_s2f(VStr s) {
+    const char* p = s.data;
+    int64_t n = s.len;
+    while (n > 0 && vcov_is_space((unsigned char)*p)) { p++; n--; }
+    while (n > 0 && vcov_is_space((unsigned char)p[n - 1])) n--;
+    if (n == 0 || n > 400) vrt_conv_fail(s.data, s.len, "float");
+    char buf[512];
+    memcpy(buf, p, (size_t)n);
+    buf[n] = '\0';
+    // Go's grammar: [+-] (digits [. digits] | . digits) [e [+-] digits] | inf | infinity | nan
+    int64_t i = 0;
+    if (buf[i] == '+' || buf[i] == '-') i++;
+    const char* rest = buf + i;
+    bool special = false;
+    if (strcasecmp(rest, "inf") == 0 || strcasecmp(rest, "infinity") == 0) special = true;
+    else if (strcasecmp(rest, "nan") == 0 && i == 0) special = true;
+    if (!special) {
+        bool hex = rest[0] == '0' && (rest[1] == 'x' || rest[1] == 'X');
+        int64_t digits = 0;
+        if (hex) {
+            i += 2;
+            bool sawp = false;
+            for (; buf[i]; i++) {
+                char c = buf[i];
+                if (isxdigit((unsigned char)c)) digits++;
+                else if (c == '.') {}
+                else if ((c == 'p' || c == 'P') && digits > 0) { sawp = true; i++; if (buf[i] == '+' || buf[i] == '-') i++; if (!isdigit((unsigned char)buf[i])) vrt_conv_fail(s.data, s.len, "float"); while (isdigit((unsigned char)buf[i])) i++; break; }
+                else vrt_conv_fail(s.data, s.len, "float");
+            }
+            if (!sawp || buf[i]) vrt_conv_fail(s.data, s.len, "float");
+        } else {
+            bool dot = false;
+            for (; buf[i]; i++) {
+                char c = buf[i];
+                if (c >= '0' && c <= '9') digits++;
+                else if (c == '.' && !dot) dot = true;
+                else break;
+            }
+            if (digits == 0) vrt_conv_fail(s.data, s.len, "float");
+            if (buf[i] == 'e' || buf[i] == 'E') {
+                i++;
+                if (buf[i] == '+' || buf[i] == '-') i++;
+                if (!(buf[i] >= '0' && buf[i] <= '9')) vrt_conv_fail(s.data, s.len, "float");
+                while (buf[i] >= '0' && buf[i] <= '9') i++;
+            }
+            if (buf[i]) vrt_conv_fail(s.data, s.len, "float");
+        }
+    }
+    double d = strtod(buf, NULL);
+    if (!special && (d == __builtin_huge_val() || d == -__builtin_huge_val())) vrt_conv_fail(s.data, s.len, "float");
+    return d;
+}
+`
+
+// covCType maps the static types the core cannot lower.
+func (g *optCodegen) covCType(t *VType, span Span) string {
+	switch t.Kind {
+	case "set":
+		return g.covSetCType(t, span)
+	}
+	return ""
+}
+
+// covStmtPos records the source position of a statement for uncaught error
+// messages: a store of a constant pointer to a thread-local, emitted only for
+// statements that can raise a positioned error. The position is that of the
+// expression most likely to fail (an index, a division, a call, integer
+// arithmetic), which is where the interpreter reports it.
+func (g *optCodegen) covStmtPos(st Stmt) {
+	if g.opts.Freestanding {
+		return
+	}
+	var es []Expr
+	switch d := st.(type) {
+	case *ThrowStmt:
+		g.emit("    " + g.covPosSet(d.GetSpan()))
+		return
+	case *ExprStmt:
+		if ie, ok := d.Expr.(*IfExpr); ok {
+			es = []Expr{ie.Cond}
+		} else {
+			es = []Expr{d.Expr}
+		}
+	case *LetStmt:
+		es = []Expr{d.Value}
+	case *LetTupleStmt:
+		es = []Expr{d.Value}
+	case *ReturnStmt:
+		es = []Expr{d.Value}
+	case *WhileStmt:
+		es = []Expr{d.Cond}
+	case *ForStmt:
+		es = []Expr{d.Iter}
+	default:
+		return
+	}
+	best, bestRank := Span{}, 0
+	var walk func(e Expr)
+	walk = func(e Expr) {
+		if e == nil {
+			return
+		}
+		rank := 0
+		switch x := e.(type) {
+		case *IndexExpr:
+			walk(x.Obj)
+			walk(x.Index)
+			rank = 4
+		case *SliceExpr:
+			walk(x.Obj)
+			walk(x.Lo)
+			walk(x.Hi)
+		case *BinaryExpr:
+			walk(x.Left)
+			walk(x.Right)
+			switch x.Op {
+			case "/", "%":
+				if t := g.typeOf(x); t != nil && t.Kind == "int" {
+					rank = 3
+				}
+			case "+", "-", "*", "**", "<<":
+				if t := g.typeOf(x); t != nil && t.Kind == "int" {
+					rank = 1
+				}
+			}
+		case *UnaryExpr:
+			walk(x.Expr)
+			if x.Op == "-" {
+				if t := g.typeOf(x); t != nil && t.Kind == "int" {
+					rank = 1
+				}
+			}
+		case *CallExpr:
+			if fe, ok := x.Fn.(*FieldExpr); ok {
+				walk(fe.Obj)
+			}
+			for _, a := range x.Args {
+				walk(a)
+			}
+			if ve, ok := x.Fn.(*VarExpr); ok {
+				if v := g.lookupVar(ve.Name); v != nil && v.isDirectFn || g.genericFns[ve.Name] != nil {
+					rank = 2
+				}
+			} else if _, ok := x.Fn.(*FieldExpr); ok {
+				rank = 2
+			}
+		case *FieldExpr:
+			walk(x.Obj)
+		case *AssignExpr:
+			walk(x.Target)
+			walk(x.Value)
+			if x.Op != "=" {
+				if t := g.typeOf(x.Target); t != nil && t.Kind == "int" && rank < 1 {
+					rank = 1
+					if x.Op == "/=" || x.Op == "%=" {
+						rank = 3
+					}
+				}
+			}
+		case *ListLit:
+			for _, el := range x.Elems {
+				walk(el)
+			}
+		case *TupleLit:
+			for _, el := range x.Elems {
+				walk(el)
+			}
+		case *DictLit:
+			for i := range x.Keys {
+				walk(x.Keys[i])
+				walk(x.Values[i])
+			}
+		case *TryPropExpr:
+			walk(x.Expr)
+		case *MatchExpr:
+			walk(x.Scr)
+		}
+		if rank > bestRank {
+			best, bestRank = e.GetSpan(), rank
+		}
+	}
+	for _, e := range es {
+		walk(e)
+	}
+	if bestRank == 0 || best.Line <= 0 {
+		return
+	}
+	g.emit("    " + g.covPosSet(best))
+}
+
+// covPosSet is the C statement that records span as the current position.
+func (g *optCodegen) covPosSet(span Span) string {
+	if g.opts.Freestanding || span.Line <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("vrt_pos = %s; ", cQuote(span.String()))
+}

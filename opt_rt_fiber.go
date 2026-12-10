@@ -125,6 +125,10 @@ struct VWorker {
 static VWorker* vrt_workers = NULL;
 static int vrt_nworkers = 1;
 static _Atomic int64_t vrt_nactive = 0;
+// Fibers sleeping on a timer, plus threads that are not fibers (par for
+// workers, generator threads) while they run Vanta code: either can still
+// wake a parked fiber, so no deadlock is reported while any exist.
+static _Atomic int64_t vrt_npending = 0;
 static _Atomic uint64_t vrt_epoch = 0;
 static _Atomic int vrt_nidle = 0;
 static _Atomic uint32_t vrt_rr = 0;
@@ -287,6 +291,13 @@ static void vrt_worker_wake_locked(VWorker* w) {
         w->sleeping = false;
         pthread_cond_signal(&w->cv);
     }
+}
+
+static void vrt_deadlock_check(void) {
+    if (atomic_load(&vrt_nactive) == 0 && atomic_load(&vrt_npending) == 0) vrt_deadlock();
+}
+static inline void vrt_nactive_dec(void) {
+    if (atomic_fetch_sub(&vrt_nactive, 1) == 1 && atomic_load(&vrt_npending) == 0) vrt_deadlock();
 }
 
 // make a parked fiber runnable again on the worker it is pinned to
@@ -452,7 +463,7 @@ static void vrt_switch_out(VFiber* f) {
 static void vrt_park(pthread_mutex_t* held) {
     VFiber* f = vrt_cur_fiber;
     pthread_mutex_unlock(held);
-    if (atomic_fetch_sub(&vrt_nactive, 1) == 1) vrt_deadlock();
+    vrt_nactive_dec();
     vrt_switch_out(f);
 }
 
@@ -533,7 +544,7 @@ __attribute__((noreturn, used)) void vrt_fiber_entry(VFiber* f) {
     pthread_mutex_unlock(&f->mu);
     VWorker* w = vrt_cur_worker;
     w->dead = f;
-    if (atomic_fetch_sub(&vrt_nactive, 1) == 1) vrt_deadlock();
+    vrt_nactive_dec();
 #ifdef VRT_TSAN
     __tsan_switch_to_fiber(w->tsan, 0);
 #endif
@@ -581,12 +592,72 @@ static void* vrt_fiber_join(VFiber* f) {
             pthread_mutex_unlock(&f->mu);
         }
     }
-    if (f->has_err) vrt_raise(f->err_msg, f->err_kind);
+    if (f->has_err) {
+        vrt_pos = NULL; // like the interpreter: an error crossing a join has no position
+        vrt_raise(f->err_msg, f->err_kind);
+    }
     return f->res;
 }
 
 static bool vrt_fiber_done(VFiber* f) {
     return f && atomic_load_explicit(&f->done, memory_order_acquire) != 0;
+}
+
+// ---- time.sleep: a sleeping fiber parks; a timer thread readies it ----
+typedef struct VTimer { struct timespec at; VFiber* fiber; struct VTimer* next; } VTimer;
+static pthread_mutex_t vrt_timer_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t vrt_timer_cv = PTHREAD_COND_INITIALIZER;
+static VTimer* vrt_timers = NULL;
+static bool vrt_timer_started = false;
+static bool vrt_ts_before(struct timespec a, struct timespec b) {
+    return a.tv_sec < b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec < b.tv_nsec);
+}
+static void* vrt_timer_main(void* arg) {
+    (void)arg;
+    pthread_mutex_lock(&vrt_timer_mu);
+    for (;;) {
+        if (!vrt_timers) { pthread_cond_wait(&vrt_timer_cv, &vrt_timer_mu); continue; }
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        if (vrt_ts_before(now, vrt_timers->at)) {
+            pthread_cond_timedwait(&vrt_timer_cv, &vrt_timer_mu, &vrt_timers->at);
+            continue;
+        }
+        VTimer* t = vrt_timers;
+        vrt_timers = t->next;
+        vrt_ready(t->fiber);
+        atomic_fetch_sub(&vrt_npending, 1);
+        free(t);
+    }
+    return NULL;
+}
+// Parks the running fiber for secs seconds; false when not on a fiber.
+static bool vrt_fiber_sleep(double secs) {
+    VFiber* f = vrt_cur_fiber;
+    if (!f) return false;
+    VTimer* t = (VTimer*)calloc(1, sizeof(VTimer));
+    if (!t) vrt_die("out of memory");
+    clock_gettime(CLOCK_REALTIME, &t->at);
+    double whole = (double)(int64_t)secs;
+    t->at.tv_sec += (time_t)whole;
+    t->at.tv_nsec += (long)((secs - whole) * 1e9);
+    while (t->at.tv_nsec >= 1000000000L) { t->at.tv_sec++; t->at.tv_nsec -= 1000000000L; }
+    t->fiber = f;
+    pthread_mutex_lock(&vrt_timer_mu);
+    if (!vrt_timer_started) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, vrt_timer_main, NULL) != 0) vrt_die("fatal error: cannot start the timer thread");
+        pthread_detach(th);
+        vrt_timer_started = true;
+    }
+    VTimer** pp = &vrt_timers;
+    while (*pp && !vrt_ts_before(t->at, (*pp)->at)) pp = &(*pp)->next;
+    t->next = *pp;
+    *pp = t;
+    atomic_fetch_add(&vrt_npending, 1);
+    pthread_cond_signal(&vrt_timer_cv);
+    vrt_park(&vrt_timer_mu);
+    return true;
 }
 
 // ---- Typed channels (values are moved through by memcpy) ----

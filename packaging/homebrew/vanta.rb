@@ -1,9 +1,9 @@
 class Vanta < Formula
   desc "Python-simple, Rust-safe, C/LLVM-fast programming language toolchain"
   homepage "https://github.com/vantamaxx/vanta"
-  url "https://github.com/vantamaxx/vanta/archive/refs/tags/v1.0.0.tar.gz"
-  sha256 "fc86b9352b085f047bd45f6c694f872b52227869f4b1cadad33f6b4b9a22f71e"
-  license "MIT"
+  url "https://github.com/vantamaxx/vanta/archive/refs/tags/v1.1.0.tar.gz"
+  sha256 "0f50ad1968cffb4e1985cd4aae43285f9f22d0751c54dd36cfe3d333d3bdf054"
+  license "Apache-2.0"
   head "https://github.com/vantamaxx/vanta.git", branch: "main"
 
   depends_on "go" => :build

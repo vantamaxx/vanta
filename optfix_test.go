@@ -406,7 +406,7 @@ fn pos(n: int) -> int
 print("before")
 print(pos(-1))
 `)
-	if code != 1 || stdout != "before\n" || strings.TrimSpace(stderr) != "contract violation in pos: requires failed: n >= 0" {
+	if code != 1 || stdout != "before\n" || strings.TrimSpace(stderr) != "test.vt:3:16: contract violation in pos: requires failed: n >= 0" {
 		t.Fatalf("exit %d stdout %q stderr %q", code, stdout, stderr)
 	}
 }

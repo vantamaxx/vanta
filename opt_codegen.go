@@ -72,6 +72,13 @@ static inline VStr v_str_lit(const char* s, int64_t len) {
 // are chained per thread, so nesting depth is unbounded and a throw on a
 // par-for worker thread can never jump into another thread's frame.
 #define VRT_MAX_CALL_DEPTH 4096
+// The program body runs on a big-stack thread (see the generated main)
+// which sets vrt_deep_ok, raising the effective limit there to match the
+// interpreter/VM; auxiliary threads keep the conservative bound so a
+// deep recursion inside a fiber/par-for worker errors cleanly instead of
+// overflowing a small C stack.
+static _Thread_local int vrt_deep_ok = 0;
+#define VRT_DEPTH_LIMIT (vrt_deep_ok ? 262144 : VRT_MAX_CALL_DEPTH)
 typedef struct VTry { jmp_buf jb; struct VTry* prev; int64_t call_depth; } VTry;
 static _Thread_local VTry* vrt_try_top = NULL;
 static _Thread_local int64_t vrt_call_depth = 0;
@@ -1285,6 +1292,7 @@ type optVar struct {
 	movedAway  bool
 	isDirectFn bool
 	boxed      bool
+	dropPushed bool // a drop node for this variable is on __vdrop_top
 }
 
 // optTryFrame is one enclosing protected region: leaving it early (return /
@@ -1327,6 +1335,9 @@ type optCodegen struct {
 	emittedGens     map[string]string // elemC -> VGen struct name
 	tryFrames       []optTryFrame     // enclosing try / catch regions of the function being emitted
 	loopTryBase     []int             // len(tryFrames) at entry of each enclosing loop
+	loopDropBase    []int             // dropScopes index of each enclosing loop body scope
+	fnHasDrops      bool              // current function declared __vdrop_top (throw-time drops)
+	dropHelpers     map[string]bool   // struct name -> __drop_S_<name> helper emitted
 	inGuardedFn     bool              // current function increments/decrements vrt_call_depth
 	tcoFnName       string            // active function name eligible for self-TCO
 	tcoCName        string            // active C function name eligible for self-TCO
@@ -1416,11 +1427,30 @@ func (g *optCodegen) emitAllScopeDrops() {
 	for i := len(g.dropScopes) - 1; i >= 0; i-- {
 		g.emitScopeDrops(g.dropScopes[i])
 	}
+	if g.fnHasDrops {
+		g.emit("    __vdrop_top = NULL;")
+	}
+}
+
+// emitScopeDropPops pops the drop nodes pushed for names (in reverse
+// declaration order) without running them: the matching inline drops are
+// emitted separately, and on a throw the fn-level handler runs whatever
+// nodes remain.
+func (g *optCodegen) emitScopeDropPops(names []string) {
+	if !g.fnHasDrops {
+		return
+	}
+	for i := len(names) - 1; i >= 0; i-- {
+		if v := g.lookupVar(names[i]); v != nil && v.dropPushed {
+			g.emit("    __vdrop_top = __vdrop_top->prev;")
+		}
+	}
 }
 
 func (g *optCodegen) popScope() {
 	if len(g.dropScopes) > 0 {
 		top := g.dropScopes[len(g.dropScopes)-1]
+		g.emitScopeDropPops(top)
 		g.emitScopeDrops(top)
 		g.dropScopes = g.dropScopes[:len(g.dropScopes)-1]
 	}
@@ -1434,6 +1464,25 @@ func (g *optCodegen) defineVar(name string, v *optVar) {
 	g.scopes[len(g.scopes)-1][name] = v
 	if v.typ != nil && v.typ.Kind == "struct" && g.structDrops[v.typ.Name] {
 		g.dropScopes[len(g.dropScopes)-1] = append(g.dropScopes[len(g.dropScopes)-1], name)
+		if g.fnHasDrops {
+			// Push a drop node so a throw unwinding through this scope
+			// still runs the destructor (see the __vdrop_try handler in
+			// emitFnDefWithCaps). Popped without running at normal
+			// scope exit, where emitScopeDrops runs the drop inline.
+			if g.dropHelpers == nil {
+				g.dropHelpers = map[string]bool{}
+			}
+			if !g.dropHelpers[v.typ.Name] {
+				g.dropHelpers[v.typ.Name] = true
+				fmt.Fprintf(&g.fnDecls, "static void __drop_S_%s(void* p) { S_%s_drop(*(S_%s*)p); }\n", v.typ.Name, v.typ.Name, v.typ.Name)
+			}
+			arg := "&" + v.cName
+			if v.boxed {
+				arg = v.cName
+			}
+			g.emit(fmt.Sprintf("    vrt_defer_push(&__vdrop_top, __drop_S_%s, %s);", v.typ.Name, arg))
+			v.dropPushed = true
+		}
 	}
 }
 
@@ -2157,6 +2206,7 @@ const optFreestandingHeader = `#include <stdint.h>
 
 // Zero-libc build: there is no unwinder or stderr, so runtime faults trap.
 #define VRT_MAX_CALL_DEPTH 2048
+#define VRT_DEPTH_LIMIT VRT_MAX_CALL_DEPTH
 static int64_t vrt_call_depth = 0;
 static inline void vrt_rt_error(const char* msg) { (void)msg; __builtin_trap(); }
 static inline void vrt_contract_fail(const char* msg, int64_t len) { (void)msg; (void)len; __builtin_trap(); }
@@ -2686,9 +2736,23 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 	} else if g.usesFibers {
 		out.WriteString(optFiberMain(mainBody.String()))
 	} else {
-		out.WriteString("\nint main(int argc, char** argv) {\n    (void)argc; (void)argv;\n")
+		// Run the program body on a thread with a deep stack so plain
+		// recursion depth matches the interpreter/VM (whose frames are
+		// heap-allocated); fall back to running inline if the thread
+		// cannot be created.
+		out.WriteString("\nstatic void vrt_main_body(void) {\n")
 		out.WriteString(mainBody.String())
-		out.WriteString("    return 0;\n}\n")
+		out.WriteString("}\n")
+		out.WriteString("static void* vrt_main_thread(void* __u) { (void)__u; vrt_deep_ok = 1; vrt_main_body(); return NULL; }\n")
+		out.WriteString("int main(int argc, char** argv) {\n    (void)argc; (void)argv;\n")
+		out.WriteString("    pthread_attr_t __a; pthread_t __th;\n")
+		out.WriteString("    if (pthread_attr_init(&__a) == 0) {\n")
+		out.WriteString("        pthread_attr_setstacksize(&__a, 512u * 1024u * 1024u);\n")
+		out.WriteString("        int __ok = pthread_create(&__th, &__a, vrt_main_thread, NULL) == 0;\n")
+		out.WriteString("        pthread_attr_destroy(&__a);\n")
+		out.WriteString("        if (__ok) { pthread_join(__th, NULL); return 0; }\n")
+		out.WriteString("    }\n")
+		out.WriteString("    vrt_deep_ok = 1;\n    vrt_main_body();\n    return 0;\n}\n")
 	}
 	bceFlushReport(chk.Verify, "--opt")
 	return out.String(), hdr.String(), nil
@@ -3441,6 +3505,20 @@ func (g *optCodegen) inferRetType(body []Stmt) *VType {
 						return r
 					}
 				}
+				if me, ok := d.Expr.(*MatchExpr); ok {
+					for _, arm := range me.Arms {
+						if be, ok := arm.Body.(*BlockExpr); ok {
+							if r := walk(be.Stmts); r != nil {
+								return r
+							}
+						}
+					}
+				}
+				if be, ok := d.Expr.(*BlockExpr); ok {
+					if r := walk(be.Stmts); r != nil {
+						return r
+					}
+				}
 			case *WhileStmt:
 				if r := walk(d.Body); r != nil {
 					return r
@@ -3451,6 +3529,20 @@ func (g *optCodegen) inferRetType(body []Stmt) *VType {
 				}
 			case *BlockStmt:
 				if r := walk(d.Stmts); r != nil {
+					return r
+				}
+			case *UnsafeStmt:
+				if r := walk(d.Body); r != nil {
+					return r
+				}
+			case *TryStmt:
+				if r := walk(d.Body); r != nil {
+					return r
+				}
+				if r := walk(d.CatchBody); r != nil {
+					return r
+				}
+				if r := walk(d.Finally); r != nil {
 					return r
 				}
 			}
@@ -3473,8 +3565,16 @@ func (g *optCodegen) inferRetType(body []Stmt) *VType {
 }
 
 func (g *optCodegen) tryEmitSelfTailCall(expr Expr, span Span) bool {
-	if g.tcoFnName == "" || len(g.tryFrames) != 0 {
+	if g.tcoFnName == "" {
 		return false
+	}
+	// User try frames (with finally blocks) block TCO; the per-function
+	// drop-handler frame does not: it stays installed across the goto,
+	// and the scope drops below are emitted explicitly.
+	for _, f := range g.tryFrames {
+		if f.frameVar != "__vdrop_try" {
+			return false
+		}
 	}
 	ce, ok := expr.(*CallExpr)
 	if !ok {
@@ -3502,6 +3602,7 @@ func (g *optCodegen) tryEmitSelfTailCall(expr Expr, span Span) bool {
 		tmps[i] = t
 	}
 	for i := len(g.dropScopes) - 1; i >= g.tcoParamScope; i-- {
+		g.emitScopeDropPops(g.dropScopes[i])
 		g.emitScopeDrops(g.dropScopes[i])
 	}
 	for i := range ce.Args {
@@ -3553,6 +3654,115 @@ func (g *optCodegen) optBodyCanCall(body []Stmt) bool {
 	return found
 }
 
+// optFnHasDrops reports whether the function binds any value of a struct
+// type with a drop method (parameter, let, loop variable or pattern
+// variable), so emitFnDefWithCaps installs the throw-time drop stack.
+// Misses fail safe: defineVar only pushes nodes when this returns true.
+func (g *optCodegen) optFnHasDrops(params []Param, sig *VType, body []Stmt, isDrop bool) bool {
+	if isDrop || g.opts.Freestanding {
+		return false
+	}
+	isDropT := func(t *VType) bool {
+		t = g.genLower(t)
+		return t != nil && t.Kind == "struct" && g.structDrops[t.Name]
+	}
+	for i, p := range params {
+		if i >= len(sig.Params) {
+			break
+		}
+		if i == 0 && p.Name == "self" && strings.Contains(g.curFnName, ".") {
+			continue // method receivers are not auto-dropped
+		}
+		if isDropT(sig.Params[i]) {
+			return true
+		}
+	}
+	found := false
+	var walkStmts func([]Stmt)
+	walkStmts = func(stmts []Stmt) {
+		for _, st := range stmts {
+			if found {
+				return
+			}
+			switch d := st.(type) {
+			case *FnDecl:
+				// nested function: its own emitFnDefWithCaps decides
+			case *LetStmt:
+				var t *VType
+				if d.Type != nil {
+					t = g.chk.resolveType(d.Type)
+				} else if d.Value != nil {
+					t = g.typeOf(d.Value)
+				}
+				if isDropT(t) {
+					found = true
+					return
+				}
+			case *LetTupleStmt:
+				if d.Value != nil {
+					if tt := g.typeOf(d.Value); tt != nil {
+						for _, et := range tt.Params {
+							if isDropT(et) {
+								found = true
+								return
+							}
+						}
+					}
+				}
+			case *ForStmt:
+				if it := g.typeOf(d.Iter); it != nil {
+					var et *VType
+					switch it.Kind {
+					case "list", "array", "fixedarray":
+						et = it.Elem
+					case "map":
+						et = it.Key
+					}
+					if isDropT(et) {
+						found = true
+						return
+					}
+				}
+				walkStmts(d.Body)
+			case *WhileStmt:
+				walkStmts(d.Body)
+			case *BlockStmt:
+				walkStmts(d.Stmts)
+			case *UnsafeStmt:
+				walkStmts(d.Body)
+			case *TryStmt:
+				walkStmts(d.Body)
+				walkStmts(d.CatchBody)
+				walkStmts(d.Finally)
+			}
+		}
+	}
+	walkStmts(body)
+	if found {
+		return true
+	}
+	optWalkExprs(body, func(e Expr) {
+		if found {
+			return
+		}
+		me, ok := e.(*MatchExpr)
+		if !ok {
+			return
+		}
+		for _, arm := range me.Arms {
+			for _, pat := range arm.Patterns {
+				if pv, ok := pat.(*PatVar); ok {
+					if pt, ok2 := g.patTypes[pv]; ok2 && isDropT(pt) {
+						found = true
+						return
+					}
+				}
+			}
+		}
+	})
+	return found
+}
+
 func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType, body []Stmt, span Span, isDrop bool, envStruct string, caps []optCapture, firstArg string, resetScope bool) {
 	var b strings.Builder
 	savedCur := g.cur
@@ -3565,6 +3775,8 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 	savedTcoFn, savedTcoC := g.tcoFnName, g.tcoCName
 	savedTcoParams, savedTcoTypes := g.tcoParams, g.tcoParamTypes
 	savedTcoScope, savedTcoUsed := g.tcoParamScope, g.tcoUsed
+	savedHasDrops := g.fnHasDrops
+	g.fnHasDrops = false
 	g.tryFrames, g.loopTryBase = nil, nil
 	g.inGuardedFn = false
 	g.tcoFnName, g.tcoCName = "", ""
@@ -3581,6 +3793,7 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 		g.tcoFnName, g.tcoCName = savedTcoFn, savedTcoC
 		g.tcoParams, g.tcoParamTypes = savedTcoParams, savedTcoTypes
 		g.tcoParamScope, g.tcoUsed = savedTcoScope, savedTcoUsed
+		g.fnHasDrops = savedHasDrops
 	}()
 
 	_, mut := optCollectCaptureInfo(params, body)
@@ -3728,6 +3941,13 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 
 	g.cur = &b
 	g.retType = sig.Ret
+	// Throw-time drop stack (see optFnHasDrops): declared before the
+	// parameter definitions so their drop nodes can push onto it. The
+	// handler frame itself is installed with the defer setup below.
+	g.fnHasDrops = g.optFnHasDrops(params, sig, body, isDrop)
+	if g.fnHasDrops {
+		g.emit("    VDeferNode* __vdrop_top = NULL; V_KEEP(&__vdrop_top);")
+	}
 	var ps []string
 	if firstArg != "" {
 		ps = append(ps, firstArg)
@@ -3774,7 +3994,7 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 	}
 	if g.optBodyCanCall(body) {
 		g.inGuardedFn = true
-		g.emit("    if (__builtin_expect(++vrt_call_depth > VRT_MAX_CALL_DEPTH, 0)) { vrt_call_depth--; vrt_rt_error(\"stack overflow (call depth exceeded)\"); }")
+		g.emit("    if (__builtin_expect(++vrt_call_depth > VRT_DEPTH_LIMIT, 0)) { vrt_call_depth--; vrt_rt_error(\"stack overflow (call depth exceeded)\"); }")
 	}
 	hasDefer := optBodyHasDefer(body)
 	if hasDefer {
@@ -3785,6 +4005,13 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 		g.emit("    VTry __vdef_try; __vdef_try.prev = vrt_try_top; __vdef_try.call_depth = vrt_call_depth; vrt_try_top = &__vdef_try;")
 		g.emit("    if (setjmp(__vdef_try.jb) != 0) { VStr __dm = v_exc_msg; const char* __dk = vrt_exc_kind; vrt_defer_run(&__vdef_top); vrt_raise(__dm, __dk); }")
 		g.tryFrames = append(g.tryFrames, optTryFrame{frameVar: "__vdef_try", runDefer: true})
+	}
+	if g.fnHasDrops {
+		// Inner to the defer frame: on a throw, drops run first (scope
+		// unwinding), then defers, matching the interpreter's order.
+		g.emit("    VTry __vdrop_try; __vdrop_try.prev = vrt_try_top; __vdrop_try.call_depth = vrt_call_depth; vrt_try_top = &__vdrop_try;")
+		g.emit("    if (setjmp(__vdrop_try.jb) != 0) { VStr __dm = v_exc_msg; const char* __dk = vrt_exc_kind; vrt_defer_run(&__vdrop_top); vrt_raise(__dm, __dk); }")
+		g.tryFrames = append(g.tryFrames, optTryFrame{frameVar: "__vdrop_try"})
 	}
 	if !resetScope && envStruct == "" && firstArg == "" && !isDrop && !hasDefer && len(g.curEnsures) == 0 && !g.inGenerator && g.curFnName != "" && sig.Ret != nil && sig.Ret.Kind != "void" && len(g.dropScopes[len(g.dropScopes)-1]) == 0 {
 		anyBoxed := false
@@ -4353,6 +4580,13 @@ func (g *optCodegen) genStmt(st Stmt) {
 			return
 		}
 		if d.Value == nil || g.retType == nil || g.retType.Kind == "void" {
+			// A value returned from a void-typed function is dropped,
+			// but it must still be evaluated (it may throw or print).
+			if d.Value != nil && !optPure(d.Value) {
+				if vc := g.genExpr(d.Value); vc != "" {
+					g.emit("    " + vc + ";")
+				}
+			}
 			g.emitTryUnwind(0)
 			g.emitAllScopeDrops()
 			if g.inGuardedFn {
@@ -4731,9 +4965,11 @@ func (g *optCodegen) genStmt(st Stmt) {
 		g.emit("    } }")
 	case *BreakStmt:
 		g.emitTryUnwind(g.loopBase())
+		g.emitLoopDropPops()
 		g.emit("    break;")
 	case *ContinueStmt:
 		g.emitTryUnwind(g.loopBase())
+		g.emitLoopDropPops()
 		g.emit("    continue;")
 	case *BlockStmt:
 		g.emit("    {")
@@ -4784,11 +5020,24 @@ func (g *optCodegen) loopBase() int {
 	return len(g.tryFrames)
 }
 
+// emitLoopDropPops pops drop nodes for scopes from the innermost loop body
+// outward, for break/continue which skip the scopes' normal popScope.
+func (g *optCodegen) emitLoopDropPops() {
+	if !g.fnHasDrops || len(g.loopDropBase) == 0 {
+		return
+	}
+	base := g.loopDropBase[len(g.loopDropBase)-1]
+	for i := len(g.dropScopes) - 1; i >= base; i-- {
+		g.emitScopeDropPops(g.dropScopes[i])
+	}
+}
+
 // genLoopBody emits a loop body in its own scope; bind (optional) declares the
 // loop variable inside that scope first.
 func (g *optCodegen) genLoopBody(body []Stmt, bind func()) {
 	g.loopTryBase = append(g.loopTryBase, len(g.tryFrames))
 	g.pushScope()
+	g.loopDropBase = append(g.loopDropBase, len(g.dropScopes)-1)
 	if bind != nil {
 		bind()
 	}
@@ -4797,6 +5046,7 @@ func (g *optCodegen) genLoopBody(body []Stmt, bind func()) {
 	}
 	g.popScope()
 	g.loopTryBase = g.loopTryBase[:len(g.loopTryBase)-1]
+	g.loopDropBase = g.loopDropBase[:len(g.loopDropBase)-1]
 }
 
 // emitTryUnwind leaves every protected region above `to` (innermost first):
@@ -5245,6 +5495,8 @@ func (g *optCodegen) genParRange(d *ForStmt, lo, hi string, incl bool, span Span
 	savedFrames, savedLoops := g.tryFrames, g.loopTryBase
 	savedGuarded := g.inGuardedFn
 	savedTcoFn := g.tcoFnName
+	savedHasDrops := g.fnHasDrops
+	g.fnHasDrops = false
 	g.tryFrames, g.loopTryBase = nil, nil
 	g.inGuardedFn = false
 	g.tcoFnName = ""
@@ -5274,6 +5526,7 @@ func (g *optCodegen) genParRange(d *ForStmt, lo, hi string, incl bool, span Span
 	g.tryFrames, g.loopTryBase = savedFrames, savedLoops
 	g.inGuardedFn = savedGuarded
 	g.tcoFnName = savedTcoFn
+	g.fnHasDrops = savedHasDrops
 
 	// The worker installs its own try frame: a raise inside the body is
 	// recorded into this chunk's ctx slot instead of exiting the process,
@@ -6616,6 +6869,13 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 					tmp := g.temp()
 					g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(at, span), tmp, codes[i]))
 					codes[i] = tmp
+				}
+				// A void/none-typed argument prints as "none" without
+				// touching its code string, so evaluate it for effect
+				// first (a throwing void call must still throw).
+				if at := argTypes[i]; at != nil && (at.Kind == "void" || at.Kind == "none") && codes[i] != "" && !optPure(a) {
+					g.emit("    " + codes[i] + ";")
+					codes[i] = ""
 				}
 			}
 			g.emit("    VRT_PRINT_LOCK();")

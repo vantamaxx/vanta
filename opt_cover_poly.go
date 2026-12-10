@@ -489,7 +489,24 @@ func (g *optCodegen) covPolyEnsure(p *optCovPoly, s *optCovPolySpec) {
 	savedScopes, savedDrops := g.scopes, g.dropScopes
 	g.monoSubst = nil
 	g.curRequires, g.curEnsures, g.curFnName = d.Requires, d.Ensures, p.name
-	g.scopes = []map[string]*optVar{savedScopes[0]}
+	topScope := savedScopes[0]
+	if p.argOff == 0 {
+		// Register the clone under the function's own name in the clone
+		// body scope, so self tail calls resolve to this C function and
+		// emitFnDef's TCO setup (which compares var cName to the emitted
+		// function name) can fire.
+		if v, ok := topScope[p.name]; ok && v != nil {
+			cp := *v
+			cp.cName = s.cName
+			sc := make(map[string]*optVar, len(topScope)+1)
+			for k, val := range topScope {
+				sc[k] = val
+			}
+			sc[p.name] = &cp
+			topScope = sc
+		}
+	}
+	g.scopes = []map[string]*optVar{topScope}
 	g.dropScopes = [][]string{nil}
 	g.emitFnDef(s.cName, d.Params, s.sig, d.Body, d.GetSpan(), false)
 	g.scopes, g.dropScopes = savedScopes, savedDrops

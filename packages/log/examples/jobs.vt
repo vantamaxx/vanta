@@ -1,0 +1,34 @@
+// Structured logs from a tiny job runner.
+// Try:
+//   vanta run examples/jobs.vt
+//   VANTA_LOG=debug vanta run examples/jobs.vt
+//   VANTA_LOG=warn VANTA_LOG_FORMAT=json vanta run examples/jobs.vt
+import "log"
+
+fn run_job(base: Logger, id: int, size: int) -> bool {
+    let l = base.with("job", id).with("size", size)
+    l.debug("starting")
+    if size > 100 {
+        l.with("limit", 100).error("job too large")
+        return false
+    }
+    if size > 50 {
+        l.warn("job is slow")
+    }
+    l.with("ms", size * 3).info("done")
+    return true
+}
+
+fn main() {
+    let base = log.from_env().to_stdout().named("jobs")
+    base.info("runner started")
+    let mut ok = 0
+    for (i, size) in enumerate([10, 75, 120, 5]) {
+        if run_job(base, i + 1, size) {
+            ok += 1
+        }
+    }
+    base.with("ok", ok).with("failed", 4 - ok).info("runner finished")
+}
+
+main()

@@ -1,0 +1,282 @@
+// testkit: richer assertions for `vanta test`.
+//
+//   import "testkit"
+//   fn test_parse() {
+//       testkit.eq(parse("a=1"), {"a": 1})            // deep equality, diff on failure
+//       testkit.approx(area(2.0), 12.566, 1e-3)       // float tolerance
+//       testkit.expect_error_contains(fn() { parse("=") }, "missing key")
+//       testkit.table([(2, 4), (3, 9)], fn(c: (int, int)) {
+//           testkit.eq(c.0 * c.0, c.1)
+//       })
+//   }
+//
+// Every helper throws on failure, which `vanta test` reports with the
+// message and a stack trace, exactly like the built-in `assert`.
+
+import "json"
+import "math"
+
+// ------------------------------------------------------------ deep equality
+
+fn quote(v: any) -> string {
+    if type(v) == "string" {
+        return json.stringify(v)
+    }
+    return str(v)
+}
+
+fn is_builtin_kind(t: string) -> bool {
+    return t == "int" || t == "float" || t == "bool" || t == "string" || t == "none" || t == "list" || t == "map" || t == "set" || t == "tuple" || t == "option" || t == "result" || t == "fn" || t == "array" || t == "bigint" || t == "decimal"
+}
+
+fn type_label(v: any) -> string {
+    let t = type(v)
+    // the native backend reports struct types as Go names (main.S_Point)
+    if t.starts_with("main.S_") {
+        return t[7:]
+    }
+    if t.starts_with("main.") {
+        return t[5:]
+    }
+    return t
+}
+
+/// "none", or the type and value: `int 3`, `string "x"`.
+fn describe(v: any) -> string {
+    if type(v) == "none" {
+        return "none"
+    }
+    return "${type_label(v)} ${quote(v)}"
+}
+
+fn sub_path(path: string, key: string) -> string {
+    if path == "" {
+        return key
+    }
+    if key.starts_with("[") {
+        return path + key
+    }
+    return path + "." + key
+}
+
+fn shown(path: string) -> string {
+    return if path == "" { "value" } else { path }
+}
+
+/// Appends a line for every difference between got and want under path.
+fn diff_into(path: string, got: any, want: any, out: &mut list<string>) -> void {
+    if got == want {
+        return
+    }
+    let tg = type(got)
+    let tw = type(want)
+    if tg != tw {
+        // ints and floats with equal value compare equal above; anything else is a type change
+        out.push("${shown(path)}: got ${describe(got)}, want ${describe(want)}")
+        return
+    }
+    if tg == "list" || tg == "tuple" {
+        let ng = len(got)
+        let nw = len(want)
+        let n = min(ng, nw)
+        for i in 0..n {
+            diff_into(sub_path(path, "[${i}]"), got[i], want[i], out)
+        }
+        if ng > nw {
+            for i in nw..ng {
+                out.push("${sub_path(path, "[${i}]")}: unexpected element ${quote(got[i])}")
+            }
+        } else if nw > ng {
+            for i in ng..nw {
+                out.push("${sub_path(path, "[${i}]")}: missing element ${quote(want[i])}")
+            }
+        }
+        return
+    }
+    if tg == "map" {
+        for k in want.keys() {
+            let p = sub_path(path, "[${quote(k)}]")
+            if !got.has(k) {
+                out.push("${p}: missing key, want ${quote(want[k])}")
+            } else {
+                diff_into(p, got[k], want[k], out)
+            }
+        }
+        for k in got.keys() {
+            if !want.has(k) {
+                out.push("${sub_path(path, "[${quote(k)}]")}: unexpected key with value ${quote(got[k])}")
+            }
+        }
+        return
+    }
+    if tg == "set" {
+        for x in want.to_list() {
+            if !got.contains(x) {
+                out.push("${shown(path)}: missing set element ${quote(x)}")
+            }
+        }
+        for x in got.to_list() {
+            if !want.contains(x) {
+                out.push("${shown(path)}: unexpected set element ${quote(x)}")
+            }
+        }
+        return
+    }
+    if !is_builtin_kind(tg) {
+        // a struct or enum value: compare field by field through its JSON
+        // form when the backend can encode it, else as a whole
+        let mut gj = ""
+        let mut wj = ""
+        try {
+            gj = json.stringify(got)
+            wj = json.stringify(want)
+        } catch e {
+            gj = ""
+        }
+        if gj != "" && gj.starts_with("{") && wj.starts_with("{") {
+            let before = len(*out)
+            diff_into(path, json.parse(gj), json.parse(wj), out)
+            if len(*out) > before {
+                return
+            }
+        }
+    }
+    out.push("${shown(path)}: got ${quote(got)}, want ${quote(want)}")
+    return // (a trailing `out.push(...)` would be taken as the return value)
+}
+
+/// The differences between got and want, one line each (empty when equal).
+fn diff(got: any, want: any) -> list<string> {
+    let mut out: list<string> = []
+    diff_into("", got, want, &mut out)
+    return out
+}
+
+/// Fails unless got == want (deep equality), listing every difference.
+fn eq(got: any, want: any) -> void {
+    if got == want {
+        return
+    }
+    let lines = diff(got, want)
+    let mut msg = "testkit.eq: values differ"
+    for l in lines {
+        msg += "\n  " + l
+    }
+    if len(lines) == 0 {
+        msg += "\n  got:  ${quote(got)}\n  want: ${quote(want)}"
+    }
+    throw msg
+}
+
+/// Fails if a == b.
+fn ne(a: any, b: any) -> void {
+    if a == b {
+        throw "testkit.ne: both values are ${quote(a)}"
+    }
+}
+
+/// Fails with msg unless cond holds.
+fn check(cond: bool, msg: string) -> void {
+    if !cond {
+        throw "testkit.check: " + msg
+    }
+}
+
+/// Fails unless s contains part.
+fn contains(s: string, part: string) -> void {
+    if !s.contains(part) {
+        throw "testkit.contains: ${quote(s)} does not contain ${quote(part)}"
+    }
+}
+
+// ------------------------------------------------------------ floats
+
+/// True when |a - b| <= tol (NaN is never close to anything).
+fn is_close(a: float, b: float, tol: float) -> bool
+    requires tol >= 0.0
+{
+    let d = a - b
+    return d <= tol && -d <= tol
+}
+
+/// Fails unless |got - want| <= tol.
+fn approx(got: float, want: float, tol: float) -> void
+    requires tol >= 0.0
+{
+    if !is_close(got, want, tol) {
+        throw "testkit.approx: got ${got}, want ${want} (difference ${math.abs(got - want)} > tolerance ${tol})"
+    }
+}
+
+/// Fails unless got is within rel * max(|got|, |want|) of want (plus a
+/// tiny absolute slack so that comparisons with 0.0 work).
+fn approx_rel(got: float, want: float, rel: float) -> void
+    requires rel >= 0.0
+{
+    let scale = max(math.abs(got), math.abs(want))
+    let tol = rel * scale + 1e-12
+    if !is_close(got, want, tol) {
+        throw "testkit.approx_rel: got ${got}, want ${want} (relative difference above ${rel})"
+    }
+}
+
+/// Element-wise `approx` for float lists, naming the first bad index.
+fn approx_list(got: list<float>, want: list<float>, tol: float) -> void
+    requires tol >= 0.0
+{
+    if len(got) != len(want) {
+        throw "testkit.approx_list: got ${len(got)} elements, want ${len(want)}"
+    }
+    for i in 0..len(got) {
+        if !is_close(got[i], want[i], tol) {
+            throw "testkit.approx_list: [${i}]: got ${got[i]}, want ${want[i]} (tolerance ${tol})"
+        }
+    }
+}
+
+// ------------------------------------------------------------ errors
+
+/// Runs f, which must throw (a `throw`, a failed contract, an unwrap of
+/// none, ...); returns the error message. Fails if f returns normally.
+fn expect_error(f: fn() -> void) -> string {
+    let mut msg = ""
+    let mut threw = false
+    try {
+        f()
+    } catch e {
+        threw = true
+        msg = str(e)
+    }
+    if !threw {
+        throw "testkit.expect_error: expected an error, but the call returned normally"
+    }
+    return msg
+}
+
+/// Like `expect_error`, and also fails unless the message contains part.
+fn expect_error_contains(f: fn() -> void, part: string) -> string {
+    let msg = expect_error(f)
+    if !msg.contains(part) {
+        throw "testkit.expect_error_contains: error ${quote(msg)} does not contain ${quote(part)}"
+    }
+    return msg
+}
+
+// ------------------------------------------------------------ tables
+
+/// Runs check on every case, collecting failures instead of stopping at the
+/// first; fails with one line per failing case ("case 2 (<case>): <error>").
+fn table<T>(cases: list<T>, check_case: fn(T) -> void) -> int {
+    let mut failures: list<string> = []
+    for (i, c) in enumerate(cases) {
+        try {
+            check_case(c)
+        } catch e {
+            failures.push("case ${i} (${quote(c)}): " + str(e).replace("\n", "\n    "))
+        }
+    }
+    if len(failures) > 0 {
+        throw "testkit.table: ${len(failures)} of ${len(cases)} cases failed\n  " + failures.join("\n  ")
+    }
+    return len(cases)
+}

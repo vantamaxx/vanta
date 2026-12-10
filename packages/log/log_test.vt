@@ -1,0 +1,108 @@
+import "log"
+import "json"
+import "os"
+
+fn quiet() -> Logger {
+    return log.new().silent().without_time()
+}
+
+fn test_text_lines() {
+    let l = quiet()
+    assert_eq(l.info("server started"), "INFO  server started")
+    assert_eq(l.with("port", 8080).with("tls", false).warn("no cert"), "WARN  no cert port=8080 tls=false")
+    assert_eq(l.error("boom"), "ERROR boom")
+}
+
+fn test_text_quoting() {
+    let l = quiet().with("path", "/a b").with("empty", "").with("q", "say \"hi\"").with("plain", "x")
+    assert_eq(l.info("m"), "INFO  m path=\"/a b\" empty=\"\" q=\"say \\\"hi\\\"\" plain=x")
+    let n = quiet().with("ratio", 0.25).with("none", none).with("tags", ["a", "b"])
+    assert_eq(n.info("m"), "INFO  m ratio=0.25 none=null tags=\"[\\\"a\\\",\\\"b\\\"]\"")
+}
+
+fn test_json_lines() {
+    let l = quiet().json().with("user", "ada").with("n", 3).with("ok", true).with("ratio", 1.5)
+    let line = l.info("login")
+    assert_eq(line, "{\"level\":\"info\",\"msg\":\"login\",\"user\":\"ada\",\"n\":3,\"ok\":true,\"ratio\":1.5}")
+    // every line is valid JSON
+    let parsed = json.parse(line)
+    assert_eq(parsed["user"], "ada")
+    assert_eq(parsed["n"], 3)
+}
+
+fn test_json_escaping_and_nesting() {
+    let l = quiet().json().with("text", "line\n\"quoted\"").with("list", [1, 2]).with("nothing", none)
+    let line = l.warn("odd \\ msg")
+    let parsed = json.parse(line)
+    assert_eq(parsed["msg"], "odd \\ msg")
+    assert_eq(parsed["text"], "line\n\"quoted\"")
+    assert_eq(len(parsed["list"]), 2)
+    assert(line.contains("\"nothing\":null"))
+}
+
+fn test_json_has_time_by_default() {
+    let line = log.new().silent().json().info("x")
+    assert(line.starts_with("{\"time\":\""))
+    let t = log.new().silent().info("x")
+    // 2026-12-10T09:30:00 INFO  x
+    assert_eq(len(t.split(" ")[0]), 19)
+}
+
+fn test_level_filtering() {
+    let l = quiet().with_level("warn")
+    assert_eq(l.debug("d"), "")
+    assert_eq(l.info("i"), "")
+    assert_eq(l.warn("w"), "WARN  w")
+    assert_eq(l.error("e"), "ERROR e")
+    assert(!l.enabled("info"))
+    assert(l.enabled("error"))
+    let off = quiet().with_level("off")
+    assert_eq(off.error("e"), "")
+    assert(!off.enabled("error"))
+    let dbg = quiet().with_level("DEBUG")
+    assert_eq(dbg.debug("d"), "DEBUG d")
+}
+
+fn test_level_names() {
+    assert_eq(log.level_rank("warning"), log.level_rank("warn"))
+    assert_eq(log.level_rank("  Info "), log.level_rank("info"))
+    assert_eq(log.level_rank("verbose"), -1)
+    assert(log.is_level("off"))
+    assert(!log.is_level("loud"))
+}
+
+fn test_bad_level_is_a_contract_error() {
+    let mut caught = ""
+    try {
+        let _ = quiet().with_level("loud")
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("is_level(name)"))
+}
+
+fn test_children_do_not_affect_parent() {
+    let parent = quiet().with("app", "demo")
+    let child = parent.named("db").with("table", "users")
+    assert_eq(parent.info("p"), "INFO  p app=demo")
+    assert_eq(child.info("c"), "INFO  c app=demo logger=db table=users")
+    let extra = parent.with_fields([log.field("a", 1), log.field("b", "two")])
+    assert_eq(extra.text().info("x"), "INFO  x app=demo a=1 b=two")
+}
+
+fn test_from_env_vars() {
+    // unset variables mean info level, text format
+    let l = log.from_env_vars("VANTA_LOG_PACKAGE_TEST_UNSET", "VANTA_LOG_PACKAGE_TEST_UNSET").silent().without_time()
+    assert(l.enabled("info"))
+    assert(!l.enabled("debug"))
+    assert_eq(l.info("x"), "INFO  x")
+    // packages_test.go sets VANTA_LOG_TEST_LEVEL=debug and VANTA_LOG_TEST_FORMAT=json
+    let want = os.getenv("VANTA_LOG_TEST_LEVEL")
+    let e = log.from_env_vars("VANTA_LOG_TEST_LEVEL", "VANTA_LOG_TEST_FORMAT").silent().without_time()
+    if want == "debug" {
+        assert(e.enabled("debug"))
+        assert_eq(e.debug("d"), "{\"level\":\"debug\",\"msg\":\"d\"}")
+    } else {
+        assert(!e.enabled("debug"))
+    }
+}

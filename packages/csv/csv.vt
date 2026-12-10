@@ -1,0 +1,231 @@
+// csv: an RFC 4180 reader and writer.
+//
+// Reading accepts CRLF or LF line endings, quoted fields with embedded
+// delimiters, quotes ("" inside quotes) and newlines, and an optional final
+// line break. Errors are reported with the 1-based line and column of the
+// problem. Writing quotes only the fields that need it and ends every record
+// with CRLF unless asked for LF.
+
+/// Reader/writer settings. `delimiter` must be a single character other than
+/// a quote, CR or LF.
+struct Options { delimiter: string, crlf: bool, strict: bool }
+
+/// A parse error with its 1-based position.
+struct CsvError { line: int, col: int, message: string }
+
+/// RFC 4180 defaults: comma delimiter, CRLF output, strict quoting.
+fn defaults() -> Options {
+    return Options(delimiter: ",", crlf: true, strict: true)
+}
+
+/// Defaults with another delimiter (e.g. "\t" or ";").
+fn with_delimiter(d: string) -> Options
+    requires len(d) == 1
+    requires d != "\"" && d != "\n" && d != "\r"
+{
+    return Options(delimiter: d, crlf: true, strict: true)
+}
+
+/// Renders an error as "line L, column C: message".
+fn error_string(e: CsvError) -> string {
+    return "line ${e.line}, column ${e.col}: ${e.message}"
+}
+
+/// Parses text with the default options.
+fn parse(text: string) -> Result<list<list<string>>, CsvError> {
+    return parse_with(text, defaults())
+}
+
+/// Parses text into records (lists of fields).
+///
+/// In strict mode a quote inside an unquoted field, or text between a closing
+/// quote and the next delimiter, is an error; otherwise it is kept literally.
+fn parse_with(text: string, opts: Options) -> Result<list<list<string>>, CsvError>
+    requires len(opts.delimiter) == 1
+{
+    let d = opts.delimiter
+    let cs = text.chars()
+    let n = len(cs)
+    let mut records: list<list<string>> = []
+    let mut rec: list<string> = []
+    let mut field = ""
+    let mut i = 0
+    let mut line = 1
+    let mut col = 1
+    // state: 0 = start of field, 1 = unquoted, 2 = quoted, 3 = just closed a quote
+    let mut state = 0
+    let mut quote_line = 0
+    let mut quote_col = 0
+    while i < n {
+        let c = cs[i]
+        if state == 2 {
+            if c == "\"" {
+                if i + 1 < n && cs[i + 1] == "\"" {
+                    field += "\""
+                    i += 2
+                    col += 2
+                    continue
+                }
+                state = 3
+            } else {
+                field += c
+                if c == "\n" {
+                    line += 1
+                    col = 0
+                }
+            }
+            i += 1
+            col += 1
+            continue
+        }
+        if c == d {
+            rec.push(field)
+            field = ""
+            state = 0
+        } else if c == "\r" || c == "\n" {
+            rec.push(field)
+            records.push(rec)
+            rec = []
+            field = ""
+            state = 0
+            if c == "\r" && i + 1 < n && cs[i + 1] == "\n" {
+                i += 1
+            }
+            i += 1
+            line += 1
+            col = 1
+            continue
+        } else if c == "\"" {
+            if state == 0 {
+                state = 2
+                quote_line = line
+                quote_col = col
+            } else if opts.strict {
+                let what = if state == 1 { "quote in unquoted field" } else { "quote after closing quote" }
+                return err(CsvError(line: line, col: col, message: what))
+            } else {
+                field += c
+            }
+        } else {
+            if state == 3 && opts.strict {
+                return err(CsvError(line: line, col: col, message: "unexpected character after closing quote"))
+            }
+            field += c
+            if state == 0 {
+                state = 1
+            }
+        }
+        i += 1
+        col += 1
+    }
+    if state == 2 {
+        return err(CsvError(line: quote_line, col: quote_col, message: "unterminated quoted field"))
+    }
+    // a final record without a trailing line break
+    if state != 0 || len(rec) > 0 {
+        rec.push(field)
+        records.push(rec)
+    }
+    return ok(records)
+}
+
+/// Parses text whose first record is a header into one map per data record,
+/// keyed by column name. Duplicate or empty column names and records whose
+/// length differs from the header are errors.
+fn parse_maps(text: string) -> Result<list<map<string, string>>, CsvError> {
+    return parse_maps_with(text, defaults())
+}
+
+/// `parse_maps` with explicit options.
+fn parse_maps_with(text: string, opts: Options) -> Result<list<map<string, string>>, CsvError> {
+    let records = parse_with(text, opts)?
+    let mut out: list<map<string, string>> = []
+    if len(records) == 0 {
+        return ok(out)
+    }
+    let header = records[0]
+    let mut seen: set<string> = set()
+    for (j, name) in enumerate(header) {
+        if name == "" {
+            return err(CsvError(line: 1, col: j + 1, message: "empty column name in header (field ${j + 1})"))
+        }
+        if seen.contains(name) {
+            return err(CsvError(line: 1, col: j + 1, message: "duplicate column name \"${name}\""))
+        }
+        seen.add(name)
+    }
+    for r in 1..len(records) {
+        let rec = records[r]
+        if len(rec) != len(header) {
+            return err(CsvError(line: r + 1, col: 1, message: "record ${r + 1} has ${len(rec)} fields, header has ${len(header)}"))
+        }
+        let mut row: map<string, string> = {}
+        for j in 0..len(header) {
+            row[header[j]] = rec[j]
+        }
+        out.push(row)
+    }
+    return ok(out)
+}
+
+/// True when a field must be quoted: it contains the delimiter, a quote, CR
+/// or LF, or starts/ends with a space.
+fn needs_quotes(s: string, delimiter: string) -> bool {
+    if s.contains(delimiter) || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+        return true
+    }
+    return s.starts_with(" ") || s.ends_with(" ")
+}
+
+/// One field, quoted and escaped if needed.
+fn format_field(s: string, delimiter: string) -> string {
+    if needs_quotes(s, delimiter) {
+        return "\"" + s.replace("\"", "\"\"") + "\""
+    }
+    return s
+}
+
+/// One record without its line break.
+fn format_record(fields: list<string>, opts: Options) -> string {
+    let mut parts: list<string> = []
+    for f in fields {
+        parts.push(format_field(f, opts.delimiter))
+    }
+    return parts.join(opts.delimiter)
+}
+
+/// Writes records with the default options (CRLF after every record).
+fn write(records: list<list<string>>) -> string {
+    return write_with(records, defaults())
+}
+
+/// Writes records, each followed by CRLF (or LF when `opts.crlf` is false).
+fn write_with(records: list<list<string>>, opts: Options) -> string {
+    let eol = if opts.crlf { "\r\n" } else { "\n" }
+    let mut out = ""
+    for rec in records {
+        out += format_record(rec, opts) + eol
+    }
+    return out
+}
+
+/// Writes a header record followed by one record per map, taking the
+/// columns in header order. A missing key is written as an empty field.
+fn write_maps(header: list<string>, rows: list<map<string, string>>) -> string {
+    return write_maps_with(header, rows, defaults())
+}
+
+/// `write_maps` with explicit options.
+fn write_maps_with(header: list<string>, rows: list<map<string, string>>, opts: Options) -> string
+    requires len(header) > 0
+{
+    let mut records: list<list<string>> = [header]
+    for row in rows {
+        let mut rec: list<string> = []
+        for name in header {
+            rec.push(row.get(name) ?? "")
+        }
+        records.push(rec)
+    }
+    return write_with(records, opts)
+}

@@ -1,0 +1,36 @@
+// Shows what testkit's failure messages look like.
+// Run: vanta run examples/diff_demo.vt
+import "testkit"
+
+struct Order { id: int, items: list<string>, total: float }
+
+fn show(label: string, f: fn() -> void) -> void {
+    try {
+        f()
+        print("${label}: ok")
+    } catch e {
+        print("${label}: FAILED")
+        print(str(e))
+    }
+    print("")
+}
+
+fn main() -> void {
+    let got = {"name": "vanta", "tags": ["fast", "safe"], "stars": 41}
+    let want = {"name": "vanta", "tags": ["fast", "simple"], "stars": 42, "license": "Apache-2.0"}
+    show("maps", fn() -> void { testkit.eq(got, want) })
+
+    let a = Order(id: 7, items: ["tea", "cake"], total: 9.5)
+    let b = Order(id: 7, items: ["tea"], total: 9.5)
+    show("structs", fn() -> void { testkit.eq(a, b) })
+
+    show("floats", fn() -> void { testkit.approx(0.1 + 0.2, 0.3, 1e-12) })
+
+    show("table", fn() -> void {
+        let _ = testkit.table([(1, 1), (2, 4), (3, 10), (4, 16)], fn(c: (int, int)) -> void {
+            testkit.eq(c.0 * c.0, c.1)
+        })
+    })
+}
+
+main()

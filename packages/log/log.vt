@@ -1,0 +1,298 @@
+// log: leveled, structured logging with text (logfmt) or JSON-lines output.
+//
+//   let l = log.from_env()                    // VANTA_LOG=debug|info|warn|error|off
+//   l.with("port", 8080).info("listening")    // 2026-12-10T09:30:00 INFO listening port=8080
+//   l.json().with("user", "ada").warn("slow") // {"time":"...","level":"warn","msg":"slow","user":"ada"}
+//
+// Loggers are values: `with`, `named`, `json`, `with_level`, ... return a new
+// logger and leave the receiver unchanged, so a request handler can derive a
+// child logger with request fields without affecting anyone else. Every
+// level method returns the line it wrote ("" when the level is filtered), so
+// output is easy to test with a `silent()` logger.
+
+import "datetime"
+import "json"
+import "os"
+
+/// One structured field, rendered once for each output format.
+struct Field { key: string, text: string, json: string }
+
+/// A logger. `level` is the minimum severity written (see `level_rank`),
+/// `format` is "text" or "json", `sink` is "stderr", "stdout" or "none".
+struct Logger { level: int, format: string, sink: string, time: bool, fields: list<Field> }
+
+const DEBUG = 10
+const INFO = 20
+const WARN = 30
+const ERROR = 40
+const OFF = 100
+
+/// The numeric rank of a level name, or -1 when the name is unknown.
+/// Accepts debug, info, warn/warning, error and off (any case).
+fn level_rank(name: string) -> int {
+    let n = name.trim().lower()
+    if n == "debug" || n == "trace" {
+        return DEBUG
+    }
+    if n == "info" || n == "" {
+        return INFO
+    }
+    if n == "warn" || n == "warning" {
+        return WARN
+    }
+    if n == "error" {
+        return ERROR
+    }
+    if n == "off" || n == "none" || n == "silent" {
+        return OFF
+    }
+    return -1
+}
+
+/// True for a level name `level_rank` understands.
+fn is_level(name: string) -> bool {
+    return level_rank(name) >= 0
+}
+
+fn level_label(rank: int) -> string {
+    if rank <= DEBUG {
+        return "debug"
+    }
+    if rank <= INFO {
+        return "info"
+    }
+    if rank <= WARN {
+        return "warn"
+    }
+    return "error"
+}
+
+/// A logger at level info writing text lines with timestamps to stderr.
+fn new() -> Logger {
+    return Logger(level: INFO, format: "text", sink: "stderr", time: true, fields: [])
+}
+
+/// `new()` configured from VANTA_LOG (level) and VANTA_LOG_FORMAT ("json" or "text").
+fn from_env() -> Logger {
+    return from_env_vars("VANTA_LOG", "VANTA_LOG_FORMAT")
+}
+
+/// `new()` configured from the named environment variables. An unknown
+/// level falls back to info and logs a warning saying so.
+fn from_env_vars(level_var: string, format_var: string) -> Logger {
+    let mut l = new()
+    let fmt = os.getenv(format_var).trim().lower()
+    if fmt == "json" {
+        l.format = "json"
+    }
+    let raw = os.getenv(level_var)
+    let rank = level_rank(raw)
+    if rank < 0 {
+        l.with("value", raw).with("variable", level_var).warn("unknown log level, using info")
+    } else {
+        l.level = rank
+    }
+    return l
+}
+
+/// Renders a value for a logfmt line: bare when safe, quoted otherwise.
+fn text_value(v) -> string {
+    let t = type(v)
+    if t == "string" {
+        let s = str(v)
+        if s == "" || s.contains(" ") || s.contains("=") || s.contains("\"") || s.contains("\n") || s.contains("\t") {
+            return json.stringify(s)
+        }
+        return s
+    }
+    if t == "none" {
+        return "null"
+    }
+    if t == "list" || t == "map" {
+        return json.stringify(json.stringify(v))
+    }
+    return str(v)
+}
+
+/// Renders a value as JSON (numbers and bools bare, everything else encoded).
+fn json_value(v) -> string {
+    let t = type(v)
+    if t == "int" || t == "bool" {
+        return str(v)
+    }
+    if t == "float" {
+        let s = str(v)
+        if s == "NaN" || s == "+Inf" || s == "-Inf" || s == "Inf" {
+            return json.stringify(s)
+        }
+        return s
+    }
+    if t == "none" {
+        return "null"
+    }
+    if t == "list" || t == "map" || t == "string" {
+        return json.stringify(v)
+    }
+    return json.stringify(str(v))
+}
+
+/// A field from any value.
+fn field(key: string, value) -> Field
+    requires key != ""
+{
+    return Field(key: key, text: text_value(value), json: json_value(value))
+}
+
+impl Logger {
+    /// A copy with one more field on every line.
+    fn with(self, key: string, value) -> Logger
+        requires key != ""
+    {
+        let mut l: Logger = copy(self)
+        l.fields.push(field(key, value))
+        return l
+    }
+
+    /// A copy with several more fields.
+    fn with_fields(self, fs: list<Field>) -> Logger {
+        let mut l: Logger = copy(self)
+        for f in fs {
+            l.fields.push(f)
+        }
+        return l
+    }
+
+    /// A copy tagged with logger=name.
+    fn named(self, name: string) -> Logger {
+        return self.with("logger", name)
+    }
+
+    /// A copy that writes JSON lines.
+    fn json(self) -> Logger {
+        let mut l: Logger = copy(self)
+        l.format = "json"
+        return l
+    }
+
+    /// A copy that writes logfmt text lines.
+    fn text(self) -> Logger {
+        let mut l: Logger = copy(self)
+        l.format = "text"
+        return l
+    }
+
+    /// A copy with another minimum level.
+    fn with_level(self, name: string) -> Logger
+        requires is_level(name)
+    {
+        let mut l: Logger = copy(self)
+        l.level = level_rank(name)
+        return l
+    }
+
+    /// A copy writing to stdout.
+    fn to_stdout(self) -> Logger {
+        let mut l: Logger = copy(self)
+        l.sink = "stdout"
+        return l
+    }
+
+    /// A copy writing to stderr.
+    fn to_stderr(self) -> Logger {
+        let mut l: Logger = copy(self)
+        l.sink = "stderr"
+        return l
+    }
+
+    /// A copy that writes nothing (level methods still return the line).
+    fn silent(self) -> Logger {
+        let mut l: Logger = copy(self)
+        l.sink = "none"
+        return l
+    }
+
+    /// A copy without the time field (handy for tests and for log
+    /// collectors that add their own timestamps).
+    fn without_time(self) -> Logger {
+        let mut l: Logger = copy(self)
+        l.time = false
+        return l
+    }
+
+    /// True when a message at this level would be written.
+    fn enabled(self, level: string) -> bool
+        requires is_level(level)
+    {
+        let r = level_rank(level)
+        return r < OFF && r >= self.level
+    }
+
+    /// Formats one line without writing it.
+    fn render(self, rank: int, msg: string, now: string) -> string {
+        let me: Logger = self // `self` is untyped in struct methods; this restores field types
+        let label = level_label(rank)
+        if me.format == "json" {
+            let mut parts: list<string> = []
+            if me.time {
+                parts.push("\"time\":" + json.stringify(now))
+            }
+            parts.push("\"level\":" + json.stringify(label))
+            parts.push("\"msg\":" + json.stringify(msg))
+            for f in me.fields {
+                parts.push(json.stringify(f.key) + ":" + f.json)
+            }
+            return "{" + parts.join(",") + "}"
+        }
+        let mut parts: list<string> = []
+        if me.time {
+            parts.push(now)
+        }
+        parts.push(pad_level(label.upper()))
+        parts.push(msg)
+        for f in me.fields {
+            parts.push(f.key + "=" + f.text)
+        }
+        return parts.join(" ")
+    }
+
+    /// Writes msg at the given level; returns the line, or "" when filtered.
+    fn log(self, level: string, msg: string) -> string
+        requires is_level(level) && level_rank(level) < OFF
+    {
+        let rank = level_rank(level)
+        if rank < self.level {
+            return ""
+        }
+        let now = if self.time { datetime.now().format("%Y-%m-%dT%H:%M:%S") } else { "" }
+        let line = self.render(rank, msg, now)
+        if self.sink == "stderr" {
+            eprint(line)
+        } else if self.sink == "stdout" {
+            print(line)
+        }
+        return line
+    }
+
+    fn debug(self, msg: string) -> string {
+        return self.log("debug", msg)
+    }
+
+    fn info(self, msg: string) -> string {
+        return self.log("info", msg)
+    }
+
+    fn warn(self, msg: string) -> string {
+        return self.log("warn", msg)
+    }
+
+    fn error(self, msg: string) -> string {
+        return self.log("error", msg)
+    }
+}
+
+fn pad_level(s: string) -> string {
+    if len(s) < 5 {
+        return s + " ".repeat(5 - len(s))
+    }
+    return s
+}

@@ -1,0 +1,30 @@
+// Least-squares line fit with the normal equations (A^T A) x = A^T y.
+// Run: vanta run examples/basic.vt   (from packages/linalg, or after `vanta get linalg`)
+import "linalg"
+
+let xs = [0.0, 1.0, 2.0, 3.0, 4.0]
+let ys = [1.1, 2.9, 5.2, 7.1, 8.8]
+
+// design matrix: one row [x, 1] per sample
+let mut rows: list<list<float>> = []
+for x in xs {
+    rows.push([x, 1.0])
+}
+let a = linalg.from_rows(rows)
+let at = linalg.transpose(a)
+let ata = linalg.matmul(at, a)
+let aty = linalg.matvec(at, linalg.vec(ys))
+
+match linalg.solve(ata, aty) {
+    Ok(coef) => {
+        print("slope     = ${coef[0]}")
+        print("intercept = ${coef[1]}")
+        let resid = linalg.vsub(linalg.matvec(a, coef), linalg.vec(ys))
+        print("residual  = ${linalg.norm(resid)}")
+    },
+    Err(e) => print("fit failed: ${e}"),
+}
+
+print("A^T A =")
+print(linalg.format(ata))
+print("det(A^T A) = ${linalg.det(ata)}")

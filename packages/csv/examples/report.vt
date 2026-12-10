@@ -1,0 +1,35 @@
+// Totals per region from a CSV file with a header row.
+// Run: vanta run examples/report.vt [file.csv]   (defaults to a built-in sample)
+import "csv"
+import "io"
+import "os"
+
+let sample = "region,product,amount\r\nnorth,widget,120\r\nsouth,\"gadget, large\",75\r\nnorth,gizmo,30\r\neast,widget,\"5\"\r\n"
+let text = if len(os.args) > 0 { io.read_file(os.args[0]) } else { sample }
+
+match csv.parse_maps(text) {
+    Ok(rows) => {
+        let mut totals: map<string, int> = {}
+        let mut order: list<string> = []
+        for row in rows {
+            let region = row["region"] ?? "?"
+            if !totals.has(region) {
+                order.push(region)
+                totals[region] = 0
+            }
+            totals[region] = (totals[region] ?? 0) + int(row["amount"] ?? "0")
+        }
+        let mut out: list<list<string>> = [["region", "total"]]
+        for r in order {
+            out.push([r, str(totals[r] ?? 0)])
+        }
+        // write the summary back out as CSV (LF line endings for the terminal)
+        let mut opts = csv.defaults()
+        opts.crlf = false
+        print(csv.write_with(out, opts))
+    },
+    Err(e) => {
+        eprint("bad CSV: " + csv.error_string(e))
+        exit(1)
+    },
+}

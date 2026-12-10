@@ -1,0 +1,330 @@
+# Language friction found while writing the official packages
+
+Every awkward idiom, checker false positive or false negative, crash and
+backend disagreement hit while writing `packages/` (cli, router, linalg,
+log, testkit, csv), most severe first. Each has a minimal repro. Items
+marked **fixed** were small, local fixes made in the same change; they are
+covered by `TestPackageCompilerFixes` and `TestPackagesIndex` in
+`packages_test.go`. Everything else is open, and the packages work around
+it.
+
+Backends: interp = `--interp`, VM = default, native = `--native`/`build
+--native`, opt = `--opt`.
+
+## Crashes and wrong results
+
+1. **fixed — interp: any module that imports a module deadlocks.**
+   `importMu` was not reentrant, so loading `m.vt` that does `import
+   "math"` hung forever.
+   ```
+   // m.vt
+   import "math"
+   fn f() -> float { return math.sqrt(4.0) }
+   // main.vt
+   import "m"
+   print(m.f())          // interp: hangs
+   ```
+
+2. **fixed — VM: builtins called inside a module function fail with
+   "cannot call none".** Module globals were prefixed, so `print` inside
+   `m.vt` resolved to an undefined `m.print`.
+   ```
+   // m.vt
+   fn p() { print("p ok") }
+   // main.vt
+   import "m"
+   m.p()                 // VM: cannot call none
+   ```
+
+3. **fixed — `vanta get` from a registry entry with `dir` vendored the whole
+   repository.** The subdirectory was copied over the clone root and
+   everything else was kept, so `vanta get cli` from a monorepo index
+   produced `vendor/cli/{cli.vt, packages/..., main.go, ...}`. It now
+   vendors only the subdirectory.
+   ```
+   {"packages":{"cli":{"latest":"0.1.0","versions":{"0.1.0":{"vcs":"<repo>","dir":"packages/cli"}}}}}
+   VANTA_REGISTRY=index.json vanta get cli && ls vendor/cli   # had packages/ and every root file
+   ```
+
+4. **open — `Some(x)` patterns disagree across all four backends.** A value
+   returned as `return x` from a `-> int?` function, or read from a map,
+   does not match `Some(n)` on interp or VM. Native matches the first and
+   crashes on the second, and opt matches both.
+   ```
+   fn f(x: int) -> int? {
+       if x > 0 { return x }
+       return none
+   }
+   let m: map<string, int> = {"a": 1}
+   for v in [f(1), m["a"]] {
+       match v {
+           Some(n) => print("some", n),
+           none => print("none"),
+           _ => print("neither"),
+       }
+   }
+   // interp/VM: neither neither
+   // native:    some 1, then "type assertion failed: expected main.VOption, got int"
+   // opt:       some 1 some 1
+   ```
+
+5. **fixed — native: `copy()` of an `array<f64>` returned the same backing
+   array**, so mutating the copy changed the original. Values were wrong
+   with no error.
+   ```
+   import "array"
+   let a = array.f64([1.0, 2.0])
+   let mut b = copy(a)
+   b[0] = 9.0
+   print(a[0], b[0])     // native printed 9 9
+   ```
+
+6. **fixed — native: `==` on structs reached through `any` compared
+   pointers** whenever a field was a list.
+   ```
+   struct Box { name: string, items: list<int> }
+   let x: any = Box(name: "b", items: [1, 2])
+   let y: any = Box(name: "b", items: [1, 2])
+   print(x == y)         // native printed false
+   ```
+
+7. **open — `None =>` in a match is a catch-all binding, not the none
+   pattern.** The real pattern is lowercase `none`. Nothing warns, so the
+   arm silently matches everything.
+   ```
+   fn f(x: int) -> int? { if x > 0 { return x } return none }
+   match f(5) {
+       None => print("None arm caught 5"),   // runs on every backend
+   }
+   ```
+
+8. **open — `??` binds looser than `==`, and `assert` accepts any truthy
+   value**, so a natural test line passes whatever the value is. (Several
+   router tests were vacuous until this was noticed.)
+   ```
+   let m: map<string, string> = {"k": "v"}
+   assert(m["k"] ?? "" == "something else")   // passes: parsed as m["k"] ?? ("" == ...)
+   print("assert passed")
+   // opt additionally fails to compile it: incompatible operand types ('VStr' and 'int')
+   ```
+
+9. **open — a top-level function named like an imported module silently
+   shadows the module** inside that file. The checker accepts it, and every
+   backend fails at runtime. (The router's `json` helper had to be named
+   `json_response`.)
+   ```
+   import "json"
+   fn json(v) -> string { return json.stringify(v) }
+   print(json([1]))      // fn has no method 'stringify'
+   ```
+
+10. **open — the checker accepts members that a stdlib module does not
+    have.**
+    ```
+    import "array"
+    let a = array.nope([1.0])   // vanta check: ok; every backend fails at runtime
+    ```
+
+11. **open — calling a function before its definition in top-level code**
+    passes the checker, fails on interp and VM, and works on native and opt.
+    ```
+    print(g())
+    fn g() -> int { return 1 }
+    // interp: undefined variable 'g'   VM: cannot call none   native/opt: 1
+    ```
+
+12. **open — interp/VM: `len()` of a `&mut list` parameter fails at
+    runtime.** Native and opt accept it, and so does the checker.
+    ```
+    fn f(out: &mut list<int>) -> void {
+        out.push(len(out))   // interp/VM: len expects string, list, map, or array, got ref
+        return
+    }
+    let mut xs: list<int> = [7]
+    f(&mut xs)
+    print(xs)                // native/opt: [7, 1]
+    ```
+    Workaround: `len(*out)`.
+
+13. **open — VM: `continue` inside a match arm is rejected** with
+    "'continue' outside a loop". Interp, native and opt run it.
+    ```
+    for i in [1, 2, 3] {
+        match i {
+            2 => { continue },
+            _ => print(i),
+        }
+    }
+    ```
+
+14. **fixed — VM: `exit(n)` inside a module function** was reported as an
+    internal VM error instead of exiting with status n.
+    ```
+    // m.vt
+    fn quit() { exit(3) }
+    // main.vt
+    import "m"
+    m.quit()             // VM: internal error, exit status 1
+    ```
+
+15. **fixed — interp: an empty function body `fn noop() {}`** was treated
+    as an extern with no implementation ("extern function has no default
+    implementation").
+
+## Native backend compile failures (generated Go does not build)
+
+16. **fixed — a `match` used as a statement** (top level, or anywhere its
+    value is discarded) declared an unused Go temporary: `declared and not
+    used: __vt3`.
+    ```
+    fn f(x: int) -> Result<int, string> { if x > 0 { return Ok(x) } return Err("neg") }
+    match f(1) {
+        Ok(v) => print(v),
+        Err(e) => print(e),
+    }
+    ```
+
+17. **fixed — indexing or assigning an `array<f64>` struct field** failed
+    with "cannot index array" or "cannot assign index on array".
+    ```
+    import "array"
+    struct Grid { n: int, data: array<f64> }
+    fn bump(g: &mut Grid) -> void { g.data[1] = g.data[1] + 1.5 }
+    ```
+
+18. **fixed — `!xs.contains(x)`** produced invalid Go (`!` applied to `any`).
+
+19. **fixed — a function whose last statement calls a `-> void`
+    function** produced "f() (no value) used as value".
+    ```
+    fn say(s: string) -> void { print(s) }
+    fn shout() { say("x") }
+    ```
+
+20. **open — `"[" + join(xs, ",")`** produces invalid Go (`mismatched types
+    string and any`). The `xs.join(",")` method form works.
+
+21. **open — `json.stringify` of a struct throws** "cannot encode main.S_P"
+    at runtime. This is why testkit's struct diffs report the whole value on
+    native.
+    ```
+    import "json"
+    struct P { x: int }
+    print(json.stringify(P(x: 1)))   // interp/VM: {"x":1}
+    ```
+
+22. **open — native prints and names structs differently.** `type(P(x:
+    1))` is `main.S_P` (`P` elsewhere), and `print(P(s: "hi"))` shows
+    `P(s: hi)` without the quotes the other backends print.
+
+## `--opt` gaps
+
+23. **open — `--opt` rejects every user module** ("module "m" is not yet
+    supported in --opt"). linalg therefore ships `tools/amalgamate.vt`,
+    which inlines the package into one program; `packages_test.go` uses it
+    to run the linalg tests under `--opt`.
+
+24. **open — `--opt` code generation errors on valid programs:**
+    ```
+    print(float("2.5") + 1.0)                 // C: operand of type 'VStr' where arithmetic ... required
+    struct C { flags: list<string> }
+    impl C { fn add(self, f: string) -> C { let mut c: C = self; c.flags.push(f); return c } }
+                                              // C: initializing 'S_C' with ... 'S_C *'
+    import "array"
+    fn f(x: &mut array<f64>) { x[1] = 2.0 }   // "type any is not yet supported" (fine with -> void)
+    ```
+
+25. **open — `--opt` lacks `eprint`, `exit`, `args`, `type`, `str` in
+    some positions, `.chars()`, `join` and the `json` module.** The csv,
+    cli, log and router packages cannot run under `--opt` for these reasons.
+    The amalgamated linalg test runner reports failure by throwing, because
+    `exit` is unavailable.
+
+## Checker false positives and type-system gaps
+
+26. **open — `self` is `any` inside methods**, so field types are lost and
+    typos are not caught.
+    ```
+    struct P { name: string }
+    impl P { fn a(self) -> string { return self.name + "!" } }
+    // operator + requires two numbers or two strings, got any and string
+    ```
+    Workaround used throughout: `let me: P = self`.
+
+27. **open — qualified type names are a parse error**, and imported struct
+    and enum names leak into the importer unqualified, where they can
+    collide.
+    ```
+    import "m"                                 // m.vt: struct Point { x: int }
+    fn f(p: m.Point) -> int { return p.x }     // expected ')', found "."
+    ```
+    Packages are therefore used as `fn h(req: Request) -> Response`, which
+    reads as if the types were local.
+
+28. **open — elements of a recursive struct field are `any`.**
+    ```
+    struct Node { name: string, kids: list<Node> }
+    fn names(n: Node) -> string {
+        let mut s = n.name
+        for k in n.kids { s = s + "/" + k.name }   // got string and any
+        return s
+    }
+    ```
+
+29. **open — a `-> void` function ending in `xs.push(...)` is rejected**:
+    "function should return void, last expression has type list<string>".
+    Workaround: an explicit `return`.
+    ```
+    fn f(xs: &mut list<string>) -> void {
+        xs.push("a")
+    }
+    ```
+
+30. **open — errors found while checking an imported module show a code
+    snippet from the importing file** at the same line number.
+    ```
+    // m4.vt
+    fn bad() -> int {
+        return "x"
+    }
+    // main.vt (line 2 is empty)
+    import "m4"
+
+    print(m4.bad())
+    // m4.vt:2:5: return type mismatch ... followed by main.vt's empty line 2
+    ```
+
+31. **open — `for x in a` over an `array<f64>` is rejected** ("cannot
+    iterate over array<f64>"). Workaround: `for i in 0..len(a)`.
+
+32. **open — a function returning an opaque stdlib value cannot be
+    annotated**, because there is no spelling for `http-server` or
+    `http-response`. So `router.serve(...)` returns `any`, and callers
+    write `str(srv.addr())`.
+
+## Tooling and library gaps
+
+33. **fixed — `vanta test` and `vanta test .` found no tests**, because the
+    walk skipped its own root `.` as a dot-directory.
+
+34. **open — the `http` module drops information routers need.**
+    `http.listen` requests carry the path without its query string and only
+    the first value of each header, and the client has only `get` and
+    `post` (no PUT/DELETE/PATCH, no custom method). router documents the
+    empty `req.query` for served requests.
+
+35. **open — `vanta run file.vt -- a b` passes the `--` through** to the
+    program, so `args` is `["--", "a", "b"]` and a CLI parser treats
+    everything after it as positional.
+
+36. **open — `--verify` reports intentional contract violations in
+    tests.** A test that checks `divide(1, 0)` throws must hide the zero
+    (`divide(1, int("0"))`) to keep `vanta check --verify` clean.
+
+37. **open idioms that cost lines in every package:** map indexing returns
+    an option, so `m[k] ?? default` appears everywhere. There are no default
+    or keyword parameters (log uses `.with(k, v)` chaining, cli uses
+    builder methods). There is no `f64` zeros constructor (`array.zeros` is
+    i64), so linalg builds vectors with `push`. Builder methods must start
+    with `let mut c: T = copy(self)`. `copy()` returns `any`, so every copy
+    needs a type annotation.

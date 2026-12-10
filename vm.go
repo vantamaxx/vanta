@@ -454,6 +454,9 @@ func RunCompiledProgram(p *Program, stdin io.Reader, stdout, stderr io.Writer, p
 			case ctlExit:
 				code = e.Code
 				err = nil
+			case *exitError: // exit() inside a value called through CallValue (e.g. a module function)
+				code = e.code
+				err = nil
 			case *VantaError:
 				code = 1
 				err = e

@@ -166,6 +166,10 @@ type Program struct {
 	moduleCache map[string]int
 	mutGlobals  map[int]bool
 	defGlobals  map[int]int
+	// builtinNames are the unprefixed globals seeded with builtins; modDecls
+	// holds each module prefix's own top-level names, which shadow them.
+	builtinNames map[string]bool
+	modDecls     map[string]map[string]bool
 }
 
 func (p *Program) internGlobal(name string) int {
@@ -338,6 +342,9 @@ func (c *Compiler) makeConstant(v Value) int {
 
 func (c *Compiler) nameConstant(s string) int { return c.makeConstant(s) }
 func (c *Compiler) globalIndex(name string) int {
+	if c.prefix != "" && c.program.builtinNames[name] && !c.program.modDecls[c.prefix][name] {
+		return c.program.internGlobal(name) // a builtin used inside a module
+	}
 	return c.program.internGlobal(c.prefix + name)
 }
 
@@ -878,8 +885,10 @@ func CompileProgram(prog []Stmt, file, dir string) (result *Program, err error) 
 		defGlobals:   map[int]int{},
 	}
 	scanProgramFlags(p, prog)
+	p.builtinNames = map[string]bool{"args": true}
 	for name := range builtinValues() {
 		p.internGlobal(name)
+		p.builtinNames[name] = true
 	}
 	p.internGlobal("args")
 	c := newCompiler(p, nil, fnScript, "", Span{File: file}, "", file, dir)
@@ -929,6 +938,25 @@ func (p *Program) compileModuleFile(absPath string) (int, error) {
 	prefix := fmt.Sprintf("m%d:", id)
 	p.Modules = append(p.Modules, ModuleInfo{Name: filepath.Base(absPath)})
 	p.moduleCache[absPath] = id
+	decls := map[string]bool{}
+	for _, st := range prog {
+		switch d := st.(type) {
+		case *FnDecl:
+			decls[d.Name] = true
+		case *LetStmt:
+			decls[d.Name] = true
+		case *StructDecl:
+			decls[d.Name] = true
+		case *EnumDecl:
+			decls[d.Name] = true
+		case *ImportStmt:
+			decls[aliasForImport(d.Path, d.Alias)] = true
+		}
+	}
+	if p.modDecls == nil {
+		p.modDecls = map[string]map[string]bool{}
+	}
+	p.modDecls[prefix] = decls
 	c := newCompiler(p, nil, fnScript, "", Span{File: absPath}, prefix, absPath, filepath.Dir(absPath))
 	c.isTop = true
 	c.locals = append(c.locals, Local{Name: "", Depth: 0}) // slot 0 = script closure

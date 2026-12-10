@@ -1,0 +1,58 @@
+{
+  "packages": {
+    "cli": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/cli"
+        }
+      }
+    },
+    "csv": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/csv"
+        }
+      }
+    },
+    "linalg": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/linalg"
+        }
+      }
+    },
+    "log": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/log"
+        }
+      }
+    },
+    "router": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/router"
+        }
+      }
+    },
+    "testkit": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/testkit"
+        }
+      }
+    }
+  }
+}

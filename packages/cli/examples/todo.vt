@@ -1,0 +1,52 @@
+// A todo-list front end showing flags, positionals, subcommands and help.
+// Try:
+//   vanta run examples/todo.vt --help
+//   vanta run examples/todo.vt add "buy milk" --priority 2 -t home
+//   vanta run examples/todo.vt list --all -n 5
+//   vanta run examples/todo.vt done 3
+//   vanta run examples/todo.vt lst            (usage error, exit status 2)
+import "cli"
+
+fn app() -> Command {
+    return cli.command("todo", "Keep track of things to do")
+        .with_version("0.1.0")
+        .flag_str("file", "f", "todo.txt", "Where the list is stored")
+        .flag_bool("quiet", "q", "Only print errors")
+        .sub(cli.command("add", "Add an item")
+            .flag_int("priority", "p", 3, "1 (high) to 5 (low)")
+            .flag_str("tag", "t", "", "A tag for the item")
+            .arg("text", "What to do"))
+        .sub(cli.command("list", "List items")
+            .flag_bool("all", "a", "Include finished items")
+            .flag_int("limit", "n", 20, "Show at most this many"))
+        .sub(cli.command("done", "Mark items finished")
+            .rest_args("ids", "Item numbers"))
+}
+
+fn main() {
+    let p = cli.run(app(), args)
+    let file = p.get_str("file")
+    let cmd = p.command()
+    if cmd == "add" {
+        let prio = p.get_int("priority")
+        if prio < 1 || prio > 5 {
+            eprint("error: --priority must be between 1 and 5")
+            exit(2)
+        }
+        let tag = if p.has("tag") { " #" + p.get_str("tag") } else { "" }
+        if !p.get_bool("quiet") {
+            print("added to ${file}: [p${prio}] ${p.arg("text")}${tag}")
+        }
+    } else if cmd == "list" {
+        let which = if p.get_bool("all") { "all" } else { "open" }
+        print("listing ${which} items from ${file} (at most ${p.get_int("limit")})")
+    } else if cmd == "done" {
+        if len(p.rest) == 0 {
+            eprint("error: give at least one item number")
+            exit(2)
+        }
+        print("finished: ${p.rest.join(", ")}")
+    }
+}
+
+main()

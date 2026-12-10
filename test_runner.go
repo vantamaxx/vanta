@@ -118,6 +118,9 @@ func discoverTestFiles(paths []string) ([]string, error) {
 				return err
 			}
 			if d.IsDir() {
+				if path == p {
+					return nil // the root itself is always searched, even "." or "./"
+				}
 				name := d.Name()
 				if name == "vendor" || strings.HasPrefix(name, ".") {
 					return filepath.SkipDir

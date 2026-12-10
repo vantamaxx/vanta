@@ -1,0 +1,70 @@
+// A tiny notes API. With no arguments it drives the router in-process
+// and prints each exchange; `vanta run examples/api.vt serve [addr]` starts
+// a real server instead (default 127.0.0.1:8080).
+//
+//   curl localhost:8080/notes
+//   curl -X POST -H 'Content-Type: application/json' -d '{"text":"hi"}' localhost:8080/notes
+import "router"
+import "json"
+import "os"
+import "time"
+
+fn build() -> Router {
+    let mut notes: map<string, string> = {"1": "buy milk", "2": "write docs"}
+    return router.new()
+        .get("/", fn(req: Request) -> Response {
+            return router.text(200, "notes api: GET /notes, GET /notes/:id, POST /notes\n")
+        })
+        .get("/notes", fn(req: Request) -> Response {
+            return router.json_response(200, notes)
+        })
+        .get("/notes/:id", fn(req: Request) -> Response {
+            let id = req.params["id"] ?? ""
+            if !notes.has(id) {
+                return router.error_json(404, "no note ${id}")
+            }
+            return router.json_response(200, {"id": id, "text": notes[id] ?? ""})
+        })
+        .post("/notes", fn(req: Request) -> Response {
+            let body = json.parse(req.body)
+            let id = str(len(notes) + 1)
+            notes[id] = str(body["text"] ?? "")
+            return router.json_response(201, {"id": id})
+        })
+        .get("/files/*path", fn(req: Request) -> Response {
+            return router.text(200, "would serve " + (req.params["path"] ?? ""))
+        })
+        .use(router.require_json)
+        .use(router.logger_middleware)
+}
+
+fn show(app: Router, method: string, target: string, body: string) -> void {
+    let mut req = router.request(method, target, body)
+    if body != "" {
+        req = router.with_header(req, "Content-Type", "application/json")
+    }
+    let resp = router.dispatch(app, req)
+    print("${method} ${target} -> ${resp.status} ${resp.body.trim()}")
+}
+
+fn main() {
+    let app = build()
+    let argv = os.args
+    if len(argv) > 0 && argv[0] == "serve" {
+        let addr = if len(argv) > 1 { argv[1] } else { "127.0.0.1:8080" }
+        let srv = router.serve(app, addr)
+        print("listening on http://" + str(srv.addr()))
+        while true {
+            time.sleep(3600.0)
+        }
+    }
+    show(app, "GET", "/", "")
+    show(app, "GET", "/notes", "")
+    show(app, "GET", "/notes/2", "")
+    show(app, "POST", "/notes", "{\"text\": \"ship router\"}")
+    show(app, "GET", "/notes/3", "")
+    show(app, "GET", "/notes/9", "")
+    show(app, "DELETE", "/notes/1", "")
+    show(app, "GET", "/files/img/logo.png", "")
+}
+main()

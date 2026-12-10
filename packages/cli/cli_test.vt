@@ -1,0 +1,221 @@
+import "cli"
+
+fn app() -> Command {
+    return cli.command("tool", "A test tool")
+        .flag_bool("verbose", "v", "Print more")
+        .flag_bool("dry-run", "d", "Do nothing")
+        .flag_int("count", "n", 3, "How many")
+        .flag_float("ratio", "r", 0.5, "A ratio")
+        .flag_str("output", "o", "", "Output file")
+        .arg("input", "Input file")
+        .opt_arg("mode", "fast", "Mode")
+}
+
+fn ok_parse(c: Command, argv: list<string>) -> Parsed {
+    return match cli.parse(c, argv) {
+        Ok(p) => p,
+        Err(e) => {
+            throw "unexpected error: " + e.message
+        },
+    }
+}
+
+fn err_of(c: Command, argv: list<string>) -> CliError {
+    return match cli.parse(c, argv) {
+        Ok(_) => {
+            throw "expected a parse error for ${argv}"
+        },
+        Err(e) => e,
+    }
+}
+
+fn test_defaults() {
+    let p = ok_parse(app(), ["in.txt"])
+    assert_eq(p.get_bool("verbose"), false)
+    assert_eq(p.get_int("count"), 3)
+    assert_eq(p.get_float("ratio"), 0.5)
+    assert_eq(p.get_str("output"), "")
+    assert_eq(p.arg("input"), "in.txt")
+    assert_eq(p.arg("mode"), "fast")
+    assert(!p.has("count"))
+}
+
+fn test_long_forms() {
+    let p = ok_parse(app(), ["--verbose", "--count", "7", "--ratio=1.25", "--output=a=b.txt", "in", "slow"])
+    assert(p.get_bool("verbose"))
+    assert_eq(p.get_int("count"), 7)
+    assert_eq(p.get_float("ratio"), 1.25)
+    assert_eq(p.get_str("output"), "a=b.txt")
+    assert_eq(p.arg("mode"), "slow")
+    assert(p.has("count"))
+}
+
+fn test_short_forms() {
+    let p = ok_parse(app(), ["-v", "-n", "9", "-oout.txt", "-r=2", "x"])
+    assert(p.get_bool("verbose"))
+    assert_eq(p.get_int("count"), 9)
+    assert_eq(p.get_str("output"), "out.txt")
+    assert_eq(p.get_float("ratio"), 2.0)
+}
+
+fn test_bundled_short_bools_with_trailing_value() {
+    let p = ok_parse(app(), ["-vdn", "4", "x"])
+    assert(p.get_bool("verbose"))
+    assert(p.get_bool("dry-run"))
+    assert_eq(p.get_int("count"), 4)
+}
+
+fn test_bool_negation_and_explicit_values() {
+    let p = ok_parse(app(), ["--verbose", "--no-verbose", "--dry-run=yes", "x"])
+    assert(!p.get_bool("verbose"))
+    assert(p.get_bool("dry-run"))
+}
+
+fn test_negative_numbers() {
+    let p = ok_parse(app(), ["--count", "-5", "-n", "-6", "x"])
+    assert_eq(p.get_int("count"), -6)
+    // a negative number is a positional when no such short flag exists
+    let q = ok_parse(app(), ["-12"])
+    assert_eq(q.arg("input"), "-12")
+}
+
+fn test_double_dash_ends_flags() {
+    let p = ok_parse(app(), ["--", "--verbose", "-n"])
+    assert_eq(p.arg("input"), "--verbose")
+    assert_eq(p.arg("mode"), "-n")
+    assert(!p.get_bool("verbose"))
+}
+
+fn test_rest_args() {
+    let c = cli.command("cat", "").flag_bool("number", "n", "").rest_args("files", "Files")
+    let p = ok_parse(c, ["a", "-n", "b", "--", "-c"])
+    assert_eq(p.rest, ["a", "b", "-c"])
+    assert(p.get_bool("number"))
+    assert_eq(ok_parse(c, []).rest, [])
+}
+
+fn test_required_flag_and_arg() {
+    let c = cli.command("up", "").flag_str("token", "t", "", "API token").require("token").arg("target", "")
+    let e = err_of(c, ["host"])
+    assert_eq(e.code, 2)
+    assert_eq(e.message, "missing required flag --token")
+    let e2 = err_of(c, ["-t", "x"])
+    assert_eq(e2.message, "missing argument <target>")
+    assert_eq(ok_parse(c, ["-t", "secret", "host"]).get_str("token"), "secret")
+}
+
+fn test_usage_errors() {
+    assert_eq(err_of(app(), ["--count", "many", "x"]).message, "invalid value \"many\" for -n/--count: expected an integer")
+    assert_eq(err_of(app(), ["--ratio", "x1", "x"]).message, "invalid value \"x1\" for -r/--ratio: expected a number")
+    assert_eq(err_of(app(), ["--verbos", "x"]).message, "unknown flag --verbos (did you mean --verbose?)")
+    assert_eq(err_of(app(), ["-q", "x"]).message, "unknown flag -q in -q")
+    assert_eq(err_of(app(), ["x", "--count"]).message, "flag --count needs a int value")
+    assert_eq(err_of(app(), ["a", "b", "c"]).message, "unexpected argument \"c\"")
+    assert_eq(err_of(app(), ["--verbose=maybe", "x"]).message, "invalid value \"maybe\" for -v/--verbose: expected true or false")
+}
+
+fn git() -> Command {
+    let remote = cli.command("remote", "Manage remotes")
+        .sub(cli.command("add", "Add a remote").arg("name", "Remote name").arg("url", "Remote URL"))
+        .sub(cli.command("list", "List remotes").flag_bool("verbose", "v", "Show URLs"))
+    return cli.command("git", "A tiny git")
+        .with_version("1.2.3")
+        .flag_str("dir", "C", ".", "Run in this directory")
+        .sub(remote)
+        .sub(cli.command("status", "Show status").flag_bool("short", "s", "Short format"))
+}
+
+fn test_subcommands() {
+    let p = ok_parse(git(), ["-C", "/tmp", "remote", "add", "origin", "https://x"])
+    assert_eq(p.command(), "remote add")
+    assert_eq(p.arg("name"), "origin")
+    assert_eq(p.get_str("dir"), "/tmp")
+    // parent flags stay valid after the subcommand name
+    let q = ok_parse(git(), ["status", "-s", "--dir", "src"])
+    assert_eq(q.command(), "status")
+    assert(q.get_bool("short"))
+    assert_eq(q.get_str("dir"), "src")
+}
+
+fn test_subcommand_errors() {
+    let e = err_of(git(), ["stats"])
+    assert_eq(e.message, "unknown command \"stats\" (did you mean status?)")
+    assert_eq(err_of(git(), []).message, "missing command")
+    assert_eq(err_of(git(), ["remote"]).message, "missing command")
+    let e2 = err_of(git(), ["remote", "add", "origin"])
+    assert_eq(e2.message, "missing argument <url>")
+    assert_eq(e2.command, "git remote add")
+}
+
+fn test_help_and_version() {
+    let h = err_of(app(), ["--help"])
+    assert_eq(h.code, 0)
+    assert(h.message.contains("Usage: tool [flags] <input> [mode]"))
+    assert(h.message.contains("-n, --count <int>"))
+    assert(h.message.contains("How many (default: 3)"))
+    assert(h.message.contains("-h, --help"))
+    assert_eq(err_of(app(), ["x", "-h"]).code, 0)
+    let v = err_of(git(), ["--version"])
+    assert_eq(v.code, 0)
+    assert_eq(v.message, "git 1.2.3")
+}
+
+fn test_help_text_layout() {
+    let c = cli.command("greet", "Print a greeting")
+        .flag_bool("shout", "s", "Upper-case it")
+        .flag_int("times", "n", 1, "Repeat count")
+        .arg("name", "Who to greet")
+    let expected = [
+        "greet - Print a greeting",
+        "",
+        "Usage: greet [flags] <name>",
+        "",
+        "Arguments:",
+        "  <name>             Who to greet",
+        "",
+        "Flags:",
+        "  -s, --shout        Upper-case it",
+        "  -n, --times <int>  Repeat count (default: 1)",
+        "  -h, --help         Show this help",
+    ]
+    assert_eq(cli.help(c), expected.join("\n"))
+}
+
+fn test_subcommand_help_lists_global_flags() {
+    let h = err_of(git(), ["remote", "list", "--help"]).message
+    assert(h.starts_with("git remote list - List remotes"))
+    assert(h.contains("Global flags:"))
+    assert(h.contains("-C, --dir <string>"))
+    let top = cli.help(git())
+    assert(top.contains("Commands:"))
+    assert(top.contains("remote"))
+    assert(top.contains("--version"))
+}
+
+fn test_definition_mistakes_are_contract_errors() {
+    let mut caught = ""
+    try {
+        let _ = cli.command("x", "").flag_bool("a", "a", "").flag_bool("a", "b", "")
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("has_flag(name)"))
+    let mut caught2 = ""
+    try {
+        let _ = cli.command("x", "").flag_bool("a", "ab", "")
+    } catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("valid_short(short)"))
+}
+
+fn test_parsed_accessor_on_unknown_flag_is_a_contract_error() {
+    let p = ok_parse(app(), ["x"])
+    let mut caught = ""
+    try {
+        let _ = p.get_int("nope")
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("self.values.has(name)"))
+}

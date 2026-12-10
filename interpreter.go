@@ -26,6 +26,7 @@ type Env struct {
 	parent       *Env
 	isFnBoundary bool
 	defers       []func()
+	moduleBody   bool // top-level env of a module being loaded (importMu is held)
 }
 
 func newEnv(parent *Env) *Env { return &Env{vars: map[string]Value{}, parent: parent} }
@@ -90,6 +91,15 @@ type IFunc struct {
 	Env         *Env
 	Span        Span
 	IsGenerator bool
+}
+
+// fnBody keeps an empty body (`fn f() {}`) distinct from the nil body of
+// an extern declaration, which callIFuncInner rejects.
+func fnBody(body []Stmt, extern bool) []Stmt {
+	if body == nil && !extern {
+		return []Stmt{}
+	}
+	return body
 }
 
 // ---------- Interpreter ----------
@@ -394,7 +404,7 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 		}
 		return nil
 	case *FnDecl:
-		fn := &IFunc{Name: d.Name, Body: d.Body, Requires: d.Requires, Ensures: d.Ensures, Memo: d.Memo, MemoLimit: d.MemoLimit, MemoPolicy: d.MemoPolicy, Env: env, Span: d.GetSpan(), IsGenerator: ContainsYield(d.Body)}
+		fn := &IFunc{Name: d.Name, Body: fnBody(d.Body, d.Extern), Requires: d.Requires, Ensures: d.Ensures, Memo: d.Memo, MemoLimit: d.MemoLimit, MemoPolicy: d.MemoPolicy, Env: env, Span: d.GetSpan(), IsGenerator: ContainsYield(d.Body)}
 		if d.Memo {
 			fn.MemoCache = NewVMemoCache(d.MemoLimit, d.MemoPolicy)
 		}
@@ -434,7 +444,7 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 			if m.Name == "drop" {
 				it.hasDropTypes.Store(true)
 			}
-			fn := &IFunc{Name: m.Name, Body: m.Body, Requires: m.Requires, Ensures: m.Ensures, Memo: m.Memo, MemoLimit: m.MemoLimit, MemoPolicy: m.MemoPolicy, Env: env, Span: m.GetSpan(), IsGenerator: ContainsYield(m.Body)}
+			fn := &IFunc{Name: m.Name, Body: fnBody(m.Body, m.Extern), Requires: m.Requires, Ensures: m.Ensures, Memo: m.Memo, MemoLimit: m.MemoLimit, MemoPolicy: m.MemoPolicy, Env: env, Span: m.GetSpan(), IsGenerator: ContainsYield(m.Body)}
 			if m.Memo {
 				fn.MemoCache = NewVMemoCache(m.MemoLimit, m.MemoPolicy)
 			}
@@ -851,7 +861,11 @@ func runEnvDefers(env *Env) (firstPanic interface{}) {
 }
 
 func (it *Interpreter) loadModule(d *ImportStmt, env *Env) (Value, error) {
-	if _, nested := it.loadingEnvs.Load(env); nested {
+	if isStdlib(d.Path) {
+		return makeStdlibModule(d.Path, it.ctx), nil
+	}
+	_, nested := it.loadingEnvs.Load(env)
+	if nested || (env != nil && env.moduleBody) {
 		// an import at the top level of a module being loaded: this goroutine
 		// already holds importMu (taking it again would deadlock)
 		return it.loadModuleLocked(d, env)
@@ -881,6 +895,7 @@ func (it *Interpreter) loadModuleLocked(d *ImportStmt, env *Env) (Value, error) 
 		return nil, rtErr(d.GetSpan(), "import %q: %v", d.Path, err)
 	}
 	modEnv := newEnv(it.BuiltinEnv)
+	modEnv.moduleBody = true
 	savedDir := it.curDir
 	it.curDir = filepath.Dir(abs)
 	savedGlobals := it.Globals
@@ -1048,7 +1063,7 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 	case *BlockExpr:
 		return it.execBlock(ex.Stmts, env)
 	case *FnExpr:
-		fn := &IFunc{Name: ex.Name, Body: ex.Body, Env: env, Span: ex.GetSpan(), IsGenerator: ContainsYield(ex.Body)}
+		fn := &IFunc{Name: ex.Name, Body: fnBody(ex.Body, false), Env: env, Span: ex.GetSpan(), IsGenerator: ContainsYield(ex.Body)}
 		for _, prm := range ex.Params {
 			fn.Params = append(fn.Params, prm.Name)
 		}

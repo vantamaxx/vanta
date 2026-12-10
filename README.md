@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/img/logo.png" width="120" alt="Vanta logo: a faceted letter V in dark grey with a purple edge.">
+</p>
+
 # Vanta
 
 **Python-simple. Rust-safe. C/LLVM-fast.**
@@ -9,7 +13,7 @@ interpreter, bytecode compiler + VM, Go native backend, **zero-GC Clang/LLVM
 formatter, doc generator, test runner, and standalone-binary builder — zero
 dependencies).
 
-Created by [ihateSAS](https://github.com/ihateSAS). Open source under
+Created by [Daniel Huang](https://djhuang.cv). Open source under
 [Apache-2.0](LICENSE); the name "Vanta" is a trademark, see
 [TRADEMARKS.md](TRADEMARKS.md).
 
@@ -465,7 +469,7 @@ make test-race
 
 ## License, credit and the Vanta name
 
-Vanta was created by [ihateSAS](https://github.com/ihateSAS).
+Vanta was created by [Daniel Huang](https://djhuang.cv).
 
 | What | Terms |
 |---|---|

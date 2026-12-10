@@ -67,6 +67,13 @@ func (t *transpiler) genStmt(st Stmt) {
 		if vt == nil {
 			vt = tAny
 		}
+		if d.Type == nil {
+			if lt := t.nativeGenericLitType(d.Value, vt); lt != nil {
+				vt = lt
+			}
+		} else {
+			t.noteLitWant(d.Value, vt)
+		}
 		goName := goIdent(d.Name)
 		// package-level lets are pre-declared vars: assignment form
 		if vi := t.lookupVar(d.Name); vi != nil && t.isPackageVar(vi) {
@@ -835,6 +842,9 @@ func (t *transpiler) genExpr(e Expr) string {
 		tmp := t.temp()
 		resT := t.typesOf(ex)
 		valT := t.typesOf(ex.Value)
+		if valT == nil || valT.Kind == "any" {
+			valT = t.nativeGenericArgType(ex.Value) // a value of a type parameter
+		}
 		retGo := t.goType(resT)
 		valGo := t.goType(valT)
 		resTmp := t.temp()

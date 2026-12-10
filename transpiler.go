@@ -87,6 +87,7 @@ type enumGoInfo struct {
 }
 
 type transpiler struct {
+	litWant   map[Expr]*VType // annotated type of a generic struct literal
 	hasFFI    bool
 	usesArena bool
 	mods      []*nativeModule
@@ -814,6 +815,12 @@ func zeroGo(t *transpiler, typ *VType) string {
 		return "pRawAlloc(int64(0))"
 	case "arena":
 		return "pArenaNew()"
+	case "typevar":
+		// the zero value of a type parameter of the enclosing generic code
+		if gt := t.goType(typ); gt != "any" {
+			return "*new(" + gt + ")"
+		}
+		return "nil"
 	case "fixedarray":
 		k := typ.Name
 		if k == "" {
@@ -1158,6 +1165,9 @@ func (t *transpiler) genInitFunc(m *nativeModule) string {
 		case *LetStmt:
 			vi := m.globals[d.Name]
 			t.emit(vi.goName + " = " + zeroGo(t, vi.typ))
+			if d.Type != nil {
+				t.noteLitWant(d.Value, vi.typ)
+			}
 			if d.Value != nil {
 				t.emit(vi.goName + " = " + t.convert(t.genExpr(d.Value), m.types[d.Value], vi.typ))
 				t.markMovedGo(d.Value)

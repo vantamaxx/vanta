@@ -314,23 +314,23 @@ func (t *transpiler) genStructConstruct(name string, ex *CallExpr, span Span) st
 	if gi == nil {
 		t.fail(span, "native backend: unknown struct '%s'", name)
 	}
-	values := map[string]string{}
 	hasNamed := false
 	for _, n := range ex.ArgNames {
 		if n != "" {
 			hasNamed = true
 		}
 	}
+	// the field each argument initializes
+	argField := make([]int, len(ex.Args))
 	if !hasNamed {
 		if len(ex.Args) != len(gi.fields) {
 			t.fail(span, "struct %s expects %d field(s), got %d", name, len(gi.fields), len(ex.Args))
 		}
-		for i, a := range ex.Args {
-			f := gi.fields[i]
-			values[f.vanta] = t.convert(t.genExpr(a), t.typesOf(a), f.typ)
+		for i := range ex.Args {
+			argField[i] = i
 		}
 	} else {
-		for i, a := range ex.Args {
+		for i := range ex.Args {
 			fname := ""
 			if i < len(ex.ArgNames) {
 				fname = ex.ArgNames[i]
@@ -342,9 +342,59 @@ func (t *transpiler) genStructConstruct(name string, ex *CallExpr, span Span) st
 			if !ok {
 				t.fail(span, "struct %s has no field '%s'", name, fname)
 			}
-			f := gi.fields[idx]
-			values[f.vanta] = t.convert(t.genExpr(a), t.typesOf(a), f.typ)
+			argField[i] = idx
 		}
+	}
+	// type arguments of a generic struct: from the checker's type of the
+	// literal, else from the argument types (inside a generic function they
+	// are the function's own type parameters)
+	typeArgs := ""
+	subst := map[string]*VType{}
+	if len(gi.generics) > 0 {
+		var rtArgs []*VType
+		if rt := t.typesOf(ex); rt != nil && len(rt.TypeArgs) == len(gi.generics) {
+			rtArgs = rt.TypeArgs
+		}
+		if w := t.litWant[ex]; w != nil && w.Name == name && len(w.TypeArgs) == len(gi.generics) {
+			rtArgs = append([]*VType(nil), rtArgs...)
+			for i, a := range w.TypeArgs {
+				if i >= len(rtArgs) {
+					rtArgs = append(rtArgs, nil)
+				}
+				if rtArgs[i] == nil || rtArgs[i].Kind == "any" {
+					rtArgs[i] = a
+				}
+			}
+		}
+		bound := map[string]*VType{}
+		for i, a := range ex.Args {
+			nativeBindTypeVars(gi.fields[argField[i]].typ, t.nativeGenericArgType(a), bound)
+		}
+		ta := make([]string, len(gi.generics))
+		for i, gn := range gi.generics {
+			var at *VType
+			if rtArgs != nil && rtArgs[i] != nil && rtArgs[i].Kind != "any" {
+				at = rtArgs[i]
+			} else if b, ok := bound[gn]; ok {
+				at = b
+			}
+			if at != nil {
+				subst[gn] = at
+				ta[i] = t.goType(at)
+			} else {
+				ta[i] = "any"
+			}
+		}
+		typeArgs = "[" + strings.Join(ta, ", ") + "]"
+	}
+	values := map[string]string{}
+	for i, a := range ex.Args {
+		f := gi.fields[argField[i]]
+		ft := f.typ
+		if len(subst) > 0 {
+			ft = substTypeVarsDeep(ft, subst)
+		}
+		values[f.vanta] = t.convert(t.genExpr(a), t.typesOf(a), ft)
 	}
 	var parts []string
 	for _, f := range gi.fields {
@@ -354,23 +404,44 @@ func (t *transpiler) genStructConstruct(name string, ex *CallExpr, span Span) st
 		}
 		parts = append(parts, f.goName+": "+v)
 	}
-	typeArgs := ""
-	if len(gi.generics) > 0 {
-		if rt := t.typesOf(ex); rt != nil && len(rt.TypeArgs) == len(gi.generics) {
-			ta := make([]string, len(rt.TypeArgs))
-			for i, a := range rt.TypeArgs {
-				ta[i] = t.goType(a)
-			}
-			typeArgs = "[" + strings.Join(ta, ", ") + "]"
-		} else {
-			ta := make([]string, len(gi.generics))
-			for i := range ta {
-				ta[i] = "any"
-			}
-			typeArgs = "[" + strings.Join(ta, ", ") + "]"
+	return gi.goName + typeArgs + "{" + strings.Join(parts, ", ") + "}"
+}
+
+// nativeBindTypeVars records what each type parameter in pat stands for in
+// actual (a known type or a type parameter of the enclosing generic
+// function); unknown (any) parts bind nothing.
+func nativeBindTypeVars(pat, actual *VType, m map[string]*VType) {
+	if pat == nil || actual == nil || actual.Kind == "any" {
+		return
+	}
+	if pat.Kind == "typevar" {
+		if _, ok := m[pat.Name]; !ok {
+			m[pat.Name] = actual
+		}
+		return
+	}
+	if pat.Elem != nil && actual.Elem != nil {
+		nativeBindTypeVars(pat.Elem, actual.Elem, m)
+	}
+	if pat.Key != nil && actual.Key != nil {
+		nativeBindTypeVars(pat.Key, actual.Key, m)
+	}
+	if pat.Val != nil && actual.Val != nil {
+		nativeBindTypeVars(pat.Val, actual.Val, m)
+	}
+	if (pat.Kind == "fn" || pat.Kind == "tuple") && pat.Kind == actual.Kind && len(pat.Params) == len(actual.Params) {
+		for i := range pat.Params {
+			nativeBindTypeVars(pat.Params[i], actual.Params[i], m)
+		}
+		if pat.Ret != nil && actual.Ret != nil && actual.Ret.Kind != "void" {
+			nativeBindTypeVars(pat.Ret, actual.Ret, m)
 		}
 	}
-	return gi.goName + typeArgs + "{" + strings.Join(parts, ", ") + "}"
+	if (pat.Kind == "struct" || pat.Kind == "enum") && pat.Kind == actual.Kind && pat.Name == actual.Name && len(pat.TypeArgs) == len(actual.TypeArgs) {
+		for i := range pat.TypeArgs {
+			nativeBindTypeVars(pat.TypeArgs[i], actual.TypeArgs[i], m)
+		}
+	}
 }
 
 // genMethodCallEx handles calls whose callee is a field access.
@@ -1249,34 +1320,13 @@ func (t *transpiler) genModuleMemberValue(ref *moduleRef, name string, span Span
 // from recorded argument/return types.
 func (t *transpiler) inferCallTypeArgs(vi *varInfo, ex *CallExpr) string {
 	m := map[string]*VType{}
-	var unify func(pat, actual *VType)
-	unify = func(pat, actual *VType) {
-		if pat == nil || actual == nil {
-			return
-		}
-		if pat.Kind == "typevar" {
-			if _, ok := m[pat.Name]; !ok {
-				m[pat.Name] = actual
-			}
-			return
-		}
-		if pat.Elem != nil && actual.Elem != nil {
-			unify(pat.Elem, actual.Elem)
-		}
-		if pat.Key != nil && actual.Key != nil {
-			unify(pat.Key, actual.Key)
-		}
-		if pat.Val != nil && actual.Val != nil {
-			unify(pat.Val, actual.Val)
-		}
-	}
 	for i, pt := range vi.typ.Params {
 		if i < len(ex.Args) {
-			unify(pt, t.typesOf(ex.Args[i]))
+			nativeBindTypeVars(pt, t.typesOf(ex.Args[i]), m)
 		}
 	}
 	if vi.typ.Ret != nil {
-		unify(vi.typ.Ret, t.typesOf(ex))
+		nativeBindTypeVars(vi.typ.Ret, t.typesOf(ex), m)
 	}
 	parts := make([]string, len(vi.genNames))
 	for i, gn := range vi.genNames {
@@ -1287,4 +1337,122 @@ func (t *transpiler) inferCallTypeArgs(vi *varInfo, ex *CallExpr) string {
 		}
 	}
 	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+// nativeGenericArgType is the static type of e for inferring a generic struct
+// literal's type arguments. Inside a generic function the checker records
+// values of a type parameter as any; the declared types of the enclosing
+// function's variables (and of the fields reached through them) still name
+// the type parameters.
+func (t *transpiler) nativeGenericArgType(e Expr) *VType {
+	at := t.typesOf(e)
+	if at != nil && at.Kind != "any" && !(at.Kind == "list" && (at.Elem == nil || at.Elem.Kind == "any")) {
+		return at
+	}
+	switch x := e.(type) {
+	case *VarExpr:
+		if vi := t.lookupVar(x.Name); vi != nil && vi.typ != nil {
+			return vi.typ
+		}
+	case *FieldExpr:
+		ot := t.nativeGenericArgType(x.Obj)
+		if ot != nil && ot.Kind == "ref" && ot.Elem != nil {
+			ot = ot.Elem
+		}
+		if ot != nil && ot.Kind == "struct" {
+			prefer := -1
+			if t.curMod != nil {
+				prefer = t.curMod.idx
+			}
+			if gi := t.structInfoFor(ot.Name, prefer); gi != nil {
+				if idx, ok := gi.fieldIdx[x.Name]; ok {
+					ft := gi.fields[idx].typ
+					if len(gi.generics) > 0 && len(ot.TypeArgs) == len(gi.generics) {
+						m := map[string]*VType{}
+						for i, gn := range gi.generics {
+							m[gn] = ot.TypeArgs[i]
+						}
+						ft = substTypeVarsDeep(ft, m)
+					}
+					return ft
+				}
+			}
+		}
+	case *ListLit:
+		if len(x.Elems) > 0 {
+			if et := t.nativeGenericArgType(x.Elems[0]); et != nil && et.Kind != "any" {
+				return listOf(et)
+			}
+		}
+	}
+	return at
+}
+
+// noteLitWant records the annotated type of a generic struct literal bound
+// by a let, so type arguments its fields leave open (`Vec(data: [], n: 0)`)
+// come from the annotation.
+func (t *transpiler) noteLitWant(value Expr, vt *VType) {
+	if value == nil || vt == nil || vt.Kind != "struct" || len(vt.TypeArgs) == 0 {
+		return
+	}
+	if t.litWant == nil {
+		t.litWant = map[Expr]*VType{}
+	}
+	t.litWant[value] = vt
+}
+
+// nativeGenericLitType gives a generic struct literal whose checker type has
+// unknown (any) type arguments the arguments inferred from its fields, so a
+// binding inside a generic function gets the function's type parameters.
+func (t *transpiler) nativeGenericLitType(e Expr, vt *VType) *VType {
+	ce, ok := e.(*CallExpr)
+	if !ok || vt == nil || vt.Kind != "struct" {
+		return nil
+	}
+	ve, ok := ce.Fn.(*VarExpr)
+	if !ok || ve.Name != vt.Name {
+		return nil
+	}
+	known := len(vt.TypeArgs) > 0
+	for _, a := range vt.TypeArgs {
+		if a == nil || a.Kind == "any" {
+			known = false
+		}
+	}
+	if known {
+		return nil
+	}
+	prefer := -1
+	if t.curMod != nil {
+		prefer = t.curMod.idx
+	}
+	gi := t.structInfoFor(ve.Name, prefer)
+	if gi == nil || len(gi.generics) == 0 {
+		return nil
+	}
+	bound := map[string]*VType{}
+	for i, a := range ce.Args {
+		idx := i
+		if i < len(ce.ArgNames) && ce.ArgNames[i] != "" {
+			fi, ok := gi.fieldIdx[ce.ArgNames[i]]
+			if !ok {
+				return nil
+			}
+			idx = fi
+		}
+		if idx >= len(gi.fields) {
+			return nil
+		}
+		nativeBindTypeVars(gi.fields[idx].typ, t.nativeGenericArgType(a), bound)
+	}
+	nt := *vt
+	nt.TypeArgs = make([]*VType, len(gi.generics))
+	for i, gn := range gi.generics {
+		b, ok := bound[gn]
+		if !ok {
+			return nil
+		}
+		nt.TypeArgs[i] = b
+	}
+	return &nt
 }

@@ -1,0 +1,15 @@
+// json_demo.vt — JSON round-trip. Run: vanta run examples/json_demo.vt
+
+import "json"
+import "io"
+
+let text = "{\"name\": \"vanta\", \"tags\": [\"fast\", \"safe\"], \"stars\": 1000}"
+let data = json.parse(text)
+print(data["name"])
+print(data["tags"])
+print(data["stars"] + 1)
+print(json.stringify({"ok": true, "items": [1, 2, 3]}))
+
+// file IO via the io module (writes ./out.json next to cwd)
+io.write_file("out.json", json.stringify(data))
+print(io.read_file("out.json").len() > 0)

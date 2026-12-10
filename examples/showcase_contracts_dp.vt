@@ -1,0 +1,53 @@
+// showcase_contracts_dp.vt — Features no mainstream language combines in one syntax:
+// 1. Built-in Design-by-Contract (`requires` / `ensures` with `result`)
+// 2. Auto-memoized pure functions (`memo fn`) — O(2^n) DP solved in microseconds
+// 3. Algebraic `enum` + exhaustive `match` + tuples + `?` propagation + `dbg()`
+
+enum Op {
+    Deposit(int),
+    Withdraw(int),
+    Bonus(int),
+}
+
+fn apply_tx(balance: int, op: Op) -> Result<int, string>
+    requires balance >= 0
+{
+    return match op {
+        Op.Deposit(a) => if a <= 0 { err("deposit must be positive") } else { ok(balance + a) },
+        Op.Withdraw(a) => if a <= 0 || a > balance { err("invalid withdrawal") } else { ok(balance - a) },
+        Op.Bonus(pct) => ok(balance + (balance * pct) / 100),
+    }
+}
+
+fn run_ledger(start: int) -> Result<(int, int), string>
+    requires start >= 0
+{
+    let b1 = apply_tx(start, Op.Deposit(500))?
+    let b2 = apply_tx(b1, Op.Bonus(10))?
+    let b3 = apply_tx(b2, Op.Withdraw(200))?
+    return ok((b3, b3 - start))
+}
+
+memo fn fib(n: int) -> int
+    requires n >= 0
+    ensures result >= 0
+{
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+memo fn grid_paths(r: int, c: int) -> int
+    requires r >= 0
+    requires c >= 0
+    ensures result >= 1
+{
+    if r == 0 || c == 0 { return 1 }
+    return grid_paths(r - 1, c) + grid_paths(r, c - 1)
+}
+
+let (final_bal, net_gain) = run_ledger(1000).unwrap()
+print("ledger final:", final_bal, "net gain:", net_gain)
+print("memo fib(80):", fib(80))
+print("memo grid_paths(25, 25):", grid_paths(25, 25))
+let inspected = dbg(fib(10))
+print("dbg passthrough:", inspected)

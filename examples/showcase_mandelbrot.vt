@@ -1,0 +1,86 @@
+// showcase_mandelbrot.vt — Multi-core `par for` Mandelbrot fractal renderer & benchmark.
+// One keyword (`par`) parallelizes compute across every CPU core with zero boilerplate.
+// Run: vanta run --opt examples/showcase_mandelbrot.vt
+
+import "array"
+import "time"
+
+fn mandelbrot_iter(cx: float, cy: float, max_it: int) -> int
+    requires max_it > 0
+    ensures result >= 0
+{
+    let mut zx = 0.0
+    let mut zy = 0.0
+    let mut it = 0
+    while it < max_it && (zx * zx + zy * zy) <= 4.0 {
+        let nx = zx * zx - zy * zy + cx
+        zy = 2.0 * zx * zy + cy
+        zx = nx
+        it += 1
+    }
+    return it
+}
+
+// 1. Render crisp ASCII Mandelbrot preview using `par for`
+let pw = 68
+let ph = 22
+let preview = array.i64([])
+for _ in 0..(pw * ph) { preview.push(0) }
+
+par for py in 0..ph {
+    let cy = -1.15 + (float(py) / float(ph - 1)) * 2.3
+    for px in 0..pw {
+        let cx = -2.1 + (float(px) / float(pw - 1)) * 2.7
+        preview[py * pw + px] = mandelbrot_iter(cx, cy, 80)
+    }
+}
+
+let palette = [" ", ".", ":", "-", "=", "+", "*", "#", "%", "@"]
+for py in 0..ph {
+    let mut row = ""
+    for px in 0..pw {
+        let v = preview[py * pw + px]
+        if v >= 80 {
+            row = row + "@"
+        } else {
+            row = row + palette[v % 9]
+        }
+    }
+    print(row)
+}
+
+// 2. Benchmark 1000 x 600 grid (600,000 pixels x 200 max iters): sequential vs `par for`
+let bw = 1000
+let bh = 600
+let grid_seq = array.i64([])
+let grid_par = array.i64([])
+for _ in 0..(bw * bh) {
+    grid_seq.push(0)
+    grid_par.push(0)
+}
+
+let t0 = time.now()
+for py in 0..bh {
+    let cy = -1.2 + (float(py) / float(bh)) * 2.4
+    for px in 0..bw {
+        let cx = -2.1 + (float(px) / float(bw)) * 2.8
+        grid_seq[py * bw + px] = mandelbrot_iter(cx, cy, 200)
+    }
+}
+let t_seq = time.now() - t0
+
+let t1 = time.now()
+par for py in 0..bh {
+    let cy = -1.2 + (float(py) / float(bh)) * 2.4
+    for px in 0..bw {
+        let cx = -2.1 + (float(px) / float(bw)) * 2.8
+        grid_par[py * bw + px] = mandelbrot_iter(cx, cy, 200)
+    }
+}
+let t_par = time.now() - t1
+
+let sum_seq = grid_seq.sum()
+let sum_par = grid_par.sum()
+assert_eq(sum_seq, sum_par)
+print("600k pixels checksum:", sum_par)
+print("sequential (ms):", int(t_seq * 1000.0), "| par for (ms):", int(t_par * 1000.0))

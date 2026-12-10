@@ -1,0 +1,208 @@
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+)
+
+// Networking stdlib helpers shared by the interpreter and VM backends.
+// (The native backend has its own copies in the prelude.)
+
+// netListenMod / netDialMod implement the "net" module members.
+func netListenMod(c *CallCtx, args []Value) (Value, error) {
+	if err := needArgs("listen", args, 1); err != nil {
+		return nil, err
+	}
+	addr, err := needString(args[0], "listen address")
+	if err != nil {
+		return nil, err
+	}
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, rtErr(Span{}, "net.listen: %v", err)
+	}
+	return &VListener{L: l}, nil
+}
+
+func netDialMod(c *CallCtx, args []Value) (Value, error) {
+	if err := needArgs("dial", args, 1); err != nil {
+		return nil, err
+	}
+	addr, err := needString(args[0], "dial address")
+	if err != nil {
+		return nil, err
+	}
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return nil, rtErr(Span{}, "net.dial: %v", err)
+	}
+	return &VConn{C: conn, R: bufio.NewReader(conn)}, nil
+}
+
+func writeHTTPResponse(w http.ResponseWriter, respVal Value) {
+	switch r := respVal.(type) {
+	case nil:
+		w.WriteHeader(200)
+	case string:
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(200)
+		fmt.Fprint(w, r)
+	case *VHTTPResponse:
+		for k, v := range r.Headers.M {
+			if ks, ok := k.(string); ok {
+				if vs, ok := v.(string); ok {
+					w.Header().Set(ks, vs)
+				}
+			}
+		}
+		status := int(r.Status)
+		if status == 0 {
+			status = 200
+		}
+		w.WriteHeader(status)
+		fmt.Fprint(w, r.Body)
+	default:
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(200)
+		fmt.Fprint(w, vantaStr(respVal))
+	}
+}
+
+func httpDoRequest(method, url, body string, headers *VDict) (Value, error) {
+	var bodyReader io.Reader
+	if method == "POST" {
+		bodyReader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, url, bodyReader)
+	if err != nil {
+		return nil, rtErr(Span{}, "http: %v", err)
+	}
+	if headers != nil {
+		for k, v := range headers.M {
+			if ks, ok := k.(string); ok {
+				if vs, ok := v.(string); ok {
+					req.Header.Set(ks, vs)
+				}
+			}
+		}
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, rtErr(Span{}, "http request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, rtErr(Span{}, "http: reading body: %v", err)
+	}
+	hdrs := newDict()
+	for k, vs := range resp.Header {
+		if len(vs) > 0 {
+			hdrs.M[k] = vs[0]
+		}
+	}
+	return &VHTTPResponse{Status: int64(resp.StatusCode), Headers: hdrs, Body: string(b)}, nil
+}
+
+func httpListenMod(c *CallCtx, args []Value) (Value, error) {
+	if err := needArgs("listen", args, 2); err != nil {
+		return nil, err
+	}
+	addr, err := needString(args[0], "http.listen address")
+	if err != nil {
+		return nil, err
+	}
+	handler := args[1]
+	hctxBase := c
+	mux := http.NewServeMux()
+	srv := &http.Server{Addr: addr, Handler: mux}
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		bodyBytes, _ := io.ReadAll(req.Body)
+		hdrs := newDict()
+		for k, vs := range req.Header {
+			if len(vs) > 0 {
+				hdrs.M[k] = vs[0]
+			}
+		}
+		vreq := &VHTTPRequest{Method: req.Method, Path: req.URL.Path, Headers: hdrs, Body: string(bodyBytes)}
+		hctx := hctxBase
+		if hctxBase.SpawnCtx != nil {
+			hctx = hctxBase.SpawnCtx()
+		}
+		respVal, herr := hctx.Call(handler, []Value{vreq})
+		if herr != nil {
+			w.WriteHeader(500)
+			fmt.Fprint(w, herr.Error())
+			return
+		}
+		writeHTTPResponse(w, respVal)
+	})
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, rtErr(Span{}, "http.listen: %v", err)
+	}
+	hs := &VHTTPServer{Srv: srv, Addr: l.Addr().String()}
+	go srv.Serve(l)
+	return hs, nil
+}
+
+func httpGetMod(c *CallCtx, args []Value) (Value, error) {
+	if err := needArgs("get", args, 1); err != nil {
+		return nil, err
+	}
+	url, err := needString(args[0], "http.get url")
+	if err != nil {
+		return nil, err
+	}
+	return httpDoRequest("GET", url, "", nil)
+}
+
+func httpPostMod(c *CallCtx, args []Value) (Value, error) {
+	if len(args) < 2 || len(args) > 3 {
+		return nil, rtErr(Span{}, "http.post expects 2-3 arguments, got %d", len(args))
+	}
+	url, err := needString(args[0], "http.post url")
+	if err != nil {
+		return nil, err
+	}
+	body, err := needString(args[1], "http.post body")
+	if err != nil {
+		return nil, err
+	}
+	var hdrs *VDict
+	if len(args) == 3 && args[2] != nil {
+		d, derr := needDict(args[2], "http.post headers")
+		if derr != nil {
+			return nil, derr
+		}
+		hdrs = d
+	}
+	return httpDoRequest("POST", url, body, hdrs)
+}
+
+func httpResponseMod(c *CallCtx, args []Value) (Value, error) {
+	if len(args) < 2 || len(args) > 3 {
+		return nil, rtErr(Span{}, "http.response expects 2-3 arguments, got %d", len(args))
+	}
+	status, err := needInt(args[0], "http.response status")
+	if err != nil {
+		return nil, err
+	}
+	body, err := needString(args[1], "http.response body")
+	if err != nil {
+		return nil, err
+	}
+	hdrs := newDict()
+	if len(args) == 3 && args[2] != nil {
+		d, derr := needDict(args[2], "http.response headers")
+		if derr != nil {
+			return nil, derr
+		}
+		hdrs = d
+	}
+	return &VHTTPResponse{Status: status, Headers: hdrs, Body: body}, nil
+}

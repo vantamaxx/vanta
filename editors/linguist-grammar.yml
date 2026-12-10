@@ -1,0 +1,15 @@
+# Ready-to-submit GitHub Linguist language entry (lib/linguist/languages.yml)
+# Pair with editors/vscode/syntaxes/vanta.tmLanguage.json when opening a PR to
+# https://github.com/github-linguist/linguist once Vanta has public usage across GitHub.
+Vanta:
+  type: programming
+  color: "#38bdf8"
+  extensions:
+  - ".vanta"
+  - ".vt"
+  interpreters:
+  - vanta
+  tm_scope: source.vanta
+  ace_mode: rust
+  codemirror_mode: rust
+  codemirror_mime_type: text/x-vanta

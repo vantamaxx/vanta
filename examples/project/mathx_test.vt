@@ -1,0 +1,11 @@
+import "lib/mathx"
+
+fn test_add() {
+    assert_eq(mathx.add(2, 3), 5)
+    assert_eq(mathx.add(-1, 1), 0)
+}
+
+fn test_square() {
+    assert_eq(mathx.square(7), 49)
+    assert(mathx.square(0) == 0)
+}

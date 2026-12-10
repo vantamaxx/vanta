@@ -1,0 +1,5 @@
+/// Returns a + b.
+fn add(a: int, b: int) -> int { return a + b }
+
+/// Returns x squared.
+fn square(x: int) -> int { return x * x }

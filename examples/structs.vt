@@ -1,0 +1,40 @@
+// structs.vt — structs, impl methods, generics. Run: vanta run examples/structs.vt
+
+import "math"
+
+struct Vec { x: float, y: float }
+
+impl Vec {
+    fn len(self) -> float { return math.sqrt(self.x * self.x + self.y * self.y) }
+    fn scale(self, k: float) -> Vec { return Vec(x: self.x * k, y: self.y * k) }
+    fn quadrant(self) -> string {
+        if self.x == 0.0 { return "on the y-axis" }
+        if self.y == 0.0 { return "on the x-axis" }
+        return "off-axis"
+    }
+}
+
+let v = Vec(x: 3.0, y: 4.0)
+print(v)                  // Vec(x: 3, y: 4)
+print(v.len())            // 5
+print(v.scale(2.0))       // Vec(x: 6, y: 8)
+print(v.quadrant())
+
+// generics are checked but erased at runtime
+fn first<T>(xs: list<T>) -> T { return xs[0] }
+print(first(["a", "b", "c"]))
+
+// Option and Result with the ?? operator
+fn find_user(id: int) -> string? {
+    if id == 1 { return some("ada") }
+    return none
+}
+print(find_user(1) ?? "guest")
+print(find_user(99) ?? "guest")
+
+fn div(a: int, b: int) -> Result<int, string> {
+    if b == 0 { return err("division by zero") }
+    return ok(a / b)
+}
+print(match div(10, 2) { Ok(v) => "quotient ${v}", Err(e) => "error: ${e}" })
+print(match div(1, 0) { Ok(v) => "quotient ${v}", Err(e) => "error: ${e}" })

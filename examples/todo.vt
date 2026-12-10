@@ -1,0 +1,11 @@
+// todo.vt — a tiny CLI. Run: vanta run examples/todo.vt buy milk code sleep
+
+let tasks = args
+if tasks.len() == 0 {
+    print("usage: todo <task...>")
+} else {
+    for t in tasks {
+        print("- [ ] ${t}")
+    }
+    print("${tasks.len()} task(s) added")
+}

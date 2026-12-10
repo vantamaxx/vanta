@@ -1,0 +1,362 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/gob"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+var trailerMagic = []byte("VANTAVM1")
+
+func init() {
+	gob.Register(int64(0))
+	gob.Register(float64(0))
+	gob.Register("")
+	gob.Register([]string{})
+	gob.Register(&VMFunction{})
+	gob.Register(&StructTypeVal{})
+	gob.Register(&EnumTypeVal{})
+}
+
+// SerializeProgram encodes a compiled program for standalone binaries.
+func SerializeProgram(p *Program) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := gob.NewEncoder(&buf)
+	if err := enc.Encode(p); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func DeserializeProgram(data []byte) (*Program, error) {
+	dec := gob.NewDecoder(bytes.NewReader(data))
+	var p Program
+	if err := dec.Decode(&p); err != nil {
+		return nil, err
+	}
+	p.rebuildIndexes()
+	return &p, nil
+}
+
+// readEmbeddedProgram checks whether the current executable carries an
+// appended Vanta bytecode payload. Returns nil if not.
+func readEmbeddedProgram() *Program {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() < 16 {
+		return nil
+	}
+	trailer := make([]byte, 16)
+	if _, err := f.ReadAt(trailer, st.Size()-16); err != nil {
+		return nil
+	}
+	if !bytes.Equal(trailer[8:], trailerMagic) {
+		return nil
+	}
+	payloadLen := binary.LittleEndian.Uint64(trailer[:8])
+	if payloadLen == 0 || payloadLen > uint64(st.Size()) {
+		return nil
+	}
+	payload := make([]byte, payloadLen)
+	if _, err := f.ReadAt(payload, st.Size()-16-int64(payloadLen)); err != nil {
+		return nil
+	}
+	p, err := DeserializeProgram(payload)
+	if err != nil {
+		return nil
+	}
+	return p
+}
+
+func cmdBuild(args []string, stdout, stderr io.Writer) int {
+	native := false
+	opt := false
+	var rest []string
+	for _, a := range args {
+		if a == "--native" {
+			native = true
+			continue
+		}
+		if a == "--opt" {
+			opt = true
+			continue
+		}
+		rest = append(rest, a)
+	}
+	if opt {
+		return cmdBuildOpt(rest, stdout, stderr)
+	}
+	// --target=<goos/goarch> is handled inside cmdBuildNative via args scan
+	if native {
+		return cmdBuildNative(rest, stdout, stderr)
+	}
+	var file, out string
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		if a == "-o" && i+1 < len(rest) {
+			out = rest[i+1]
+			i++
+			continue
+		}
+		if file == "" {
+			file = a
+		}
+	}
+	if file == "" {
+		fmt.Fprint(stderr, "vanta build: missing file\n\nUsage: vanta build <file.vt> [-o <prog>]\n")
+		return 2
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		fmt.Fprintln(stderr, "vanta build:", err)
+		return 1
+	}
+	prog, err := ParseSource(string(data), file)
+	if err != nil {
+		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), string(data)))
+		return 1
+	}
+	if errs := CheckProgram(prog, file); len(errs) > 0 {
+		for _, e := range errs {
+			fmt.Fprintln(stderr, FormatDiagnostic(e, string(data)))
+		}
+		return 1
+	}
+	p, err := CompileProgram(prog, file, fileDirOf(file))
+	if err != nil {
+		fmt.Fprintln(stderr, formatErr(err))
+		return 1
+	}
+	payload, err := SerializeProgram(p)
+	if err != nil {
+		fmt.Fprintln(stderr, "vanta build: serialize:", err)
+		return 1
+	}
+	if out == "" {
+		out = strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(stderr, "vanta build:", err)
+		return 1
+	}
+	binBytes, err := os.ReadFile(exe)
+	if err != nil {
+		fmt.Fprintln(stderr, "vanta build:", err)
+		return 1
+	}
+	var trailer [16]byte
+	binary.LittleEndian.PutUint64(trailer[:8], uint64(len(payload)))
+	copy(trailer[8:], trailerMagic)
+	f, err := os.Create(out)
+	if err != nil {
+		fmt.Fprintln(stderr, "vanta build:", err)
+		return 1
+	}
+	if _, err := f.Write(binBytes); err != nil {
+		f.Close()
+		fmt.Fprintln(stderr, "vanta build:", err)
+		return 1
+	}
+	if _, err := f.Write(payload); err != nil {
+		f.Close()
+		fmt.Fprintln(stderr, "vanta build:", err)
+		return 1
+	}
+	if _, err := f.Write(trailer[:]); err != nil {
+		f.Close()
+		fmt.Fprintln(stderr, "vanta build:", err)
+		return 1
+	}
+	f.Close()
+	if err := os.Chmod(out, 0755); err != nil {
+		fmt.Fprintln(stderr, "vanta build:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "built %s (%s, %d bytes bytecode)\n", out, file, len(payload))
+	return 0
+}
+
+// cmdBuildNative transpiles Vanta to Go and compiles a native binary.
+func cmdBuildNative(args []string, stdout, stderr io.Writer) int {
+	var file, out, target string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-o" && i+1 < len(args) {
+			out = args[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--target=") {
+			target = strings.TrimPrefix(a, "--target=")
+			continue
+		}
+		if file == "" {
+			file = a
+		}
+	}
+	if file == "" {
+		fmt.Fprint(stderr, "vanta build --native: missing file\n\nUsage: vanta build --native <file.vt> [-o <prog>]\n")
+		return 2
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		fmt.Fprintln(stderr, "vanta build --native: `go` toolchain not found in PATH (required for native builds)")
+		return 1
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		fmt.Fprintln(stderr, "vanta build --native:", err)
+		return 1
+	}
+	prog, err := ParseSource(string(data), file)
+	if err != nil {
+		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), string(data)))
+		return 1
+	}
+	if errs := CheckProgram(prog, file); len(errs) > 0 {
+		for _, e := range errs {
+			fmt.Fprintln(stderr, FormatDiagnostic(e, string(data)))
+		}
+		return 1
+	}
+	src, err := TranspileProgram(prog, file)
+	if err != nil {
+		fmt.Fprintln(stderr, formatErr(err))
+		return 1
+	}
+	if out == "" {
+		out = strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+	}
+	dir, err := os.MkdirTemp("", "vanta-native-*")
+	if err != nil {
+		fmt.Fprintln(stderr, "vanta build --native:", err)
+		return 1
+	}
+	goFile := filepath.Join(dir, "main.go")
+	if ffiData, ferr := os.ReadFile(filepath.Join(fileDirOf(file), "ffi.go")); ferr == nil {
+		os.WriteFile(filepath.Join(dir, "ffi.go"), ffiData, 0644)
+	}
+	keepNative := os.Getenv("VANTA_KEEP_NATIVE") != ""
+	if err := os.WriteFile(goFile, []byte(src), 0644); err != nil {
+		fmt.Fprintln(stderr, "vanta build --native:", err)
+		os.RemoveAll(dir)
+		return 1
+	}
+	if keepNative {
+		fmt.Fprintf(stdout, "native source: %s\n", goFile)
+	}
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module vanta_native\n\ngo 1.23\n"), 0644)
+	cmd := exec.Command(goBin, "build", "-o", absOut(out), ".")
+	cmd.Dir = dir
+	if target != "" {
+		parts := strings.SplitN(target, "/", 2)
+		env := os.Environ()
+		if len(parts) == 2 {
+			env = append(env, "GOOS="+parts[0], "GOARCH="+parts[1])
+		}
+		cmd.Env = env
+	}
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintln(stderr, "vanta build --native: go build failed")
+		keep := filepath.Join(filepath.Dir(absOut(out)), filepath.Base(out)+".native.go")
+		os.WriteFile(keep, []byte(src), 0644)
+		fmt.Fprintf(stderr, "generated Go source kept at %s\n", keep)
+		if !keepNative {
+			os.RemoveAll(dir)
+		}
+		return 1
+	}
+	if !keepNative {
+		os.RemoveAll(dir)
+	}
+	fmt.Fprintf(stdout, "built %s (%s, native)\n", out, file)
+	return 0
+}
+
+// cmdBuildOpt compiles Vanta directly to zero-GC C11 and optimizes via Clang/LLVM -O3.
+func cmdBuildOpt(args []string, stdout, stderr io.Writer) int {
+	var file, out string
+	var opts optBuildOpts
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--debug" || a == "-g" {
+			opts.Debug = true
+			continue
+		}
+		if a == "--lib" {
+			opts.Lib = true
+			continue
+		}
+		if a == "--freestanding" || a == "--no-libc" {
+			opts.Freestanding = true
+			continue
+		}
+		if a == "-o" && i+1 < len(args) {
+			out = args[i+1]
+			i++
+			continue
+		}
+		if file == "" {
+			file = a
+		}
+	}
+	if file == "" {
+		fmt.Fprint(stderr, "vanta build --opt: missing file\n\nUsage: vanta build --opt [--debug|--lib|--freestanding] <file.vanta> [-o <out>]\n")
+		return 2
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		fmt.Fprintln(stderr, "vanta build --opt:", err)
+		return 1
+	}
+	if out == "" {
+		base := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+		if opts.Freestanding {
+			out = base + ".o"
+		} else if opts.Lib {
+			out = "lib" + base + ".a"
+		} else {
+			out = base
+		}
+	}
+	if err := compileOptArtifact(string(data), file, absOut(out), opts); err != nil {
+		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), string(data)))
+		return 1
+	}
+	mode := "opt/LLVM"
+	if opts.Freestanding {
+		mode = "opt/LLVM freestanding (zero-libc) + .h"
+	} else if opts.Lib {
+		mode = "opt/LLVM C-ABI library + .h"
+	} else if opts.Debug {
+		mode = "opt/LLVM + DWARF debug"
+	}
+	fmt.Fprintf(stdout, "built %s (%s, %s)\n", out, file, mode)
+	return 0
+}
+
+func absOut(out string) string {
+	if filepath.IsAbs(out) {
+		return out
+	}
+	if abs, err := filepath.Abs(out); err == nil {
+		return abs
+	}
+	return out
+}

@@ -1,0 +1,18 @@
+// concurrent.vt — fibers + channels.
+// Run: vanta run examples/concurrent.vt
+
+fn sum_range(ch, lo: int, hi: int) {
+    let mut s = 0
+    for i in lo..hi { s += i }
+    ch <- s
+}
+
+let ch = chan[int](4)
+spawn { sum_range(ch, 0, 250) }
+spawn { sum_range(ch, 250, 500) }
+spawn { sum_range(ch, 500, 750) }
+spawn { sum_range(ch, 750, 1000) }
+
+let mut total = 0
+for _ in 0..4 { total += <-ch }
+print(total)   // 499500

@@ -1,0 +1,27 @@
+// http_server.vt — HTTP server + client in one program.
+// Run: vanta run examples/http_server.vt
+
+import "http"
+import "re"
+
+let srv = http.listen("127.0.0.1:0", fn(req) {
+    if req.path == "/hello" {
+        return "hello from vanta"
+    }
+    if re.match("^/square/([0-9]+)$", req.path) {
+        let n = int(re.find("([0-9]+)", req.path))
+        return http.response(200, "${n * n}")
+    }
+    return http.response(404, "not found: ${req.path}")
+})
+
+let base = "http://" + srv.addr()
+let r1 = http.get(base + "/hello")
+print(r1.status, r1.body)
+let r2 = http.get(base + "/square/9")
+print(r2.status, r2.body)
+let r3 = http.post(base + "/hello", "ignored")
+print(r3.status, r3.body)
+let r4 = http.get(base + "/missing")
+print(r4.status, r4.body)
+srv.close()

@@ -1,0 +1,24 @@
+// numeric.vt — bigint, decimal, and typed arrays.
+// Run: vanta run examples/numeric.vt
+
+import "array"
+
+// exact integers beyond int64
+let big = bigint("123456789012345678901234567890")
+print(big + 10)
+let mut fact = bigint(1)
+for i in 2..21 { fact *= bigint(i) }
+print(fact)
+
+// exact decimals (no float surprises)
+let price = decimal("19.99")
+print(price * 2 + 1)
+print(decimal("0.1") + decimal("0.2"))
+
+// typed arrays
+let scores = array.i64([10, 20, 30, 40])
+scores.push(50)
+print(scores.sum(), scores.max())
+let weights = array.f64([1.5, 2.5, 3.0])
+print(weights.sum())
+print(array.u8([255, 256]).to_list())

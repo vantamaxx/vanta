@@ -1,0 +1,6 @@
+// Run: vanta run examples/project/main.vt   (or: vanta test examples/project)
+
+import "lib/mathx"
+
+print(mathx.add(2, 3))
+print(mathx.square(9))

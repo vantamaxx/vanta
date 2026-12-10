@@ -1,0 +1,22 @@
+// ownership.vt — deterministic destruction (drop) + tail recursion.
+// Run: vanta run examples/ownership.vt
+
+struct File { name: string }
+impl File {
+    fn drop(self) { print("closed ${self.name}") }
+}
+
+fn work() -> File {
+    let f = File(name: "data.txt")
+    { let tmp = File(name: "tmp.txt") print("using ${tmp.name}") }
+    return f
+}
+
+let report = work()
+print("processing ${report.name}")
+
+fn countdown(n: int, acc: int) -> int {
+    if n == 0 { return acc }
+    return countdown(n - 1, acc + n)
+}
+print(countdown(100000, 0))

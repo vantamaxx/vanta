@@ -1,0 +1,32 @@
+// hello.vt — a tour in 30 lines. Run: vanta run examples/hello.vt
+
+let name = "world"
+print("hello ${name}!")
+
+// immutable by default; `mut` opts into mutation
+let mut count = 0
+count += 1
+print("count = ${count}")
+
+// functions, optional type annotations, implicit trailing return
+fn fib(n: int) -> int {
+    if n < 2 { return n }
+    fib(n - 1) + fib(n - 2)
+}
+print("fib(20) = ${fib(20)}")
+
+// comprehensions, pipes, ranges
+let evens = [x * x for x in 0..10 if x % 2 == 0]
+print(evens)
+print(evens |> map(fn(x) => x + 1) |> sum())
+
+// pattern matching
+fn describe(x) {
+    return match x {
+        0 => "zero",
+        1 | 2 => "tiny",
+        n if n > 100 => "huge",
+        _ => "regular",
+    }
+}
+print(describe(0), describe(2), describe(42), describe(101))

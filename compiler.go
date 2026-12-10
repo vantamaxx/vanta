@@ -1,0 +1,2044 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// ---------- Opcodes ----------
+
+type Opcode byte
+
+const (
+	OpConstant Opcode = iota
+	OpNil
+	OpTrue
+	OpFalse
+	OpPop
+	OpDup
+	OpSlide // arg=n: remove n values below top, keeping top
+	OpGetLocal
+	OpSetLocal
+	OpGetGlobal
+	OpSetGlobal
+	OpDefineGlobal
+	OpGetUpvalue
+	OpSetUpvalue
+	OpCloseUpvalue // arg=slot index in current frame
+	OpEqual
+	OpGreater
+	OpLess
+	OpGreaterEq
+	OpLessEq
+	OpAdd
+	OpSubtract
+	OpMultiply
+	OpDivide
+	OpModulo
+	OpPower
+	OpNot
+	OpNegate
+	OpToBool
+	OpJump
+	OpJumpIfFalse // pops condition
+	OpJumpIfTrue  // pops condition
+	OpLoop
+	OpCall            // arg=argc
+	OpCallMethod      // arg=name const idx; stack: recv, args...
+	OpCallStructNames // arg=const idx of []string arg names; stack: callee, args...
+	OpClosure         // arg=const idx of *VMFunction; followed by upvalue descriptor instrs
+	OpReturn
+	OpBuildList // arg=n
+	OpBuildMap  // arg=npairs
+	OpIndex
+	OpSetIndex
+	OpGetField    // arg=name const idx
+	OpSetField    // arg=name const idx
+	OpGetFieldIdx // arg=field index (positional struct pattern)
+	OpSlice
+	OpLen
+	OpIn
+	OpSend
+	OpRecv
+	OpImportStd    // arg=const idx of module name string; pushes module
+	OpImportModule // arg=module idx in Program.Modules; pushes nil or runs module frame
+	OpFinishImport // arg=module idx in Program.Modules; pops placeholder, pushes *VModule
+	OpStructType   // arg=const idx of *StructTypeVal; pushes it
+	OpPushHandler  // arg=catch ip (absolute)
+	OpPopHandler
+	OpThrow
+	OpRethrow             // pops value, panics VantaError{Val}
+	OpJumpIfNone          // peek: jump if nil or none-option (no pop)
+	OpJumpIfNotSome       // peek
+	OpJumpIfNotOk         // peek
+	OpJumpIfNotErr        // peek
+	OpJumpIfNotList       // peek
+	OpJumpIfNotStructName // peek; arg=const idx of struct name
+	OpUnwrapSome
+	OpUnwrapOk
+	OpUnwrapErr
+	OpUnwrapOpt    // pop: some(v)->v, none-option->nil, other->itself
+	OpUpvalLocal   // pseudo: descriptor after OpClosure
+	OpUpvalUpvalue // pseudo: descriptor after OpClosure
+	OpPick         // arg=distance from top (0=top); pushes copy
+	OpSpawn        // pops closure, pushes fiber
+	OpCloseKeep    // close upvalues >= slot, no pop (keep-value paths)
+	OpJumpIfRet    // peek: jump if *VReturnSignal
+	OpUnwrapRet    // pop signal, push payload (else push value unchanged)
+	OpSwap         // swap top two stack values
+	OpBitAnd
+	OpBitOr
+	OpBitXor
+	OpShl
+	OpShr
+	OpBitNot
+	OpDeferPush      // arg=argc; pops callee+args into current frame's defer stack
+	OpMakeIter       // pop collection, push iterator
+	OpIterNext       // pop iterator, push option(next)
+	OpYield          // pop value, yield to generator consumer
+	OpDropPop        // pop; if drop-struct and unreachable, call drop()
+	OpClone          // clone fixed-size arrays (value semantics), else identity
+	OpToFixedArray   // arg=(len<<2)|kindCode; convert list/array/bytes to fixed array
+	OpTailCall       // arg=argc; tail-call replacing current frame
+	OpEnumType       // arg=const idx of *EnumTypeVal; pushes it
+	OpIsEnum         // peek; arg=const idx of "Enum.Variant"; pushes bool
+	OpEnumFieldIdx   // pop *VEnumVal, push Fields[arg]
+	OpBuildTuple     // arg=count; pops count elems, pushes *VTuple
+	OpTupleElem      // pop *VTuple or *VList, push Elems[arg]
+	OpJumpIfNotTuple // peek; jump if not *VTuple
+	OpTryProp        // peek/pop Result or Option; unwrap or early return
+	OpMakeLocalRef   // arg=(slot<<1)|mut; push *VRef to local slot
+	OpMakeUpvalRef   // arg=(idx<<1)|mut; push *VRef to upvalue
+	OpMakeGlobalRef  // arg=(gidx<<1)|mut; push *VRef to global slot
+	OpMakeCellRef    // arg=mut; pop val, push *VRef cell
+	OpDeref          // pop *VRef, push dereferenced value
+	OpStoreRef       // pop val, pop *VRef, store val, push val
+)
+
+// ---------- Program ----------
+
+type ExportRef struct {
+	Name string
+	Idx  int
+}
+
+type ModuleInfo struct {
+	Name    string
+	Proto   *VMFunction
+	Exports []ExportRef
+}
+
+type Program struct {
+	HasSpawn     bool
+	Script       *VMFunction
+	Globals      []string
+	Methods      map[string]map[string]*VMFunction
+	Modules      []ModuleInfo
+	StructFields map[string][]string
+
+	globalIdx   map[string]int
+	moduleCache map[string]int
+}
+
+func (p *Program) internGlobal(name string) int {
+	if p.globalIdx == nil {
+		p.globalIdx = map[string]int{}
+		for i, n := range p.Globals {
+			p.globalIdx[n] = i
+		}
+	}
+	if idx, ok := p.globalIdx[name]; ok {
+		return idx
+	}
+	idx := len(p.Globals)
+	p.Globals = append(p.Globals, name)
+	p.globalIdx[name] = idx
+	return idx
+}
+
+func (p *Program) rebuildIndexes() {
+	p.globalIdx = map[string]int{}
+	for i, n := range p.Globals {
+		p.globalIdx[n] = i
+	}
+}
+
+// ---------- Compiler ----------
+
+type Local struct {
+	Name     string
+	Depth    int // -1 = declared but not yet initialized
+	Captured bool
+}
+
+type UpvalueDesc struct {
+	Index   int
+	IsLocal bool
+}
+
+// finallyCtx tracks an enclosing try/finally for inlining on exit paths.
+type finallyCtx struct {
+	stmts      []Stmt
+	popHandler bool
+	localCount int
+	scopeDepth int
+}
+
+type loopCtx struct {
+	startIP    int
+	entryCount int // len(locals) before loop scope
+	bodyCount  int // len(locals) at body start
+	breaks     []int
+	continues  []int // for-loops: jumps to increment block (patched later)
+	isFor      bool
+	scopeDepth int
+}
+
+type compileError struct{ msg string }
+
+func (e compileError) Error() string { return e.msg }
+
+const (
+	fnScript = iota
+	fnFunction
+)
+
+type Compiler struct {
+	program       *Program
+	enclosing     *Compiler
+	function      *VMFunction
+	fnType        int
+	locals        []Local
+	upvalues      []UpvalueDesc
+	scopeDepth    int
+	maxLocals     int
+	loops         []*loopCtx
+	finallyStack  []finallyCtx
+	matchDepth    int    // >0 inside compiler-generated match wrappers
+	prefix        string // module global-name prefix ("" for main)
+	constInts     map[string]int
+	constFns      map[string]*FnDecl
+	file          string
+	dir           string
+	isTop         bool // script compiler (main or module)
+	exports       []ExportRef
+	curRequires   []Expr
+	curEnsures    []Expr
+	curFnName     string
+	ensResultSlot int
+}
+
+func newCompiler(p *Program, enclosing *Compiler, fnType int, name string, span Span, prefix, file, dir string) *Compiler {
+	ci := map[string]int{}
+	cf := map[string]*FnDecl{}
+	if enclosing != nil {
+		ci = enclosing.constInts
+		cf = enclosing.constFns
+	}
+	return &Compiler{
+		constInts: ci,
+		constFns:  cf,
+		program:   p, enclosing: enclosing, fnType: fnType,
+		function: &VMFunction{Name: name, Span: span, Chunk: &Chunk{}},
+		prefix:   prefix, file: file, dir: dir,
+	}
+}
+
+func (c *Compiler) chunk() *Chunk { return c.function.Chunk }
+func (c *Compiler) here() int     { return len(c.chunk().Code) }
+
+func (c *Compiler) emit(op Opcode, arg int, span Span) int {
+	ip := len(c.chunk().Code)
+	c.chunk().Code = append(c.chunk().Code, Instr{Op: op, Arg: arg})
+	line := span.Line
+	c.chunk().Lines = append(c.chunk().Lines, line)
+	return ip
+}
+
+func (c *Compiler) emitAt(op Opcode, arg, line int) int {
+	ip := len(c.chunk().Code)
+	c.chunk().Code = append(c.chunk().Code, Instr{Op: op, Arg: arg})
+	c.chunk().Lines = append(c.chunk().Lines, line)
+	return ip
+}
+
+func (c *Compiler) makeConstant(v Value) int {
+	c.chunk().Constants = append(c.chunk().Constants, v)
+	return len(c.chunk().Constants) - 1
+}
+
+func (c *Compiler) nameConstant(s string) int { return c.makeConstant(s) }
+func (c *Compiler) globalIndex(name string) int {
+	return c.program.internGlobal(c.prefix + name)
+}
+
+func (c *Compiler) fail(span Span, format string, args ...interface{}) {
+	panic(compileError{fmt.Sprintf("%s: %s", span.String(), fmt.Sprintf(format, args...))})
+}
+
+func (c *Compiler) patchJump(at int) {
+	// jump target = current ip; offset relative to instruction after the jump
+	c.chunk().Code[at].Arg = c.here() - (at + 1)
+}
+
+func (c *Compiler) emitJump(op Opcode, span Span) int {
+	return c.emit(op, 0, span)
+}
+
+func (c *Compiler) emitLoop(start int, span Span) {
+	// offset back to start: ip after this instr - start
+	off := c.here() - start + 1
+	c.emit(OpLoop, off, span)
+}
+
+// ----- scopes & locals -----
+
+func (c *Compiler) beginScope() { c.scopeDepth++ }
+
+type scopedLocal struct{ idx int }
+
+func (c *Compiler) addLocal(name string) int {
+	c.locals = append(c.locals, Local{Name: name, Depth: -1})
+	if len(c.locals) > c.maxLocals {
+		c.maxLocals = len(c.locals)
+	}
+	return len(c.locals) - 1
+}
+
+func (c *Compiler) markInitialized(slot int) {
+	c.locals[slot].Depth = c.scopeDepth
+}
+
+// defineVarFromStack completes a declaration whose value is already on the stack.
+// For locals: marks slot initialized. For globals: emits OpDefineGlobal (pops).
+func (c *Compiler) defineVarFromStack(name string, slot int, span Span) {
+	if c.scopeDepth > 0 {
+		c.locals[slot].Depth = c.scopeDepth
+		return
+	}
+	idx := c.globalIndex(name)
+	c.emit(OpDefineGlobal, idx, span)
+	if c.isTop && c.prefix != "" {
+		c.exports = append(c.exports, ExportRef{Name: name, Idx: idx})
+	}
+}
+
+// declareVar reserves a slot (locals) or does nothing (globals); returns slot or -1.
+func (c *Compiler) declareVar(name string) int {
+	if c.scopeDepth == 0 {
+		return -1
+	}
+	return c.addLocal(name)
+}
+
+func (c *Compiler) endScope(span Span) {
+	c.scopeDepth--
+	for len(c.locals) > 0 && c.locals[len(c.locals)-1].Depth > c.scopeDepth {
+		top := len(c.locals) - 1
+		if c.locals[top].Captured {
+			c.emit(OpCloseUpvalue, top, span)
+		} else {
+			c.emit(OpDropPop, 0, span)
+		}
+		c.locals = c.locals[:top]
+	}
+}
+
+// endScopeKeepValue pops the current scope's locals but keeps the value on top.
+func (c *Compiler) endScopeKeepValue(span Span) {
+	n := 0
+	for idx := len(c.locals) - 1; idx >= 0; idx-- {
+		if c.locals[idx].Depth == c.scopeDepth {
+			n++
+			if c.locals[idx].Captured {
+				c.emit(OpCloseKeep, idx, span)
+			}
+		} else if c.locals[idx].Depth < c.scopeDepth {
+			break
+		}
+	}
+	if n > 0 {
+		c.emit(OpSlide, n, span)
+	}
+	for len(c.locals) > 0 && c.locals[len(c.locals)-1].Depth >= c.scopeDepth {
+		c.locals = c.locals[:len(c.locals)-1]
+	}
+	c.scopeDepth--
+}
+
+func (c *Compiler) popLocalsAbove(count int, span Span) {
+	for i := len(c.locals) - 1; i >= count; i-- {
+		if c.locals[i].Captured {
+			c.emit(OpCloseUpvalue, i, span)
+		} else {
+			c.emit(OpDropPop, 0, span)
+		}
+	}
+}
+
+func resolveLocalIn(c *Compiler, name string) (int, bool) {
+	for i := len(c.locals) - 1; i >= 0; i-- {
+		if c.locals[i].Name == name {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func (c *Compiler) resolveLocal(name string, span Span) (int, bool) {
+	slot, ok := resolveLocalIn(c, name)
+	if !ok {
+		return -1, false
+	}
+	if c.locals[slot].Depth == -1 {
+		c.fail(span, "can't read local variable '%s' in its own initializer", name)
+	}
+	return slot, true
+}
+
+func (c *Compiler) addUpvalue(index int, isLocal bool) int {
+	for i, u := range c.upvalues {
+		if u.Index == index && u.IsLocal == isLocal {
+			return i
+		}
+	}
+	c.upvalues = append(c.upvalues, UpvalueDesc{Index: index, IsLocal: isLocal})
+	return len(c.upvalues) - 1
+}
+
+func (c *Compiler) resolveUpvalue(name string) (int, bool) {
+	if c.enclosing == nil {
+		return -1, false
+	}
+	if slot, ok := resolveLocalIn(c.enclosing, name); ok {
+		c.enclosing.locals[slot].Captured = true
+		return c.addUpvalue(slot, true), true
+	}
+	if idx, ok := c.enclosing.resolveUpvalue(name); ok {
+		return c.addUpvalue(idx, false), true
+	}
+	return -1, false
+}
+
+// ----- variable access -----
+
+func (c *Compiler) emitGetVar(name string, span Span) {
+	if slot, ok := c.resolveLocal(name, span); ok {
+		c.emit(OpGetLocal, slot, span)
+		return
+	}
+	if idx, ok := c.resolveUpvalue(name); ok {
+		c.emit(OpGetUpvalue, idx, span)
+		return
+	}
+	c.emit(OpGetGlobal, c.globalIndex(name), span)
+}
+
+func (c *Compiler) emitSetVar(name string, span Span) {
+	if slot, ok := c.resolveLocal(name, span); ok {
+		c.emit(OpSetLocal, slot, span)
+		return
+	}
+	if idx, ok := c.resolveUpvalue(name); ok {
+		c.emit(OpSetUpvalue, idx, span)
+		return
+	}
+	c.emit(OpSetGlobal, c.globalIndex(name), span)
+}
+
+// ----- function compilation -----
+
+func (c *Compiler) compileFunction(params []string, body []Stmt, name string, span Span) *VMFunction {
+	return c.compileFunctionMode(params, body, name, span, 0)
+}
+
+func (c *Compiler) compileFunctionContracts(params []string, body []Stmt, name string, span Span, reqs, enss []Expr) *VMFunction {
+	child := newCompiler(c.program, c, fnFunction, name, span, c.prefix, c.file, c.dir)
+	child.curRequires = reqs
+	child.curEnsures = enss
+	child.curFnName = name
+	child.ensResultSlot = -1
+	child.beginScope()
+	child.addLocal("") // slot 0
+	child.locals[0].Depth = child.scopeDepth
+	for _, pn := range params {
+		slot := child.addLocal(pn)
+		child.locals[slot].Depth = child.scopeDepth
+	}
+	if len(enss) > 0 {
+		slot := child.addLocal("result")
+		child.locals[slot].Depth = child.scopeDepth
+		child.ensResultSlot = slot
+		child.emit(OpNil, 0, span)
+	}
+	child.function.NumParams = len(params)
+	child.function.IsGenerator = ContainsYield(body)
+	for _, req := range reqs {
+		child.emitContractCheck(req, "requires")
+	}
+	child.compileFnBody(body)
+	return child.finish()
+}
+
+func (c *Compiler) emitContractCheck(cond Expr, kind string) {
+	sp := cond.GetSpan()
+	c.compileExpr(cond)
+	okJmp := c.emitJump(OpJumpIfTrue, sp)
+	msg := fmt.Sprintf("contract violation in %s: %s failed: %s", c.curFnName, kind, contractExprText(cond))
+	c.emit(OpConstant, c.makeConstant(msg), sp)
+	c.emit(OpThrow, 0, sp)
+	c.patchJump(okJmp)
+}
+
+func (c *Compiler) emitEnsuresChecks(span Span) {
+	if len(c.curEnsures) == 0 || c.ensResultSlot < 0 {
+		return
+	}
+	c.emit(OpSetLocal, c.ensResultSlot, span)
+	c.emit(OpPop, 0, span)
+	for _, ens := range c.curEnsures {
+		c.emitContractCheck(ens, "ensures")
+	}
+	c.emit(OpGetLocal, c.ensResultSlot, span)
+}
+
+func (c *Compiler) compileFunctionMode(params []string, body []Stmt, name string, span Span, matchDepth int) *VMFunction {
+	child := newCompiler(c.program, c, fnFunction, name, span, c.prefix, c.file, c.dir)
+	child.matchDepth = matchDepth
+	child.beginScope()
+	child.addLocal("") // slot 0
+	child.locals[0].Depth = child.scopeDepth
+	for _, pn := range params {
+		slot := child.addLocal(pn)
+		child.locals[slot].Depth = child.scopeDepth
+	}
+	child.function.NumParams = len(params)
+	child.function.IsGenerator = ContainsYield(body)
+	child.compileFnBody(body)
+	return child.finish()
+}
+
+func (c *Compiler) compileFnBody(stmts []Stmt) {
+	if len(stmts) == 0 {
+		c.emit(OpNil, 0, Span{File: c.file})
+		c.emitEnsuresChecks(Span{File: c.file})
+		c.emit(OpReturn, 0, Span{File: c.file})
+		return
+	}
+	for i, st := range stmts {
+		last := i == len(stmts)-1
+		if last {
+			if es, ok := st.(*ExprStmt); ok {
+				c.compileExpr(es.Expr)
+				c.emitEnsuresChecks(st.GetSpan())
+				c.emit(OpReturn, 0, st.GetSpan())
+				return
+			}
+			c.compileStmt(st)
+			c.emit(OpNil, 0, st.GetSpan())
+			c.emitEnsuresChecks(st.GetSpan())
+			c.emit(OpReturn, 0, st.GetSpan())
+			return
+		}
+		c.compileStmt(st)
+	}
+}
+
+// finish stamps upvalue info and returns the proto. Caller emits OpClosure +
+// descriptor pseudo-instructions from proto.UpvalueDescs.
+func (c *Compiler) finish() *VMFunction {
+	c.function.Locals = c.maxLocals
+	c.function.UpvalueDescs = append([]UpvalueDesc{}, c.upvalues...)
+	c.function.UpvalCnt = len(c.upvalues)
+	return c.function
+}
+
+func (c *Compiler) emitClosure(fn *VMFunction, span Span) {
+	c.emit(OpClosure, c.makeConstant(fn), span)
+	for _, u := range fn.UpvalueDescs {
+		if u.IsLocal {
+			c.emit(OpUpvalLocal, u.Index, span)
+		} else {
+			c.emit(OpUpvalUpvalue, u.Index, span)
+		}
+	}
+}
+
+// ----- top-level entry -----
+
+func CompileProgram(prog []Stmt, file, dir string) (result *Program, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if ce, ok := r.(compileError); ok {
+				err = ce
+				result = nil
+				return
+			}
+			panic(r)
+		}
+	}()
+	p := &Program{
+		Methods:      map[string]map[string]*VMFunction{},
+		StructFields: map[string][]string{},
+		moduleCache:  map[string]int{},
+	}
+	for name := range builtinValues() {
+		p.internGlobal(name)
+	}
+	p.internGlobal("args")
+	c := newCompiler(p, nil, fnScript, "", Span{File: file}, "", file, dir)
+	c.isTop = true
+	c.locals = append(c.locals, Local{Name: "", Depth: 0}) // slot 0 = script closure
+	for _, st := range prog {
+		c.compileStmt(st)
+	}
+	c.emit(OpNil, 0, Span{File: file})
+	c.emit(OpReturn, 0, Span{File: file})
+	p.Script = c.finish()
+	return p, nil
+}
+
+func aliasForImport(path, alias string) string {
+	if alias != "" {
+		return alias
+	}
+	base := filepath.Base(path)
+	a := strings.TrimSuffix(base, filepath.Ext(base))
+	if a == "" || a == "." {
+		return "mod"
+	}
+	return a
+}
+
+// compileModuleFile compiles an imported file as a module; returns module index.
+func (p *Program) compileModuleFile(absPath string) (int, error) {
+	if idx, ok := p.moduleCache[absPath]; ok {
+		return idx, nil
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return -1, err
+	}
+	prog, err := ParseSource(string(data), absPath)
+	if err != nil {
+		return -1, err
+	}
+	id := len(p.Modules)
+	prefix := fmt.Sprintf("m%d:", id)
+	p.Modules = append(p.Modules, ModuleInfo{Name: filepath.Base(absPath)})
+	p.moduleCache[absPath] = id
+	c := newCompiler(p, nil, fnScript, "", Span{File: absPath}, prefix, absPath, filepath.Dir(absPath))
+	c.isTop = true
+	c.locals = append(c.locals, Local{Name: "", Depth: 0}) // slot 0 = script closure
+	func() {
+		defer func() {
+			// compileErrors propagate via panic to CompileProgram's recover
+		}()
+		for _, st := range prog {
+			c.compileStmt(st)
+		}
+		c.emit(OpNil, 0, Span{File: absPath})
+		c.emit(OpReturn, 0, Span{File: absPath})
+		proto := c.finish()
+		p.Modules[id].Proto = proto
+		p.Modules[id].Exports = c.exports
+	}()
+	return id, nil
+}
+
+// ---------- Statements ----------
+
+func (c *Compiler) compileStmts(stmts []Stmt) {
+	for _, st := range stmts {
+		c.compileStmt(st)
+	}
+}
+
+// compileStmtsValue compiles stmts leaving exactly one value on the stack:
+// the trailing expression's value, or nil.
+func (c *Compiler) compileStmtsValue(stmts []Stmt, span Span) {
+	if len(stmts) == 0 {
+		c.emit(OpNil, 0, span)
+		return
+	}
+	for i, st := range stmts {
+		last := i == len(stmts)-1
+		if last {
+			if es, ok := st.(*ExprStmt); ok {
+				c.compileExpr(es.Expr)
+				return
+			}
+			c.compileStmt(st)
+			c.emit(OpNil, 0, span)
+			return
+		}
+		c.compileStmt(st)
+	}
+}
+
+// emitFinallyInline emits inline copies of enclosing finally blocks
+// (innermost first) for return/break/continue exit paths.
+func (c *Compiler) emitFinallyInline(span Span) {
+	if len(c.finallyStack) == 0 {
+		return
+	}
+	savedStack := append([]finallyCtx{}, c.finallyStack...)
+	savedLocals := append([]Local{}, c.locals...)
+	savedDepth := c.scopeDepth
+	for i := len(savedStack) - 1; i >= 0; i-- {
+		fc := savedStack[i]
+		c.finallyStack = append([]finallyCtx{}, savedStack[:i]...)
+		if fc.popHandler {
+			c.emit(OpPopHandler, 0, span)
+		}
+		c.locals = append([]Local{}, savedLocals[:fc.localCount]...)
+		c.scopeDepth = fc.scopeDepth
+		c.compileFinallyBlock(fc.stmts, span)
+		c.locals = append([]Local{}, savedLocals...)
+		c.scopeDepth = savedDepth
+	}
+	c.locals = savedLocals
+	c.scopeDepth = savedDepth
+	c.finallyStack = savedStack
+}
+
+func (c *Compiler) compileStmt(st Stmt) {
+	span := st.GetSpan()
+	switch d := st.(type) {
+	case *ExprStmt:
+		c.compileExpr(d.Expr)
+		c.emit(OpPop, 0, span)
+	case *LetStmt:
+		slot := c.declareVar(d.Name)
+		if d.Value != nil {
+			c.compileExpr(d.Value)
+		} else {
+			c.emit(OpNil, 0, span)
+		}
+		if d.Type != nil && d.Type.Kind == TypFixedArray {
+			c.emit(OpToFixedArray, c.fixedArrayArg(d.Type), span)
+		} else {
+			c.emit(OpClone, 0, span)
+		}
+		if d.Const {
+			if il, ok := d.Value.(*IntLit); ok {
+				c.constInts[d.Name] = int(il.Val)
+			}
+			if ue, ok := d.Value.(*UnaryExpr); ok && ue.Op == "-" {
+				if il, ok2 := ue.Expr.(*IntLit); ok2 {
+					c.constInts[d.Name] = -int(il.Val)
+				}
+			}
+		}
+		c.defineVarFromStack(d.Name, slot, span)
+	case *LetTupleStmt:
+		tmpName := fmt.Sprintf("__tup_%d_%d", span.Line, span.Col)
+		tmpSlot := c.declareVar(tmpName)
+		c.compileExpr(d.Value)
+		c.defineVarFromStack(tmpName, tmpSlot, span)
+		for i, name := range d.Names {
+			if name == "_" {
+				continue
+			}
+			slot := c.declareVar(name)
+			c.emitGetVar(tmpName, span)
+			c.emit(OpTupleElem, i, span)
+			c.emit(OpClone, 0, span)
+			c.defineVarFromStack(name, slot, span)
+		}
+	case *FnDecl:
+		if d.Const {
+			if c.constFns == nil {
+				c.constFns = map[string]*FnDecl{}
+			}
+			c.constFns[d.Name] = d
+		}
+		params := make([]string, len(d.Params))
+		for i, p := range d.Params {
+			params[i] = p.Name
+		}
+		slot := c.declareVar(d.Name)
+		fn := c.compileFunctionContracts(params, d.Body, d.Name, span, d.Requires, d.Ensures)
+		fn.Memo = d.Memo
+		if d.Extern && d.Body == nil {
+			fn.ExternNoBody = true
+		}
+		c.emitClosure(fn, span)
+		c.defineVarFromStack(d.Name, slot, span)
+	case *StructDecl:
+		fields := make([]string, len(d.Fields))
+		for i, f := range d.Fields {
+			fields[i] = f.Name
+		}
+		c.program.StructFields[d.Name] = fields
+		proto := &StructTypeVal{Name: d.Name, Fields: fields, FieldIdx: map[string]int{}}
+		for i, fn := range fields {
+			proto.FieldIdx[fn] = i
+		}
+		slot := c.declareVar(d.Name)
+		c.emit(OpStructType, c.makeConstant(proto), span)
+		c.defineVarFromStack(d.Name, slot, span)
+	case *EnumDecl:
+		et := &EnumTypeVal{Name: d.Name, VariantArity: map[string]int{}}
+		for _, v := range d.Variants {
+			et.Variants = append(et.Variants, v.Name)
+			et.VariantArity[v.Name] = len(v.Fields)
+		}
+		slot := c.declareVar(d.Name)
+		c.emit(OpEnumType, c.makeConstant(et), span)
+		c.defineVarFromStack(d.Name, slot, span)
+	case *InterfaceDecl:
+		// erased at runtime; conformance is checked statically
+	case *ImplDecl:
+		if c.program.Methods[d.TypeName] == nil {
+			c.program.Methods[d.TypeName] = map[string]*VMFunction{}
+		}
+		for _, m := range d.Methods {
+			params := make([]string, len(m.Params))
+			for i, p := range m.Params {
+				params[i] = p.Name
+			}
+			fn := c.compileFunctionContracts(params, m.Body, m.Name, m.GetSpan(), m.Requires, m.Ensures)
+			c.program.Methods[d.TypeName][m.Name] = fn
+		}
+	case *ImportStmt:
+		c.compileImport(d, span)
+	case *ReturnStmt:
+		if c.fnType == fnScript {
+			c.fail(span, "'return' outside a function")
+		}
+		// tail-call optimization: plain-callee calls in tail position
+		// replace the current frame instead of growing the stack
+		if ce, ok := d.Value.(*CallExpr); ok {
+			_, isField := ce.Fn.(*FieldExpr)
+			hasNamed := false
+			for _, n := range ce.ArgNames {
+				if n != "" {
+					hasNamed = true
+				}
+			}
+			if !isField && !hasNamed && len(c.curEnsures) == 0 && !c.function.Memo {
+				c.compileExpr(ce.Fn)
+				for _, a := range ce.Args {
+					c.compileExpr(a)
+					c.emit(OpClone, 0, span)
+				}
+				c.emitFinallyInline(span)
+				c.emit(OpTailCall, len(ce.Args), span)
+				return
+			}
+		}
+		if d.Value != nil {
+			c.compileExpr(d.Value)
+		} else {
+			c.emit(OpNil, 0, span)
+		}
+		c.emit(OpClone, 0, span)
+		c.emitEnsuresChecks(span)
+		c.emitFinallyInline(span)
+		c.emit(OpReturn, 0, span)
+	case *WhileStmt:
+		c.compileWhile(d, span)
+	case *ForStmt:
+		c.compileFor(d, span)
+	case *BreakStmt:
+		if len(c.loops) == 0 {
+			c.fail(span, "'break' outside a loop")
+		}
+		ctx := c.loops[len(c.loops)-1]
+		c.emitFinallyInline(span)
+		c.popLocalsAbove(ctx.entryCount, span)
+		j := c.emitJump(OpJump, span)
+		ctx.breaks = append(ctx.breaks, j)
+	case *ContinueStmt:
+		if len(c.loops) == 0 {
+			c.fail(span, "'continue' outside a loop")
+		}
+		ctx := c.loops[len(c.loops)-1]
+		c.emitFinallyInline(span)
+		c.popLocalsAbove(ctx.bodyCount, span)
+		if ctx.isFor {
+			j := c.emitJump(OpJump, span)
+			ctx.continues = append(ctx.continues, j)
+		} else {
+			c.emitLoop(ctx.startIP, span)
+		}
+	case *UnsafeStmt:
+		c.beginScope()
+		c.compileStmts(d.Body)
+		c.endScope(span)
+	case *YieldStmt:
+		c.compileExpr(d.Value)
+		c.emit(OpYield, 0, span)
+	case *DeferStmt:
+		c.compileDefer(d, span)
+	case *ThrowStmt:
+		c.compileExpr(d.Value)
+		c.emit(OpThrow, 0, span)
+	case *TryStmt:
+		c.compileTry(d, span)
+	case *BlockStmt:
+		c.beginScope()
+		c.compileStmts(d.Stmts)
+		c.endScope(span)
+	default:
+		c.fail(span, "internal error: unhandled statement %T", st)
+	}
+}
+
+func (c *Compiler) compileWhile(d *WhileStmt, span Span) {
+	start := c.here()
+	c.compileExpr(d.Cond)
+	exitJump := c.emitJump(OpJumpIfFalse, span)
+	entryCount := len(c.locals)
+	c.beginScope()
+	ctx := &loopCtx{startIP: start, entryCount: entryCount, bodyCount: len(c.locals), scopeDepth: c.scopeDepth}
+	c.loops = append(c.loops, ctx)
+	c.compileStmts(d.Body)
+	c.loops = c.loops[:len(c.loops)-1]
+	c.endScope(span)
+	c.emitLoop(start, span)
+	c.patchJump(exitJump)
+	for _, b := range ctx.breaks {
+		c.patchJump(b)
+	}
+}
+
+func (c *Compiler) compileFor(d *ForStmt, span Span) {
+	// Fast path: counting loop for  a..b / a..=b / range(a, b) — no list built.
+	if call, ok := d.Iter.(*CallExpr); ok {
+		if ve, ok := call.Fn.(*VarExpr); ok && len(call.Args) == 2 {
+			if ve.Name == "__range" || ve.Name == "range" {
+				c.compileRangeFor(d, call, false, span)
+				return
+			}
+			if ve.Name == "__range_incl" {
+				c.compileRangeFor(d, call, true, span)
+				return
+			}
+		}
+	}
+	entryCount := len(c.locals)
+	c.beginScope()
+	collSlot := c.addLocal("__coll")
+	c.compileExpr(d.Iter)
+	c.locals[collSlot].Depth = c.scopeDepth
+	iterSlot := c.addLocal("__it")
+	c.emit(OpGetLocal, collSlot, span)
+	c.emit(OpMakeIter, 0, span)
+	c.locals[iterSlot].Depth = c.scopeDepth
+
+	start := c.here()
+	c.emit(OpGetLocal, iterSlot, span)
+	c.emit(OpIterNext, 0, span)
+	exitJump := c.emitJump(OpJumpIfNone, span)
+	// loop var lives in the per-iteration body scope so closures capture a
+	// fresh binding each iteration (closed by endScope below).
+	bodyCount := len(c.locals)
+	c.beginScope()
+	varSlot := c.addLocal(d.Var)
+	c.locals[varSlot].Depth = c.scopeDepth
+	// the unwrapped value lands directly in the var slot
+	c.emit(OpUnwrapOpt, 0, span)
+	ctx := &loopCtx{startIP: start, entryCount: entryCount, bodyCount: bodyCount, scopeDepth: c.scopeDepth, isFor: false}
+	c.loops = append(c.loops, ctx)
+	c.compileStmts(d.Body)
+	c.loops = c.loops[:len(c.loops)-1]
+	c.endScope(span)
+	c.emitLoop(start, span)
+	c.patchJump(exitJump)
+	c.emit(OpPop, 0, span) // discard the none option
+	c.endScope(span)
+	for _, b := range ctx.breaks {
+		c.patchJump(b)
+	}
+}
+
+// compileRangeFor compiles `for x in lo..hi` (or ..=) as a counting loop.
+func (c *Compiler) compileRangeFor(d *ForStmt, call *CallExpr, inclusive bool, span Span) {
+	entryCount := len(c.locals)
+	c.beginScope()
+	loSlot := c.addLocal("__lo")
+	c.compileExpr(call.Args[0])
+	c.locals[loSlot].Depth = c.scopeDepth
+	hiSlot := c.addLocal("__hi")
+	c.compileExpr(call.Args[1])
+	c.locals[hiSlot].Depth = c.scopeDepth
+	curSlot := c.addLocal("__cur")
+	c.emit(OpGetLocal, loSlot, span)
+	c.locals[curSlot].Depth = c.scopeDepth
+
+	start := c.here()
+	c.emit(OpGetLocal, curSlot, span)
+	c.emit(OpGetLocal, hiSlot, span)
+	if inclusive {
+		c.emit(OpLessEq, 0, span)
+	} else {
+		c.emit(OpLess, 0, span)
+	}
+	exitJump := c.emitJump(OpJumpIfFalse, span)
+	// loop var in the per-iteration body scope (fresh capture each iteration)
+	bodyCount := len(c.locals)
+	c.beginScope()
+	varSlot := c.addLocal(d.Var)
+	c.locals[varSlot].Depth = c.scopeDepth
+	// the counter value lands directly in the var slot
+	c.emit(OpGetLocal, curSlot, span)
+	ctx := &loopCtx{startIP: start, entryCount: entryCount, bodyCount: bodyCount, scopeDepth: c.scopeDepth, isFor: true}
+	c.loops = append(c.loops, ctx)
+	c.compileStmts(d.Body)
+	c.loops = c.loops[:len(c.loops)-1]
+	c.endScope(span)
+	for _, cj := range ctx.continues {
+		c.patchJump(cj)
+	}
+	c.emit(OpGetLocal, curSlot, span)
+	c.emit(OpConstant, c.makeConstant(int64(1)), span)
+	c.emit(OpAdd, 0, span)
+	c.emit(OpSetLocal, curSlot, span)
+	c.emit(OpPop, 0, span)
+	c.emitLoop(start, span)
+	c.patchJump(exitJump)
+	c.endScope(span)
+	for _, b := range ctx.breaks {
+		c.patchJump(b)
+	}
+}
+
+func (c *Compiler) compileFinallyBlock(stmts []Stmt, span Span) {
+	c.beginScope()
+	c.compileStmts(stmts)
+	c.endScope(span)
+}
+
+func (c *Compiler) compileTry(d *TryStmt, span Span) {
+	hasCatch := d.CatchBody != nil
+	hasFinally := d.Finally != nil
+	if !hasCatch && !hasFinally {
+		c.beginScope()
+		c.compileStmts(d.Body)
+		c.endScope(span)
+		return
+	}
+	entryLocals := len(c.locals)
+	entryDepth := c.scopeDepth
+	handlerPos := c.emit(OpPushHandler, 0, span)
+	c.beginScope()
+	if hasFinally {
+		c.finallyStack = append(c.finallyStack, finallyCtx{stmts: d.Finally, popHandler: true, localCount: entryLocals, scopeDepth: entryDepth})
+	}
+	c.compileStmts(d.Body)
+	if hasFinally {
+		c.finallyStack = c.finallyStack[:len(c.finallyStack)-1]
+	}
+	c.endScope(span)
+	c.emit(OpPopHandler, 0, span)
+	if hasFinally {
+		c.compileFinallyBlock(d.Finally, span)
+	}
+	endJump := c.emitJump(OpJump, span)
+	catchIP := c.here()
+	c.chunk().Code[handlerPos].Arg = catchIP
+	if hasCatch {
+		c.beginScope()
+		catchName := d.CatchVar
+		if catchName == "" {
+			catchName = "\x00err"
+		}
+		slot := c.addLocal(catchName)
+		c.locals[slot].Depth = c.scopeDepth
+		if hasFinally {
+			c.finallyStack = append(c.finallyStack, finallyCtx{stmts: d.Finally, popHandler: false, localCount: entryLocals, scopeDepth: entryDepth})
+		}
+		c.compileStmts(d.CatchBody)
+		if hasFinally {
+			c.finallyStack = c.finallyStack[:len(c.finallyStack)-1]
+		}
+		c.endScope(span)
+		if hasFinally {
+			c.compileFinallyBlock(d.Finally, span)
+		}
+	} else {
+		// finally-only: run finally, then rethrow the caught value
+		c.beginScope()
+		slot := c.addLocal("\x00err")
+		c.locals[slot].Depth = c.scopeDepth
+		c.compileFinallyBlock(d.Finally, span)
+		c.emit(OpGetLocal, slot, span)
+		c.emit(OpRethrow, 0, span)
+		c.endScope(span)
+	}
+	c.patchJump(endJump)
+}
+
+func (c *Compiler) compileImport(d *ImportStmt, span Span) {
+	alias := aliasForImport(d.Path, d.Alias)
+	slot := c.declareVar(alias)
+	if d.Path == "net" || d.Path == "http" {
+		c.program.HasSpawn = true
+	}
+	if stdlibNames[d.Path] {
+		c.emit(OpImportStd, c.makeConstant(d.Path), span)
+	} else {
+		path := resolveImportPath(d.Path, c.dir)
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			abs = path
+		}
+		idx, err := c.program.compileModuleFile(abs)
+		if err != nil {
+			c.fail(span, "import %q: %v", d.Path, err)
+		}
+		c.emit(OpImportModule, idx, span)
+		c.emit(OpFinishImport, idx, span)
+	}
+	c.defineVarFromStack(alias, slot, span)
+}
+
+// ---------- Expressions ----------
+
+func (c *Compiler) compileExpr(e Expr) {
+	span := e.GetSpan()
+	switch ex := e.(type) {
+	case *IntLit:
+		c.emit(OpConstant, c.makeConstant(ex.Val), span)
+	case *FloatLit:
+		c.emit(OpConstant, c.makeConstant(ex.Val), span)
+	case *StringLit:
+		c.emit(OpConstant, c.makeConstant(ex.Val), span)
+	case *BoolLit:
+		if ex.Val {
+			c.emit(OpTrue, 0, span)
+		} else {
+			c.emit(OpFalse, 0, span)
+		}
+	case *NilLit:
+		c.emit(OpNil, 0, span)
+	case *ListLit:
+		for _, el := range ex.Elems {
+			c.compileExpr(el)
+		}
+		c.emit(OpBuildList, len(ex.Elems), span)
+	case *TupleLit:
+		for _, el := range ex.Elems {
+			c.compileExpr(el)
+			c.emit(OpClone, 0, span)
+		}
+		c.emit(OpBuildTuple, len(ex.Elems), span)
+	case *TryPropExpr:
+		c.compileExpr(ex.Expr)
+		c.emit(OpTryProp, 0, span)
+	case *DictLit:
+		for i, k := range ex.Keys {
+			c.compileExpr(k)
+			c.compileExpr(ex.Values[i])
+		}
+		c.emit(OpBuildMap, len(ex.Keys), span)
+	case *VarExpr:
+		c.emitGetVar(ex.Name, span)
+	case *BinaryExpr:
+		c.compileBinary(ex, span)
+	case *UnaryExpr:
+		if ex.Op == "&" || ex.Op == "&mut" {
+			mutBit := 0
+			if ex.Op == "&mut" {
+				mutBit = 1
+			}
+			if ve, ok := ex.Expr.(*VarExpr); ok {
+				if slot, ok2 := c.resolveLocal(ve.Name, span); ok2 {
+					c.emit(OpMakeLocalRef, (slot<<1)|mutBit, span)
+					return
+				}
+				if idx, ok2 := c.resolveUpvalue(ve.Name); ok2 {
+					c.emit(OpMakeUpvalRef, (idx<<1)|mutBit, span)
+					return
+				}
+				c.emit(OpMakeGlobalRef, (c.globalIndex(ve.Name)<<1)|mutBit, span)
+				return
+			}
+			c.compileExpr(ex.Expr)
+			c.emit(OpMakeCellRef, mutBit, span)
+			return
+		}
+		c.compileExpr(ex.Expr)
+		if ex.Op == "*" {
+			c.emit(OpDeref, 0, span)
+		} else if ex.Op == "-" {
+			c.emit(OpNegate, 0, span)
+		} else if ex.Op == "~" {
+			c.emit(OpBitNot, 0, span)
+		} else {
+			c.emit(OpNot, 0, span)
+		}
+	case *CallExpr:
+		c.compileCall(ex, span)
+	case *IndexExpr:
+		c.compileExpr(ex.Obj)
+		c.compileExpr(ex.Index)
+		c.emit(OpIndex, 0, span)
+	case *SliceExpr:
+		c.compileExpr(ex.Obj)
+		if ex.Lo != nil {
+			c.compileExpr(ex.Lo)
+		} else {
+			c.emit(OpNil, 0, span)
+		}
+		if ex.Hi != nil {
+			c.compileExpr(ex.Hi)
+		} else {
+			c.emit(OpNil, 0, span)
+		}
+		c.emit(OpSlice, 0, span)
+	case *FieldExpr:
+		c.compileField(ex, span)
+	case *AssignExpr:
+		c.compileAssign(ex, span)
+	case *IfExpr:
+		c.compileExpr(ex.Cond)
+		jf := c.emitJump(OpJumpIfFalse, span)
+		c.beginScope()
+		c.compileStmtsValue(ex.Then, span)
+		c.endScopeKeepValue(span)
+		jend := c.emitJump(OpJump, span)
+		c.patchJump(jf)
+		if ex.Else != nil {
+			c.beginScope()
+			c.compileStmtsValue(ex.Else, span)
+			c.endScopeKeepValue(span)
+		} else {
+			c.emit(OpNil, 0, span)
+		}
+		c.patchJump(jend)
+	case *BlockExpr:
+		c.beginScope()
+		c.compileStmtsValue(ex.Stmts, span)
+		c.endScopeKeepValue(span)
+	case *FnExpr:
+		params := make([]string, len(ex.Params))
+		for i, p := range ex.Params {
+			params[i] = p.Name
+		}
+		fnDepth := 0
+		if ex.MatchWrapper {
+			fnDepth = c.matchDepth + 1
+		}
+		if ex.Name != "" {
+			slot := c.declareVar(ex.Name)
+			fn := c.compileFunctionMode(params, ex.Body, ex.Name, span, fnDepth)
+			c.emitClosure(fn, span)
+			wasGlobal := c.scopeDepth == 0
+			c.defineVarFromStack(ex.Name, slot, span)
+			if wasGlobal {
+				c.emitGetVar(ex.Name, span)
+			}
+			return
+		}
+		fn := c.compileFunctionMode(params, ex.Body, "", span, fnDepth)
+		c.emitClosure(fn, span)
+	case *MatchExpr:
+		if ex.Desugared {
+			c.compileMatch(ex, span)
+			return
+		}
+		// Desugar to an IIFE so the scrutinee lives in a fresh frame where
+		// the locals/stack invariant holds regardless of where the match
+		// appears (the parser-level checker still sees the MatchExpr).
+		// `return` statements inside arms target the enclosing function:
+		// they are rewritten to return a sentinel, unwrapped at this site.
+		inner := &MatchExpr{Scr: &VarExpr{Name: "__m_scrut"}, Arms: transformMatchArms(ex.Arms), Desugared: true}
+		inner.Pos = span
+		if ve, ok := inner.Scr.(*VarExpr); ok {
+			ve.Pos = span
+		}
+		ret := &ReturnStmt{Value: inner}
+		ret.Pos = span
+		fn := &FnExpr{
+			MatchWrapper: true,
+			Params:       []Param{{Name: "__m_scrut", Pos: span}},
+			Body:         []Stmt{ret},
+		}
+		fn.Pos = span
+		call := &CallExpr{Fn: fn, Args: []Expr{ex.Scr}}
+		call.Pos = span
+		inMatch := c.matchDepth > 0
+		c.compileExpr(call)
+		// sentinel check: result is on the stack
+		j1 := c.emitJump(OpJumpIfRet, span)
+		jend := c.emitJump(OpJump, span)
+		c.patchJump(j1)
+		c.emit(OpUnwrapRet, 0, span)
+		if inMatch {
+			// inside another match wrapper: re-wrap and return sentinel
+			c.emit(OpGetGlobal, c.globalIndex("__vanta_ret"), span)
+			c.emit(OpSwap, 0, span)
+			c.emit(OpCall, 1, span)
+		}
+		c.emit(OpReturn, 0, span)
+		c.patchJump(jend)
+	case *SpawnExpr:
+		c.program.HasSpawn = true
+		fn := c.compileFunction(nil, ex.Body, "", span)
+		c.emitClosure(fn, span)
+		c.emit(OpSpawn, 0, span)
+	case *RecvExpr:
+		c.compileExpr(ex.Ch)
+		c.emit(OpRecv, 0, span)
+	default:
+		c.fail(span, "internal error: unhandled expression %T", e)
+	}
+}
+
+func (c *Compiler) compileField(ex *FieldExpr, span Span) {
+	c.compileExpr(ex.Obj)
+	if ex.Optional {
+		jn := c.emitJump(OpJumpIfNone, span)
+		c.emit(OpUnwrapOpt, 0, span)
+		c.emit(OpGetField, c.nameConstant(ex.Name), span)
+		jend := c.emitJump(OpJump, span)
+		c.patchJump(jn)
+		c.patchJump(jend)
+		return
+	}
+	c.emit(OpGetField, c.nameConstant(ex.Name), span)
+}
+
+func (c *Compiler) compileBinary(ex *BinaryExpr, span Span) {
+	switch ex.Op {
+	case "&&":
+		c.compileExpr(ex.Left)
+		c.emit(OpDup, 0, span)
+		jf := c.emitJump(OpJumpIfFalse, span)
+		c.emit(OpPop, 0, span)
+		c.compileExpr(ex.Right)
+		c.emit(OpToBool, 0, span)
+		jend := c.emitJump(OpJump, span)
+		c.patchJump(jf)
+		c.emit(OpPop, 0, span)
+		c.emit(OpFalse, 0, span)
+		c.patchJump(jend)
+		return
+	case "||":
+		c.compileExpr(ex.Left)
+		c.emit(OpDup, 0, span)
+		jt := c.emitJump(OpJumpIfTrue, span)
+		c.emit(OpPop, 0, span)
+		c.compileExpr(ex.Right)
+		c.emit(OpToBool, 0, span)
+		jend := c.emitJump(OpJump, span)
+		c.patchJump(jt)
+		c.emit(OpPop, 0, span)
+		c.emit(OpTrue, 0, span)
+		c.patchJump(jend)
+		return
+	case "??":
+		c.compileExpr(ex.Left)
+		jn := c.emitJump(OpJumpIfNone, span)
+		c.emit(OpUnwrapOpt, 0, span)
+		jend := c.emitJump(OpJump, span)
+		c.patchJump(jn)
+		c.emit(OpPop, 0, span)
+		c.compileExpr(ex.Right)
+		c.patchJump(jend)
+		return
+	case "<-":
+		c.compileExpr(ex.Left)
+		c.compileExpr(ex.Right)
+		c.emit(OpSend, 0, span)
+		return
+	}
+	c.compileExpr(ex.Left)
+	c.compileExpr(ex.Right)
+	switch ex.Op {
+	case "+":
+		c.emit(OpAdd, 0, span)
+	case "-":
+		c.emit(OpSubtract, 0, span)
+	case "*":
+		c.emit(OpMultiply, 0, span)
+	case "/":
+		c.emit(OpDivide, 0, span)
+	case "%":
+		c.emit(OpModulo, 0, span)
+	case "**":
+		c.emit(OpPower, 0, span)
+	case "==":
+		c.emit(OpEqual, 0, span)
+	case "!=":
+		c.emit(OpEqual, 0, span)
+		c.emit(OpNot, 0, span)
+	case "<":
+		c.emit(OpLess, 0, span)
+	case "<=":
+		c.emit(OpLessEq, 0, span)
+	case ">":
+		c.emit(OpGreater, 0, span)
+	case ">=":
+		c.emit(OpGreaterEq, 0, span)
+	case "in":
+		c.emit(OpIn, 0, span)
+	case "&":
+		c.emit(OpBitAnd, 0, span)
+	case "|":
+		c.emit(OpBitOr, 0, span)
+	case "^":
+		c.emit(OpBitXor, 0, span)
+	case "<<":
+		c.emit(OpShl, 0, span)
+	case ">>":
+		c.emit(OpShr, 0, span)
+	default:
+		c.fail(span, "unknown operator %s", ex.Op)
+	}
+}
+
+func (c *Compiler) compileCall(ex *CallExpr, span Span) {
+	if fe, ok := ex.Fn.(*FieldExpr); ok {
+		c.compileExpr(fe.Obj)
+		if fe.Optional {
+			jn := c.emitJump(OpJumpIfNone, span)
+			c.emit(OpUnwrapOpt, 0, span)
+			for _, a := range ex.Args {
+				c.compileExpr(a)
+				c.emit(OpClone, 0, span)
+			}
+			c.emit(OpCallMethod, c.nameConstant(fe.Name)<<16|len(ex.Args), span)
+			jend := c.emitJump(OpJump, span)
+			c.patchJump(jn)
+			c.patchJump(jend)
+			return
+		}
+		hasNamed := false
+		for _, n := range ex.ArgNames {
+			if n != "" {
+				hasNamed = true
+			}
+		}
+		if hasNamed {
+			// struct construction via field: replace recv with member value
+			c.emit(OpGetField, c.nameConstant(fe.Name), span)
+			for _, a := range ex.Args {
+				c.compileExpr(a)
+				c.emit(OpClone, 0, span)
+			}
+			names := make([]string, len(ex.ArgNames))
+			copy(names, ex.ArgNames)
+			c.emit(OpCallStructNames, c.makeConstant(names), span)
+			return
+		}
+		for _, a := range ex.Args {
+			c.compileExpr(a)
+			c.emit(OpClone, 0, span)
+			c.emit(OpClone, 0, span)
+		}
+		c.emit(OpCallMethod, c.nameConstant(fe.Name)<<16|len(ex.Args), span)
+		return
+	}
+	c.compileExpr(ex.Fn)
+	for _, a := range ex.Args {
+		c.compileExpr(a)
+		c.emit(OpClone, 0, span)
+		c.emit(OpClone, 0, span)
+	}
+	hasNamed := false
+	for _, n := range ex.ArgNames {
+		if n != "" {
+			hasNamed = true
+		}
+	}
+	if hasNamed {
+		names := make([]string, len(ex.ArgNames))
+		copy(names, ex.ArgNames)
+		c.emit(OpCallStructNames, c.makeConstant(names), span)
+		return
+	}
+	c.emit(OpCall, len(ex.Args), span)
+}
+
+// DumpChunk renders a chunk for debugging (VANTA_DIS=1).
+func DumpChunk(ch *Chunk, indent string, sb *strings.Builder) {
+	for i, ins := range ch.Code {
+		arg := ""
+		if ins.Op == OpCallMethod {
+			if idx := ins.Arg >> 16; idx >= 0 && idx < len(ch.Constants) {
+				arg = fmt.Sprintf(" ; %v argc=%d", ch.Constants[idx], ins.Arg&0xffff)
+			}
+		} else if ins.Arg >= 0 && ins.Arg < len(ch.Constants) {
+			switch ins.Op {
+			case OpConstant, OpGetField, OpSetField, OpCallStructNames, OpJumpIfNotStructName, OpImportStd:
+				arg = fmt.Sprintf(" ; %v", ch.Constants[ins.Arg])
+			}
+		}
+		fmt.Fprintf(sb, "%s%4d op=%d arg=%d%s\n", indent, i, ins.Op, ins.Arg, arg)
+	}
+	seen := map[*VMFunction]bool{}
+	for _, cnst := range ch.Constants {
+		if fn, ok := cnst.(*VMFunction); ok && !seen[fn] {
+			seen[fn] = true
+			fmt.Fprintf(sb, "%s-- fn %s (params=%d) --\n", indent, fn.Name, fn.NumParams)
+			DumpChunk(fn.Chunk, indent+"  ", sb)
+		}
+	}
+}
+
+func (c *Compiler) compileAssign(ex *AssignExpr, span Span) {
+	compound := ex.Op != "="
+	binaryOp := func() Opcode {
+		switch ex.Op {
+		case "+=":
+			return OpAdd
+		case "-=":
+			return OpSubtract
+		case "*=":
+			return OpMultiply
+		case "/=":
+			return OpDivide
+		case "%=":
+			return OpModulo
+		case "**=":
+			return OpPower
+		case "&=":
+			return OpBitAnd
+		case "|=":
+			return OpBitOr
+		case "^=":
+			return OpBitXor
+		case "<<=":
+			return OpShl
+		case ">>=":
+			return OpShr
+		}
+		return OpAdd
+	}
+	switch tgt := ex.Target.(type) {
+	case *VarExpr:
+		if compound {
+			c.emitGetVar(tgt.Name, span)
+			c.compileExpr(ex.Value)
+			c.emit(binaryOp(), 0, span)
+			c.emitSetVar(tgt.Name, span)
+			return
+		}
+		c.compileExpr(ex.Value)
+		c.emit(OpClone, 0, span)
+		c.emitSetVar(tgt.Name, span)
+	case *UnaryExpr:
+		if tgt.Op == "*" {
+			c.compileExpr(tgt.Expr)
+			if compound {
+				c.emit(OpDup, 0, span)
+				c.emit(OpDeref, 0, span)
+				c.compileExpr(ex.Value)
+				c.emit(binaryOp(), 0, span)
+				c.emit(OpStoreRef, 0, span)
+				return
+			}
+			c.compileExpr(ex.Value)
+			c.emit(OpClone, 0, span)
+			c.emit(OpStoreRef, 0, span)
+			return
+		}
+		c.fail(span, "invalid assignment target")
+	case *IndexExpr:
+		c.compileExpr(tgt.Obj)
+		if compound {
+			c.compileExpr(tgt.Index)
+			c.emit(OpPick, 1, span)
+			c.emit(OpPick, 1, span)
+			c.emit(OpIndex, 0, span)
+			c.compileExpr(ex.Value)
+			c.emit(binaryOp(), 0, span)
+			c.emit(OpSetIndex, 0, span)
+			return
+		}
+		c.compileExpr(tgt.Index)
+		c.compileExpr(ex.Value)
+		c.emit(OpClone, 0, span)
+		c.emit(OpSetIndex, 0, span)
+	case *FieldExpr:
+		c.compileExpr(tgt.Obj)
+		if compound {
+			c.emit(OpDup, 0, span)
+			c.emit(OpGetField, c.nameConstant(tgt.Name), span)
+			c.compileExpr(ex.Value)
+			c.emit(binaryOp(), 0, span)
+			c.emit(OpSetField, c.nameConstant(tgt.Name), span)
+			return
+		}
+		c.compileExpr(ex.Value)
+		c.emit(OpClone, 0, span)
+		c.emit(OpSetField, c.nameConstant(tgt.Name), span)
+	default:
+		c.fail(span, "invalid assignment target")
+	}
+}
+
+// transformMatchArms rewrites `return` statements in arm bodies to return a
+// VReturnSignal sentinel from the match wrapper IIFE (stopping at nested
+// function/match/spawn boundaries, which handle their own returns).
+func transformMatchArms(arms []MatchArm) []MatchArm {
+	out := make([]MatchArm, len(arms))
+	for i, a := range arms {
+		out[i] = a
+		out[i].Body = transformReturnsInExpr(a.Body)
+	}
+	return out
+}
+
+func makeRetSignalCall(val Expr, span Span) Expr {
+	if val == nil {
+		nl := &NilLit{}
+		nl.Pos = span
+		val = nl
+	}
+	ve := &VarExpr{Name: "__vanta_ret"}
+	ve.Pos = span
+	call := &CallExpr{Fn: ve, Args: []Expr{val}}
+	call.Pos = span
+	return call
+}
+
+func transformReturnsInStmts(stmts []Stmt) []Stmt {
+	out := make([]Stmt, len(stmts))
+	for i, st := range stmts {
+		out[i] = transformReturnInStmt(st)
+	}
+	return out
+}
+
+func transformReturnInStmt(st Stmt) Stmt {
+	span := st.GetSpan()
+	switch d := st.(type) {
+	case *ReturnStmt:
+		cp := *d
+		cp.Value = makeRetSignalCall(d.Value, span)
+		return &cp
+	case *ExprStmt:
+		cp := *d
+		cp.Expr = transformReturnsInExpr(d.Expr)
+		return &cp
+	case *LetStmt:
+		cp := *d
+		if d.Value != nil {
+			cp.Value = transformReturnsInExpr(d.Value)
+		}
+		return &cp
+	case *BlockStmt:
+		cp := *d
+		cp.Stmts = transformReturnsInStmts(d.Stmts)
+		return &cp
+	case *WhileStmt:
+		cp := *d
+		cp.Cond = transformReturnsInExpr(d.Cond)
+		cp.Body = transformReturnsInStmts(d.Body)
+		return &cp
+	case *ForStmt:
+		cp := *d
+		cp.Iter = transformReturnsInExpr(d.Iter)
+		cp.Body = transformReturnsInStmts(d.Body)
+		return &cp
+	case *TryStmt:
+		cp := *d
+		cp.Body = transformReturnsInStmts(d.Body)
+		if d.CatchBody != nil {
+			cp.CatchBody = transformReturnsInStmts(d.CatchBody)
+		}
+		if d.Finally != nil {
+			cp.Finally = transformReturnsInStmts(d.Finally)
+		}
+		return &cp
+	case *ThrowStmt:
+		cp := *d
+		cp.Value = transformReturnsInExpr(d.Value)
+		return &cp
+	}
+	return st // FnDecl and others: boundary, unchanged
+}
+
+func transformReturnsInExpr(e Expr) Expr {
+	switch ex := e.(type) {
+	case *BlockExpr:
+		cp := *ex
+		cp.Stmts = transformReturnsInStmts(ex.Stmts)
+		return &cp
+	case *IfExpr:
+		cp := *ex
+		cp.Cond = transformReturnsInExpr(ex.Cond)
+		cp.Then = transformReturnsInStmts(ex.Then)
+		if ex.Else != nil {
+			cp.Else = transformReturnsInStmts(ex.Else)
+		}
+		return &cp
+	}
+	return e // FnExpr / MatchExpr / SpawnExpr / leaves: boundaries or no stmts
+}
+
+// ---------- Match compilation ----------
+
+type patStep struct {
+	Kind  string // "some" | "ok" | "err" | "index" | "field" | "fieldIdx"
+	Index int
+	Field string
+}
+
+type armCtx struct {
+	failPop   []int // jumps that land with one leftover value on the stack
+	failPlain []int // jumps with balanced stack
+	binds     map[string]int
+	scrutSlot int
+}
+
+func collectPatBinds(p Pattern, out *[]string, seen map[string]bool) {
+	switch pp := p.(type) {
+	case *PatVar:
+		if !seen[pp.Name] {
+			seen[pp.Name] = true
+			*out = append(*out, pp.Name)
+		}
+	case *PatSome:
+		collectPatBinds(pp.Inner, out, seen)
+	case *PatOk:
+		collectPatBinds(pp.Inner, out, seen)
+	case *PatErr:
+		collectPatBinds(pp.Inner, out, seen)
+	case *PatList:
+		for _, e := range pp.Elems {
+			collectPatBinds(e, out, seen)
+		}
+	case *PatTuple:
+		for _, e := range pp.Elems {
+			collectPatBinds(e, out, seen)
+		}
+	case *PatStruct:
+		for _, f := range pp.Fields {
+			if f.Pat != nil {
+				collectPatBinds(f.Pat, out, seen)
+			}
+		}
+	case *PatEnum:
+		for _, a := range pp.Args {
+			collectPatBinds(a, out, seen)
+		}
+	}
+}
+
+func (c *Compiler) emitPathLoad(steps []patStep, scrutSlot int, span Span) {
+	c.emit(OpGetLocal, scrutSlot, span)
+	for _, s := range steps {
+		switch s.Kind {
+		case "some":
+			c.emit(OpUnwrapSome, 0, span)
+		case "ok":
+			c.emit(OpUnwrapOk, 0, span)
+		case "err":
+			c.emit(OpUnwrapErr, 0, span)
+		case "index":
+			c.emit(OpConstant, c.makeConstant(int64(s.Index)), span)
+			c.emit(OpIndex, 0, span)
+		case "field":
+			c.emit(OpGetField, c.nameConstant(s.Field), span)
+		case "fieldIdx":
+			c.emit(OpGetFieldIdx, s.Index, span)
+		case "enumFieldIdx":
+			c.emit(OpEnumFieldIdx, s.Index, span)
+		case "tupleElem":
+			c.emit(OpTupleElem, s.Index, span)
+		}
+	}
+}
+
+func (c *Compiler) emitPatternTest(p Pattern, steps []patStep, arm *armCtx, span Span) {
+	switch pp := p.(type) {
+	case *PatWildcard:
+		// always matches
+	case *PatVar:
+		c.emitPathLoad(steps, arm.scrutSlot, span)
+		c.emit(OpSetLocal, arm.binds[pp.Name], span)
+		c.emit(OpPop, 0, span)
+	case *PatLiteral:
+		c.emitPathLoad(steps, arm.scrutSlot, span)
+		c.emitLiteral(pp.Value, span)
+		c.emit(OpEqual, 0, span)
+		j := c.emitJump(OpJumpIfFalse, span)
+		arm.failPlain = append(arm.failPlain, j)
+	case *PatSome:
+		c.emitPathLoad(steps, arm.scrutSlot, span)
+		j := c.emitJump(OpJumpIfNotSome, span)
+		arm.failPop = append(arm.failPop, j)
+		c.emit(OpPop, 0, span)
+		c.emitPatternTest(pp.Inner, append(append([]patStep{}, steps...), patStep{Kind: "some"}), arm, span)
+	case *PatOk:
+		c.emitPathLoad(steps, arm.scrutSlot, span)
+		j := c.emitJump(OpJumpIfNotOk, span)
+		arm.failPop = append(arm.failPop, j)
+		c.emit(OpPop, 0, span)
+		c.emitPatternTest(pp.Inner, append(append([]patStep{}, steps...), patStep{Kind: "ok"}), arm, span)
+	case *PatErr:
+		c.emitPathLoad(steps, arm.scrutSlot, span)
+		j := c.emitJump(OpJumpIfNotErr, span)
+		arm.failPop = append(arm.failPop, j)
+		c.emit(OpPop, 0, span)
+		c.emitPatternTest(pp.Inner, append(append([]patStep{}, steps...), patStep{Kind: "err"}), arm, span)
+	case *PatList:
+		c.emitPathLoad(steps, arm.scrutSlot, span)
+		j := c.emitJump(OpJumpIfNotList, span)
+		arm.failPop = append(arm.failPop, j)
+		c.emit(OpPop, 0, span)
+		c.emitPathLoad(steps, arm.scrutSlot, span)
+		c.emit(OpLen, 0, span)
+		c.emit(OpConstant, c.makeConstant(int64(len(pp.Elems))), span)
+		c.emit(OpEqual, 0, span)
+		jf := c.emitJump(OpJumpIfFalse, span)
+		arm.failPlain = append(arm.failPlain, jf)
+		for i, el := range pp.Elems {
+			c.emitPatternTest(el, append(append([]patStep{}, steps...), patStep{Kind: "index", Index: i}), arm, span)
+		}
+	case *PatTuple:
+		c.emitPathLoad(steps, arm.scrutSlot, span)
+		j := c.emitJump(OpJumpIfNotTuple, span)
+		arm.failPop = append(arm.failPop, j)
+		c.emit(OpPop, 0, span)
+		c.emitPathLoad(steps, arm.scrutSlot, span)
+		c.emit(OpLen, 0, span)
+		c.emit(OpConstant, c.makeConstant(int64(len(pp.Elems))), span)
+		c.emit(OpEqual, 0, span)
+		jf := c.emitJump(OpJumpIfFalse, span)
+		arm.failPlain = append(arm.failPlain, jf)
+		for i, el := range pp.Elems {
+			c.emitPatternTest(el, append(append([]patStep{}, steps...), patStep{Kind: "tupleElem", Index: i}), arm, span)
+		}
+	case *PatEnum:
+		c.emitPathLoad(steps, arm.scrutSlot, span)
+		c.emit(OpIsEnum, c.makeConstant(pp.EnumName+"."+pp.Variant), span)
+		j := c.emitJump(OpJumpIfFalse, span)
+		arm.failPop = append(arm.failPop, j)
+		c.emit(OpPop, 0, span)
+		for i, a := range pp.Args {
+			c.emitPatternTest(a, append(append([]patStep{}, steps...), patStep{Kind: "enumFieldIdx", Index: i}), arm, span)
+		}
+	case *PatStruct:
+		c.emitPathLoad(steps, arm.scrutSlot, span)
+		c.emit(OpJumpIfNotStructName, c.makeConstant(pp.Name), span) // OpIsStructName: peek struct, push bool
+		j := c.emitJump(OpJumpIfFalse, span)
+		arm.failPop = append(arm.failPop, j)
+		c.emit(OpPop, 0, span)
+		for _, f := range pp.Fields {
+			var step patStep
+			if len(f.Name) > 2 && f.Name[:2] == "__" {
+				var idx int
+				fmt.Sscanf(f.Name[2:], "%d", &idx)
+				step = patStep{Kind: "fieldIdx", Index: idx}
+			} else {
+				step = patStep{Kind: "field", Field: f.Name}
+			}
+			if f.Pat != nil {
+				c.emitPatternTest(f.Pat, append(append([]patStep{}, steps...), step), arm, span)
+			}
+		}
+	}
+}
+
+func (c *Compiler) emitLiteral(e Expr, span Span) {
+	switch ex := e.(type) {
+	case *IntLit:
+		c.emit(OpConstant, c.makeConstant(ex.Val), span)
+	case *FloatLit:
+		c.emit(OpConstant, c.makeConstant(ex.Val), span)
+	case *StringLit:
+		c.emit(OpConstant, c.makeConstant(ex.Val), span)
+	case *BoolLit:
+		if ex.Val {
+			c.emit(OpTrue, 0, span)
+		} else {
+			c.emit(OpFalse, 0, span)
+		}
+	case *NilLit:
+		c.emit(OpNil, 0, span)
+	default:
+		c.fail(span, "unsupported pattern literal")
+	}
+}
+
+func (c *Compiler) compileMatch(ex *MatchExpr, span Span) {
+	c.beginScope()
+	scrutSlot := c.addLocal("__match_scrut")
+	c.compileExpr(ex.Scr)
+	c.locals[scrutSlot].Depth = c.scopeDepth
+	matchBase := len(c.locals) // locals count including scrut
+
+	var endJumps []int
+	var failEndJumps []int
+	var nextArmJumps []int
+	for armIdx, arm := range ex.Arms {
+		for _, j := range nextArmJumps {
+			c.patchJumpTo(j, c.here())
+		}
+		nextArmJumps = nil
+		c.beginScope()
+		// preallocate union of bind names across alternatives
+		var bindNames []string
+		seen := map[string]bool{}
+		for _, pat := range arm.Patterns {
+			collectPatBinds(pat, &bindNames, seen)
+		}
+		binds := map[string]int{}
+		for _, bn := range bindNames {
+			slot := c.addLocal(bn)
+			c.locals[slot].Depth = c.scopeDepth
+			c.emit(OpNil, 0, span)
+			binds[bn] = slot
+		}
+		bindsCount := len(bindNames)
+		var bodyJumps []int
+		for altIdx, pat := range arm.Patterns {
+			actx := &armCtx{binds: binds, scrutSlot: scrutSlot}
+			c.emitPatternTest(pat, nil, actx, span)
+			if arm.Guard != nil {
+				c.compileExpr(arm.Guard)
+				jf := c.emitJump(OpJumpIfFalse, span)
+				actx.failPlain = append(actx.failPlain, jf)
+			}
+			bj := c.emitJump(OpJump, span)
+			bodyJumps = append(bodyJumps, bj)
+			// failure stubs for this alternative
+			lastAlt := altIdx == len(arm.Patterns)-1
+			lastArm := armIdx == len(ex.Arms)-1
+			recordFail := func(jj int) {
+				if !lastAlt {
+					return // patched below to nextAltIP
+				}
+				if lastArm {
+					failEndJumps = append(failEndJumps, jj)
+				} else {
+					nextArmJumps = append(nextArmJumps, jj)
+				}
+			}
+			stubBase := c.here()
+			nextAltIP := stubBase + 2*len(actx.failPop) + len(actx.failPlain)
+			for _, jf := range actx.failPop {
+				c.patchJumpTo(jf, c.here())
+				c.emit(OpPop, 0, span)
+				jj := c.emitJump(OpJump, span)
+				if lastAlt {
+					recordFail(jj)
+				} else {
+					c.patchJumpTo(jj, nextAltIP)
+				}
+			}
+			for _, jf := range actx.failPlain {
+				c.patchJumpTo(jf, c.here())
+				jj := c.emitJump(OpJump, span)
+				if lastAlt {
+					recordFail(jj)
+				} else {
+					c.patchJumpTo(jj, nextAltIP)
+				}
+			}
+		}
+		// arm body (shared by alternatives)
+		for _, bj := range bodyJumps {
+			c.patchJumpTo(bj, c.here())
+		}
+		c.compileExpr(arm.Body)
+		// close any captured bind locals before sliding them away
+		for i := len(c.locals) - 1; i >= matchBase; i-- {
+			if c.locals[i].Captured {
+				c.emit(OpCloseKeep, i, span)
+			}
+		}
+		if bindsCount > 0 {
+			c.emit(OpSlide, bindsCount, span)
+		}
+		ej := c.emitJump(OpJump, span)
+		endJumps = append(endJumps, ej)
+		// exit arm scope (bookkeeping only; runtime handled by OpSlide)
+		for len(c.locals) > matchBase {
+			c.locals = c.locals[:len(c.locals)-1]
+		}
+		c.scopeDepth--
+	}
+	// failEnd: reached when no arm matched; stack: [scrut]
+	for _, jf := range failEndJumps {
+		c.patchJumpTo(jf, c.here())
+	}
+	c.emit(OpConstant, c.makeConstant("match: non-exhaustive pattern match"), span)
+	c.emit(OpThrow, 0, span)
+	// success landings: [scrut, value]
+	for _, ej := range endJumps {
+		c.patchJumpTo(ej, c.here())
+	}
+	if c.locals[scrutSlot].Captured {
+		c.emit(OpCloseKeep, scrutSlot, span)
+	}
+	c.emit(OpSlide, 1, span)
+	// exit match scope bookkeeping
+	for len(c.locals) > 0 && c.locals[len(c.locals)-1].Depth >= c.scopeDepth {
+		c.locals = c.locals[:len(c.locals)-1]
+	}
+	c.scopeDepth--
+}
+
+// patchJumpTo patches a jump at `at` to absolute target `target`.
+func (c *Compiler) patchJumpTo(at, target int) {
+	c.chunk().Code[at].Arg = target - (at + 1)
+}
+
+// compileDefer evaluates callee and args now, registers the call to run
+// when the enclosing function returns (LIFO).
+func (c *Compiler) compileDefer(d *DeferStmt, span Span) {
+	call, ok := d.Expr.(*CallExpr)
+	if !ok {
+		c.fail(span, "defer requires a call expression")
+	}
+	if len(call.ArgNames) > 0 {
+		for _, n := range call.ArgNames {
+			if n != "" {
+				c.fail(span, "named arguments are not allowed in defer")
+			}
+		}
+	}
+	if fe, isField := call.Fn.(*FieldExpr); isField && !fe.Optional {
+		c.compileExpr(fe.Obj)
+		c.emit(OpGetField, c.nameConstant(fe.Name), span)
+	} else {
+		c.compileExpr(call.Fn)
+	}
+	for _, a := range call.Args {
+		c.compileExpr(a)
+		c.emit(OpClone, 0, span)
+	}
+	c.emit(OpDeferPush, len(call.Args), span)
+}
+
+// fixedArrayArg packs (len<<2)|kindCode for OpToFixedArray.
+func (c *Compiler) fixedArrayArg(te *TypeExpr) int {
+	kindCode := 0
+	if len(te.Args) > 0 && te.Args[0].Kind == TypNamed {
+		switch te.Args[0].Name {
+		case "float", "f64":
+			kindCode = 1
+		case "u8":
+			kindCode = 2
+		}
+	}
+	n := te.Len
+	if te.LenName != "" {
+		if v, ok := c.constInts[te.LenName]; ok {
+			n = v
+		}
+	}
+	if te.LenExpr != nil && n == 0 {
+		vars := map[string]Value{}
+		for k, v := range c.constInts {
+			vars[k] = int64(v)
+		}
+		if v, ok := evalConstExpr(te.LenExpr, vars, c.constFns); ok {
+			if iv, ok2 := toInt(v); ok2 {
+				n = int(iv)
+				te.Len = n
+			}
+		}
+	}
+	return (n << 2) | kindCode
+}

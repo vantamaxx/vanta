@@ -1,0 +1,29 @@
+{
+  "name": "vanta-lang",
+  "displayName": "Vanta Programming Language",
+  "description": "Syntax highlighting and language configuration for Vanta (.vanta, .vt)",
+  "version": "1.0.0",
+  "publisher": "vanta-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "vanta",
+        "aliases": ["Vanta", "vanta"],
+        "extensions": [".vanta", ".vt"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vanta",
+        "scopeName": "source.vanta",
+        "path": "./syntaxes/vanta.tmLanguage.json"
+      }
+    ]
+  }
+}

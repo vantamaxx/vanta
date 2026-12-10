@@ -1,0 +1,1088 @@
+package main
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// ---------- Statements ----------
+
+func (t *transpiler) genStmts(stmts []Stmt) {
+	for _, st := range stmts {
+		t.genStmt(st)
+	}
+}
+
+// genStmtsValueAssign generates stmts whose trailing expression value is
+// assigned to the named Go variable (for if/match/block expression contexts).
+func (t *transpiler) genStmtsValueAssign(stmts []Stmt, target string, targetType *VType) {
+	if len(stmts) == 0 {
+		return
+	}
+	for _, st := range stmts[:len(stmts)-1] {
+		t.genStmt(st)
+	}
+	last := stmts[len(stmts)-1]
+	if es, ok := last.(*ExprStmt); ok {
+		if isStmtFormExpr(es.Expr) {
+			t.genValueAssignStmt(es.Expr, target, targetType)
+			return
+		}
+		if t.exprIsVoid(es.Expr) {
+			t.genStmt(last)
+			return
+		}
+		code := t.genExpr(es.Expr)
+		t.emit(target + " = " + t.convert(code, t.typesOf(es.Expr), targetType))
+		return
+	}
+	t.genStmt(last)
+}
+
+func (t *transpiler) genStmt(st Stmt) {
+	span := st.GetSpan()
+	switch d := st.(type) {
+	case *ExprStmt:
+		if ae, ok := d.Expr.(*AssignExpr); ok {
+			t.genAssignStmt(ae)
+			return
+		}
+		if isStmtFormExpr(d.Expr) {
+			t.genExprStmtForm(d.Expr)
+			return
+		}
+		code := t.genExpr(d.Expr)
+		if _, isCall := d.Expr.(*CallExpr); isCall {
+			t.emit(code)
+		} else {
+			t.emit("_ = " + code)
+		}
+	case *LetStmt:
+		vt := t.letValueType(t.curMod, d)
+		if vt == nil {
+			vt = tAny
+		}
+		goName := goIdent(d.Name)
+		// package-level lets are pre-declared vars: assignment form
+		if vi := t.lookupVar(d.Name); vi != nil && t.isPackageVar(vi) {
+			if d.Value != nil {
+				t.emit(vi.goName + " = " + t.convert(t.genExpr(d.Value), t.typesOf(d.Value), vi.typ))
+			}
+			return
+		}
+		var srcVI *varInfo
+		if ve, ok := d.Value.(*VarExpr); ok {
+			srcVI = t.lookupVar(ve.Name)
+		}
+		t.defineVar(d.Name, &varInfo{goName: goName, typ: vt, mut: d.Mutable})
+		t.registerDropVar(d.Name, vt)
+		if srcVI != nil {
+			srcVI.movedAway = true
+		}
+		if d.Value != nil && isStmtFormExpr(d.Value) {
+			t.emit("var " + goName + " " + t.goType(vt) + " = " + zeroGo(t, vt))
+			t.genValueAssignStmt(d.Value, goName, vt)
+		} else if d.Value != nil {
+			t.emit("var " + goName + " " + t.goType(vt) + " = " + t.convert(t.genExpr(d.Value), t.typesOf(d.Value), vt))
+		} else {
+			t.emit("var " + goName + " " + t.goType(vt) + " = " + zeroGo(t, vt))
+		}
+	case *FnDecl:
+		// nested function declaration -> closure variable
+		params := t.resolveParams(t.curMod, d.Generics, d.Params)
+		inferred := t.inferReturnType(t.curMod, d.Body)
+		retType := t.resolveRet(t.curMod, d.Generics, d.RetType, inferred)
+		goName := goIdent(d.Name)
+		var ps []string
+		for _, p := range params {
+			ps = append(ps, goIdent(p.name)+" "+p.goT)
+		}
+		retGo := ""
+		if retType != nil && retType.Kind != "void" {
+			retGo = " " + t.goType(retType)
+		}
+		body := t.genFunctionLike(t.curMod, params, d.Body, retType)
+		fnType := &VType{Kind: "fn", Ret: retType}
+		for _, p := range params {
+			fnType.Params = append(fnType.Params, p.typ)
+		}
+		t.defineVar(d.Name, &varInfo{goName: goName, typ: fnType})
+		t.emit(fmt.Sprintf("var %s func(%s)%s = func(%s)%s {\n%s}", goName, strings.Join(ps, ", "), retGo, strings.Join(ps, ", "), retGo, body))
+	case *ReturnStmt:
+		t.genReturnStmt(d, span)
+	case *WhileStmt:
+		cond := t.genCondition(d.Cond)
+		t.emit("for " + cond + " {")
+		t.pushScope()
+		t.constructs = append(t.constructs, "loop")
+		t.genStmts(d.Body)
+		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.popScope()
+		t.emit("}")
+	case *ForStmt:
+		t.genFor(d, span)
+	case *BreakStmt:
+		if t.breakNeedsCtl() {
+			t.emit("__ctl = vCtlBreak{}")
+			t.emitCtlReturn()
+			return
+		}
+		t.emit("break")
+	case *ContinueStmt:
+		if t.breakNeedsCtl() {
+			t.emit("__ctl = vCtlContinue{}")
+			t.emitCtlReturn()
+			return
+		}
+		t.emit("continue")
+	case *DeferStmt:
+		if t.iifeDepth > 0 || t.inTryContext() {
+			t.fail(span, "defer inside a try/match/if expression is not supported by the native backend (use --fast)")
+		}
+		t.emit("defer " + t.genExpr(d.Expr))
+	case *YieldStmt:
+		if !t.inGen {
+			t.fail(span, "native backend: 'yield' outside a generator function (use --fast)")
+		}
+		t.emit("select { case __genCh <- " + t.genExpr(d.Value) + ": case <-__genStop: return }")
+	case *UnsafeStmt:
+		t.emit("{")
+		t.pushScope()
+		t.genStmts(d.Body)
+		t.popScope()
+		t.emit("}")
+	case *ThrowStmt:
+		t.emit("panic(pThrowVal(" + t.genExpr(d.Value) + "))")
+	case *TryStmt:
+		t.genTry(d, span)
+	case *BlockStmt:
+		t.emit("{")
+		t.pushScope()
+		t.genStmts(d.Stmts)
+		t.popScope()
+		t.emit("}")
+	case *ImportStmt:
+		call := t.importInitCall(d)
+		if call != "" {
+			t.emit(call)
+		}
+		alias := aliasForImport(d.Path, d.Alias)
+		if stdlibNames[d.Path] {
+			t.defineVar(alias, &varInfo{goName: alias, typ: &VType{Kind: "module", Name: d.Path}, mod: &moduleRef{stdlib: d.Path, idx: -1}})
+		} else {
+			idx, err := t.ensureModuleFile(d.Path, t.curMod.dir)
+			if err != nil {
+				t.fail(span, "import %s: %v", d.Path, err)
+			}
+			t.defineVar(alias, &varInfo{goName: alias, typ: &VType{Kind: "module", Name: alias}, mod: &moduleRef{idx: idx}})
+		}
+	case *LetTupleStmt:
+		vt := t.typesOf(d.Value)
+		tmp := t.temp()
+		t.emit(tmp + " := any(" + t.genExpr(d.Value) + ")")
+		for i, name := range d.Names {
+			if name == "_" {
+				continue
+			}
+			var et *VType = tAny
+			if vt != nil && vt.Kind == "tuple" && i < len(vt.Params) {
+				et = vt.Params[i]
+			} else if vt != nil && vt.Kind == "list" && vt.Elem != nil {
+				et = vt.Elem
+			}
+			goN := goIdent(name)
+			if _, exists := t.scopes[len(t.scopes)-1][name]; exists {
+				goN = t.temp() + "_" + goIdent(name)
+			}
+			t.defineVar(name, &varInfo{goName: goN, typ: et, mut: d.Mutable})
+			t.emit("var " + goN + " " + t.goType(et) + " = " + t.convert(fmt.Sprintf("vTupleGet(%s, %d)", tmp, i), tAny, et))
+			t.emit("_ = " + goN)
+		}
+	case *InterfaceDecl:
+		// erased: interface-typed values are `any` holding a struct value
+	case *StructDecl, *EnumDecl, *ImplDecl:
+		t.fail(span, "struct/enum/impl declarations inside functions are not supported by the native backend")
+	default:
+		t.fail(span, "native backend: unhandled statement %T", st)
+	}
+}
+
+func (t *transpiler) isPackageVar(vi *varInfo) bool {
+	if t.curMod == nil {
+		return false
+	}
+	gv, ok := t.curMod.globals[vi.goName]
+	_ = gv
+	// package vars are exactly the module globals with our prefix
+	prefix := t.curMod.varPrefix()
+	return ok && strings.HasPrefix(vi.goName, prefix)
+}
+
+func (t *transpiler) genReturnStmt(d *ReturnStmt, span Span) {
+	if d.Value != nil && isStmtFormExpr(d.Value) {
+		// assign to a temp (arms/branches may contain returns, emitted
+		// natively), then return the temp
+		rt := t.retType
+		if rt == nil {
+			rt = tAny
+		}
+		tmp := t.temp()
+		t.emit("var " + tmp + " " + t.goType(rt) + " = " + zeroGo(t, rt))
+		t.genValueAssignStmt(d.Value, tmp, rt)
+		t.markMovedGo(d.Value)
+		t.emitAllScopeDrops()
+		if t.inTryContext() {
+			t.emit("__ctl = vCtlRet{V: " + tmp + "}")
+			t.emitCtlReturn()
+			return
+		}
+		if t.retGo == "" {
+			t.emit("return")
+			return
+		}
+		t.emit("return " + tmp)
+		return
+	}
+	var code string
+	var from *VType = tVoid
+	if d.Value != nil {
+		code = t.genExpr(d.Value)
+		from = t.typesOf(d.Value)
+	} else {
+		code = "nil"
+	}
+	t.markMovedGo(d.Value)
+	t.emitAllScopeDrops()
+	if t.inTryContext() {
+		t.emit("__ctl = vCtlRet{V: " + code + "}")
+		t.emitCtlReturn()
+		return
+	}
+	if t.retGo == "" {
+		if len(t.curEnsures) > 0 {
+			_ = t.emitGoEnsures("nil", tAny)
+		}
+		t.emit("return")
+		return
+	}
+	conv := t.convert(code, from, t.retType)
+	if len(t.curEnsures) > 0 {
+		conv = t.emitGoEnsures(conv, t.retType)
+	}
+	t.emit("return " + conv)
+}
+
+func (t *transpiler) genCondition(e Expr) string {
+	code := t.genExpr(e)
+	ct := t.typesOf(e)
+	if ct != nil && ct.Kind == "bool" && !isAnyReturningCall(code) {
+		return code
+	}
+	return "vTruthy(" + code + ")"
+}
+
+func (t *transpiler) genFor(d *ForStmt, span Span) {
+	// counting-loop fast path for ranges (mirrors VM compiler)
+	if call, ok := d.Iter.(*CallExpr); ok {
+		if ve, ok := call.Fn.(*VarExpr); ok && len(call.Args) == 2 {
+			if ve.Name == "__range" || ve.Name == "range" || ve.Name == "__range_incl" {
+				incl := ve.Name == "__range_incl"
+				loT := t.temp()
+				hiT := t.temp()
+				curT := t.temp()
+				t.emit(fmt.Sprintf("var %s int64 = %s", loT, t.convert(t.genExpr(call.Args[0]), t.typesOf(call.Args[0]), tInt)))
+				t.emit(fmt.Sprintf("var %s int64 = %s", hiT, t.convert(t.genExpr(call.Args[1]), t.typesOf(call.Args[1]), tInt)))
+				cmp := "<"
+				if incl {
+					cmp = "<="
+				}
+				if d.Parallel {
+					plo := t.temp()
+					phi := t.temp()
+					t.emit(fmt.Sprintf("pParRange(%s, %s, %v, func(%s, %s int64) {", loT, hiT, incl, plo, phi))
+					t.emit(fmt.Sprintf("for %s := %s; %s < %s; %s++ {", curT, plo, curT, phi, curT))
+					t.pushScope()
+					t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: tInt})
+					t.emit(fmt.Sprintf("var %s int64 = %s", goIdent(d.Var), curT))
+					if d.Var != "_" {
+						t.emit("_ = " + goIdent(d.Var))
+					}
+					t.constructs = append(t.constructs, "loop")
+					t.genStmts(d.Body)
+					t.constructs = t.constructs[:len(t.constructs)-1]
+					t.popScope()
+					t.emit("}")
+					t.emit("})")
+					return
+				}
+				t.emit(fmt.Sprintf("for %s := %s; %s %s %s; %s++ {", curT, loT, curT, cmp, hiT, curT))
+				t.pushScope()
+				t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: tInt})
+				t.emit(fmt.Sprintf("var %s int64 = %s", goIdent(d.Var), curT))
+				if d.Var != "_" {
+					if d.Var != "_" {
+						t.emit("_ = " + goIdent(d.Var))
+					}
+				}
+				t.constructs = append(t.constructs, "loop")
+				t.genStmts(d.Body)
+				t.constructs = t.constructs[:len(t.constructs)-1]
+				t.popScope()
+				t.emit("}")
+				return
+			}
+		}
+	}
+	// generator iteration
+	if itT := t.typesOf(d.Iter); itT != nil && itT.Kind == "generator" {
+		elemT := itT.Elem
+		if elemT == nil {
+			elemT = tAny
+		}
+		coll := t.temp()
+		valT := t.temp()
+		okT := t.temp()
+		t.emit(fmt.Sprintf("var %s *VGenerator = %s", coll, t.convert(t.genExpr(d.Iter), itT, itT)))
+		t.emit("for {")
+		t.pushScope()
+		t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: elemT})
+		t.emit(fmt.Sprintf("%s, %s := pGenNext(%s)", valT, okT, coll))
+		t.emit(fmt.Sprintf("if !%s { break }", okT))
+		t.emit(fmt.Sprintf("var %s %s = %s", goIdent(d.Var), t.goType(elemT), t.convert(valT, tAny, elemT)))
+		if d.Var != "_" {
+			t.emit("_ = " + goIdent(d.Var))
+		}
+		t.constructs = append(t.constructs, "loop")
+		t.genStmts(d.Body)
+		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.popScope()
+		t.emit("}")
+		return
+	}
+	// generic iteration
+	collCode := t.genExpr(d.Iter)
+	collT := t.typesOf(d.Iter)
+	coll := t.temp()
+	collGoT := "any"
+	if collT != nil {
+		collGoT = t.goType(collT)
+	}
+	t.emit(fmt.Sprintf("var %s %s = %s", coll, collGoT, t.convert(collCode, collT, collT)))
+	elemT := tAny
+	if collT != nil && collT.Kind == "list" {
+		elemT = collT.Elem
+	} else if collT != nil && collT.Kind == "map" {
+		elemT = collT.Key
+	}
+	gt := t.goType(elemT)
+	switch {
+	case collT != nil && collT.Kind == "list":
+		idx := t.temp()
+		t.emit(fmt.Sprintf("for %s := int64(0); %s < int64(len(%s.Elems)); %s++ {", idx, idx, coll, idx))
+		t.pushScope()
+		t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: elemT})
+		t.emit(fmt.Sprintf("var %s %s = %s", goIdent(d.Var), gt, t.convert(fmt.Sprintf("%s.Elems[%s]", coll, idx), tAny, elemT)))
+		if d.Var != "_" {
+			t.emit("_ = " + goIdent(d.Var))
+		}
+		t.constructs = append(t.constructs, "loop")
+		t.genStmts(d.Body)
+		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.popScope()
+		t.emit("}")
+	case collT != nil && collT.Kind == "string":
+		t.emit(fmt.Sprintf("for _, %s := range []rune(%s) {", goIdent(d.Var), coll))
+		t.pushScope()
+		t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: tString})
+		if d.Var != "_" {
+			t.emit("_ = " + goIdent(d.Var))
+		}
+		t.constructs = append(t.constructs, "loop")
+		t.genStmts(d.Body)
+		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.popScope()
+		t.emit("}")
+	case collT != nil && collT.Kind == "map":
+		keys := t.temp()
+		t.emit(fmt.Sprintf("%s := vKeysOf(%s)", keys, coll))
+		t.emit(fmt.Sprintf("for _, %s := range %s.Elems {", goIdent(d.Var), keys))
+		t.pushScope()
+		t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: elemT})
+		if d.Var != "_" {
+			t.emit("_ = " + goIdent(d.Var))
+		}
+		t.constructs = append(t.constructs, "loop")
+		t.genStmts(d.Body)
+		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.popScope()
+		t.emit("}")
+	default:
+		t.fail(span, "native backend: iteration over %s is not supported", collT)
+	}
+}
+
+// emitCtlReturn emits a return appropriate to the current Go func literal
+// (bare in void defer closures, `return nil` inside try IIFEs).
+func (t *transpiler) emitCtlReturn() {
+	if t.ctlRetVal == "" {
+		t.emit("return")
+	} else {
+		t.emit("return " + t.ctlRetVal)
+	}
+}
+
+func (t *transpiler) genTry(d *TryStmt, span Span) {
+	hasCatch := d.CatchBody != nil
+	hasFinally := d.Finally != nil
+	t.emit("__ctl = nil")
+	t.emit("func() any {")
+	// finally defer registered first (runs last)
+	if hasFinally {
+		t.emit("defer func() {")
+		t.constructs = append(t.constructs, "try")
+		t.pushScope()
+		t.genStmts(d.Finally)
+		t.popScope()
+		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.emit("}()")
+	}
+	// catch/recover defer
+	t.emit("defer func() {")
+	t.emit("if r := recover(); r != nil {")
+	if hasCatch {
+		t.emit("if ve, ok := r.(VThrow); ok {")
+		t.emit("var " + goIdent(d.CatchVar) + " any = ve.Val")
+		t.constructs = append(t.constructs, "try")
+		t.pushScope()
+		t.defineVar(d.CatchVar, &varInfo{goName: goIdent(d.CatchVar), typ: tAny})
+		t.genStmts(d.CatchBody)
+		t.popScope()
+		t.constructs = t.constructs[:len(t.constructs)-1]
+		t.emit("} else { panic(r) }")
+	} else {
+		t.emit("panic(r)")
+	}
+	t.emit("}")
+	t.emit("}()")
+	// body
+	savedCtl := t.ctlRetVal
+	t.ctlRetVal = "nil"
+	t.constructs = append(t.constructs, "try")
+	t.pushScope()
+	t.genStmts(d.Body)
+	t.popScope()
+	t.constructs = t.constructs[:len(t.constructs)-1]
+	t.ctlRetVal = savedCtl
+	t.emit("return nil")
+	t.emit("}()")
+	// ctl dispatch
+	needBreak, needContinue := t.enclosingLoopNeeds()
+	if t.retGo == "" {
+		t.emit("if _, ok := __ctl.(vCtlRet); ok { return }")
+	} else {
+		t.emit("if __c, ok := __ctl.(vCtlRet); ok {")
+		t.emit("return " + t.convert("__c.V", tAny, t.retType))
+		t.emit("}")
+	}
+	if needBreak {
+		t.emit("if _, ok := __ctl.(vCtlBreak); ok { break }")
+	}
+	if needContinue {
+		t.emit("if _, ok := __ctl.(vCtlContinue); ok { continue }")
+	}
+	t.emit("__ctl = nil")
+}
+
+func (t *transpiler) enclosingLoopNeeds() (brk, cont bool) {
+	// is there a loop between the innermost fn and here?
+	for i := len(t.constructs) - 1; i >= 0; i-- {
+		if t.constructs[i] == "loop" {
+			return true, true
+		}
+		if t.constructs[i] == "fn" {
+			return false, false
+		}
+	}
+	return false, false
+}
+
+// ---------- Expressions ----------
+
+func (t *transpiler) genExpr(e Expr) string {
+	span := e.GetSpan()
+	switch ex := e.(type) {
+	case *IntLit:
+		return "int64(" + strconv.FormatInt(ex.Val, 10) + ")"
+	case *FloatLit:
+		return "float64(" + strconv.FormatFloat(ex.Val, 'g', -1, 64) + ")"
+	case *StringLit:
+		return strconv.Quote(ex.Val)
+	case *BoolLit:
+		if ex.Val {
+			return "true"
+		}
+		return "false"
+	case *NilLit:
+		return "nil"
+	case *ListLit:
+		if len(ex.Elems) == 0 {
+			return "vNewList()"
+		}
+		parts := make([]string, len(ex.Elems))
+		for i, el := range ex.Elems {
+			parts[i] = t.genExpr(el)
+		}
+		return "&VList{Elems: []any{" + strings.Join(parts, ", ") + "}}"
+	case *TupleLit:
+		parts := make([]string, len(ex.Elems))
+		for i, el := range ex.Elems {
+			parts[i] = "pCloneFixed(" + t.genExpr(el) + ")"
+		}
+		return "&VTuple{Elems: []any{" + strings.Join(parts, ", ") + "}}"
+	case *TryPropExpr:
+		et := t.typesOf(ex.Expr)
+		resT := t.typesOf(ex)
+		if resT == nil {
+			resT = tAny
+		}
+		code := t.genExpr(ex.Expr)
+		rv := t.temp()
+		outV := t.temp()
+		t.emit(fmt.Sprintf("var %s %s = %s", outV, t.goType(resT), zeroGo(t, resT)))
+		t.emit(fmt.Sprintf("switch __vr := any(%s).(type) {", code))
+		// VResult case
+		t.emit("case VResult:")
+		t.emit("if !__vr.Ok {")
+		t.emitAllScopeDrops()
+		retCodeRes := t.convert("__vr", &VType{Kind: "result", Elem: tAny, Val: tAny}, t.retType)
+		if t.inTryContext() {
+			t.emit("__ctl = vCtlRet{V: " + retCodeRes + "}")
+			t.emitCtlReturn()
+		} else if t.retGo == "" {
+			t.emit("return")
+		} else {
+			t.emit("return " + retCodeRes)
+		}
+		t.emit("}")
+		t.emit(fmt.Sprintf("%s = %s", outV, t.convert("__vr.Val", tAny, resT)))
+		// VOption case
+		t.emit("case VOption:")
+		t.emit("if !__vr.Some {")
+		t.emitAllScopeDrops()
+		retCodeOpt := zeroGo(t, t.retType)
+		if t.inTryContext() {
+			t.emit("__ctl = vCtlRet{V: " + retCodeOpt + "}")
+			t.emitCtlReturn()
+		} else if t.retGo == "" {
+			t.emit("return")
+		} else {
+			t.emit("return " + retCodeOpt)
+		}
+		t.emit("}")
+		t.emit(fmt.Sprintf("%s = %s", outV, t.convert("__vr.Val", tAny, resT)))
+		// nil case
+		t.emit("case nil:")
+		t.emitAllScopeDrops()
+		if t.inTryContext() {
+			t.emit("__ctl = vCtlRet{V: " + retCodeOpt + "}")
+			t.emitCtlReturn()
+		} else if t.retGo == "" {
+			t.emit("return")
+		} else {
+			t.emit("return " + retCodeOpt)
+		}
+		t.emit("default:")
+		t.emit(`vThrowf("operator '?' requires Result or Option, got %s", vTypeName(__vr))`)
+		t.emit("}")
+		_ = rv
+		_ = et
+		return outV
+	case *DictLit:
+		// build via IIFE so unhashable keys panic as VThrow
+		res := t.temp()
+		var b strings.Builder
+		b.WriteString("(func() *VDict { ")
+		b.WriteString(res + " := vNewDict(); ")
+		for i, k := range ex.Keys {
+			b.WriteString(fmt.Sprintf("%s.M[vHashKey(%s)] = %s; ", res, t.genExpr(k), t.genExpr(ex.Values[i])))
+		}
+		b.WriteString("return " + res + " })()")
+		return b.String()
+	case *VarExpr:
+		return t.genVar(ex, span)
+	case *BinaryExpr:
+		return t.genBinary(ex, span)
+	case *UnaryExpr:
+		if ex.Op == "&" || ex.Op == "&mut" {
+			isMut := ex.Op == "&mut"
+			if ve, ok := ex.Expr.(*VarExpr); ok {
+				if vi := t.lookupVar(ve.Name); vi != nil {
+					return fmt.Sprintf("&VRef{Mut: %v, Get: func() any { return %s }, Set: func(__v any) { %s = %s }}",
+						isMut, vi.goName, vi.goName, t.convert("__v", tAny, vi.typ))
+				}
+			}
+			code := t.genExpr(ex.Expr)
+			return fmt.Sprintf("(func() *VRef { __cell := any(%s); return &VRef{Mut: %v, Get: func() any { return __cell }, Set: func(__v any) { __cell = __v }} })()", code, isMut)
+		}
+		code := t.genExpr(ex.Expr)
+		et := t.typesOf(ex.Expr)
+		if ex.Op == "*" {
+			if et != nil && et.Kind == "ref" && et.Elem != nil && et.Elem.Kind != "any" {
+				return t.convert("vDeref("+code+")", tAny, et.Elem)
+			}
+			return "vDeref(" + code + ")"
+		}
+		if ex.Op == "-" {
+			if et != nil && (et.Kind == "int" || et.Kind == "float") {
+				return "(-" + code + ")"
+			}
+			return "vNeg(" + code + ")"
+		}
+		if ex.Op == "~" {
+			if et != nil && et.Kind == "int" {
+				return "(^" + code + ")"
+			}
+			return "vBitNot(" + code + ")"
+		}
+		if et != nil && et.Kind == "bool" {
+			return "(!" + code + ")"
+		}
+		return "(!vTruthy(" + code + "))"
+	case *CallExpr:
+		return t.genCall(ex, span)
+	case *IndexExpr:
+		if isVarExpr(ex.Obj) {
+			if ot := t.typesOf(ex.Obj); ot != nil && ot.Kind == "array" {
+				oc := t.genExpr(ex.Obj)
+				ic := t.genExpr(ex.Index)
+				switch ot.Name {
+				case "i64":
+					return "pIdxI64(" + oc + ", " + ic + ")"
+				case "f64":
+					return "pIdxF64(" + oc + ", " + ic + ")"
+				case "u8":
+					return "pIdxU8(" + oc + ", " + ic + ")"
+				}
+			}
+		}
+		return "vIndex(" + t.genExpr(ex.Obj) + ", " + t.genExpr(ex.Index) + ")"
+	case *SliceExpr:
+		var loCode, hiCode string = "nil", "nil"
+		if ex.Lo != nil {
+			loCode = t.genExpr(ex.Lo)
+		}
+		if ex.Hi != nil {
+			hiCode = t.genExpr(ex.Hi)
+		}
+		if isVarExpr(ex.Obj) {
+			if ot := t.typesOf(ex.Obj); ot != nil && ot.Kind == "array" {
+				oc := t.genExpr(ex.Obj)
+				switch ot.Name {
+				case "i64":
+					return "pSliceI64(" + oc + ", " + loCode + ", " + hiCode + ")"
+				case "f64":
+					return "pSliceF64(" + oc + ", " + loCode + ", " + hiCode + ")"
+				case "u8":
+					return "pSliceU8(" + oc + ", " + loCode + ", " + hiCode + ")"
+				}
+			}
+		}
+		return "vSlice(" + t.genExpr(ex.Obj) + ", " + loCode + ", " + hiCode + ")"
+	case *FieldExpr:
+		return t.genField(ex, span)
+	case *AssignExpr:
+		// value context: IIFE assigning then returning the value
+		tmp := t.temp()
+		resT := t.typesOf(ex)
+		valT := t.typesOf(ex.Value)
+		retGo := t.goType(resT)
+		valGo := t.goType(valT)
+		resTmp := t.temp()
+		var b strings.Builder
+		b.WriteString("(func() " + retGo + " { ")
+		b.WriteString("var " + tmp + " " + valGo + " = " + t.convert(t.genExpr(ex.Value), valT, valT) + "; ")
+		b.WriteString("var " + resTmp + " " + retGo + "; ")
+		// genAssignStmts writes to t.w — swap builder
+		saved := t.w
+		var sb strings.Builder
+		t.w = &sb
+		t.genAssignWithValue(ex, tmp, resTmp)
+		t.w = saved
+		b.WriteString(sb.String())
+		if ex.Op == "=" {
+			b.WriteString(resTmp + " = " + t.convert(tmp, valT, resT) + "; ")
+		}
+		b.WriteString("return " + resTmp + " })()")
+		return b.String()
+	case *IfExpr:
+		return t.genIfExpr(ex, span)
+	case *BlockExpr:
+		return t.genBlockExpr(ex, span)
+	case *FnExpr:
+		return t.genFnExpr(ex, span)
+	case *MatchExpr:
+		return t.genMatch(ex, span)
+	case *SpawnExpr:
+		return t.genSpawn(ex, span)
+	case *RecvExpr:
+		chCode := t.genExpr(ex.Ch)
+		if ct := t.typesOf(ex.Ch); ct == nil || ct.Kind != "chan" {
+			chCode = "vAssert[chan any](" + chCode + ")"
+		}
+		return "(<-" + chCode + ")"
+	}
+	t.fail(span, "native backend: unhandled expression %T", e)
+	return "nil"
+}
+
+func (t *transpiler) genVar(ex *VarExpr, span Span) string {
+	if vi := t.lookupVar(ex.Name); vi != nil {
+		return vi.goName
+	}
+	if ex.Name == "args" {
+		return "vArgs"
+	}
+	if code, ok := builtinValueCode(ex.Name); ok {
+		return code
+	}
+	if _, isStruct := t.curMod.chk.structs[ex.Name]; isStruct {
+		// struct type as a value: only valid as constructor callee (handled in genCall)
+		t.fail(span, "native backend: struct type '%s' used as a value", ex.Name)
+	}
+	t.fail(span, "native backend: undefined variable '%s'", ex.Name)
+	return "nil"
+}
+
+func builtinValueCode(name string) (string, bool) {
+	switch name {
+	case "print":
+		return "vPrint", true
+	case "eprint":
+		return "vEprint", true
+	case "len":
+		return "vLen", true
+	case "str", "__vanta_str":
+		return "vStr", true
+	case "int":
+		return "vPInt", true
+	case "float":
+		return "vPFloat", true
+	case "bool":
+		return "vTruthy", true
+	case "type", "typeof":
+		return "vTypeName", true
+	case "abs":
+		return "vAbs", true
+	}
+	return "", false
+}
+
+func (t *transpiler) genBinary(ex *BinaryExpr, span Span) string {
+	lt := t.typesOf(ex.Left)
+	rt := t.typesOf(ex.Right)
+	lc := func() string { return t.genExpr(ex.Left) }
+	rc := func() string { return t.genExpr(ex.Right) }
+	switch ex.Op {
+	case "&&":
+		if lt.Kind == "bool" && rt.Kind == "bool" {
+			return "(" + lc() + " && " + rc() + ")"
+		}
+		return "(vTruthy(" + lc() + ") && vTruthy(" + rc() + "))"
+	case "||":
+		if lt.Kind == "bool" && rt.Kind == "bool" {
+			return "(" + lc() + " || " + rc() + ")"
+		}
+		return "(vTruthy(" + lc() + ") || vTruthy(" + rc() + "))"
+	case "??":
+		return "(func() any { __v := any(" + lc() + "); switch __t := __v.(type) { case VOption: if __t.Some { return __t.Val }; return " + rc() + "; case nil: return " + rc() + "; default: return __v } })()"
+	case "<-":
+		chCode := lc()
+		if lt == nil || lt.Kind != "chan" {
+			chCode = "vAssert[chan any](" + chCode + ")"
+		}
+		return "(func() any { " + chCode + " <- " + rc() + "; return nil })()"
+	case "+":
+		if lt.Kind == "string" && rt.Kind == "string" {
+			return "(" + lc() + " + " + rc() + ")"
+		}
+		if lt.Kind == "int" && rt.Kind == "int" {
+			return "(" + t.numOperand(lc(), lt, false) + " + " + t.numOperand(rc(), rt, false) + ")"
+		}
+		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
+			return "(" + t.numOperand(lc(), lt, lt.Kind == "float" || rt.Kind == "float") + " + " + t.numOperand(rc(), rt, lt.Kind == "float" || rt.Kind == "float") + ")"
+		}
+		return "vAdd(" + lc() + ", " + rc() + ")"
+	case "-", "*":
+		if lt.Kind == "int" && rt.Kind == "int" {
+			op := "-"
+			if ex.Op == "*" {
+				op = "*"
+			}
+			return "(" + t.numOperand(lc(), lt, false) + " " + op + " " + t.numOperand(rc(), rt, false) + ")"
+		}
+		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
+			op := "-"
+			if ex.Op == "*" {
+				op = "*"
+			}
+			flt := lt.Kind == "float" || rt.Kind == "float"
+			return "(" + t.numOperand(lc(), lt, flt) + " " + op + " " + t.numOperand(rc(), rt, flt) + ")"
+		}
+		return "vNumOp(" + strconv.Quote(ex.Op) + ", " + lc() + ", " + rc() + ")"
+	case "/", "%":
+		if lt.Kind == "int" && rt.Kind == "int" {
+			// inline native op with zero-check preserving VThrow semantics
+			msg := "division by zero"
+			if ex.Op == "%" {
+				msg = "modulo by zero"
+			}
+			return "(func() int64 { __a := " + t.numOperand(lc(), lt, false) + "; __b := " + t.numOperand(rc(), rt, false) + "; if __b == 0 { panic(pThrowVal(\"" + msg + "\")) }; return __a " + ex.Op + " __b })()"
+		}
+		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
+			flt := lt.Kind == "float" || rt.Kind == "float"
+			return "(" + t.numOperand(lc(), lt, flt) + " " + ex.Op + " " + t.numOperand(rc(), rt, flt) + ")"
+		}
+		return "vNumOp(" + strconv.Quote(ex.Op) + ", " + lc() + ", " + rc() + ")"
+	case "**":
+		return "vNumOp(\"**\", " + lc() + ", " + rc() + ")"
+	case "==", "!=":
+		eq := "vEqual(" + lc() + ", " + rc() + ")"
+		if lt.Kind == "int" && rt.Kind == "int" {
+			eq = "(" + lc() + " == " + rc() + ")"
+		} else if lt.Kind == "float" || rt.Kind == "float" {
+			if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
+				eq = "(" + t.numOperand(lc(), lt, true) + " == " + t.numOperand(rc(), rt, true) + ")"
+			}
+		} else if lt.Kind == "string" && rt.Kind == "string" {
+			eq = "(" + lc() + " == " + rc() + ")"
+		} else if lt.Kind == "bool" && rt.Kind == "bool" {
+			eq = "(" + lc() + " == " + rc() + ")"
+		} else if lt.Kind == "struct" && rt.Kind == "struct" {
+			if gi := t.structInfoFor(lt.Name, t.curMod.idx); gi != nil {
+				eqName := "pEq" + gi.goName
+				if len(gi.generics) > 0 && len(lt.TypeArgs) == len(gi.generics) {
+					ta := make([]string, len(lt.TypeArgs))
+					for i, a := range lt.TypeArgs {
+						ta[i] = t.goType(a)
+					}
+					eqName += "[" + strings.Join(ta, ", ") + "]"
+				}
+				eq = eqName + "(" + lc() + ", " + rc() + ")"
+			}
+		}
+		if ex.Op == "!=" {
+			return "(!" + eq + ")"
+		}
+		return eq
+	case "<", "<=", ">", ">=":
+		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
+			flt := lt.Kind == "float" || rt.Kind == "float"
+			return "(" + t.numOperand(lc(), lt, flt) + " " + ex.Op + " " + t.numOperand(rc(), rt, flt) + ")"
+		}
+		if lt.Kind == "string" && rt.Kind == "string" {
+			return "(" + lc() + " " + ex.Op + " " + rc() + ")"
+		}
+		return "(vCompare(" + lc() + ", " + rc() + ") " + ex.Op + " 0)"
+	case "in":
+		return "vContains(" + rc() + ", " + lc() + ")"
+	case "&", "|", "^", "<<", ">>":
+		if lt.Kind == "int" && rt.Kind == "int" {
+			return "(" + t.numOperand(lc(), lt, false) + " " + ex.Op + " " + t.numOperand(rc(), rt, false) + ")"
+		}
+		return "vBitOp(" + strconv.Quote(ex.Op) + ", " + lc() + ", " + rc() + ")"
+	}
+	t.fail(span, "native backend: unknown operator %s", ex.Op)
+	return "nil"
+}
+
+// numOperand adapts an operand for a native numeric operation: handles
+// any-returning subexpressions and int->float widening.
+func (t *transpiler) numOperand(code string, typ *VType, wantFloat bool) string {
+	if isAnyReturningCall(code) {
+		if wantFloat {
+			return "vAsFloat64(" + code + ")"
+		}
+		return "vAsInt64(" + code + ")"
+	}
+	if wantFloat {
+		if typ != nil && typ.Kind == "int" {
+			return "float64(" + code + ")"
+		}
+		return code
+	}
+	return code
+}
+
+func (t *transpiler) numConv(code string, typ *VType) string {
+	if typ == nil {
+		return "vAsFloat64(" + code + ")"
+	}
+	switch typ.Kind {
+	case "float":
+		return code
+	case "int":
+		if isAnyReturningCall(code) {
+			return "vAsFloat64(" + code + ")"
+		}
+		return "float64(" + code + ")"
+	default:
+		return "vAsFloat64(" + code + ")"
+	}
+}
+
+func (t *transpiler) genIfExpr(ex *IfExpr, span Span) string {
+	t.iifeDepth++
+	defer func() { t.iifeDepth-- }()
+	if containsControlTransfer(ex) {
+		t.fail(span, "return/break inside if expression is not supported by the native backend in this position (use --fast)")
+	}
+	rt := t.typesOf(ex)
+	if rt == nil {
+		rt = tAny
+	}
+	resT := rt
+	resGo := t.goType(resT)
+	res := t.temp()
+	var b strings.Builder
+	fmt.Fprintf(&b, "(func() %s { var %s %s = %s; if %s {", resGo, res, resGo, zeroGo(t, resT), t.genCondition(ex.Cond))
+	saved := t.w
+	var sb strings.Builder
+	t.w = &sb
+	t.pushScope()
+	t.genStmtsValueAssign(ex.Then, res, resT)
+	t.popScope()
+	b.WriteString(sb.String())
+	b.WriteString("} else {")
+	sb.Reset()
+	t.w = &sb
+	if ex.Else != nil {
+		t.pushScope()
+		t.genStmtsValueAssign(ex.Else, res, resT)
+		t.popScope()
+	}
+	t.w = saved
+	b.WriteString(sb.String())
+	b.WriteString("}; return " + res + " })()")
+	return b.String()
+}
+
+func (t *transpiler) genBlockExpr(ex *BlockExpr, span Span) string {
+	t.iifeDepth++
+	defer func() { t.iifeDepth-- }()
+	if containsControlTransfer(ex) {
+		t.fail(span, "return/break inside block expression is not supported by the native backend in this position (use --fast)")
+	}
+	rt := t.typesOf(ex)
+	if rt == nil {
+		rt = tAny
+	}
+	resGo := t.goType(rt)
+	res := t.temp()
+	var b strings.Builder
+	fmt.Fprintf(&b, "(func() %s { var %s %s = %s; ", resGo, res, resGo, zeroGo(t, rt))
+	saved := t.w
+	var sb strings.Builder
+	t.w = &sb
+	t.pushScope()
+	t.genStmtsValueAssign(ex.Stmts, res, rt)
+	t.popScope()
+	t.w = saved
+	b.WriteString(sb.String())
+	b.WriteString("; return " + res + " })()")
+	return b.String()
+}
+
+func (t *transpiler) genFnExpr(ex *FnExpr, span Span) string {
+	// Go func literals cannot declare type parameters: generic closures
+	// erase typevars to any (still fully type-safe at the Vanta level).
+	savedGenCtx := t.genCtx
+	if len(ex.Generics) > 0 {
+		t.genCtx = nil
+	}
+	defer func() { t.genCtx = savedGenCtx }()
+	params := t.resolveParams(t.curMod, ex.Generics, ex.Params)
+	inferred := t.inferReturnType(t.curMod, ex.Body)
+	retType := t.resolveRet(t.curMod, ex.Generics, ex.RetType, inferred)
+	if ContainsYield(ex.Body) {
+		retType = &VType{Kind: "generator", Elem: tAny}
+	}
+	body := t.genFunctionLike(t.curMod, params, ex.Body, retType)
+	var ps []string
+	for _, p := range params {
+		ps = append(ps, goIdent(p.name)+" "+p.goT)
+	}
+	retGo := ""
+	if retType != nil && retType.Kind != "void" {
+		retGo = " " + t.goType(retType)
+	}
+	return fmt.Sprintf("(func(%s)%s {\n%s})", strings.Join(ps, ", "), retGo, body)
+}
+
+func (t *transpiler) genSpawn(ex *SpawnExpr, span Span) string {
+	// body as zero-arg closure returning any
+	savedW := t.w
+	var b strings.Builder
+	t.w = &b
+	savedScopes := t.scopes
+	savedConstructs := t.constructs
+	savedRet, savedRetGo := t.retType, t.retGo
+	savedDropScopes := t.dropScopes
+	t.dropScopes = [][]string{nil}
+	defer func() { t.dropScopes = savedDropScopes }()
+	cloned := make([]map[string]*varInfo, len(t.scopes))
+	for i, m := range t.scopes {
+		nm := map[string]*varInfo{}
+		for k, v := range m {
+			nm[k] = v
+		}
+		cloned[i] = nm
+	}
+	t.scopes = cloned
+	t.constructs = []string{"fn"}
+	t.retType = tAny
+	t.retGo = "any"
+	if bodyHasTry(ex.Body) {
+		t.emit("var __ctl any")
+	}
+	// trailing expression value becomes the fiber result
+	if len(ex.Body) > 0 {
+		for _, st := range ex.Body[:len(ex.Body)-1] {
+			t.genStmt(st)
+		}
+		last := ex.Body[len(ex.Body)-1]
+		if es, ok := last.(*ExprStmt); ok {
+			if t.exprIsVoid(es.Expr) {
+				t.genStmt(last)
+				t.emitAllScopeDrops()
+				t.emit("return nil")
+			} else {
+				code := t.genExpr(es.Expr)
+				t.markMovedGo(es.Expr)
+				t.emitAllScopeDrops()
+				t.emit("return " + code)
+			}
+		} else {
+			t.genStmt(last)
+			t.emitAllScopeDrops()
+			t.emit("return nil")
+		}
+	} else {
+		t.emit("return nil")
+	}
+	bodyStr := b.String()
+	t.w = savedW
+	t.scopes = savedScopes
+	t.constructs = savedConstructs
+	t.retType, t.retGo = savedRet, savedRetGo
+	return "vSpawn(func() any {\n" + bodyStr + "})"
+}
+
+func isAnyReturningCall(code string) bool {
+	for _, pfx := range []string{"vCallMethod(", "vIndex(", "vSlice(", "vCall1(", "vCall2(", "vNumOp(", "vAdd(", "vPInt(", "vPFloat(", "vAbs(", "vMinMax(", "pMath", "pStrings", "pJSON", "pIO", "pOS", "pTime", "pRandom", "pRe", "pDT", "pNet", "pHTTP", "vReadline(", "vFiberJoin("} {
+		if strings.HasPrefix(code, pfx) {
+			return true
+		}
+	}
+	return false
+}

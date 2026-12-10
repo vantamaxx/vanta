@@ -1,0 +1,74 @@
+.TH VANTA 1 "December 2026" "Vanta 1.0.0" "User Commands"
+.SH NAME
+vanta \- Python-simple, Rust-safe, C/LLVM-fast programming language toolchain
+.SH SYNOPSIS
+.B vanta
+[\fIcommand\fR] [\fIoptions\fR] [\fIfile.vanta\fR|\fIfile.vt\fR] [\fIargs...\fR]
+.br
+.B vanta
+\fB\-e\fR \fIcode\fR
+.SH DESCRIPTION
+.B vanta
+is a modern, zero-dependency programming language toolchain featuring four
+execution backends (bytecode VM, tree-walking interpreter, Go native AOT, and
+zero-GC Clang/LLVM \fB\-O3\fR AOT), a static lexical borrow checker
+(\fB&T\fR / \fB&mut T\fR), deterministic \fBDrop\fR move ownership, static arena
+lifetimes, Design-by-Contract (\fBrequires\fR/\fBensures\fR), automatic
+memoization (\fBmemo fn\fR), multi-core \fBpar for\fR loops, portable
+\fBsimd\fR kernels, an LSP server, profiler, interactive step debugger, and
+package manager.
+.SH COMMANDS
+.TP
+.B run [\-\-fast|\-\-interp|\-\-opt] [\-\-no-check] (<file> | \-e <code>)
+Execute a Vanta program on the bytecode VM (default), tree-walking interpreter,
+or zero-GC Clang/LLVM \fB\-O3\fR backend.
+.TP
+.B repl
+Launch the interactive Vanta REPL (default when invoked with no arguments).
+.TP
+.B check <file>
+Run parsing, static type checking, exhaustive \fBmatch\fR checking, borrow
+checking, move ownership checking, and arena lifetime analysis.
+.TP
+.B build [\-\-native|\-\-opt [\-\-debug|\-\-lib|\-\-freestanding]] <file> \-o <out>
+Build a standalone executable, DWARF-annotated debug binary (\fB\-\-debug\fR),
+C-ABI static/shared library with generated \fB.h\fR header (\fB\-\-lib\fR), or
+zero-libc freestanding object file (\fB\-\-freestanding\fR).
+.TP
+.B test [\-\-interp|\-\-native] [path...]
+Discover \fB*_test.vt\fR files and execute all \fBtest_*\fR functions in isolation.
+.TP
+.B fmt [\-w] <file>
+Format Vanta source canonically.
+.TP
+.B doc [\-o out.md] [files...]
+Extract Markdown documentation from \fB///\fR doc comments.
+.TP
+.B profile [\-\-trace out.json] <file>
+Profile function call counts, self time, and inclusive time; optionally export
+Chrome Trace / Perfetto JSON.
+.TP
+.B debug <file>
+Launch the interactive source-level step debugger.
+.TP
+.B lsp
+Start the JSON-RPC 2.0 Language Server on stdio.
+.TP
+.B bench
+Run the cross-language benchmark suite against Rust, Python 3, and Node.
+.TP
+.B init [dir], get <pkg>, search [query], publish, registry serve
+Project scaffolding, lockfile-backed dependency management, and self-hosted HTTP
+package registry server.
+.TP
+.B completion <bash|zsh|fish>
+Print shell completion script for bash, zsh, or fish.
+.TP
+.B version [\-\-verbose]
+Print Vanta version and build metadata.
+.SH ENVIRONMENT
+.TP
+.B VANTA_REGISTRY
+Path or HTTP(S) URL of a Vanta package registry index JSON.
+.SH LICENSE
+MIT License.

@@ -1,0 +1,58 @@
+// showcase_ml.vt — SIMD + Multi-core `par for` Machine Learning Engine in pure Vanta.
+// Trains a 4-feature linear model with SIMD dot products & FMA updates,
+// then runs parallel multi-core batch inference across 200,000 samples.
+// Run: vanta run --opt examples/showcase_ml.vt
+
+import "array"
+import "simd"
+import "time"
+
+// Ground truth weights: y = 3.0*x0 - 2.0*x1 + 1.5*x2 + 4.0*x3
+let true_w = simd.f64x4(3.0, -2.0, 1.5, 4.0)
+
+// Build training dataset (200 deterministic samples)
+let mut w = simd.f64x4(0.0, 0.0, 0.0, 0.0)
+let lr = 0.4
+
+for epoch in 0..800 {
+    let mut grad = simd.f64x4(0.0, 0.0, 0.0, 0.0)
+    for i in 0..64 {
+        let x0 = float((i * 7 + 1) % 11) * 0.1
+        let x1 = float((i * 13 + 3) % 11) * 0.1
+        let x2 = float((i * 17 + 5) % 11) * 0.1
+        let x3 = float((i * 19 + 7) % 11) * 0.1
+        let x = simd.f64x4(x0, x1, x2, x3)
+        let y_true = simd.dot(true_w, x)
+        let y_pred = simd.dot(w, x)
+        let err = y_pred - y_true
+        grad = simd.fma(x, simd.f64x4(err, err, err, err), grad)
+    }
+    let step = simd.scale(grad, -lr / 64.0)
+    w = simd.add(w, step)
+}
+
+let test_x = simd.f64x4(1.0, 2.0, 3.0, 4.0)
+let pred = simd.dot(w, test_x)
+let actual = simd.dot(true_w, test_x)
+print("trained weights:", w)
+print("prediction:", pred, "actual:", actual)
+
+// Parallel batch inference across 200,000 samples using `par for`
+let n_batch = 200000
+let preds = array.f64([])
+for _ in 0..n_batch { preds.push(0.0) }
+let w0 = w[0]
+let w1 = w[1]
+let w2 = w[2]
+let w3 = w[3]
+
+let t0 = time.now()
+par for i in 0..n_batch {
+    let x0 = float(i % 10) * 0.1
+    let x1 = float((i + 3) % 10) * 0.1
+    let x2 = float((i + 6) % 10) * 0.1
+    let x3 = float((i + 9) % 10) * 0.1
+    preds[i] = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3
+}
+let dt = time.now() - t0
+print("200k parallel batch inference sum:", int(simd.sum(preds)), "time(ms):", int(dt * 1000.0))

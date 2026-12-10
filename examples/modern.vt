@@ -1,0 +1,45 @@
+// modern.vt — Vanta's signature ergonomic + optimal features in one place:
+// algebraic enums with exhaustive match, tuples & destructuring, `?` propagation,
+// and portable SIMD vectors. Runs identically on --fast, --interp, --native, and --opt!
+
+import "simd"
+
+enum Shape {
+    Circle(float),
+    Rect(float, float),
+    Point,
+}
+
+impl Shape {
+    fn area(self) -> float {
+        return match self {
+            Shape.Circle(r) => 3.14159 * r * r,
+            Shape.Rect(w, h) => w * h,
+            Shape.Point => 0.0,
+        }
+    }
+}
+
+fn safe_scale(s: Shape, factor: float) -> Result<(float, float), string> {
+    if factor <= 0.0 { return err("factor must be positive") }
+    let a = s.area()
+    return ok((a, a * factor))
+}
+
+fn total_scaled(a: Shape, b: Shape, factor: float) -> Result<float, string> {
+    let (_, sa) = safe_scale(a, factor)?
+    let (_, sb) = safe_scale(b, factor)?
+    return ok(sa + sb)
+}
+
+let c = Shape.Circle(2.0)
+let r = Shape.Rect(3.0, 4.0)
+let p = Shape.Point
+print(c, r, p)
+print(total_scaled(c, r, 2.0))
+print(total_scaled(c, r, -1.0))
+
+let v1 = simd.f64x4(1.0, 2.0, 3.0, 4.0)
+let v2 = simd.f64x4(10.0, 20.0, 30.0, 40.0)
+let fma = simd.fma(v1, v2, v1)
+print("dot =", simd.dot(v1, v2), "fma_sum =", simd.sum(fma))

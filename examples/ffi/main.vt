@@ -1,0 +1,12 @@
+// FFI demo: extern functions use their Vanta default bodies under the
+// interpreter/VM, and link to ffi.go's Ext_* implementations in native
+// builds (`vanta build --native examples/ffi/main.vt -o ffi_demo`).
+// ffi.go may also cgo-link C libraries — see README.
+
+import "math"
+
+extern fn hypot(x: float, y: float) -> float {
+    return math.sqrt(x * x + y * y)
+}
+
+print(hypot(3.0, 4.0))

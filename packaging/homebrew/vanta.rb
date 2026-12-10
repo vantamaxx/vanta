@@ -2,7 +2,7 @@ class Vanta < Formula
   desc "Python-simple, Rust-safe, C/LLVM-fast programming language toolchain"
   homepage "https://github.com/vantamaxx/vanta"
   url "https://github.com/vantamaxx/vanta/archive/refs/tags/v1.0.0.tar.gz"
-  sha256 "76dd8a446de217510ca3393726c10e8c988f1be7acd9b105cd0ddcaddb3765f4"
+  sha256 "fc86b9352b085f047bd45f6c694f872b52227869f4b1cadad33f6b4b9a22f71e"
   license "MIT"
   head "https://github.com/vantamaxx/vanta.git", branch: "main"
 

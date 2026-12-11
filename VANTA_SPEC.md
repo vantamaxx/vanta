@@ -5,7 +5,7 @@ idiomatic, type-safe, LLVM-optimized Vanta (`.vt` or `.vanta`) in one pass.
 
 ## 1. CLI & Execution Modes
 - `vanta run [--fast|--interp|--opt] file.vanta` — run on VM (default), interpreter, or zero-GC Clang/LLVM `-O3` (`--opt`)
-- `vanta build [--native|--opt [--debug]] file.vanta -o out` — standalone bytecode, Go native, or zero-GC LLVM binary (`--debug` emits `#line` + DWARF for LLDB/GDB)
+- `vanta build [--opt|--native|--bytecode] [--debug] file.vanta -o out` — zero-GC LLVM binary by default (falling back to Go native, then standalone bytecode); `--debug` emits `#line` + DWARF for LLDB/GDB
 - `vanta check file.vanta` — static type, exhaustiveness, borrow-checker (`&T`/`&mut T`), move-ownership, and arena lifetime check
 - `vanta profile [--trace out.json] file.vanta` — built-in function hotspot profiler + Chrome Trace / Perfetto JSON export
 - `vanta debug file.vanta` — interactive source-level step debugger (`b`, `c`, `s`, `n`, `l`, `locals`, `p`, `bt`, `q`)

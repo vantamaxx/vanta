@@ -130,6 +130,7 @@ func checkStrictContracts(args []string, stderr io.Writer) bool {
 func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	native := false
 	opt := false
+	bytecode := false
 	strictContracts := false
 	var rest []string
 	args, sep := dropArgSeparator(args)
@@ -144,6 +145,10 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 		}
 		if a == "--opt" {
 			opt = true
+			continue
+		}
+		if a == "--bytecode" {
+			bytecode = true
 			continue
 		}
 		if a == "--strict-contracts" {
@@ -162,6 +167,52 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	if native {
 		return cmdBuildNative(rest, stdout, stderr)
 	}
+	if bytecode {
+		return cmdBuildBytecode(rest, stdout, stderr)
+	}
+	// Default: the --opt backend, falling back to --native and finally
+	// to the self-contained bytecode binary when neither compiled
+	// backend can build the program (unsupported feature, or no C
+	// compiler / Go toolchain installed).
+	hasFile := false
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == "-o" {
+			i++
+			continue
+		}
+		hasFile = true
+		break
+	}
+	if !hasFile {
+		fmt.Fprint(stderr, "vanta build: missing file\n\nUsage: vanta build <file.vt> [-o <prog>]\n")
+		return 2
+	}
+	hasTarget := false
+	for _, a := range rest {
+		if strings.HasPrefix(a, "--target=") {
+			hasTarget = true
+		}
+	}
+	if !hasTarget {
+		var ob, oe bytes.Buffer
+		if cmdBuildOpt(rest, &ob, &oe) == 0 {
+			stdout.Write(ob.Bytes())
+			stderr.Write(oe.Bytes())
+			return 0
+		}
+		fmt.Fprintln(stderr, "vanta build: --opt backend unavailable; falling back to --native")
+	}
+	var nb, ne bytes.Buffer
+	if cmdBuildNative(rest, &nb, &ne) == 0 {
+		stdout.Write(nb.Bytes())
+		stderr.Write(ne.Bytes())
+		return 0
+	}
+	fmt.Fprintln(stderr, "vanta build: --native backend unavailable; falling back to bytecode")
+	return cmdBuildBytecode(rest, stdout, stderr)
+}
+
+func cmdBuildBytecode(rest []string, stdout, stderr io.Writer) int {
 	var file, out string
 	for i := 0; i < len(rest); i++ {
 		a := rest[i]

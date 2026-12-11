@@ -119,7 +119,8 @@ Usage:
   vanta -e <code>             evaluate inline Vanta code
   vanta repl                  interactive interpreter (default with no args)
   vanta check <file.vanta>    parse + type/borrow/ownership/arena check
-  vanta build [--native|--opt [--debug|--lib|--freestanding]] <file.vanta> -o <out>
+  vanta build [--opt|--native|--bytecode] [--debug|--lib|--freestanding] <file.vanta> -o <out>
+                              (default: tries --opt, then --native, then bytecode)
   vanta profile [--trace out.json] <file.vanta>   profile function hotspots (+ Chrome Trace)
   vanta debug <file.vanta>    interactive source-level step debugger
   vanta lsp                   start Language Server Protocol (JSON-RPC stdio)

@@ -7,6 +7,11 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+- **`vanta build` defaults to the `--opt` backend**, falling back to
+  `--native` and then the self-contained bytecode binary when a program
+  uses features the faster backends do not support (or no C compiler /
+  Go toolchain is installed). `--bytecode` selects the bytecode binary
+  directly; `--opt` and `--native` keep their explicit meanings.
 - **`let` is deeply immutable.** Modifying a list, map, set, array or struct
   held by a non-`mut` binding (element or field assignment, mutating methods,
   `&mut` of a part, self-mutating user methods) is a compile error. Declare

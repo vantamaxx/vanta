@@ -299,12 +299,12 @@ fn describe(d: Drawable) { return d.draw() }
 
 | backend | flag | notes |
 |---|---|---|
-| **Zero-GC LLVM/Clang (`-O3`)** | `build --opt` / `run --opt` | zero-GC C11 -> `clang -O3 -mcpu=native` (`-march=native` on x86); checked int64 overflow & `.unwrap()`, recursion guard, stack structs/enums/tuples, bump-arena strings, hardware SIMD, RAII drops; matches or beats `rustc -O` |
+| **Zero-GC LLVM/Clang (`-O3`)** | `build --opt` / `run --opt` (default for `build`) | zero-GC C11 -> `clang -O3 -mcpu=native` (`-march=native` on x86); checked int64 overflow & `.unwrap()`, recursion guard, stack structs/enums/tuples, bump-arena strings, hardware SIMD, RAII drops; matches or beats `rustc -O` |
 | Native (transpiled Go) | `build --native` | full stdlib + fibers + generics -> Go machine code with checked arithmetic & runtime arena checks |
 | Bytecode VM | `--fast` (default for `run`) | unboxed scalar stack (`vmVal`), super-instructions, parallel `par for`, closures, `try/catch` handlers, TCO |
 | Tree-walking interpreter | `--interp` | reference semantics; REPL |
 
-All backends share one semantics (the test suite verifies identical output across backends).
+All backends share one semantics (the test suite verifies identical output across backends). Plain `vanta build` tries `--opt` first, then `--native`, then the bytecode binary; `--bytecode` selects the bytecode binary directly.
 
 ## Benchmarks
 
@@ -360,8 +360,9 @@ Run `vanta lsp` from any editor supporting LSP (VS Code, Neovim, Zed, Helix, Ema
   systems, enum/struct/tuple, ownership/drop, arena/raw, slices, `defer`,
   UTF-8 string loops/case conversion, capturing/mutating closures, nested
   functions, generators, and SIMD code directly to zero-GC C11 + Clang/LLVM `-O3`.
-  Programs using dynamic `any` containers, fibers (`spawn`/channels), regex, or
-  `net`/`http` should use `vanta build --native` or `vanta run`.
+  Programs using dynamic `any` containers or `https` (no TLS in the C
+  backend) should use `vanta build --native` or `vanta run`; plain
+  `vanta build` falls back to `--native` automatically for them.
   `--opt --freestanding` targets omit pthread generators and heap `defer`.
 - **Native Go backend subset:** `return`/`break`/`continue` inside *nested*
   if/match/block expressions (e.g. as a call argument) are rejected with a
@@ -441,7 +442,7 @@ test_runner.go      `vanta test` runner
 imports.go          import resolution + `vanta init`
 value.go            runtime values shared by interpreter/VM
 main.go             CLI entry point (`-e`, run, repl, check, build, profile, debug, ...)
-build.go            `vanta build` (bytecode, `--native`, `--opt`, `--debug`, `--lib`, `--freestanding`)
+build.go            `vanta build` (default `--opt` -> `--native` -> `--bytecode`, `--debug`, `--lib`, `--freestanding`)
 bench.go            `vanta bench` (vanta-opt vs rust vs vanta-nat vs vm vs node vs python3)
 packaging/homebrew/ Homebrew formula (`vanta.rb`)
 editors/            VS Code TextMate grammar + GitHub Linguist definition

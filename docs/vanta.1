@@ -30,10 +30,12 @@ Launch the interactive Vanta REPL (default when invoked with no arguments).
 Run parsing, static type checking, exhaustive \fBmatch\fR checking, borrow
 checking, move ownership checking, and arena lifetime analysis.
 .TP
-.B build [\-\-native|\-\-opt [\-\-debug|\-\-lib|\-\-freestanding]] <file> \-o <out>
-Build a standalone executable, DWARF-annotated debug binary (\fB\-\-debug\fR),
-C-ABI static/shared library with generated \fB.h\fR header (\fB\-\-lib\fR), or
-zero-libc freestanding object file (\fB\-\-freestanding\fR).
+.B build [\-\-opt|\-\-native|\-\-bytecode [\-\-debug|\-\-lib|\-\-freestanding]] <file> \-o <out>
+Build a standalone executable. With no backend flag, tries \fB\-\-opt\fR first,
+then \fB\-\-native\fR, then the self-contained bytecode binary; \fB\-\-bytecode\fR
+selects the bytecode binary directly. Also: DWARF-annotated debug binary
+(\fB\-\-debug\fR), C-ABI static/shared library with generated \fB.h\fR header
+(\fB\-\-lib\fR), or zero-libc freestanding object file (\fB\-\-freestanding\fR).
 .TP
 .B test [\-\-interp|\-\-native] [path...]
 Discover \fB*_test.vt\fR files and execute all \fBtest_*\fR functions in isolation.

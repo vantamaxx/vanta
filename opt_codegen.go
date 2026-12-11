@@ -1532,6 +1532,24 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 	}
 	if ce, ok := e.(*CallExpr); ok {
 		if ve, ok2 := ce.Fn.(*VarExpr); ok2 {
+			if (ve.Name == "ok" || ve.Name == "Ok") && len(ce.Args) == 1 {
+				if at := g.typeOf(ce.Args[0]); at != nil && at.Kind != "any" && at.Kind != "typevar" {
+					errT := tString
+					if ct := g.types[ce]; ct != nil && ct.Kind == "result" && ct.Val != nil && ct.Val.Kind != "any" {
+						errT = ct.Val
+					}
+					return resultOf(at, errT)
+				}
+			}
+			if (ve.Name == "err" || ve.Name == "Err") && len(ce.Args) == 1 {
+				if at := g.typeOf(ce.Args[0]); at != nil && at.Kind != "any" && at.Kind != "typevar" {
+					okT := tInt
+					if ct := g.types[ce]; ct != nil && ct.Kind == "result" && ct.Elem != nil && ct.Elem.Kind != "any" {
+						okT = ct.Elem
+					}
+					return resultOf(okT, at)
+				}
+			}
 			if gd, isGen := g.genericFns[ve.Name]; isGen {
 				subst := g.inferGenericSubst(gd, ce)
 				savedGen := g.chk.generics
@@ -1621,6 +1639,15 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 		if fe, ok2 := ce.Fn.(*FieldExpr); ok2 {
 			if mr := g.genMethodRetType(ce); mr != nil {
 				return mr
+			}
+			if len(ce.Args) == 0 && (fe.Name == "first" || fe.Name == "last") {
+				ot := g.typeOf(fe.Obj)
+				if ot.Kind == "ref" {
+					ot = ot.Elem
+				}
+				if ot.Kind == "list" || ot.Kind == "array" {
+					return optionOf(optElemType(ot))
+				}
 			}
 			if ve2, ok3 := fe.Obj.(*VarExpr); ok3 && (fe.Name == "min" || fe.Name == "max") && len(ce.Args) >= 1 {
 				if v := g.lookupVar(ve2.Name); v != nil && v.isMod == "math" {
@@ -1720,6 +1747,50 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 					return tInt
 				}
 			}
+		}
+	}
+	if me, ok := e.(*MatchExpr); ok {
+		// Heterogeneous arm types box to json (the interpreter is
+		// dynamic here); uniform arms take their common type.
+		var acc *VType
+		uniform := true
+		anyFloat := false
+		for _, arm := range me.Arms {
+			var at *VType
+			if be, ok := arm.Body.(*BlockExpr); ok {
+				if len(be.Stmts) > 0 {
+					if es, ok := be.Stmts[len(be.Stmts)-1].(*ExprStmt); ok {
+						at = g.typeOf(es.Expr)
+					}
+				}
+			} else {
+				at = g.typeOf(arm.Body)
+			}
+			if at == nil || at.Kind == "any" || at.Kind == "typevar" || at.Kind == "void" {
+				uniform = false
+				break
+			}
+			if at.Kind == "float" {
+				anyFloat = true
+			}
+			if acc == nil {
+				acc = at
+			} else if acc.String() != at.String() {
+				if (acc.Kind == "int" || acc.Kind == "float") && (at.Kind == "int" || at.Kind == "float") {
+					continue
+				}
+				uniform = false
+				break
+			}
+		}
+		if uniform && acc != nil {
+			if anyFloat && (acc.Kind == "int" || acc.Kind == "float") {
+				return tFloat
+			}
+			return acc
+		}
+		if acc != nil {
+			return tJSON
 		}
 	}
 	if t := g.covTypeOf(e); t != nil {
@@ -7910,6 +7981,12 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 func (g *optCodegen) genMatch(ex *MatchExpr, span Span) string {
 	st := g.typeOf(ex.Scr)
 	rt := g.typeOf(ex)
+	if rt != nil && rt.Kind == "json" {
+		if g.opts.Freestanding {
+			g.fail(span, "match with heterogeneous arm types is not supported in --freestanding mode")
+		}
+		g.dataInit()
+	}
 	scrTmp := g.temp()
 	resTmp := g.temp()
 	matchedTmp := g.temp()
@@ -8002,6 +8079,31 @@ func (g *optCodegen) genPatCheck(pat Pattern, cur string, curT *VType, span Span
 		conds := []string{fmt.Sprintf("(%s.tag == %d)", cur, vi)}
 		for i, ap := range pp.Args {
 			conds = append(conds, g.genPatCheck(ap, fmt.Sprintf("%s.u.v%d.f%d", cur, vi, i), fts[i], span)...)
+		}
+		return conds
+	case *PatList:
+		elemT := tAny
+		if curT != nil && curT.Kind == "list" {
+			elemT = curT.Elem
+		}
+		conds := []string{fmt.Sprintf("(%s.len == %d)", cur, len(pp.Elems))}
+		for i, el := range pp.Elems {
+			conds = append(conds, g.genPatCheck(el, fmt.Sprintf("%s.data[%d]", cur, i), elemT, span)...)
+		}
+		return conds
+	case *PatStruct:
+		var conds []string
+		info := g.structInfos[curT.Name]
+		for _, f := range pp.Fields {
+			var ft *VType = tAny
+			if info != nil {
+				ft = info.fields[f.Name]
+			}
+			sub := f.Pat
+			if sub == nil {
+				sub = &PatVar{Name: f.Name}
+			}
+			conds = append(conds, g.genPatCheck(sub, fmt.Sprintf("%s.%s", cur, cIdent(f.Name)), ft, span)...)
 		}
 		return conds
 	}

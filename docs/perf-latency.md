@@ -129,3 +129,15 @@ per invocation, i.e. VM mode now beats `--interp` (7.3 ms).
   flattens and checks again.** Real but small at these program sizes;
   restructuring is not a trivial win.
 - **macOS first-exec assessment** on fresh temp binaries (above).
+
+## Incremental (dependency-aware) builds
+
+The `--opt` cache key includes a transitive import-graph hash
+(`optDepHash` in `opt_cache.go`): every non-stdlib file reachable from
+the main source contributes its path + content hash, so touching an
+imported file invalidates dependents while unrelated files still hit.
+Hit/miss/store counters are process-lifetime (`optCacheStats`); set
+`VANTA_CACHE_DEBUG=1` to log each event (`vanta cache: hit key=...`) on
+stderr. Incremental and clean builds are equivalence-tested in
+`opt_cache_dep_test.go` (dep change -> miss + new output; clean build
+agrees byte-for-byte on stdout).

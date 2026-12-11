@@ -2890,6 +2890,10 @@ type optBuildOpts struct {
 	// it cannot recompute deterministically.
 	ExportCTypes map[string]string
 	Sandbox      *SandboxConfig
+	// DepHash is the transitive import-graph hash (optDepHash) mixed
+	// into the artifact cache key; computed in compileOptArtifact when
+	// empty.
+	DepHash string
 }
 
 const optFreestandingHeader = `#include <stdint.h>
@@ -10201,6 +10205,9 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			ccCFlags = append(append([]string{}, ffiCFlags...), ssl.cflags...)
 			ccLDFlags = append(append([]string{}, ffiLDFlags...), ssl.ldflags...)
 		}
+	}
+	if opts.DepHash == "" {
+		opts.DepHash = optDepHash(file)
 	}
 	cacheDir, cacheKey := "", ""
 	if optCacheEnabled() {

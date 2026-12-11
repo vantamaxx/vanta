@@ -14,7 +14,85 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
+
+// Cache hit/miss/store counters (process-lifetime), observable via
+// optCacheStats and, per event, on stderr with VANTA_CACHE_DEBUG=1.
+var (
+	optCacheStatHits   atomic.Int64
+	optCacheStatMisses atomic.Int64
+	optCacheStatStores atomic.Int64
+)
+
+func optCacheStats() (hits, misses, stores int64) {
+	return optCacheStatHits.Load(), optCacheStatMisses.Load(), optCacheStatStores.Load()
+}
+
+func optCacheLog(format string, args ...interface{}) {
+	if os.Getenv("VANTA_CACHE_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "vanta cache: "+format+"\n", args...)
+	}
+}
+
+// optDepHash hashes the transitive non-stdlib import graph of mainFile:
+// every reachable imported file's absolute path plus its content hash,
+// sorted. The generated C already inlines imports, so this is
+// belt-and-braces dependency awareness for the cache key (e.g. an
+// imported file whose contents change without changing generated C via
+// dead-code elision still invalidates). Unreadable files contribute a
+// <missing> marker. The main file itself is excluded (its content is
+// already in cSrc).
+func optDepHash(mainFile string) string {
+	if mainFile == "" || strings.HasPrefix(mainFile, "<") {
+		return ""
+	}
+	seen := map[string]bool{}
+	var entries []string
+	queue := []string{mainFile}
+	isMain := true
+	for len(queue) > 0 {
+		path := queue[0]
+		queue = queue[1:]
+		if abs, err := filepath.Abs(path); err == nil {
+			path = abs
+		}
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			entries = append(entries, path+"<missing>")
+			isMain = false
+			continue
+		}
+		if !isMain {
+			sum := sha256.Sum256(data)
+			entries = append(entries, path+"="+hex.EncodeToString(sum[:]))
+		}
+		isMain = false
+		prog, perr := ParseSource(string(data), path)
+		if perr != nil {
+			continue
+		}
+		dir := filepath.Dir(path)
+		for _, st := range prog {
+			imp, ok := st.(*ImportStmt)
+			if !ok || stdlibNames[imp.Path] {
+				continue
+			}
+			queue = append(queue, resolveImportPath(imp.Path, dir))
+		}
+	}
+	sort.Strings(entries)
+	h := sha256.New()
+	for _, e := range entries {
+		h.Write([]byte(e))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // ---------------------------------------------------------------------------
 // Content-addressed cache for `vanta build --opt` (and every caller of
@@ -177,6 +255,7 @@ func optCacheKey(cSrc, hdrSrc string, opts optBuildOpts, kind, cc, ccVersion str
 	optCacheWriteField(h, strings.Join(cflags, "\x00"))
 	optCacheWriteField(h, strings.Join(ldflags, "\x00"))
 	optCacheHashReferencedFiles(h, append(append([]string{}, cflags...), ldflags...))
+	optCacheWriteField(h, "deps="+opts.DepHash)
 	optCacheWriteField(h, hdrSrc)
 	optCacheWriteField(h, cSrc)
 	return hex.EncodeToString(h.Sum(nil))
@@ -249,17 +328,25 @@ func optCacheIsSystemDir(dir string) bool {
 func optCacheLookup(dir, key string) (data []byte, ok bool) {
 	raw, err := os.ReadFile(filepath.Join(dir, key))
 	if err != nil || len(raw) == 0 {
+		optCacheStatMisses.Add(1)
+		optCacheLog("miss key=%s (absent)", key[:12])
 		return nil, false
 	}
 	meta, err := os.ReadFile(filepath.Join(dir, key+".sha256"))
 	if err != nil {
+		optCacheStatMisses.Add(1)
+		optCacheLog("miss key=%s (no sidecar)", key[:12])
 		return nil, false
 	}
 	want := strings.TrimSpace(string(meta))
 	sum := sha256.Sum256(raw)
 	if !strings.EqualFold(hex.EncodeToString(sum[:]), want) {
+		optCacheStatMisses.Add(1)
+		optCacheLog("miss key=%s (corrupt)", key[:12])
 		return nil, false // corrupt or racing store: recompile
 	}
+	optCacheStatHits.Add(1)
+	optCacheLog("hit key=%s", key[:12])
 	return raw, true
 }
 
@@ -300,6 +387,8 @@ func optCacheStore(dir, key string, data []byte) {
 	// Sidecar last: a reader that sees a fresh artifact with a stale or
 	// missing sidecar simply misses and recompiles.
 	_ = writeAtomic(filepath.Join(dir, key+".sha256"), []byte(hex.EncodeToString(sum[:])+"\n"), 0644)
+	optCacheStatStores.Add(1)
+	optCacheLog("store key=%s", key[:12])
 	optCacheEvict(dir, optCacheMaxBytes)
 }
 

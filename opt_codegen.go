@@ -632,13 +632,24 @@ static inline bool v_str_ends_with(VStr s, VStr sub) {
 }
 
 // ---- Unboxed Contiguous Typed Vectors ----
+#ifdef VPY_TRACK_GROW
+// Python-extension builds (pyext.go) define this: vector growth goes
+// through a registry-aware realloc so wrapper-tracked input copies can
+// be freed at their current base even after Vanta code grew them.
+static void* vpy_grow_realloc(void* vpy_old, size_t vpy_n);
+#endif
+#ifdef VPY_TRACK_GROW
+#define _VPY_GROW(v, T, nc) ((v)->data = (T*)vpy_grow_realloc((v)->data, (size_t)(nc) * sizeof(T)))
+#else
+#define _VPY_GROW(v, T, nc) ((v)->data = (T*)realloc((v)->data, (size_t)(nc) * sizeof(T)))
+#endif
 #define DEFINE_VVEC(NAME, T) \
 typedef struct { T* data; int64_t len; int64_t cap; } NAME; \
 static inline NAME NAME##_new(void) { NAME v = {NULL, 0, 0}; return v; } \
 static inline void NAME##_grow(NAME* v, int64_t min_cap) { \
     int64_t nc = v->cap ? v->cap * 2 : 16; \
     if (nc < min_cap) nc = min_cap; \
-    v->data = (T*)realloc(v->data, (size_t)nc * sizeof(T)); \
+    _VPY_GROW(v, T, nc); \
     v->cap = nc; \
 } \
 static inline NAME NAME##_push(NAME* v, T x) { \

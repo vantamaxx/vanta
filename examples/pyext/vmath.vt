@@ -63,6 +63,14 @@ fn ints(xs: array<i64>) -> array<i64> {
     return xs
 }
 
+// May grow its argument (through an alias), so the wrapper copies the
+// buffer instead of borrowing it: the caller's array is untouched.
+fn push_back(xs: array<f64>, v: float) -> float {
+    let mut ys = xs
+    ys.push(v)
+    return float(len(ys))
+}
+
 fn greet(name: string) -> string {
     return "hello, " + name + "!"
 }

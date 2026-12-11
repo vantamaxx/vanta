@@ -126,6 +126,12 @@ def main():
     vmath.scale_in_place(a, 5.0)
     assert a == array("d", [5.0, 10.0]), a
 
+    # A function that may grow its argument gets a copy, never a borrowed
+    # view: the push is safe and the caller's buffer is untouched.
+    g = np.array([1.0, 2.0])
+    assert vmath.push_back(g, 3.0) == 3.0
+    assert g.tolist() == [1.0, 2.0], g
+
     # Non-contiguous buffers take the copy fallback and still compute.
     strided = np.array([1.0, 2.0, 3.0, 4.0])[::2]
     assert vmath.dot_array(strided, np.array([10.0, 20.0])) == 70.0

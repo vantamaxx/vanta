@@ -23,17 +23,14 @@
 //   exec: allow|deny
 //   timeout_seconds: 30
 //
-// CLI contract: `vanta run --sandbox <manifest-file> <program> [args]`.
-// As of the tree this package was written against (b2e2370), the
-// `vanta` CLI does NOT yet accept `--sandbox` — the flag is treated as
-// a program path and the run fails. `run_sandboxed` therefore reports
-// that honestly: when the child rejects the flag, the result has
-// `unsupported: true` and `denied: false`, instead of pretending the
-// policy was enforced. When a future CLI enforces the manifest, the
-// same call returns the program's real output, with `denied: true`
-// when the child reports a sandbox denial on stderr. Until then,
-// treat this package as a manifest generator/runner with a documented
-// handoff, not as enforcement.
+// CLI contract: `vanta run --sandbox [--allow-net] [--allow-proc]
+// [--allow-write] [--time-limit <sec>] <program> [args]` (the real
+// sandbox flags; FFI is never allowed). The textual manifest is the
+// portable record of the policy and travels in SandboxResult.manifest;
+// the coarse CLI gates cannot express per-host net_allow lists, path
+// roots, or env allowlists, so those fields are recorded, not enforced
+// by the flags. `unsupported: true` is reported only when an older CLI
+// rejects the sandbox flags outright — never as a claim of enforcement.
 import "crypto"
 import "io"
 import "json"
@@ -206,17 +203,32 @@ fn parse_manifest(text: string) -> Policy {
     }
     return p
 }
-/// The CLI flags for a manifest file: `vanta run --sandbox <path> ...`.
-fn sandbox_flags(manifest_path: string) -> list<string> {
-    return ["--sandbox", manifest_path]
+/// The CLI flags enforcing p's coarse gates (see header): network,
+/// subprocess, and writes are opt-in; FFI is never allowed.
+fn sandbox_flags(p: Policy) -> list<string> {
+    let mut flags: list<string> = ["--sandbox"]
+    if p.network == "allow" {
+        flags.push("--allow-net")
+    }
+    if p.exec == "allow" {
+        flags.push("--allow-proc")
+    }
+    if len(p.fs_write) > 0 {
+        flags.push("--allow-write")
+    }
+    flags.push("--time-limit")
+    flags.push(__vanta_str(p.timeout_seconds))
+    return flags
 }
-/// Inserts the sandbox flags into a vanta argv after the subcommand:
-/// ["vanta", "run", "prog.vt"] -> ["vanta", "run", "--sandbox", path, "prog.vt"].
+/// Inserts the sandbox flags into a vanta argv after the subcommand.
 /// Throws when argv has no subcommand slot.
-fn sandboxed_argv(argv: list<string>, manifest_path: string) -> list<string>
+fn sandboxed_argv(argv: list<string>, p: Policy) -> list<string>
     requires len(argv) >= 2
 {
-    let mut out: list<string> = [argv[0], argv[1], "--sandbox", manifest_path]
+    let mut out: list<string> = [argv[0], argv[1]]
+    for f in sandbox_flags(p) {
+        out.push(f)
+    }
     for i in 2..len(argv) {
         out.push(argv[i])
     }
@@ -246,8 +258,8 @@ fn classify(status: int, stdout: string, stderr: string, policy: Policy) -> Sand
     let lower = stderr.lower()
     let mut unsupported = false
     let mut denied = false
-    if status != 0 && lower.contains("--sandbox") {
-        // current CLI: the flag is parsed as a program path
+    if status != 0 && (lower.contains("unknown flag") || lower.contains("--sandbox") && lower.contains("unknown")) {
+        // older CLI without sandbox flags
         unsupported = true
     }
     if lower.contains("sandbox") && (lower.contains("denied") || lower.contains("permission") || lower.contains("not allowed")) {
@@ -256,16 +268,13 @@ fn classify(status: int, stdout: string, stderr: string, policy: Policy) -> Sand
     }
     return SandboxResult(status: status, stdout: stdout, stderr: stderr, denied: denied, unsupported: unsupported, manifest: manifest(policy))
 }
-/// Runs argv (["vanta", "run", ...]) under policy p: writes the
-/// manifest to a temp file, inserts `--sandbox <file>` after the
-/// subcommand, runs it via proc, and classifies the outcome. See the
-/// file header for what `unsupported` means on today's CLI.
-/// The temp manifest file is removed before returning.
+/// Runs argv (["vanta", "run", ...]) under policy p: inserts the real
+/// sandbox flags after the subcommand, runs it via proc, and
+/// classifies the outcome (see file header).
 fn run_sandboxed(argv: list<string>, p: Policy) -> SandboxResult
     requires len(argv) >= 2
 {
-    let path = write_manifest(p)
-    let full = sandboxed_argv(argv, path)
+    let full = sandboxed_argv(argv, p)
     // NOTE: no free-function calls inside the catch block: the native
     // transpiler mis-emits control-flow checks there (see
     // docs/packages-friction.md). Record, clean up, then throw.
@@ -277,7 +286,6 @@ fn run_sandboxed(argv: list<string>, p: Policy) -> SandboxResult
     catch e {
         spawn_error = str(e)
     }
-    try_remove(path)
     if spawn_error != "" {
         throw "sandbox: failed to run ${argv[0]}: " + spawn_error
     }

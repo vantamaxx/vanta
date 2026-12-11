@@ -70,8 +70,8 @@ fn test_parse_errors() {
     assert(caught4.contains("not a number"))
 }
 fn test_flags_and_argv() {
-    assert_eq(sandbox.sandbox_flags("/tmp/m.manifest"), ["--sandbox", "/tmp/m.manifest"])
-    assert_eq(sandbox.sandboxed_argv(["vanta", "run", "prog.vt", "-x"], "/tmp/m.manifest"), ["vanta", "run", "--sandbox", "/tmp/m.manifest", "prog.vt", "-x"])
+    assert_eq(sandbox.sandbox_flags(etl_policy()), ["--sandbox", "--allow-net", "--allow-write", "--time-limit", "60"])
+    assert_eq(sandbox.sandboxed_argv(["vanta", "run", "prog.vt", "-x"], etl_policy()), ["vanta", "run", "--sandbox", "--allow-net", "--allow-write", "--time-limit", "60", "prog.vt", "-x"])
 }
 fn test_write_manifest_file() {
     let p = etl_policy()
@@ -118,14 +118,13 @@ fn test_run_sandboxed_honest_on_current_cli() {
     }
     let r = sandbox.run_sandboxed([bin, "run", "-e", "print(42)"], etl_policy())
     if r.unsupported {
-        // today's CLI has no --sandbox flag: the run fails naming it,
-        // and we must not claim enforcement (denied) or success
+        // older CLI without sandbox flags: must not claim enforcement
         assert(!r.denied)
         assert(r.status != 0)
-        assert(r.stderr.contains("--sandbox"))
     } else {
-        // a future enforcing CLI: either the program ran or was denied
-        assert(r.denied || r.status == 0)
+        // enforcing CLI: print(42) needs no denied capability
+        assert(r.status == 0)
+        assert(r.stdout.contains("42"))
     }
     assert(r.manifest.contains("name: etl"))
 }

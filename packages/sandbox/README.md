@@ -51,8 +51,8 @@ print(r.status, r.denied, r.unsupported)
 | `allow_network/deny_network`, `read_only`, `writable`, `allow_env`, `allow_exec`, `with_timeout` | policy copies |
 | `manifest(p)` | deterministic v1 text |
 | `parse_manifest(text)` | inverse; throws naming the bad line |
-| `sandbox_flags(path)` | `["--sandbox", path]` |
-| `sandboxed_argv(argv, path)` | inserts flags after the subcommand |
+| `sandbox_flags(policy)` | real CLI gates: `--sandbox` + `--allow-net`/`--allow-proc`/`--allow-write`/`--time-limit` per policy (FFI never allowed) |
+| `sandboxed_argv(argv, policy)` | inserts flags after the subcommand |
 | `write_manifest(p)` | fresh temp file; caller removes it |
 | `run_sandboxed(argv, p)` | `SandboxResult{status, stdout, stderr, denied, unsupported, manifest}` |
 | `result_json(r)` | JSON rendering for logs/reports |

@@ -90,6 +90,14 @@ static _Thread_local VTry* vrt_try_top = NULL;
 static _Thread_local int64_t vrt_call_depth = 0;
 static _Thread_local VStr v_exc_msg;
 static _Thread_local const char* vrt_exc_kind = "uncaught exception: ";
+// Thrown-payload side channel: the typed (VJson) form of the in-flight
+// exception, next to its message text above. VJson is defined by the data
+// runtime emitted after this header, so only the string setter is declared
+// here; its definition (and v_exc_json itself) follows the data runtime, or
+// is an empty stub when that runtime is absent. vrt_raise resets the side
+// channel to the message string; v_throw_json (post-data-runtime) sets the
+// real payload and re-raises through vrt_raise_keep, which preserves it.
+static void vrt_exc_json_str(VStr msg);
 // Locals mutated inside a try body have their address published here so the C
 // compiler must keep them in memory across setjmp/longjmp (no stale registers).
 static _Thread_local void* volatile vrt_escape_sink;
@@ -97,6 +105,27 @@ static _Thread_local void* volatile vrt_escape_sink;
 
 __attribute__((noinline, cold, noreturn))
 static void vrt_raise(VStr msg, const char* uncaught_prefix) {
+    VTry* t = vrt_try_top;
+    if (t) {
+        v_exc_msg = msg;
+        vrt_exc_json_str(msg);
+        vrt_exc_kind = uncaught_prefix;
+        vrt_call_depth = t->call_depth;
+        vrt_try_top = t->prev;
+        longjmp(t->jb, 1);
+    }
+    fflush(stdout);
+    fprintf(stderr, "%s%.*s\n", uncaught_prefix, (int)msg.len, msg.data);
+    exit(1);
+}
+__attribute__((noinline, cold, noreturn))
+static void v_throw_str(VStr msg) { vrt_raise(msg, "uncaught exception: "); }
+// Re-raise that leaves the typed payload side channel untouched (the caller
+// has already set it, or saved and restored it across finally/defer code).
+// The exit block below must stay byte-identical to vrt_raise's so the
+// covHeader uncaught-report rewrite patches both.
+__attribute__((noinline, cold, noreturn))
+static void vrt_raise_keep(VStr msg, const char* uncaught_prefix) {
     VTry* t = vrt_try_top;
     if (t) {
         v_exc_msg = msg;
@@ -109,8 +138,6 @@ static void vrt_raise(VStr msg, const char* uncaught_prefix) {
     fprintf(stderr, "%s%.*s\n", uncaught_prefix, (int)msg.len, msg.data);
     exit(1);
 }
-__attribute__((noinline, cold, noreturn))
-static void v_throw_str(VStr msg) { vrt_raise(msg, "uncaught exception: "); }
 __attribute__((noinline, cold, noreturn))
 static void vrt_rt_error(const char* msg) { vrt_raise(v_str_lit(msg, (int64_t)strlen(msg)), "runtime error: "); }
 __attribute__((noinline, cold, noreturn))
@@ -3078,7 +3105,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		}
 		g.emit("    VDeferNode* __vdef_top = NULL; V_KEEP(&__vdef_top);")
 		g.emit("    VTry __vdef_try; __vdef_try.prev = vrt_try_top; __vdef_try.call_depth = vrt_call_depth; vrt_try_top = &__vdef_try;")
-		g.emit("    if (setjmp(__vdef_try.jb) != 0) { VStr __dm = v_exc_msg; const char* __dk = vrt_exc_kind; vrt_defer_run(&__vdef_top); vrt_raise(__dm, __dk); }")
+		g.emit("    if (setjmp(__vdef_try.jb) != 0) { VStr __dm = v_exc_msg; const char* __dk = vrt_exc_kind; vrt_defer_run(&__vdef_top); vrt_raise_keep(__dm, __dk); }")
 		g.tryFrames = append(g.tryFrames, optTryFrame{frameVar: "__vdef_try", runDefer: true})
 	}
 	for _, st := range mainStmts {
@@ -3108,6 +3135,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		}
 		out.WriteString(g.covRuntime(mainBody.String()))
 		out.WriteString(g.optDataRuntime())
+		out.WriteString(g.optThrowJSONRuntime())
 		out.WriteString(g.sysRuntimeC())
 	}
 	out.WriteString("\n// ---- User types ----\n")
@@ -4376,7 +4404,7 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 		if hasDefer {
 			g.emit("        VDeferNode* __vdef_top = NULL; V_KEEP(&__vdef_top);")
 			g.emit("        VTry __vdef_try; __vdef_try.prev = vrt_try_top; __vdef_try.call_depth = vrt_call_depth; vrt_try_top = &__vdef_try;")
-			g.emit("        if (setjmp(__vdef_try.jb) != 0) { VStr __dm = v_exc_msg; const char* __dk = vrt_exc_kind; vrt_defer_run(&__vdef_top); vrt_raise(__dm, __dk); }")
+			g.emit("        if (setjmp(__vdef_try.jb) != 0) { VStr __dm = v_exc_msg; const char* __dk = vrt_exc_kind; vrt_defer_run(&__vdef_top); vrt_raise_keep(__dm, __dk); }")
 			g.tryFrames = append(g.tryFrames, optTryFrame{frameVar: "__vdef_try", runDefer: true})
 		}
 		for _, req := range g.curRequires {
@@ -4531,14 +4559,14 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 		}
 		g.emit("    VDeferNode* __vdef_top = NULL; V_KEEP(&__vdef_top);")
 		g.emit("    VTry __vdef_try; __vdef_try.prev = vrt_try_top; __vdef_try.call_depth = vrt_call_depth; vrt_try_top = &__vdef_try;")
-		g.emit("    if (setjmp(__vdef_try.jb) != 0) { VStr __dm = v_exc_msg; const char* __dk = vrt_exc_kind; vrt_defer_run(&__vdef_top); vrt_raise(__dm, __dk); }")
+		g.emit("    if (setjmp(__vdef_try.jb) != 0) { VStr __dm = v_exc_msg; const char* __dk = vrt_exc_kind; vrt_defer_run(&__vdef_top); vrt_raise_keep(__dm, __dk); }")
 		g.tryFrames = append(g.tryFrames, optTryFrame{frameVar: "__vdef_try", runDefer: true})
 	}
 	if g.fnHasDrops {
 		// Inner to the defer frame: on a throw, drops run first (scope
 		// unwinding), then defers, matching the interpreter's order.
 		g.emit("    VTry __vdrop_try; __vdrop_try.prev = vrt_try_top; __vdrop_try.call_depth = vrt_call_depth; vrt_try_top = &__vdrop_try;")
-		g.emit("    if (setjmp(__vdrop_try.jb) != 0) { VStr __dm = v_exc_msg; const char* __dk = vrt_exc_kind; vrt_defer_run(&__vdrop_top); vrt_raise(__dm, __dk); }")
+		g.emit("    if (setjmp(__vdrop_try.jb) != 0) { VStr __dm = v_exc_msg; const char* __dk = vrt_exc_kind; vrt_defer_run(&__vdrop_top); vrt_raise_keep(__dm, __dk); }")
 		g.tryFrames = append(g.tryFrames, optTryFrame{frameVar: "__vdrop_try"})
 	}
 	if !resetScope && envStruct == "" && firstArg == "" && !isDrop && !hasDefer && len(g.curEnsures) == 0 && !g.inGenerator && g.curFnName != "" && sig.Ret != nil && sig.Ret.Kind != "void" && len(g.dropScopes[len(g.dropScopes)-1]) == 0 {
@@ -5653,6 +5681,27 @@ func (g *optCodegen) genStmt(st Stmt) {
 	case *ThrowStmt:
 		vt := g.typeOf(d.Value)
 		vc := g.genExpr(d.Value)
+		if !g.opts.Freestanding {
+			if dl, ok := d.Value.(*DictLit); ok && len(dl.Keys) == 0 {
+				// An empty map literal's key type is unresolved (any);
+				// throw the empty json map directly.
+				g.dataInit()
+				g.emit("    v_throw_json(vj_map(vj_obj_new(0)));")
+				break
+			}
+		}
+		if !g.opts.Freestanding && vt != nil && vt.Kind != "string" && optThrowJSONOK(vt) {
+			// Preserve the payload type: the catch variable receives the
+			// json form, and the uncaught message is its print form
+			// (v_json_to_str) inside v_throw_json.
+			g.dataInit()
+			encT := vt
+			if vt.Kind == "fixedarray" {
+				encT = listOf(vt.Elem)
+			}
+			g.emit(fmt.Sprintf("    v_throw_json(%s);", g.jsonEncode(vc, encT, d.GetSpan())))
+			break
+		}
 		msg := vc
 		switch vt.Kind {
 		case "int":
@@ -5742,6 +5791,56 @@ func (g *optCodegen) emitTryUnwind(to int) {
 	g.tryFrames = saved
 }
 
+// optThrowJSONOK reports whether a thrown payload of static type t can be
+// carried through the json side channel faithfully: scalars, none, dynamic
+// json/any values, and lists/maps (string keys) built from those. Anything
+// else (structs, options, tuples, fns, sets, ...) keeps the old string-only
+// throw, whose message and catch value stay byte-identical to before.
+func optThrowJSONOK(t *VType) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case "int", "float", "bool", "json", "any", "none":
+		return true
+	case "ref":
+		return optThrowJSONOK(t.Elem)
+	case "list", "fixedarray":
+		return t.Elem == nil || optThrowJSONOK(t.Elem)
+	case "map":
+		if t.Key != nil && t.Key.Kind != "string" {
+			return false
+		}
+		return t.Val == nil || optThrowJSONOK(t.Val)
+	}
+	return false
+}
+
+// optThrowJSONRuntimeC is emitted after the data runtime (which defines
+// VJson): the typed thrown-payload side channel and the json throw/re-raise
+// helpers. It is only emitted when the data runtime is active, which every
+// typed catch binding and every json-encoded throw activates via dataInit.
+const optThrowJSONRuntimeC = `
+// ---- thrown payload types (opt_codegen.go) ----
+static _Thread_local VJson v_exc_json;
+static void vrt_exc_json_str(VStr msg) { v_exc_json = vj_str(msg); }
+__attribute__((noinline, cold, noreturn))
+static void vrt_raise_json(VStr msg, const char* uncaught_prefix, VJson j) {
+    v_exc_json = j;
+    vrt_raise_keep(msg, uncaught_prefix);
+}
+__attribute__((noinline, cold, noreturn))
+static void v_throw_json(VJson v) { vrt_raise_json(v_json_to_str(v), "uncaught exception: ", v); }
+
+`
+
+func (g *optCodegen) optThrowJSONRuntime() string {
+	if g.data == nil || g.opts.Freestanding {
+		return ""
+	}
+	return optThrowJSONRuntimeC
+}
+
 // genTry emits try / catch / finally on the per-thread handler chain.
 //
 //   - the handler frame is a C local, pushed before setjmp and popped on every
@@ -5791,8 +5890,20 @@ func (g *optCodegen) genTry(d *TryStmt) {
 	g.pushScope()
 	if d.CatchVar != "" && d.CatchVar != "_" {
 		cn := cIdent(d.CatchVar)
-		g.emit(fmt.Sprintf("        VStr %s = v_exc_msg;", cn))
-		g.defineVar(d.CatchVar, &optVar{cName: cn, typ: tString})
+		if g.opts.Freestanding {
+			g.emit(fmt.Sprintf("        VStr %s = v_exc_msg;", cn))
+			g.defineVar(d.CatchVar, &optVar{cName: cn, typ: tString})
+		} else if g.boxLocals[d.CatchVar] {
+			g.dataInit()
+			g.emit(fmt.Sprintf("        VJson* %s = (VJson*)malloc(sizeof(VJson)); *%s = v_exc_json;", cn, cn))
+			g.defineVar(d.CatchVar, &optVar{cName: cn, typ: tJSON, boxed: true})
+		} else {
+			// Typed payload: strings and runtime errors arrive as json
+			// strings (see vrt_raise), thrown values keep their type.
+			g.dataInit()
+			g.emit(fmt.Sprintf("        VJson %s = v_exc_json;", cn))
+			g.defineVar(d.CatchVar, &optVar{cName: cn, typ: tJSON})
+		}
 	}
 	if len(d.Finally) == 0 {
 		for _, s := range d.CatchBody {
@@ -5813,7 +5924,16 @@ func (g *optCodegen) genTry(d *TryStmt) {
 		g.emit(fmt.Sprintf("        vrt_try_top = %s.prev;", cframe))
 		g.emit("    } else {")
 		mTmp, kTmp := g.temp(), g.temp()
-		g.emit(fmt.Sprintf("        VStr %s = v_exc_msg; const char* %s = vrt_exc_kind;", mTmp, kTmp))
+		jTmp := ""
+		if g.opts.Freestanding {
+			g.emit(fmt.Sprintf("        VStr %s = v_exc_msg; const char* %s = vrt_exc_kind;", mTmp, kTmp))
+		} else {
+			// Save the typed payload too: finally may itself catch a
+			// throw internally, which would overwrite v_exc_json.
+			g.dataInit()
+			jTmp = g.temp()
+			g.emit(fmt.Sprintf("        VStr %s = v_exc_msg; const char* %s = vrt_exc_kind; VJson %s = v_exc_json;", mTmp, kTmp, jTmp))
+		}
 		g.emit("        {")
 		g.pushScope()
 		for _, s := range d.Finally {
@@ -5821,7 +5941,11 @@ func (g *optCodegen) genTry(d *TryStmt) {
 		}
 		g.popScope()
 		g.emit("        }")
-		g.emit(fmt.Sprintf("        vrt_raise(%s, %s);", mTmp, kTmp))
+		if jTmp != "" {
+			g.emit(fmt.Sprintf("        vrt_raise_json(%s, %s, %s);", mTmp, kTmp, jTmp))
+		} else {
+			g.emit(fmt.Sprintf("        vrt_raise(%s, %s);", mTmp, kTmp))
+		}
 		g.emit("    }")
 	}
 	g.popScope()
@@ -8758,6 +8882,11 @@ func (g *optCodegen) genPatCheck(pat Pattern, cur string, curT *VType, span Span
 			return []string{"!" + cur + ".some"}
 		}
 		lc := g.genExpr(pp.Value)
+		if curT != nil && curT.Kind == "json" && !g.opts.Freestanding {
+			// eqExpr on a json value expects both sides boxed as json.
+			g.dataInit()
+			lc = g.jsonEncode(lc, g.typeOf(pp.Value), span)
+		}
 		return []string{g.eqExpr(cur, lc, curT, span)}
 	case *PatSome:
 		conds := []string{cur + ".some"}

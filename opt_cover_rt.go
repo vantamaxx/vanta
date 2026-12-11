@@ -49,7 +49,8 @@ func (g *optCodegen) covHeader() string {
 		h = h[:i+len(inc)] + tls + optCovRedirect + h[i+len(inc):]
 	}
 	// uncaught errors: "file:line:col: message" like the interpreter
-	h = strings.Replace(h, "    fflush(stdout);\n    fprintf(stderr, \"%s%.*s\\n\", uncaught_prefix, (int)msg.len, msg.data);\n    exit(1);", "    vrt_report_uncaught(msg.data, msg.len, uncaught_prefix);\n    exit(1);", 1)
+	// (the block appears in both vrt_raise and vrt_raise_keep)
+	h = strings.ReplaceAll(h, "    fflush(stdout);\n    fprintf(stderr, \"%s%.*s\\n\", uncaught_prefix, (int)msg.len, msg.data);\n    exit(1);", "    vrt_report_uncaught(msg.data, msg.len, uncaught_prefix);\n    exit(1);")
 	// int(string): the interpreter's message names the string
 	h = strings.Replace(h, `vrt_rt_error("cannot convert string to int");`, `vrt_conv_fail(s.data, s.len, "int");`, 1)
 	// quoted strings with non-ASCII bytes follow Go's strconv.Quote
@@ -64,6 +65,12 @@ func (g *optCodegen) covHeader() string {
 func (g *optCodegen) covRuntime(mainBody string) string {
 	var b strings.Builder
 	b.WriteString(optCovRuntimeC)
+	if g.data == nil {
+		// No data runtime: the thrown-payload side channel stays empty and
+		// the setter vrt_raise calls is a stub (the real one follows the
+		// data runtime; see optThrowJSONRuntimeC in opt_codegen.go).
+		b.WriteString("\nstatic void vrt_exc_json_str(VStr msg) { (void)msg; }\n")
+	}
 	b.WriteString(optCovOSRuntimeC)
 	b.WriteString("\n// ---- Go strconv.Quote for quoted strings with non-ASCII bytes ----\n")
 	uni := g.cov != nil && g.cov.quoteUni

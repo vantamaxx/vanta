@@ -1019,6 +1019,11 @@ func (g *optCodegen) genStructCtorName(ex *CallExpr, name string) string {
 	if g.gen == nil || g.gen.structs[name] == nil {
 		return name
 	}
+	if w := g.gen.want[ex]; w != nil && w.Kind == "struct" {
+		if inst := g.gen.insts[w.Name]; inst != nil && inst.base == name {
+			return w.Name
+		}
+	}
 	t := g.typeOf(ex)
 	if t.Kind == "struct" && g.gen.insts[t.Name] != nil {
 		return t.Name
@@ -1031,6 +1036,11 @@ func (g *optCodegen) genStructCtorName(ex *CallExpr, name string) string {
 func (g *optCodegen) genEnumInstName(e Expr, name string) string {
 	if g.gen == nil || g.gen.enums[name] == nil {
 		return name
+	}
+	if w := g.gen.want[e]; w != nil && w.Kind == "enum" {
+		if inst := g.gen.insts[w.Name]; inst != nil && inst.base == name {
+			return w.Name
+		}
 	}
 	t := g.typeOf(e)
 	if t.Kind == "enum" && g.gen.insts[t.Name] != nil {

@@ -7608,6 +7608,17 @@ func (g *optCodegen) genExprAs(e Expr, want *VType, span Span) string {
 				}
 				return tmp
 			}
+			if lt := g.typeOf(lit); want.Kind == "list" && want.Elem != nil && lt.Kind == "list" && (lt.Elem == nil || lt.Elem.Kind == "any" || lt.Elem.Kind == "typevar") && len(lit.Elems) > 0 {
+				// Elements take the expected element type (e.g. the
+				// Tree<int> inside [Tree.Leaf(1), Tree.Node([])]).
+				ct := g.cType(want, span)
+				tmp := g.temp()
+				g.emit(fmt.Sprintf("    %s %s = %s_new();", ct, tmp, ct))
+				for _, el := range lit.Elems {
+					g.emit(fmt.Sprintf("    %s_push(&%s, %s);", ct, tmp, g.genExprAs(el, want.Elem, span)))
+				}
+				return tmp
+			}
 			if lt := g.typeOf(lit); want.Kind == "list" && want.Elem != nil && want.Elem.Kind == "option" && lt.Kind == "list" && (lt.Elem == nil || lt.Elem.Kind != "option") {
 				// [1, none, 3] as list<int?>: build the option list directly
 				ct := g.cType(want, span)

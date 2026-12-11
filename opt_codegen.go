@@ -732,6 +732,12 @@ static inline VVec_i64 v_simd_i64x4(int64_t a, int64_t b, int64_t c, int64_t d) 
     return r;
 }
 
+// The accumulation kernels below use fma() explicitly: the Go implementations
+// behind --interp/--fast/--native fuse a mul-add accumulator update into a
+// single-rounding FMA on FMA-capable targets, while this C is compiled with
+// -ffp-contract=off (so user Vanta arithmetic never fuses, matching the
+// interpreter's separate op evaluation). Explicit fma() makes both sides
+// bit-identical everywhere.
 static inline double v_simd_dot(VVec_f64 av, VVec_f64 bv) {
     if (av.len != bv.len) vrt_rt_error("simd.dot: length mismatch");
     const double* restrict a = av.data;
@@ -740,13 +746,13 @@ static inline double v_simd_dot(VVec_f64 av, VVec_f64 bv) {
     double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
     #pragma clang loop vectorize(enable) interleave(enable)
     for (; i + 3 < n; i += 4) {
-        s0 += a[i] * b[i];
-        s1 += a[i+1] * b[i+1];
-        s2 += a[i+2] * b[i+2];
-        s3 += a[i+3] * b[i+3];
+        s0 = fma(a[i], b[i], s0);
+        s1 = fma(a[i+1], b[i+1], s1);
+        s2 = fma(a[i+2], b[i+2], s2);
+        s3 = fma(a[i+3], b[i+3], s3);
     }
     double t = (s0 + s1) + (s2 + s3);
-    for (; i < n; i++) t += a[i] * b[i];
+    for (; i < n; i++) t = fma(a[i], b[i], t);
     return t;
 }
 
@@ -807,7 +813,7 @@ static inline VVec_f64 v_simd_fma(VVec_f64 av, VVec_f64 bv, VVec_f64 cv) {
     const double* restrict c = cv.data;
     double* restrict o = out.data;
     #pragma clang loop vectorize(enable) interleave(enable)
-    for (int64_t i = 0; i < n; i++) o[i] = a[i] * b[i] + c[i];
+    for (int64_t i = 0; i < n; i++) o[i] = fma(a[i], b[i], c[i]);
     return out;
 }
 
@@ -917,7 +923,7 @@ static inline VVec_f64 v_simd_matmul(VVec_f64 av, VVec_f64 bv, int64_t m, int64_
             const double* restrict br = b + p * n;
             #pragma clang loop vectorize(enable) interleave(enable)
             for (int64_t j = 0; j < n; j++) {
-                cr[j] += aval * br[j];
+                cr[j] = fma(aval, br[j], cr[j]);
             }
         }
     }
@@ -4550,7 +4556,16 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 	}
 	if g.optBodyCanCall(body) {
 		g.inGuardedFn = true
-		g.emit("    if (__builtin_expect(++vrt_call_depth > VRT_DEPTH_LIMIT, 0)) { vrt_call_depth--; vrt_rt_error(\"stack overflow (call depth exceeded)\"); }")
+		if g.opts.Freestanding {
+			g.emit("    if (__builtin_expect(++vrt_call_depth > VRT_DEPTH_LIMIT, 0)) { vrt_call_depth--; vrt_rt_error(\"stack overflow (call depth exceeded)\"); }")
+		} else {
+			// Report the call-site span (vrt_call_pos, set by the caller's
+			// covCallPosWrap) like the interpreter, not the last inner
+			// operator span argument evaluation left in vrt_pos. Clear it
+			// on entry so no stale span survives into this frame.
+			g.emit("    if (__builtin_expect(++vrt_call_depth > VRT_DEPTH_LIMIT, 0)) { vrt_call_depth--; if (vrt_call_pos) vrt_pos = vrt_call_pos; vrt_call_pos = NULL; vrt_rt_error(\"stack overflow (call depth exceeded)\"); }")
+			g.emit("    vrt_call_pos = NULL;")
+		}
 	}
 	hasDefer := optBodyHasDefer(body)
 	if hasDefer {
@@ -7003,7 +7018,16 @@ func (g *optCodegen) genExpr(e Expr) string {
 	case *FieldExpr:
 		return g.genField(ex, span)
 	case *CallExpr:
-		return g.genCall(ex, span)
+		code := g.genCall(ex, span)
+		// Record the call-site span for user-function calls (direct,
+		// generic, method and function-valued) so a callee depth-guard
+		// overflow reports it like the interpreter. Builtin calls keep the
+		// statement position; statement-shaped results (assert) are never
+		// wrapped.
+		if !strings.HasPrefix(code, "if (") && g.covIsUserCall(ex) {
+			code = g.covCallPosWrap(code, span)
+		}
+		return code
 	case *IfExpr:
 		rt := g.typeOf(ex)
 		if rt.Kind == "void" {
@@ -7602,6 +7626,13 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 					if recvTmp == "" {
 						return call
 					}
+					// The call runs as an emitted statement here, before the
+					// returned temp is read, so the dispatch-level wrap cannot
+					// set the call span in time; record it explicitly. (The
+					// dispatch wrap of the returned temp is harmless.)
+					if ps := g.covCallPosSet(span); ps != "" {
+						g.emit("    " + ps)
+					}
 					drop := fmt.Sprintf("S_%s_drop(%s);", rt.Name, recvTmp)
 					if retT == nil || retT.Kind == "void" {
 						g.emit("    " + call + ";")
@@ -7632,6 +7663,11 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				}
 				if setBack != "" {
 					call := fmt.Sprintf("S_%s_%s(%s)", rt.Name, fe.Name, strings.Join(args, ", "))
+					// Statement-emitted call: record the call span explicitly
+					// (see finishCall above).
+					if ps := g.covCallPosSet(span); ps != "" {
+						g.emit("    " + ps)
+					}
 					if sig.Ret == nil || sig.Ret.Kind == "void" || sig.Ret.Kind == "any" {
 						g.emit("    " + call + ";")
 						g.emit(setBack)
@@ -8385,6 +8421,9 @@ func (g *optCodegen) emitListMap(rt *VType, ct, srcExpr string, fnArg Expr, span
 	if outElem != nil && outElem.Kind == "bool" {
 		resVal = "(uint8_t)(" + resVal + ")"
 	}
+	if ps := g.covCallPosSet(span); ps != "" {
+		g.emit("        " + ps)
+	}
 	g.emit(fmt.Sprintf("        %s_push(&%s, %s);", outC, dstT, resVal))
 	g.emit("    }")
 	return dstT
@@ -8407,6 +8446,9 @@ func (g *optCodegen) emitListFilter(rt *VType, ct, srcExpr string, fnArg Expr, s
 	argEl := rawEl
 	if rt.Kind == "list" && rt.Elem != nil && rt.Elem.Kind == "bool" {
 		argEl = "(" + argEl + " != 0)"
+	}
+	if ps := g.covCallPosSet(span); ps != "" {
+		g.emit("        " + ps)
 	}
 	g.emit(fmt.Sprintf("        if (%s.fn(%s.env, %s)) %s_push(&%s, %s);", fnT, fnT, argEl, ct, dstT, rawEl))
 	g.emit("    }")
@@ -8435,6 +8477,9 @@ func (g *optCodegen) emitListReduce(rt *VType, ct, srcExpr string, fnArg, initAr
 	argEl := fmt.Sprintf("%s.data[%s]", srcT, idxT)
 	if rt.Kind == "list" && rt.Elem != nil && rt.Elem.Kind == "bool" {
 		argEl = "(" + argEl + " != 0)"
+	}
+	if ps := g.covCallPosSet(span); ps != "" {
+		g.emit("        " + ps)
 	}
 	g.emit(fmt.Sprintf("        %s = %s.fn(%s.env, %s, %s);", accV, fnT, fnT, accV, argEl))
 	g.emit("    }")

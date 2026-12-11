@@ -4489,14 +4489,14 @@ func pSimdDot(av, bv any) float64 {
 	var s0, s1, s2, s3 float64
 	i, n := 0, len(a)
 	for ; i+3 < n; i += 4 {
-		s0 += a[i] * b[i]
-		s1 += a[i+1] * b[i+1]
-		s2 += a[i+2] * b[i+2]
-		s3 += a[i+3] * b[i+3]
+		s0 = math.FMA(a[i], b[i], s0)
+		s1 = math.FMA(a[i+1], b[i+1], s1)
+		s2 = math.FMA(a[i+2], b[i+2], s2)
+		s3 = math.FMA(a[i+3], b[i+3], s3)
 	}
 	t := (s0 + s1) + (s2 + s3)
 	for ; i < n; i++ {
-		t += a[i] * b[i]
+		t = math.FMA(a[i], b[i], t)
 	}
 	return t
 }
@@ -4564,7 +4564,7 @@ func pSimdFma(av, bv, cv any) []float64 {
 	}
 	out := make([]float64, len(a))
 	for i := range a {
-		out[i] = a[i]*b[i] + c[i]
+		out[i] = math.FMA(a[i], b[i], c[i])
 	}
 	return out
 }
@@ -4679,7 +4679,7 @@ func pSimdMatmul(av, bv, mv, kv, nv any) []float64 {
 			}
 			bRow := b[p*n : (p+1)*n]
 			for j := 0; j < n; j++ {
-				cRow[j] += av * bRow[j]
+				cRow[j] = math.FMA(av, bRow[j], cRow[j])
 			}
 		}
 	}

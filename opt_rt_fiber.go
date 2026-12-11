@@ -89,6 +89,7 @@ struct VFiber {
     int64_t call_depth;
     VStr exc_msg;
     const char* exc_kind;
+    bool gil_held; // this fiber holds the HTTP GIL (vrt_gil_mu) while running
     // completion
     pthread_mutex_t mu;
     _Atomic int done;
@@ -447,6 +448,17 @@ static void vrt_switch_out(VFiber* f) {
     f->call_depth = vrt_call_depth;
     f->exc_msg = v_exc_msg;
     f->exc_kind = vrt_exc_kind;
+    // A parked fiber must not keep the HTTP GIL: the mutex is owned by this
+    // OS thread, so parking while holding it (e.g. the main fiber blocked in
+    // join while client fibers wait on HTTP responses) starves the handler
+    // threads that need the lock to answer those very requests. Release it
+    // while parked and reacquire on resume; remember ownership per fiber,
+    // since the thread-local flag is shared by every fiber on this worker.
+    f->gil_held = vrt_gil_held;
+    if (vrt_gil_held) {
+        vrt_gil_held = false;
+        pthread_mutex_unlock(&vrt_gil_mu);
+    }
 #ifdef VRT_TSAN
     __tsan_switch_to_fiber(w->tsan, 0);
 #endif
@@ -456,6 +468,12 @@ static void vrt_switch_out(VFiber* f) {
     vrt_call_depth = f->call_depth;
     v_exc_msg = f->exc_msg;
     vrt_exc_kind = f->exc_kind;
+    if (f->gil_held) {
+        pthread_mutex_lock(&vrt_gil_mu);
+        vrt_gil_held = true;
+    } else {
+        vrt_gil_held = false;
+    }
 }
 
 // Park the current fiber. Called with *held locked and the fiber's waiter
@@ -479,12 +497,23 @@ static void vrt_block(VWaiter** head, VWaiter** tail, VWaiter* w, pthread_mutex_
         vrt_park(held);
         return;
     }
+    // A non-fiber thread (par-for worker, generator thread) blocking here
+    // must likewise not keep the HTTP GIL while it waits.
+    bool gil_had = vrt_gil_held;
+    if (gil_had) {
+        vrt_gil_held = false;
+        pthread_mutex_unlock(&vrt_gil_mu);
+    }
     pthread_cond_t cv;
     pthread_cond_init(&cv, NULL);
     w->tcv = &cv;
     while (w->status == 0) pthread_cond_wait(&cv, held);
     pthread_mutex_unlock(held);
     pthread_cond_destroy(&cv);
+    if (gil_had) {
+        pthread_mutex_lock(&vrt_gil_mu);
+        vrt_gil_held = true;
+    }
 }
 
 static VWaiter* vrt_waiter_pop(VWaiter** head, VWaiter** tail) {
@@ -511,6 +540,7 @@ __attribute__((noreturn, used)) void vrt_fiber_entry(VFiber* f) {
     vrt_try_top = NULL;
     vrt_call_depth = 0;
     vrt_exc_kind = "uncaught exception: ";
+    vrt_gil_held = false; // a fresh fiber owns no GIL; never inherit this worker's stale flag
     if (f->is_main) {
         // the program body: an uncaught error ends the program as before
         f->fn(f->env, f->res);
@@ -542,6 +572,12 @@ __attribute__((noreturn, used)) void vrt_fiber_entry(VFiber* f) {
         j = nx;
     }
     pthread_mutex_unlock(&f->mu);
+    // A finishing fiber must not leak the GIL to whichever fiber this worker
+    // runs next (the scheduler switches straight off this stack).
+    if (vrt_gil_held) {
+        vrt_gil_held = false;
+        pthread_mutex_unlock(&vrt_gil_mu);
+    }
     VWorker* w = vrt_cur_worker;
     w->dead = f;
     vrt_nactive_dec();

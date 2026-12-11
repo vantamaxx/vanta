@@ -63,15 +63,21 @@ extern char** environ;
 // Global interpreter lock: taken by the main thread when the first HTTP server
 // starts. Server threads take it to run handlers; every blocking call below
 // releases it, so Vanta code (and its bump allocator) never runs concurrently.
-static pthread_mutex_t vrt_gil_mu = PTHREAD_MUTEX_INITIALIZER;
-static int vrt_gil_on = 0;
-static _Thread_local bool vrt_gil_held = false;
+// The lock state itself lives in the cover redirect (opt_cover_rt.go), ahead
+// of the fiber runtime, whose switching releases/reacquires it on park/resume.
 static void vrt_gil_activate(void) {
-    if (!vrt_gil_on) {
-        pthread_mutex_lock(&vrt_gil_mu);
-        vrt_gil_held = true;
-        vrt_gil_on = 1;
+    if (vrt_gil_on) {
+        if (!vrt_gil_held) {
+            pthread_mutex_lock(&vrt_gil_mu);
+            vrt_gil_held = true;
+        }
+        return;
     }
+    pthread_mutex_lock(&vrt_gil_mu);
+    // Another thread may have activated while we waited for the lock; the
+    // acquisition above still makes this thread a holder either way.
+    vrt_gil_on = 1;
+    vrt_gil_held = true;
 }
 // Called before every blocking operation: pending output becomes visible
 // (the interpreter writes unbuffered) and other threads may run Vanta code.

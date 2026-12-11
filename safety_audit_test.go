@@ -294,6 +294,12 @@ print(countdown(100000, 0))
 		if codeU <= 0 || !strings.Contains(errU, "stack overflow") {
 			t.Fatalf("opt(debug=%v) uncaught recursion: want exit>0 & 'stack overflow', got code=%d out=%q stderr=%q", debugInfo, codeU, outU, errU)
 		}
+		// The interpreter reports the recursive call site (the '(' at
+		// 2:39); --opt must too, not the `n + 1` operator span inside the
+		// argument that argument evaluation last recorded.
+		if want := "audit.vt:2:39: stack overflow (call depth exceeded)"; !strings.HasPrefix(errU, want) {
+			t.Fatalf("opt(debug=%v) uncaught recursion: want stderr prefix %q, got %q", debugInfo, want, errU)
+		}
 		outC, errC, codeC := runAuditOpt(t, caught, debugInfo)
 		if codeC != 0 || outC != "caught: stack overflow (call depth exceeded)\n42\n" {
 			t.Fatalf("opt(debug=%v) caught recursion: code=%d out=%q stderr=%q", debugInfo, codeC, outC, errC)
@@ -322,6 +328,12 @@ let p = a.alloc(P(x: 7))
 drop_arena(a)
 print(p.x)
 `},
+		// Known position delta: the interpreter passes the arena struct by
+		// reference, so the fault surfaces at the field read inside getx
+		// (5:33). --opt copies the struct at the call, so the fault surfaces
+		// at the caller argument (the `p` in `getx(p)`). Matching the
+		// interpreter would require reference-passing arena structs through
+		// calls; the error itself and exit behaviour are identical.
 		{"struct_helper_read", `
 import "arena"
 struct P { x: int }

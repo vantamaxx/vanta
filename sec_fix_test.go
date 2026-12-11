@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1052,5 +1053,27 @@ main()
 	}
 	if string(rout) != want {
 		t.Fatalf("native -race: got %q want %q", string(rout), want)
+	}
+
+	// --opt leg: the client fibers block in http.get while the main fiber
+	// parks in join; the parked fiber must release the HTTP GIL or the
+	// handler threads can never answer (observed as hangs/client timeouts).
+	if _, err := exec.LookPath("clang"); err != nil {
+		if _, err2 := exec.LookPath("cc"); err2 != nil {
+			return
+		}
+	}
+	optBin := filepath.Join(t.TempDir(), "http_race_opt_bin")
+	if err := compileOptBinary(src, "http_race.vt", optBin); err != nil {
+		t.Fatalf("opt build failed: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	orout, err := exec.CommandContext(ctx, optBin).CombinedOutput()
+	if err != nil {
+		t.Fatalf("opt run failed: %v\n%s", err, orout)
+	}
+	if string(orout) != want {
+		t.Fatalf("opt: got %q want %q", string(orout), want)
 	}
 }

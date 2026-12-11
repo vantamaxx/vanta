@@ -426,18 +426,21 @@ func simdModule() map[string]Value {
 		if len(a) != len(b) {
 			return nil, rtErr(Span{}, "simd.dot: length mismatch (%d vs %d)", len(a), len(b))
 		}
+		// Accumulate with math.FMA explicitly (not `s += a*b`): the opt C
+		// kernels call fma() because -ffp-contract=off forbids fusion there,
+		// and a plain Go `s += a*b` only fuses on FMA-capable targets.
 		var s0, s1, s2, s3 float64
 		i := 0
 		n := len(a)
 		for ; i+3 < n; i += 4 {
-			s0 += a[i] * b[i]
-			s1 += a[i+1] * b[i+1]
-			s2 += a[i+2] * b[i+2]
-			s3 += a[i+3] * b[i+3]
+			s0 = math.FMA(a[i], b[i], s0)
+			s1 = math.FMA(a[i+1], b[i+1], s1)
+			s2 = math.FMA(a[i+2], b[i+2], s2)
+			s3 = math.FMA(a[i+3], b[i+3], s3)
 		}
 		total := (s0 + s1) + (s2 + s3)
 		for ; i < n; i++ {
-			total += a[i] * b[i]
+			total = math.FMA(a[i], b[i], total)
 		}
 		return total, nil
 	})
@@ -528,7 +531,7 @@ func simdModule() map[string]Value {
 		}
 		out := make([]float64, len(a))
 		for i := range a {
-			out[i] = a[i]*b[i] + cv[i]
+			out[i] = math.FMA(a[i], b[i], cv[i])
 		}
 		return &VArray{Kind: "f64", F: out}, nil
 	})
@@ -651,7 +654,7 @@ func simdModule() map[string]Value {
 				}
 				bRow := b[p*ni : (p+1)*ni]
 				for j := 0; j < ni; j++ {
-					cRow[j] += av * bRow[j]
+					cRow[j] = math.FMA(av, bRow[j], cRow[j])
 				}
 			}
 		}

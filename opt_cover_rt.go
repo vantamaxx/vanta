@@ -30,6 +30,23 @@ static void vrt_conv_fail(const char* s, int64_t n, const char* to);
 // Source position ("file:line:col") of the statement being executed, for
 // the message of an uncaught error.
 static VRT_COV_TLS volatile const char* vrt_pos = NULL;
+// Source position of the innermost call whose arguments are being evaluated
+// or whose prologue is running. The depth guard copies this into vrt_pos on
+// overflow: argument evaluation can overwrite vrt_pos with an inner operator
+// span (inline comma assignments in binary expressions), but the interpreter
+// reports the call-site span for a stack overflow, so calls record their own
+// span here before the callee's depth check can fire. Guarded callees clear
+// it on entry so a stale span never outlives the call it was set for.
+static VRT_COV_TLS volatile const char* vrt_call_pos = NULL;
+// Global lock state for the net/http runtime (opt_rt_net.go): once an HTTP
+// server exists, server threads take this lock to run handlers, and every
+// blocking call releases it so Vanta code never runs concurrently with a
+// handler. The state lives here, before the fiber runtime, because fiber
+// switching must release and reacquire it when a fiber parks or resumes
+// (a parked fiber that kept the lock deadlocks the handler threads).
+static pthread_mutex_t vrt_gil_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local bool vrt_gil_held = false;
+static int vrt_gil_on = 0;
 static void vrt_report_uncaught(const char* data, int64_t len, const char* kind);
 static void vrt_print_str_q_uni(const char* s, int64_t n);
 `
@@ -606,6 +623,63 @@ func (g *optCodegen) covPosSet(span Span) string {
 		return ""
 	}
 	return fmt.Sprintf("vrt_pos = %s; ", cQuote(span.String()))
+}
+
+// covCallPosSet is the C statement that records span as the innermost call
+// site (see vrt_call_pos in the runtime).
+func (g *optCodegen) covCallPosSet(span Span) string {
+	if g.opts.Freestanding || span.Line <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("vrt_call_pos = %s; ", cQuote(span.String()))
+}
+
+// covIsUserCall reports whether a call expression invokes a user function
+// (a direct or generic function, a struct/enum method or module function, or
+// a function-valued expression), whose callee may carry the depth guard.
+func (g *optCodegen) covIsUserCall(ex *CallExpr) bool {
+	switch fn := ex.Fn.(type) {
+	case *VarExpr:
+		if v := g.lookupVar(fn.Name); v != nil && v.isDirectFn {
+			return true
+		}
+		if g.genericFns[fn.Name] != nil {
+			return true
+		}
+		if v := g.lookupVar(fn.Name); v != nil && v.isMod != "" {
+			return true
+		}
+		// A variable holding a function value (lambda variable).
+		if ft := g.typeOf(ex.Fn); ft != nil && ft.Kind == "fn" {
+			return true
+		}
+	case *FieldExpr:
+		if ve, ok := fn.Obj.(*VarExpr); ok {
+			if v := g.lookupVar(ve.Name); v != nil && v.isMod != "" {
+				return true
+			}
+		}
+		if ot := g.refAwareType(fn.Obj); ot != nil && (ot.Kind == "struct" || ot.Kind == "enum") {
+			return true
+		}
+	default:
+		if ft := g.typeOf(ex.Fn); ft != nil && ft.Kind == "fn" {
+			return true
+		}
+	}
+	return false
+}
+
+// covCallPosWrap wraps a user-function call expression so the call-site span
+// is recorded in vrt_call_pos before any argument is evaluated; the callee's
+// depth guard then reports this span on overflow, matching the interpreter
+// (which passes the call span explicitly), instead of whichever inner
+// operator span argument evaluation last wrote to vrt_pos.
+func (g *optCodegen) covCallPosWrap(code string, span Span) string {
+	if g.opts.Freestanding || span.Line <= 0 || code == "" {
+		return code
+	}
+	return fmt.Sprintf("((vrt_call_pos = %s, 0), (%s))", cQuote(span.String()), code)
 }
 
 // os path helpers mirroring Go's filepath.Base/Dir/Ext and os.Stat checks.

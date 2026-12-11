@@ -2972,23 +2972,83 @@ func isCABIType(t *VType) bool {
 
 // cabiSupportedType reports whether t can cross the extended C-ABI library
 // boundary (and therefore the Python extension boundary in pyext.go):
-// scalars, string, lists and fixed arrays of supported elements,
-// array<i64|f64|u8>, option/tuple/result/map of supported types, and
-// structs/enums whose fields/payloads are all (recursively) supported.
-// Recursive types (a struct containing itself by value, even through
-// containers) are rejected: C cannot lay out such a type by value. `seen`
-// carries "S:<name>"/"E:<name>" keys along the current path.
-func cabiSupportedType(t *VType, structs map[string]*structInfo, enums map[string]*enumInfo, seen map[string]bool) bool {
+// scalars, string, bigint/decimal, lists and fixed arrays of supported
+// elements, array<i64|f64|u8>, option/tuple/result/map/fn of supported
+// types, and structs/enums whose fields/payloads are all (recursively)
+// supported. A type that contains itself BY VALUE (struct/enum through
+// struct/enum/option/tuple/result fields) is rejected: C cannot lay it
+// out. Cycles through indirection (list/fixed-array/map values, fn
+// signatures) are fine: those hold pointers. byVal carries "S:<name>"/
+// "E:<name>" keys along the current by-value path; active carries every
+// type string on the current path for termination.
+func cabiSupportedType(t *VType, structs map[string]*structInfo, enums map[string]*enumInfo, byVal, active map[string]bool) bool {
 	if t == nil {
 		return false
 	}
+	// Struct/enum entry: a by-value cycle is rejected even if the type is
+	// also active; an active but not by-value re-entry came through an
+	// indirection boundary and is fine.
+	if t.Kind == "struct" || t.Kind == "enum" {
+		prefix := "S:"
+		if t.Kind == "enum" {
+			prefix = "E:"
+		}
+		bkey := prefix + t.Name
+		if byVal[bkey] {
+			return false
+		}
+		key := t.String()
+		if active[key] {
+			return true
+		}
+		byVal[bkey] = true
+		active[key] = true
+		defer delete(byVal, bkey)
+		defer delete(active, key)
+		if t.Kind == "struct" {
+			info := structs[t.Name]
+			if info == nil {
+				return false
+			}
+			for _, fname := range info.fieldOrder {
+				if !cabiSupportedType(info.fields[fname], structs, enums, byVal, active) {
+					return false
+				}
+			}
+			return true
+		}
+		info := enums[t.Name]
+		if info == nil {
+			return false
+		}
+		for _, vname := range info.variantOrder {
+			for _, e := range info.variants[vname] {
+				if !cabiSupportedType(e, structs, enums, byVal, active) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	key := t.String()
+	if active[key] {
+		return true
+	}
+	active[key] = true
+	defer delete(active, key)
 	nonVoid := func(e *VType) bool {
-		return e != nil && e.Kind != "void" && cabiSupportedType(e, structs, enums, seen)
+		return e != nil && e.Kind != "void" && cabiSupportedType(e, structs, enums, byVal, active)
+	}
+	indirect := func(e *VType) bool {
+		// Through a pointer-holding container a fresh by-value path starts.
+		return e != nil && e.Kind != "void" && cabiSupportedType(e, structs, enums, map[string]bool{}, active)
 	}
 	switch t.Kind {
 	case "int", "float", "bool", "void", "string", "bigint", "decimal":
 		return true
-	case "list", "fixedarray", "option":
+	case "list", "fixedarray":
+		return indirect(t.Elem)
+	case "option":
 		return nonVoid(t.Elem)
 	case "tuple":
 		if len(t.Params) == 0 {
@@ -3011,7 +3071,7 @@ func cabiSupportedType(t *VType, structs map[string]*structInfo, enums map[strin
 		default:
 			return false
 		}
-		return nonVoid(t.Val)
+		return indirect(t.Val)
 	case "array":
 		switch t.Name {
 		case "f64", "i64", "int", "u8", "":
@@ -3019,42 +3079,12 @@ func cabiSupportedType(t *VType, structs map[string]*structInfo, enums map[strin
 		}
 		return false
 	case "fn":
-		if t.Ret == nil || !cabiSupportedType(t.Ret, structs, enums, seen) {
+		if t.Ret == nil || !cabiSupportedType(t.Ret, structs, enums, map[string]bool{}, active) {
 			return false
 		}
 		for _, e := range t.Params {
-			if e == nil || e.Kind == "void" || !cabiSupportedType(e, structs, enums, seen) {
+			if e == nil || e.Kind == "void" || !cabiSupportedType(e, structs, enums, map[string]bool{}, active) {
 				return false
-			}
-		}
-		return true
-	case "struct":
-		info := structs[t.Name]
-		key := "S:" + t.Name
-		if info == nil || seen[key] {
-			return false
-		}
-		seen[key] = true
-		defer delete(seen, key)
-		for _, fname := range info.fieldOrder {
-			if !cabiSupportedType(info.fields[fname], structs, enums, seen) {
-				return false
-			}
-		}
-		return true
-	case "enum":
-		info := enums[t.Name]
-		key := "E:" + t.Name
-		if info == nil || seen[key] {
-			return false
-		}
-		seen[key] = true
-		defer delete(seen, key)
-		for _, vname := range info.variantOrder {
-			for _, e := range info.variants[vname] {
-				if !cabiSupportedType(e, structs, enums, seen) {
-					return false
-				}
 			}
 		}
 		return true
@@ -3073,7 +3103,7 @@ func (g *optCodegen) recordPyCType(t *VType, seen map[string]bool) {
 		return
 	}
 	seen[key] = true
-	if cabiSupportedType(t, g.structInfos, g.enumInfos, map[string]bool{}) {
+	if cabiSupportedType(t, g.structInfos, g.enumInfos, map[string]bool{}, map[string]bool{}) {
 		if _, ok := g.opts.ExportCTypes[key]; !ok {
 			g.opts.ExportCTypes[key] = g.cType(t, Span{})
 		}
@@ -3232,6 +3262,9 @@ func (c *cabiHeaderCollect) add(g *optCodegen, t *VType, structs map[string]*str
 		if info == nil {
 			return
 		}
+		// Forward declaration first: a recursive-through-pointer field
+		// (e.g. list<Self>) names this type before its definition below.
+		c.addDef("S_"+t.Name+"#fwd", "typedef struct S_"+t.Name+" S_"+t.Name+";\n")
 		for _, fname := range info.fieldOrder {
 			c.add(g, info.fields[fname], structs, enums)
 		}
@@ -3252,6 +3285,7 @@ func (c *cabiHeaderCollect) add(g *optCodegen, t *VType, structs map[string]*str
 		if info == nil {
 			return
 		}
+		c.addDef("E_"+t.Name+"#fwd", "typedef struct E_"+t.Name+" E_"+t.Name+";\n")
 		for _, vname := range info.variantOrder {
 			for _, e := range info.variants[vname] {
 				c.add(g, e, structs, enums)
@@ -3761,7 +3795,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				if opts.Freestanding {
 					return isCABIType(t)
 				}
-				return cabiSupportedType(t, g.structInfos, g.enumInfos, map[string]bool{})
+				return cabiSupportedType(t, g.structInfos, g.enumInfos, map[string]bool{}, map[string]bool{})
 			}
 			if !supported(sig.Ret) {
 				continue
@@ -3805,7 +3839,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			// exactly once, when the host calls vanta_init (the Python
 			// extension does so at import). Without this, top-level
 			// `let mut` initializers and statements were silently dropped.
-			hdrProtos.WriteString("void vanta_init(void);\n")
+			hdrProtos.WriteString("// Call once before any other export to run top-level statements.\nvoid vanta_init(void);\n")
 			out.WriteString("\n// ---- Library initialization (top-level statements, run once) ----\n")
 			out.WriteString("void vanta_init(void) {\n    static int vanta_init_done = 0;\n    if (vanta_init_done) return;\n    vanta_init_done = 1;\n")
 			out.WriteString(mainBody.String())

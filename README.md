@@ -57,6 +57,7 @@ vanta check examples/structs.vt                              # static type/borro
 vanta build --opt examples/modern.vt -o modern               # standalone LLVM -O3 binary
 vanta build --opt --debug examples/modern.vt -o modern       # with #line + DWARF for LLDB/GDB
 vanta build --opt --lib vmath.vanta -o libvmath.a            # C-ABI library + .h header
+vanta build --opt --lib --python vmath.vt -o vmath          # CPython extension module
 vanta build --opt --freestanding kern.vanta -o kern.o        # zero-libc freestanding object
 vanta profile --trace out.json examples/modern.vt            # hotspot profiler + Chrome Trace
 vanta debug examples/hello.vt                                # interactive step debugger

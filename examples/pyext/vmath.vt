@@ -168,6 +168,20 @@ fn sum_with(xs: list<int>, f: fn(int) -> int) -> int {
     return s
 }
 
+// Recursive through a list (pointer indirection) is supported; a struct
+// containing itself directly by value is not expressible in C.
+struct Node { v: int, kids: list<Node> }
+
+fn count_nodes(n: Node) -> int {
+    let mut s = 1
+    for k in n.kids { s += count_nodes(k) }
+    return s
+}
+
+fn leaf(v: int) -> Node {
+    return Node(v: v, kids: [])
+}
+
 fn flatten(xs: list<list<int>>) -> list<int> {
     let mut out: list<int> = []
     for row in xs {

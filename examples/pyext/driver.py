@@ -69,6 +69,9 @@ def main():
     assert vmath.area("Dot") == 0.0
     assert vmath.score_pairs([{"a": 1, "b": 1.5, "label": "x"}, {"a": 2, "b": 2.5, "label": "y"}]) == 7.0
     assert vmath.flatten([[1, 2], [], [3]]) == [1, 2, 3]
+    tree = {"v": 1, "kids": [{"v": 2, "kids": []}, {"v": 3, "kids": [{"v": 4, "kids": []}]}]}
+    assert vmath.count_nodes(tree) == 4
+    assert vmath.leaf(7) == {"v": 7, "kids": []}
     assert vmath.big_add(10**40, 5) == 10**40 + 5
     assert vmath.big_add("12345678901234567890", 1) == 12345678901234567891
     assert vmath.big_fact(25) == 15511210043330985984000000

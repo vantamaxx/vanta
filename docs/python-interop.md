@@ -38,11 +38,14 @@ are always dynamic (hosted libc, symbols resolved from the host Python
 process); `--freestanding` is rejected for `--python`.
 
 Only top-level `fn` declarations are exported, under their Vanta names.
-Top-level statements do not run in library mode. Exported functions need
-known types — annotate parameters and the return type (inferred
-signatures that the code generator cannot export, and generic functions,
-fail generation with a clear error; `extern fn` declarations are not
-exported).
+Top-level statements run once at import (the same exported `vanta_init`
+a C host calls before any other function); a throw there fails the
+import. Exported functions need known types — annotations, or types the
+code generator can infer unambiguously from call sites. Generic
+functions, signatures whose types cannot be inferred uniquely, and
+`extern fn` declarations are not exported (generation fails with a
+clear error for the first two; add a concrete annotated wrapper for a
+generic).
 
 ## Type mapping
 
@@ -53,20 +56,31 @@ exported).
 | `bool` | truthy/falsy object | `bool` |
 | `string` | `str` (UTF-8) or `bytes` (raw bytes) | `str` (UTF-8, invalid bytes round-trip via `surrogateescape`) |
 | `void` (return only) | — | `None` |
-| `list<int>` | list/tuple of `int`, or a 1-D int64 buffer | `list[int]` |
-| `list<float>` | list/tuple of numbers, or a 1-D float64 buffer | `list[float]` |
-| `list<bool>` | sequence (each item tested for truth) | `list[bool]` |
-| `list<string>` | sequence of `str`/`bytes` | `list[str]` |
+| `bigint` | `int` or `str` (invalid literals raise `ValueError`) | `int` |
+| `decimal` | `int`, `float` (by exact binary value), `str`, or `Decimal` | `decimal.Decimal` |
+| `list<T>` | sequence of `T` (numeric lists also accept buffers, below) | `list[T]` |
 | `array<i64>` | 1-D int64 buffer or sequence of `int` | `array.array('q')` |
 | `array<f64>` | 1-D float64 buffer or sequence of numbers | `array.array('d')` |
 | `array<u8>` | 1-D uint8 buffer or sequence of ints in `0..255` | `array.array('B')` |
+| `[T; N]` | sequence/buffer of exactly length `N` | `list[T]` |
+| `T?` | `None` or a `T` | `T` or `None` |
+| `(T1, T2, ...)` | tuple/list of the same length | `tuple` |
+| `Result<T, E>` | a `T` (the `Ok` value) | `T`; an `Err` raises `RuntimeError` with the error's text |
+| `map<K, V>` | `dict` | `dict` |
+| `enum E` | variant name `str` (unit variants), or `(name, payload...)` tuple | same shape echoed back |
 | `struct S { f: T, ... }` | `dict` with field names as keys (any object with matching attributes also works) | `dict` |
+| `fn(A) -> R` (inputs only) | a Python callable; arguments convert recursively, its exceptions propagate unchanged, and it may call back into this module on the same thread | — (see Limitations) |
 
-Calls are positional-only: keyword arguments and wrong arity raise
-`TypeError`. Unsupported types in an exported signature — maps, options,
-results, enums, function types, `bigint`/`decimal`, fixed arrays, nested
-lists (e.g. `list<list<int>>`), lists of structs, and recursive structs —
-are generation-time errors naming the function and parameter.
+All of these nest recursively (`list<list<int>>`, `map<string, Pair>`,
+`list<Node>` where `Node` contains `list<Node>`, …). A type that
+contains itself *by value* (a struct holding itself directly, even
+through options/tuples/results) cannot be laid out in C and is rejected
+at generation time; recursion through containers (lists, maps — pointer
+indirection) works.
+
+Arguments may be passed positionally and/or by keyword (parameter
+names); wrong arity, duplicates, missing, and unexpected keywords raise
+`TypeError`.
 
 ## NumPy buffer exchange
 
@@ -79,10 +93,8 @@ implementing the buffer protocol (NumPy arrays, `array.array`,
   format): **zero copy**. The Vanta function receives a view over the
   caller's buffer for the duration of the call. Index assignments by the
   Vanta function are visible through the caller's buffer afterwards
-  (see `scale_in_place` in `examples/pyext/vmath.vt`). A borrowed view
-  must not be grown from Vanta (`push` past its length would reallocate
-  memory the caller owns), and must be writable if the function mutates
-  it.
+  (see `scale_in_place` in `examples/pyext/vmath.vt`). The buffer must
+  be writable if the function mutates it.
 - **Non-contiguous, exact dtype, 1-D** (e.g. a strided or reversed NumPy
   view): copied element-wise (stride gather) before the call.
 - **Anything else** (a plain Python sequence, or a buffer of a different
@@ -104,31 +116,67 @@ protocol is the entire contract.
 - **Zero-copy buffers are the exception**: the view is valid only during
   the call, the buffer is released back to Python afterwards, and the
   caller must keep the buffer object alive for the call (the argument
-  tuple already does this).
+  tuple already does this). The one thing a borrowed view must never do
+  is *grow*: the generator statically analyzes each exported function
+  (direct `push`/`append`, aliases, struct fields, and transitive calls
+  to functions/methods that grow their parameters) and always copies an
+  argument it may grow, so growth can never reallocate caller memory.
+  Copies that Vanta code does grow are freed correctly at any size (the
+  extension builds route generated vector growth through a
+  registry-aware realloc). The analysis does not track growth through
+  values stashed into containers or closures and retrieved later.
 - **Outputs are fresh Python objects** copied out of Vanta memory. The
   underlying Vanta buffers (string arenas, vector storage) are owned by
   the Vanta runtime for the life of the process: callers must not free
   them, and C callers of the `--lib` header must copy before retaining.
   The same rules apply to the C-ABI header types (`VStr`, `VVec_*`,
-  `S_*`): every value crossing the boundary is a borrowed view.
+  `S_*`, and the generated `VOpt_*`/`VTup_*`/`VRes_*`/`VMap_*`/`VFn_*`
+  typedefs): every value crossing the boundary is a borrowed view. C
+  hosts must call `vanta_init()` once before any other export.
 
-## Errors
+## Errors, threading, and subinterpreters
 
 A Vanta `throw` or runtime error (index out of range, division by zero,
 length mismatch, …) is raised as a Python `RuntimeError` carrying the
 Vanta message; it does not terminate the interpreter. Wrapper-side
-problems (wrong argument count, keywords, wrong types) raise
-`TypeError`/`OverflowError` as usual.
+problems raise `TypeError`/`OverflowError`/`ValueError` as usual.
+Exceptions raised by Python callbacks passed as `fn` arguments propagate
+unchanged (same type and value).
+
+Each call runs on a big-stack worker thread (like a compiled program's
+`main`), so recursion depth matches the interpreter, and the GIL is
+released while the call executes — other Python threads progress
+concurrently with long-running Vanta code. Calls are serialized
+process-wide through one lock (the Vanta runtime's arenas and globals
+are shared), and callbacks that re-enter this module on the same thread
+run inline instead of deadlocking.
+
+The module uses multi-phase initialization (PEP 489): each interpreter
+gets its own module object and subinterpreters can import it. Vanta
+runtime *state* is still process-global, though: top-level
+initialization (`vanta_init`) runs once per process, not per
+interpreter, so state such as module-level counters is shared across
+interpreters, and concurrent calls from different interpreters are
+serialized by the same lock.
 
 ## Limitations
 
-- Single-phase module initialization: the module is not
-  subinterpreter-safe, and Vanta runtime state is process-global.
-- Calls run under the GIL, so long-running Vanta calls block other
-  Python threads; calls from multiple Python threads are serialized.
-- Recursion depth is bounded by the host thread's C stack (the
-  compiled-program deep-stack thread used by `main` does not apply to
-  library calls).
+- Generic functions are not exported directly (add a concrete annotated
+  wrapper); signatures the generator cannot infer uniquely (no call
+  sites, or several inferred variants) need explicit annotations.
+- Function values can be passed *in* as callbacks but cannot be
+  returned to Python, and a callback's own parameters cannot be
+  function types.
+- `Result` inputs are always the `Ok` value; the `Err` channel exists
+  only on outputs, where it raises.
+- Types recursive by value (a struct containing itself directly) are
+  rejected; recursion through lists/maps works.
+- Fibers and channels are not supported in `--lib` builds, hence not in
+  extensions either.
+- The grow analysis covers direct, aliased, field, and transitive named
+  flows; growth that flows through containers or closures is not
+  tracked (copied arguments remain memory-safe regardless, via the
+  growth-tracking realloc).
 - The module must be imported with the same Python major/minor ABI it
   was built for (the extension suffix encodes it); rebuild with the
   target interpreter's `python3-config` for a different one.
@@ -136,10 +184,12 @@ problems (wrong argument count, keywords, wrong types) raise
 ## Example
 
 [`examples/pyext`](../examples/pyext) contains a small library
-(`vmath.vt`: dot products over `list<float>` and `array<f64>`, a string
-transform, struct round-trips) and a Python driver (`driver.py`)
-asserting scalar, struct, and — when NumPy is present — buffer behavior,
-including zero-copy mutation visibility. Run it with:
+(`vmath.vt`: dot products over `list<float>` and `array<f64>`, string
+transforms, struct/enum/option/result/map round-trips, callbacks, deep
+recursion, and a top-level counter) and a Python driver (`driver.py`)
+asserting scalar, compound, threaded, and — when NumPy is present —
+buffer behavior, including zero-copy mutation visibility and copy
+semantics for grow-risk arguments. Run it with:
 
 ```
 vanta build --opt --lib --python examples/pyext/vmath.vt -o /tmp/vmath-build/vmath

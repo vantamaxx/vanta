@@ -146,6 +146,11 @@ func checkStrictContracts(args []string, stderr io.Writer) bool {
 	return ok
 }
 
+// checkStrict is the --strict gate under its Milestone B name.
+func checkStrict(args []string, stderr io.Writer) bool {
+	return checkStrictContracts(args, stderr)
+}
+
 // buildOutcome is a build subcommand's result: exit code (already
 // mapped through exitCodeForKind), failure classification, and
 // structured diagnostics. Human output still goes to the writers the

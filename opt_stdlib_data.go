@@ -181,6 +181,11 @@ func (g *optCodegen) dataDynLit(e Expr) bool {
 		if optTypeHasAny(g.types[e]) {
 			return true
 		}
+		// [none] is list<none> to the checker, which has no C form; as a
+		// json value its elements are nulls (printed "none").
+		if t := g.types[e]; t != nil && t.Kind == "list" && t.Elem != nil && t.Elem.Kind == "none" {
+			return true
+		}
 		for _, el := range ex.Elems {
 			if g.isJSON(el) {
 				return true
@@ -196,6 +201,9 @@ func (g *optCodegen) dataDynLit(e Expr) bool {
 			}
 		}
 		if optTypeHasAny(g.types[e]) {
+			return true
+		}
+		if t := g.types[e]; t != nil && t.Kind == "map" && t.Val != nil && t.Val.Kind == "none" {
 			return true
 		}
 		for _, v := range ex.Values {

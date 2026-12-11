@@ -1869,6 +1869,22 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 					return optionOf(ot.Val)
 				}
 			}
+			if len(ce.Args) == 0 && (fe.Name == "keys" || fe.Name == "values" || fe.Name == "entries") {
+				ot := g.typeOf(fe.Obj)
+				if ot != nil && ot.Kind == "ref" {
+					ot = ot.Elem
+				}
+				if ot != nil && ot.Kind == "map" && ot.Key != nil && ot.Val != nil {
+					switch fe.Name {
+					case "keys":
+						return listOf(ot.Key)
+					case "values":
+						return listOf(ot.Val)
+					case "entries":
+						return listOf(tupleOf([]*VType{ot.Key, ot.Val}))
+					}
+				}
+			}
 			if fe.Name == "addr" && len(ce.Args) == 0 {
 				ot := g.typeOf(fe.Obj)
 				if ot != nil && ot.Kind == "ref" {
@@ -3028,6 +3044,8 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				if p.Type == nil && sig.Params[i].Kind == "any" {
 					if inf := g.inferParamFromCalls(d.Name, i); inf != nil {
 						sig.Params[i] = inf
+					} else if inf := g.inferParamFromValueUses(d.Name, i); inf != nil {
+						sig.Params[i] = inf
 					}
 				}
 			}
@@ -3352,6 +3370,173 @@ func (g *optCodegen) inferParamFromCalls(fnName string, idx int) *VType {
 				walkS(d.Stmts)
 			case *FnDecl:
 				walkS(d.Body)
+			}
+		}
+	}
+	walkS(g.prog)
+	return found
+}
+
+// inferParamFromValueUses infers parameter idx of fnName when fnName is
+// passed as a value to a call q(...) and q's body calls its corresponding
+// parameter with an argument derived from one of q's other parameters (or
+// a literal): apply(inc, 1) with apply's body `f(x)` gives inc's n the
+// type of the x argument at this call site. Only checker types at the
+// call sites are used (ground truth, available before any emission).
+func (g *optCodegen) inferParamFromValueUses(fnName string, idx int) *VType {
+	// fnName must be a single top-level declaration.
+	decls := map[string]*FnDecl{}
+	count := 0
+	for _, st := range g.prog {
+		if fd, ok := st.(*FnDecl); ok {
+			if fd.Name == fnName {
+				count++
+			}
+			if _, dup := decls[fd.Name]; !dup {
+				decls[fd.Name] = fd
+			}
+		}
+	}
+	if count != 1 {
+		return nil
+	}
+	var found *VType
+	var walkE func(Expr)
+	var walkS func([]Stmt)
+	walkE = func(e Expr) {
+		if e == nil || found != nil {
+			return
+		}
+		switch ex := e.(type) {
+		case *CallExpr:
+			if ve, ok := ex.Fn.(*VarExpr); ok {
+				if q := decls[ve.Name]; q != nil {
+					for ai, a := range ex.Args {
+						av, isVar := a.(*VarExpr)
+						if !isVar || av.Name != fnName || ai >= len(q.Params) {
+							continue
+						}
+						pname := q.Params[ai].Name
+						optWalkExprs(q.Body, func(be Expr) {
+							if found != nil {
+								return
+							}
+							bce, isCall := be.(*CallExpr)
+							if !isCall || idx >= len(bce.Args) {
+								return
+							}
+							bve, isVar2 := bce.Fn.(*VarExpr)
+							if !isVar2 || bve.Name != pname {
+								return
+							}
+							ba := bce.Args[idx]
+							if bv, isVar3 := ba.(*VarExpr); isVar3 {
+								for pj, prm := range q.Params {
+									if prm.Name == bv.Name && pj < len(ex.Args) {
+										if at := g.types[ex.Args[pj]]; at != nil && at.Kind != "any" && at.Kind != "typevar" {
+											found = at
+										}
+										return
+									}
+								}
+								return
+							}
+							if at := g.types[ba]; at != nil && at.Kind != "any" && at.Kind != "typevar" {
+								found = at
+							}
+						})
+						if found != nil {
+							return
+						}
+					}
+				}
+			}
+			walkE(ex.Fn)
+			for _, a := range ex.Args {
+				walkE(a)
+			}
+		case *BinaryExpr:
+			walkE(ex.Left)
+			walkE(ex.Right)
+		case *UnaryExpr:
+			walkE(ex.Expr)
+		case *RecvExpr:
+			walkE(ex.Ch)
+		case *SpawnExpr:
+			walkS(ex.Body)
+		case *FieldExpr:
+			walkE(ex.Obj)
+		case *IndexExpr:
+			walkE(ex.Obj)
+			walkE(ex.Index)
+		case *SliceExpr:
+			walkE(ex.Obj)
+			walkE(ex.Lo)
+			walkE(ex.Hi)
+		case *IfExpr:
+			walkE(ex.Cond)
+			walkS(ex.Then)
+			walkS(ex.Else)
+		case *BlockExpr:
+			walkS(ex.Stmts)
+		case *FnExpr:
+			walkS(ex.Body)
+		case *ListLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *TupleLit:
+			for _, el := range ex.Elems {
+				walkE(el)
+			}
+		case *DictLit:
+			for i := range ex.Keys {
+				walkE(ex.Keys[i])
+				walkE(ex.Values[i])
+			}
+		case *AssignExpr:
+			walkE(ex.Target)
+			walkE(ex.Value)
+		case *MatchExpr:
+			walkE(ex.Scr)
+			for _, arm := range ex.Arms {
+				walkE(arm.Guard)
+				walkE(arm.Body)
+			}
+		}
+	}
+	walkS = func(stmts []Stmt) {
+		for _, st := range stmts {
+			if found != nil {
+				return
+			}
+			switch d := st.(type) {
+			case *ExprStmt:
+				walkE(d.Expr)
+			case *LetStmt:
+				walkE(d.Value)
+			case *LetTupleStmt:
+				walkE(d.Value)
+			case *ReturnStmt:
+				walkE(d.Value)
+			case *ThrowStmt:
+				walkE(d.Value)
+			case *WhileStmt:
+				walkE(d.Cond)
+				walkS(d.Body)
+			case *ForStmt:
+				walkE(d.Iter)
+				walkS(d.Body)
+			case *BlockStmt:
+				walkS(d.Stmts)
+			case *FnDecl:
+				walkS(d.Body)
+			case *UnsafeStmt:
+				walkS(d.Body)
+			case *TryStmt:
+				walkS(d.Body)
+				walkS(d.CatchBody)
+				walkS(d.Finally)
 			}
 		}
 	}
@@ -5377,6 +5562,8 @@ func (g *optCodegen) genStmt(st Stmt) {
 			if p.Type == nil && sig.Params[i].Kind == "any" {
 				if inf := g.inferParamFromCalls(d.Name, i); inf != nil {
 					sig.Params[i] = inf
+				} else if inf := g.inferParamFromValueUses(d.Name, i); inf != nil {
+					sig.Params[i] = inf
 				} else {
 					sig.Params[i] = tInt
 				}
@@ -6253,7 +6440,10 @@ func (g *optCodegen) collectOptCaptures(stmts []Stmt, loopVar string) []string {
 		switch ex := e.(type) {
 		case *VarExpr:
 			if !defined[ex.Name] && !seen[ex.Name] {
-				if v := g.lookupVar(ex.Name); v != nil && v.isMod == "" && (v.typ == nil || v.typ.Kind != "fn") {
+				// Direct functions stay reachable through the top scope;
+				// a closure-valued variable (e.g. a fn-typed parameter
+				// of the enclosing clone) must be captured by value.
+				if v := g.lookupVar(ex.Name); v != nil && v.isMod == "" && (v.typ == nil || v.typ.Kind != "fn" || !v.isDirectFn) {
 					seen[ex.Name] = true
 					out = append(out, ex.Name)
 				}
@@ -6544,6 +6734,10 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 				g.emit(fmt.Sprintf("    %s %s = %s_get(*(%s), %s, %s);", g.cType(ot.Val, span), cur, mc, mapPtr, kt, g.zeroC(ot.Val, span)))
 				g.emit(fmt.Sprintf("    %s_set(%s, %s, %s);", mc, mapPtr, kt, g.arithC(op, cur, val, ot.Val, g.typeOf(ae.Value), ae.Value, span)))
 			}
+			return
+		}
+		if ot.Kind == "tuple" {
+			g.emit("    vrt_rt_error(\"cannot assign index on tuple\");")
 			return
 		}
 		g.fail(span, "index assignment on %s not supported in --opt", ot)
@@ -7046,6 +7240,20 @@ func (g *optCodegen) genExpr(e Expr) string {
 			}
 			return fmt.Sprintf("%s_get_checked(%s, %s)", mc, oc, kc)
 		}
+		if ot.Kind == "tuple" {
+			// The interpreter rejects indexing a tuple outright (elements
+			// are reached with .0/.1); reachable here through a clone
+			// whose any parameter was specialized to a tuple type.
+			g.emit("    vrt_rt_error(\"cannot index tuple\");")
+			if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
+				return g.zeroC(zt, span)
+			}
+			if !g.opts.Freestanding {
+				g.dataInit()
+				return g.zeroC(tJSON, span)
+			}
+			return "0"
+		}
 		g.fail(span, "indexing %s not yet supported in --opt", ot)
 	case *SliceExpr:
 		ot := g.typeOf(ex.Obj)
@@ -7073,6 +7281,17 @@ func (g *optCodegen) genExpr(e Expr) string {
 		}
 		if ot.Kind == "rawbuf" {
 			return fmt.Sprintf("v_raw_slice(%s, %s, %s, %s, %s)", oc, loC, hiC, hasLo, hasHi)
+		}
+		if ot.Kind == "tuple" {
+			g.emit("    vrt_rt_error(\"cannot index tuple\");")
+			if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
+				return g.zeroC(zt, span)
+			}
+			if !g.opts.Freestanding {
+				g.dataInit()
+				return g.zeroC(tJSON, span)
+			}
+			return "0"
 		}
 		g.fail(span, "slicing %s is not yet supported in --opt", ot)
 	case *FieldExpr:

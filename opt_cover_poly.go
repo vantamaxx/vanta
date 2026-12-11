@@ -255,8 +255,27 @@ func (g *optCodegen) covPolyOf(ex *CallExpr) *optCovPoly {
 	if p == nil || p.argOff != 0 {
 		return nil
 	}
-	if v := g.lookupVar(ve.Name); v == nil || !v.isDirectFn || v.cName != "fn_"+ve.Name {
+	v := g.lookupVar(ve.Name)
+	if v == nil || !v.isDirectFn {
 		return nil // shadowed by a local
+	}
+	if v.cName != "fn_"+ve.Name {
+		// Inside the emission of one of p's own clones the function's
+		// name is bound to that clone's C function (covPolyEnsure), so
+		// self-calls arrive with a clone cName. They still belong to p:
+		// covPolySpec picks (or creates) the clone matching the actual
+		// argument types at this call site, which may differ from the
+		// enclosing clone (e.g. a json.parse result passed on).
+		isClone := false
+		for _, s := range p.specs {
+			if s.cName == v.cName {
+				isClone = true
+				break
+			}
+		}
+		if !isClone {
+			return nil // shadowed by a local
+		}
 	}
 	return p
 }
@@ -265,7 +284,6 @@ func (g *optCodegen) covPolyOf(ex *CallExpr) *optCovPoly {
 // args, computing its signature (but not emitting it).
 func (g *optCodegen) covPolySpec(p *optCovPoly, args []Expr) *optCovPolySpec {
 	params := make([]*VType, len(p.decl.Params))
-	var key []string
 	anyMapped := false
 	for i := range p.decl.Params {
 		pt := p.base.Params[i]
@@ -275,6 +293,56 @@ func (g *optCodegen) covPolySpec(p *optCovPoly, args []Expr) *optCovPolySpec {
 				pt = at
 			}
 		}
+		params[i] = pt
+	}
+	// A lambda passed for a dynamic parameter has no concrete fn type of
+	// its own (its parameters are unannotated), so the pass above leaves
+	// the parameter boxed as json and calling it in the body fails.
+	// Refine it from the way the body calls that parameter and the other
+	// argument types at this call site (apply(fn(s) => len(s), "hi")).
+	if p.argOff == 0 {
+		for i := range p.decl.Params {
+			if !p.dyn[i] || i >= len(args) {
+				continue
+			}
+			fx, ok := args[i].(*FnExpr)
+			if !ok {
+				continue
+			}
+			if pt := params[i]; pt != nil && pt.Kind == "fn" && covConcrete(pt) && g.optGenConcrete(pt) {
+				continue
+			}
+			if ft := g.covPolyInferLambdaSig(p, i, fx, params); ft != nil {
+				params[i] = ft
+			}
+		}
+	}
+	// If one dynamic parameter's argument is a dynamic (json) value, box
+	// the other non-function dynamic parameters to json as well. A mixed
+	// clone (json, list<int>) cannot compile a body that guards on the
+	// runtime types agreeing (diff_into indexes want[i] in its list
+	// branch, generated whenever got may be a list). Function-typed
+	// parameters keep their concrete signature: calling them is the
+	// point of the specialization.
+	if !g.opts.Freestanding {
+		hasJSON := false
+		for i := range p.decl.Params {
+			if p.dyn[i] && params[i] != nil && params[i].Kind == "json" {
+				hasJSON = true
+				break
+			}
+		}
+		if hasJSON {
+			for i := range p.decl.Params {
+				if p.dyn[i] && params[i] != nil && params[i].Kind != "fn" && params[i].Kind != "json" {
+					params[i] = tJSON
+				}
+			}
+		}
+	}
+	var key []string
+	for i := range p.decl.Params {
+		pt := params[i]
 		if pt != nil && pt.Kind == "any" && !g.opts.Freestanding {
 			pt = tJSON
 			anyMapped = true
@@ -301,6 +369,129 @@ func (g *optCodegen) covPolySpec(p *optCovPoly, args []Expr) *optCovPolySpec {
 		g.dataInit()
 	}
 	return s
+}
+
+// covPolyInferLambdaSig infers a concrete fn type for the lambda fx passed
+// at call site args[i] of p, whose other parameter types are params. The
+// lambda's parameter types come from the arguments p's body passes to its
+// i-th parameter: another parameter of p (typed by this call site), a
+// literal, or the result of calling the parameter itself (twice's f(f(x))).
+func (g *optCodegen) covPolyInferLambdaSig(p *optCovPoly, idx int, fx *FnExpr, params []*VType) *VType {
+	if idx >= len(p.decl.Params) {
+		return nil
+	}
+	paramName := p.decl.Params[idx].Name
+	var calls []*CallExpr
+	optWalkExprs(p.decl.Body, func(e Expr) {
+		ce, ok := e.(*CallExpr)
+		if !ok || len(ce.Args) != len(fx.Params) {
+			return
+		}
+		if ve, ok := ce.Fn.(*VarExpr); ok && ve.Name == paramName {
+			calls = append(calls, ce)
+		}
+	})
+	if len(calls) == 0 {
+		return nil
+	}
+	concrete := func(t *VType) bool {
+		return t != nil && t.Kind != "any" && t.Kind != "typevar" && covConcrete(t) && g.optGenConcrete(t)
+	}
+	scopeWithParams := func(mutate func()) {
+		if len(g.scopes) == 0 {
+			mutate()
+			return
+		}
+		saved := g.scopes
+		scope := map[string]*optVar{}
+		for j, prm := range p.decl.Params {
+			if j < len(params) && params[j] != nil {
+				scope[prm.Name] = &optVar{cName: cIdent(prm.Name), typ: params[j]}
+			}
+		}
+		g.scopes = append(append([]map[string]*optVar{}, saved...), scope)
+		mutate()
+		g.scopes = saved
+	}
+	argType := func(e Expr, retGuess *VType) *VType {
+		if ve, ok := e.(*VarExpr); ok {
+			for j, prm := range p.decl.Params {
+				if prm.Name == ve.Name && j < len(params) {
+					if t := g.genLower(params[j]); concrete(t) {
+						return t
+					}
+					return nil
+				}
+			}
+		}
+		if ce, ok := e.(*CallExpr); ok {
+			if ve, ok2 := ce.Fn.(*VarExpr); ok2 && ve.Name == paramName {
+				if concrete(retGuess) {
+					return retGuess
+				}
+				return nil
+			}
+		}
+		var t *VType
+		scopeWithParams(func() { t = g.genLower(g.typeOf(e)) })
+		if concrete(t) {
+			return t
+		}
+		return nil
+	}
+	infer := func(retGuess *VType) *VType {
+		pts := make([]*VType, len(fx.Params))
+		for k, prm := range fx.Params {
+			if prm.Type != nil {
+				pts[k] = g.genResolveType(prm.Type)
+			} else {
+				for _, ce := range calls {
+					if t := argType(ce.Args[k], retGuess); t != nil {
+						pts[k] = t
+						break
+					}
+				}
+			}
+			if !concrete(pts[k]) {
+				return nil
+			}
+		}
+		var ret *VType
+		if fx.RetType != nil {
+			ret = g.genResolveType(fx.RetType)
+		} else {
+			scope := map[string]*optVar{}
+			for k, prm := range fx.Params {
+				scope[prm.Name] = &optVar{cName: cIdent(prm.Name), typ: pts[k]}
+			}
+			saved := g.scopes
+			if len(saved) > 0 {
+				g.scopes = append(append([]map[string]*optVar{}, saved...), scope)
+			} else {
+				g.scopes = []map[string]*optVar{scope}
+			}
+			ret = g.genInferRet(fx.Body)
+			g.scopes = saved
+		}
+		if ret == nil {
+			ret = tVoid
+		}
+		ret = g.genLower(ret)
+		if ret.Kind != "void" && !concrete(ret) {
+			return nil
+		}
+		return fnType(pts, ret)
+	}
+	ft := infer(nil)
+	if ft == nil {
+		return nil
+	}
+	// A second pass feeds the inferred result type into calls of the form
+	// f(f(x)), whose outer argument is typed by the inner call's result.
+	if ft2 := infer(ft.Ret); ft2 != nil && ft2.String() != ft.String() {
+		ft = ft2
+	}
+	return ft
 }
 
 // covConcrete reports whether t is a usable, fully known value type.

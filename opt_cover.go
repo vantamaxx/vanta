@@ -215,6 +215,10 @@ func (g *optCodegen) covGenCall(ex *CallExpr, span Span) (string, bool) {
 		}
 	case "array":
 		switch fe.Name {
+		case "min", "max":
+			if len(ex.Args) == 0 {
+				return g.covMinMaxList(recv(), fe.Obj, rt, fe.Name == "min", span)
+			}
 		case "to_list":
 			if len(ex.Args) == 0 {
 				c := g.cType(rt, span)
@@ -553,6 +557,36 @@ func (g *optCodegen) covMinMax(ex *CallExpr, span Span, isMin bool) (string, boo
 		}
 		g.emit(fmt.Sprintf("    if (%s %s %s) %s = %s;", vc, op, acc, acc, vc))
 	}
+	return acc, true
+}
+
+// covMinMaxList compiles xs.min() / xs.max() for numeric lists/arrays.
+func (g *optCodegen) covMinMaxList(recvCode string, recvExpr Expr, at *VType, isMin bool, span Span) (string, bool) {
+	elemT := optElemType(at)
+	if elemT.Kind != "int" && elemT.Kind != "float" {
+		return "", false
+	}
+	name := "max"
+	op := ">"
+	if isMin {
+		name = "min"
+		op = "<"
+	}
+	lc := recvCode
+	if !optPure(recvExpr) {
+		lc = g.covTmp(at, lc, span)
+	}
+	acc := g.temp()
+	idx := g.temp()
+	conv := ""
+	if elemT.Kind == "float" {
+		conv = "(double)"
+	}
+	g.emit(fmt.Sprintf("    if (__builtin_expect(%s.len == 0, 0)) vrt_rt_error(\"%s of empty list\");", lc, name))
+	g.emit(fmt.Sprintf("    %s %s = %s%s.data[0];", g.cType(elemT, span), acc, conv, lc))
+	g.emit(fmt.Sprintf("    for (int64_t %s = 1; %s < %s.len; %s++) {", idx, idx, lc, idx))
+	g.emit(fmt.Sprintf("        if (%s%s.data[%s] %s %s) %s = %s%s.data[%s];", conv, lc, idx, op, acc, acc, conv, lc, idx))
+	g.emit("    }")
 	return acc, true
 }
 

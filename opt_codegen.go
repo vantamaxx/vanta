@@ -79,6 +79,8 @@ static inline VStr v_str_lit(const char* s, int64_t len) {
 // overflowing a small C stack.
 static _Thread_local int vrt_deep_ok = 0;
 #define VRT_DEPTH_LIMIT (vrt_deep_ok ? 262144 : VRT_MAX_CALL_DEPTH)
+static int vrt_argc = 0;
+static char** vrt_argv = NULL;
 typedef struct VTry { jmp_buf jb; struct VTry* prev; int64_t call_depth; } VTry;
 static _Thread_local VTry* vrt_try_top = NULL;
 static _Thread_local int64_t vrt_call_depth = 0;
@@ -1620,6 +1622,27 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 			if mr := g.genMethodRetType(ce); mr != nil {
 				return mr
 			}
+			if ve2, ok3 := fe.Obj.(*VarExpr); ok3 && (fe.Name == "min" || fe.Name == "max") && len(ce.Args) >= 1 {
+				if v := g.lookupVar(ve2.Name); v != nil && v.isMod == "math" {
+					if len(ce.Args) == 1 {
+						ot := g.typeOf(ce.Args[0])
+						if ot.Kind == "ref" {
+							ot = ot.Elem
+						}
+						if ot.Kind == "list" || ot.Kind == "array" {
+							return optElemType(ot)
+						}
+						return ot
+					}
+					res := tInt
+					for _, a := range ce.Args {
+						if g.typeOf(a).Kind == "float" {
+							res = tFloat
+						}
+					}
+					return res
+				}
+			}
 			if fe.Name == "map" && len(ce.Args) == 1 {
 				ot := g.typeOf(fe.Obj)
 				if ot.Kind == "ref" {
@@ -2808,7 +2831,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		out.WriteString(mainBody.String())
 		out.WriteString("}\n")
 		out.WriteString("static void* vrt_main_thread(void* __u) { (void)__u; vrt_deep_ok = 1; vrt_main_body(); return NULL; }\n")
-		out.WriteString("int main(int argc, char** argv) {\n    (void)argc; (void)argv;\n")
+		out.WriteString("int main(int argc, char** argv) {\n    vrt_argc = argc; vrt_argv = argv;\n")
 		out.WriteString("    pthread_attr_t __a; pthread_t __th;\n")
 		out.WriteString("    if (pthread_attr_init(&__a) == 0) {\n")
 		out.WriteString("        pthread_attr_setstacksize(&__a, 512u * 1024u * 1024u);\n")
@@ -5839,6 +5862,32 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 		}
 		g.fail(span, "index assignment on %s not supported in --opt", ot)
 	case *FieldExpr:
+		if ie, isIdx := tgt.Obj.(*IndexExpr); isIdx {
+			if mt := g.covDeref(g.typeOf(ie.Obj)); mt.Kind == "map" {
+				// m[k].f = v: copy the element out, mutate, set back
+				// (a get result is not an assignable place in C).
+				mc := g.cType(mt, span)
+				moc := g.genExpr(ie.Obj)
+				mapVal := moc
+				mapPtr := "&" + moc
+				if g.typeOf(ie.Obj).Kind == "ref" {
+					mapVal = "(*(" + moc + "))"
+					mapPtr = moc
+				}
+				kt := g.temp()
+				et := g.temp()
+				g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(mt.Key, span), kt, g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), mt.Key, span)))
+				g.emit(fmt.Sprintf("    %s %s = %s_get_checked(%s, %s);", g.cType(mt.Val, span), et, mc, mapVal, kt))
+				place := fmt.Sprintf("%s.%s", et, cIdent(tgt.Name))
+				if ae.Op == "=" {
+					g.emit(fmt.Sprintf("    %s = %s;", place, g.genExprAs(ae.Value, g.typeOf(tgt), span)))
+				} else {
+					g.emitCompoundAssign(place, g.typeOf(tgt), ae, g.genExpr(ae.Value), span)
+				}
+				g.emit(fmt.Sprintf("    %s_set(%s, %s, %s);", mc, mapPtr, kt, et))
+				return
+			}
+		}
 		ot := g.refAwareType(tgt.Obj)
 		oc := g.genExpr(tgt.Obj)
 		if ot.Kind == "ref" {
@@ -5893,6 +5942,14 @@ func (g *optCodegen) emitCompoundAssign(place string, placeT *VType, ae *AssignE
 	vt := g.typeOf(ae.Value)
 	if placeT != nil && placeT.Kind == "string" && op == "+" {
 		g.emit(fmt.Sprintf("    %s = v_str_concat(%s, %s);", place, place, val))
+		return
+	}
+	if placeT != nil && placeT.Kind == "list" && op == "+" {
+		ct := g.cType(placeT, span)
+		rtmp := g.temp()
+		idx := g.temp()
+		g.emit(fmt.Sprintf("    %s %s = %s;", ct, rtmp, val))
+		g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.len; %s++) %s_push(&(%s), %s.data[%s]);", idx, idx, rtmp, idx, ct, place, rtmp, idx))
 		return
 	}
 	if placeT != nil && placeT.Kind == "int" && vt != nil && vt.Kind == "int" {
@@ -6041,6 +6098,17 @@ func (g *optCodegen) genCond(e Expr) string {
 	}
 	if t.Kind == "option" {
 		return "(" + c + ").some"
+	}
+	// truthy() semantics for the remaining kinds (see value.go).
+	switch t.Kind {
+	case "none":
+		return "false"
+	case "string":
+		return "(" + c + ".len != 0)"
+	case "list", "array", "map", "set":
+		return "(" + c + ".len != 0)"
+	case "struct", "tuple", "enum":
+		return "true"
 	}
 	return c
 }
@@ -6367,7 +6435,33 @@ func (g *optCodegen) genExprAs(e Expr, want *VType, span Span) string {
 			}
 		}
 	}
-	return g.convertC(g.genExpr(e), g.typeOf(e), want, span)
+	code := g.genExpr(e)
+	from := g.typeOf(e)
+	if want != nil && want.Kind == "fn" && from != nil && from.Kind == "fn" && len(want.Params) == len(from.Params) {
+		wantC := g.cType(want, span)
+		fromC := g.cType(from, span)
+		if wantC != fromC {
+			// Re-sign the function pointer (e.g. fn(int) -> int used
+			// where fn(int) is expected; the extra return value is
+			// discarded by the caller convention).
+			tmp := g.temp()
+			g.emit(fmt.Sprintf("    %s %s = %s;", fromC, tmp, code))
+			retC := "void"
+			if want.Ret != nil && want.Ret.Kind != "void" {
+				retC = g.cType(want.Ret, span)
+			}
+			var pCs []string
+			for _, pt := range want.Params {
+				pCs = append(pCs, g.cType(pt, span))
+			}
+			plist := "void*"
+			if len(pCs) > 0 {
+				plist = "void*, " + strings.Join(pCs, ", ")
+			}
+			return fmt.Sprintf("((%s){(%s (*)(%s))%s.fn, %s.env})", wantC, retC, plist, tmp, tmp)
+		}
+	}
+	return g.convertC(code, from, want, span)
 }
 
 func (g *optCodegen) genStmtsAssign(stmts []Stmt, target string, targetT *VType) {
@@ -6449,6 +6543,22 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 		}
 		return fmt.Sprintf("v_str_concat(%s, %s)", g.genExpr(ex.Left), g.genExpr(ex.Right))
 	}
+	if ex.Op == "+" && lt.Kind == "list" && rt.Kind == "list" {
+		ct := g.cType(lt, span)
+		lc := g.genExpr(ex.Left)
+		if !optPure(ex.Left) {
+			lc = g.covTmp(lt, lc, span)
+		}
+		rc := g.genExprAs(ex.Right, lt, span)
+		if !optPure(ex.Right) {
+			rc = g.covTmp(lt, rc, span)
+		}
+		tmp := g.temp()
+		idx := g.temp()
+		g.emit(fmt.Sprintf("    %s %s = %s_slice(%s, 0, 0, false, false);", ct, tmp, ct, lc))
+		g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.len; %s++) %s_push(&%s, %s.data[%s]);", idx, idx, rc, idx, ct, tmp, rc, idx))
+		return tmp
+	}
 	if ex.Op == "??" {
 		// m[k] ?? d on a typed map: the default applies when the key is absent.
 		if ie, ok := ex.Left.(*IndexExpr); ok {
@@ -6529,6 +6639,18 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 			case "e":
 				return "2.71828182845904523536"
 			}
+		}
+		if v := g.lookupVar(ve.Name); v != nil && v.isMod == "os" && ex.Name == "args" {
+			if g.opts.Freestanding || g.opts.Lib {
+				g.fail(span, "os.args is not supported in --freestanding/--lib mode")
+			}
+			lt := listOf(tString)
+			ct := g.cType(lt, span)
+			tmp := g.temp()
+			idx := g.temp()
+			g.emit(fmt.Sprintf("    %s %s = %s_new();", ct, tmp, ct))
+			g.emit(fmt.Sprintf("    for (int64_t %s = 1; %s < vrt_argc; %s++) %s_push(&%s, v_str_lit(vrt_argv[%s], (int64_t)strlen(vrt_argv[%s])));", idx, idx, idx, ct, tmp, idx, idx))
+			return tmp
 		}
 	}
 	rt := g.refAwareType(ex.Obj)
@@ -7607,6 +7729,12 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 		}
 	case "math":
 		switch name {
+		case "max":
+			c, _ := g.covMinMax(ex, span, false)
+			return c
+		case "min":
+			c, _ := g.covMinMax(ex, span, true)
+			return c
 		case "sqrt":
 			return fmt.Sprintf("sqrt((double)(%s))", arg(0))
 		case "sin":
@@ -7660,6 +7788,13 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 	case "os":
 		if name == "exit" {
 			return fmt.Sprintf("exit((int)(%s))", arg(0))
+		}
+		if name == "join" {
+			parts := make([]string, len(ex.Args))
+			for i := range ex.Args {
+				parts[i] = arg(i)
+			}
+			return fmt.Sprintf("vrt_os_join(%d, %s)", len(ex.Args), strings.Join(parts, ", "))
 		}
 	}
 	g.fail(span, "stdlib call %s.%s not yet supported in --opt (use --native)", mod, name)

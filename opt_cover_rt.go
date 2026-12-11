@@ -117,6 +117,68 @@ const optCovRuntimeC = `
 // ==== --opt coverage runtime (opt_cover_rt.go) ====
 static void vrt_print_fn(void* p);
 
+// os.join: Go filepath.Join semantics (join with '/', then lexical Clean).
+#include <stdarg.h>
+static VStr vrt_os_join(int n, ...) {
+    if (n <= 0) return v_str_lit("", 0);
+    VStr* parts = (VStr*)malloc(sizeof(VStr) * (size_t)n);
+    if (!parts) vrt_die("out of memory");
+    va_list ap;
+    va_start(ap, n);
+    size_t total = 1;
+    for (int i = 0; i < n; i++) { parts[i] = va_arg(ap, VStr); total += (size_t)parts[i].len + 1; }
+    va_end(ap);
+    char* buf = (char*)malloc(total);
+    if (!buf) vrt_die("out of memory");
+    size_t len = 0;
+    for (int i = 0; i < n; i++) {
+        if (parts[i].len == 0) continue;
+        if (len > 0) buf[len++] = '/';
+        memcpy(buf + len, parts[i].data, (size_t)parts[i].len);
+        len += (size_t)parts[i].len;
+    }
+    free(parts);
+    if (len == 0) { free(buf); return v_str_lit("", 0); }
+    int rooted = (buf[0] == '/');
+    size_t* offs = (size_t*)malloc(sizeof(size_t) * (len + 2));
+    size_t* lens = (size_t*)malloc(sizeof(size_t) * (len + 2));
+    if (!offs || !lens) vrt_die("out of memory");
+    int sp = 0;
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && buf[i] == '/') i++;
+        if (i >= len) break;
+        size_t j = i;
+        while (j < len && buf[j] != '/') j++;
+        size_t sl = j - i;
+        if (sl == 1 && buf[i] == '.') {
+            // skip
+        } else if (sl == 2 && buf[i] == '.' && buf[i + 1] == '.') {
+            if (sp > 0 && !(lens[sp - 1] == 2 && buf[offs[sp - 1]] == '.' && buf[offs[sp - 1] + 1] == '.')) {
+                sp--;
+            } else if (!rooted) {
+                offs[sp] = i; lens[sp] = sl; sp++;
+            }
+        } else {
+            offs[sp] = i; lens[sp] = sl; sp++;
+        }
+        i = j;
+    }
+    char* out = (char*)malloc(len + 2);
+    if (!out) vrt_die("out of memory");
+    size_t olen = 0;
+    if (rooted) out[olen++] = '/';
+    for (int k = 0; k < sp; k++) {
+        if (k > 0) out[olen++] = '/';
+        memcpy(out + olen, buf + offs[k], lens[k]);
+        olen += lens[k];
+    }
+    free(offs); free(lens); free(buf);
+    if (olen == 0) { out[olen++] = rooted ? '/' : '.'; }
+    VStr r; r.data = out; r.len = (int64_t)olen;
+    return r;
+}
+
 // str() of any value: its print code runs into a memory stream.
 typedef struct { FILE* f; FILE* saved; char* p; size_t n; } VCap;
 static void vrt_capture_begin(VCap* c) {

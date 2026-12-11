@@ -2853,10 +2853,17 @@ type optBuildOpts struct {
 	Freestanding bool
 	MonoReport   *[]string // when set, receives the generic instantiations (opt_generics.go)
 	// ExportSigs, when non-nil, receives every top-level function that is a
-	// C-ABI / Python-extension export candidate (non-extern, non-generic),
-	// with its inferred signature, whether or not its types are supported.
-	// pyext.go uses it to validate types and generate CPython wrappers.
+	// C-ABI / Python-extension export candidate (non-extern), with its
+	// inferred signature (generic functions marked), whether or not its
+	// types are supported. pyext.go uses it to validate types and generate
+	// CPython wrappers.
 	ExportSigs *[]pyExportSig
+	// ExportCTypes, when non-nil, is filled with VType.String() -> C type
+	// name for every supported type reachable from exported signatures
+	// (including struct fields and container elements), so pyext.go can
+	// name generated typedefs (VOpt_N, VTup_N, VVec_TN, VMap_N, ...) that
+	// it cannot recompute deterministically.
+	ExportCTypes map[string]string
 }
 
 const optFreestandingHeader = `#include <stdint.h>
@@ -2954,25 +2961,46 @@ func isCABIType(t *VType) bool {
 
 // cabiSupportedType reports whether t can cross the extended C-ABI library
 // boundary (and therefore the Python extension boundary in pyext.go):
-// scalars, string, list<int|float|bool|string>, array<i64|f64|u8>, and
-// structs whose fields are all (recursively) supported. Recursive structs
-// are rejected: C cannot lay out a struct containing itself by value.
-func cabiSupportedType(t *VType, structs map[string]*structInfo, seen map[string]bool) bool {
+// scalars, string, lists and fixed arrays of supported elements,
+// array<i64|f64|u8>, option/tuple/result/map of supported types, and
+// structs/enums whose fields/payloads are all (recursively) supported.
+// Recursive types (a struct containing itself by value, even through
+// containers) are rejected: C cannot lay out such a type by value. `seen`
+// carries "S:<name>"/"E:<name>" keys along the current path.
+func cabiSupportedType(t *VType, structs map[string]*structInfo, enums map[string]*enumInfo, seen map[string]bool) bool {
 	if t == nil {
 		return false
+	}
+	nonVoid := func(e *VType) bool {
+		return e != nil && e.Kind != "void" && cabiSupportedType(e, structs, enums, seen)
 	}
 	switch t.Kind {
 	case "int", "float", "bool", "void", "string":
 		return true
-	case "list":
-		if t.Elem == nil {
+	case "list", "fixedarray", "option":
+		return nonVoid(t.Elem)
+	case "tuple":
+		if len(t.Params) == 0 {
 			return false
 		}
-		switch t.Elem.Kind {
-		case "int", "float", "bool", "string":
-			return true
+		for _, e := range t.Params {
+			if !nonVoid(e) {
+				return false
+			}
 		}
-		return false
+		return true
+	case "result":
+		return nonVoid(t.Elem) && nonVoid(t.Val)
+	case "map":
+		if t.Key == nil || t.Val == nil {
+			return false
+		}
+		switch t.Key.Kind {
+		case "int", "float", "bool", "string":
+		default:
+			return false
+		}
+		return nonVoid(t.Val)
 	case "array":
 		switch t.Name {
 		case "f64", "i64", "int", "u8", "":
@@ -2981,14 +3009,31 @@ func cabiSupportedType(t *VType, structs map[string]*structInfo, seen map[string
 		return false
 	case "struct":
 		info := structs[t.Name]
-		if info == nil || seen[t.Name] {
+		key := "S:" + t.Name
+		if info == nil || seen[key] {
 			return false
 		}
-		seen[t.Name] = true
-		defer delete(seen, t.Name)
+		seen[key] = true
+		defer delete(seen, key)
 		for _, fname := range info.fieldOrder {
-			if !cabiSupportedType(info.fields[fname], structs, seen) {
+			if !cabiSupportedType(info.fields[fname], structs, enums, seen) {
 				return false
+			}
+		}
+		return true
+	case "enum":
+		info := enums[t.Name]
+		key := "E:" + t.Name
+		if info == nil || seen[key] {
+			return false
+		}
+		seen[key] = true
+		defer delete(seen, key)
+		for _, vname := range info.variantOrder {
+			for _, e := range info.variants[vname] {
+				if !cabiSupportedType(e, structs, enums, seen) {
+					return false
+				}
 			}
 		}
 		return true
@@ -2996,17 +3041,76 @@ func cabiSupportedType(t *VType, structs map[string]*structInfo, seen map[string
 	return false
 }
 
-// cabiHeaderCollect gathers the type definitions an extended C-ABI header
-// needs for a set of exported signatures: VStr, the VVec_* views, and the
-// struct definitions in dependency (post-order) order.
-type cabiHeaderCollect struct {
-	vstr    bool
-	vecs    map[string]bool
-	structs []string // post-order: fields before the structs containing them
-	seen    map[string]bool
+// recordPyCType records C type names for supported types reachable from t
+// into opts.ExportCTypes (see its comment). seen guards recursive types.
+func (g *optCodegen) recordPyCType(t *VType, seen map[string]bool) {
+	if t == nil || g.opts.ExportCTypes == nil {
+		return
+	}
+	key := t.String()
+	if seen[key] {
+		return
+	}
+	seen[key] = true
+	if cabiSupportedType(t, g.structInfos, g.enumInfos, map[string]bool{}) {
+		if _, ok := g.opts.ExportCTypes[key]; !ok {
+			g.opts.ExportCTypes[key] = g.cType(t, Span{})
+		}
+	}
+	switch t.Kind {
+	case "list", "fixedarray", "option":
+		g.recordPyCType(t.Elem, seen)
+	case "tuple":
+		for _, e := range t.Params {
+			g.recordPyCType(e, seen)
+		}
+	case "result":
+		g.recordPyCType(t.Elem, seen)
+		g.recordPyCType(t.Val, seen)
+	case "map":
+		g.recordPyCType(t.Key, seen)
+		g.recordPyCType(t.Val, seen)
+	case "struct":
+		if info := g.structInfos[t.Name]; info != nil {
+			for _, fname := range info.fieldOrder {
+				g.recordPyCType(info.fields[fname], seen)
+			}
+		}
+	case "enum":
+		if info := g.enumInfos[t.Name]; info != nil {
+			for _, vname := range info.variantOrder {
+				for _, e := range info.variants[vname] {
+					g.recordPyCType(e, seen)
+				}
+			}
+		}
+	}
 }
 
-func (c *cabiHeaderCollect) add(t *VType, structs map[string]*structInfo) {
+// cabiHeaderCollect gathers the type definitions an extended C-ABI header
+// needs for a set of exported signatures: VStr, the fixed VVec_* views,
+// and generated typedefs for compound types (VOpt_N/VTup_N/VRes_N/VMap_N/
+// VVec_TN) and structs/enums, all in dependency (post-order) order.
+// Layouts mirror the generated C exactly.
+type cabiHeaderCollect struct {
+	vstr   bool
+	vecs   map[string]bool
+	bodies map[string]string
+	order  []string
+	seen   map[string]bool
+}
+
+func (c *cabiHeaderCollect) addDef(name, body string) {
+	if c.bodies == nil {
+		c.bodies = map[string]string{}
+	}
+	if _, ok := c.bodies[name]; !ok {
+		c.bodies[name] = body
+		c.order = append(c.order, name)
+	}
+}
+
+func (c *cabiHeaderCollect) add(g *optCodegen, t *VType, structs map[string]*structInfo, enums map[string]*enumInfo) {
 	if t == nil {
 		return
 	}
@@ -3016,11 +3120,8 @@ func (c *cabiHeaderCollect) add(t *VType, structs map[string]*structInfo) {
 	if c.seen == nil {
 		c.seen = map[string]bool{}
 	}
-	switch t.Kind {
-	case "string":
-		c.vstr = true
-	case "list":
-		switch t.Elem.Kind {
+	markVec := func(elemKind string) bool {
+		switch elemKind {
 		case "int":
 			c.vecs["VVec_i64"] = true
 		case "float":
@@ -3030,7 +3131,21 @@ func (c *cabiHeaderCollect) add(t *VType, structs map[string]*structInfo) {
 		case "string":
 			c.vecs["VVec_str"] = true
 			c.vstr = true
+		default:
+			return false
 		}
+		return true
+	}
+	switch t.Kind {
+	case "string":
+		c.vstr = true
+	case "list", "fixedarray":
+		if t.Elem == nil || markVec(t.Elem.Kind) {
+			return
+		}
+		c.add(g, t.Elem, structs, enums)
+		cname := g.cType(t, Span{})
+		c.addDef(cname, fmt.Sprintf("typedef struct { %s* data; int64_t len; int64_t cap; } %s;\n", g.cType(t.Elem, Span{}), cname))
 	case "array":
 		switch t.Name {
 		case "f64":
@@ -3040,28 +3155,90 @@ func (c *cabiHeaderCollect) add(t *VType, structs map[string]*structInfo) {
 		default:
 			c.vecs["VVec_i64"] = true
 		}
+	case "option":
+		c.add(g, t.Elem, structs, enums)
+		cname := g.cType(t, Span{})
+		c.addDef(cname, fmt.Sprintf("typedef struct { bool some; %s val; } %s;\n", g.cType(t.Elem, Span{}), cname))
+	case "tuple":
+		for _, e := range t.Params {
+			c.add(g, e, structs, enums)
+		}
+		cname := g.cType(t, Span{})
+		var b strings.Builder
+		fmt.Fprintf(&b, "typedef struct { ")
+		for i, e := range t.Params {
+			fmt.Fprintf(&b, "%s f%d; ", g.cType(e, Span{}), i)
+		}
+		fmt.Fprintf(&b, "} %s;\n", cname)
+		c.addDef(cname, b.String())
+	case "result":
+		c.add(g, t.Elem, structs, enums)
+		c.add(g, t.Val, structs, enums)
+		cname := g.cType(t, Span{})
+		c.addDef(cname, fmt.Sprintf("typedef struct { bool ok; %s ok_val; %s err_val; } %s;\n", g.cType(t.Elem, Span{}), g.cType(t.Val, Span{}), cname))
+	case "map":
+		c.add(g, t.Key, structs, enums)
+		c.add(g, t.Val, structs, enums)
+		cname := g.cType(t, Span{})
+		c.addDef(cname, fmt.Sprintf("typedef struct { %s* keys; %s* vals; uint8_t* states; int64_t len; int64_t cap; } %s;\n", g.cType(t.Key, Span{}), g.cType(t.Val, Span{}), cname))
 	case "struct":
-		if c.seen[t.Name] {
+		key := "S:" + t.Name
+		if c.seen[key] {
 			return
 		}
-		c.seen[t.Name] = true
+		c.seen[key] = true
 		info := structs[t.Name]
 		if info == nil {
 			return
 		}
 		for _, fname := range info.fieldOrder {
-			c.add(info.fields[fname], structs)
+			c.add(g, info.fields[fname], structs, enums)
 		}
-		c.structs = append(c.structs, t.Name)
+		var b strings.Builder
+		fmt.Fprintf(&b, "typedef struct S_%s S_%s;\nstruct S_%s {\n", t.Name, t.Name, t.Name)
+		for _, fname := range info.fieldOrder {
+			fmt.Fprintf(&b, "    %s %s;\n", g.cType(info.fields[fname], Span{}), cIdent(fname))
+		}
+		b.WriteString("};\n")
+		c.addDef("S_"+t.Name, b.String())
+	case "enum":
+		key := "E:" + t.Name
+		if c.seen[key] {
+			return
+		}
+		c.seen[key] = true
+		info := enums[t.Name]
+		if info == nil {
+			return
+		}
+		for _, vname := range info.variantOrder {
+			for _, e := range info.variants[vname] {
+				c.add(g, e, structs, enums)
+			}
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "typedef struct E_%s E_%s;\nstruct E_%s {\n    int tag;\n    union {\n", t.Name, t.Name, t.Name)
+		for vi, vname := range info.variantOrder {
+			fts := info.variants[vname]
+			if len(fts) == 0 {
+				continue
+			}
+			b.WriteString("        struct { ")
+			for fi, ft := range fts {
+				fmt.Fprintf(&b, "%s f%d; ", g.cType(ft, Span{}), fi)
+			}
+			fmt.Fprintf(&b, "} v%d;\n", vi)
+		}
+		b.WriteString("        int _pad;\n    } u;\n};\n")
+		c.addDef("E_"+t.Name, b.String())
 	}
 }
 
 func (c *cabiHeaderCollect) empty() bool {
-	return !c.vstr && len(c.vecs) == 0 && len(c.structs) == 0
+	return !c.vstr && len(c.vecs) == 0 && len(c.order) == 0
 }
 
-// defs renders the collected definitions for a C-ABI header. Field and
-// vector layouts mirror the generated C exactly (see covHeader/DEFINE_VVEC).
+// defs renders the collected definitions for a C-ABI header.
 func (c *cabiHeaderCollect) defs(g *optCodegen) string {
 	if c.empty() {
 		return ""
@@ -3082,13 +3259,8 @@ func (c *cabiHeaderCollect) defs(g *optCodegen) string {
 			fmt.Fprintf(&b, "typedef struct { %s* data; int64_t len; int64_t cap; } %s;\n", vecElem[name], name)
 		}
 	}
-	for _, sname := range c.structs {
-		info := g.structInfos[sname]
-		fmt.Fprintf(&b, "typedef struct S_%s S_%s;\nstruct S_%s {\n", sname, sname, sname)
-		for _, fname := range info.fieldOrder {
-			fmt.Fprintf(&b, "    %s %s;\n", g.cType(info.fields[fname], Span{}), cIdent(fname))
-		}
-		b.WriteString("};\n")
+	for _, name := range c.order {
+		b.WriteString(c.bodies[name])
 	}
 	return b.String()
 }
@@ -3503,23 +3675,37 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		var hdrCollect cabiHeaderCollect
 		for _, st := range prog {
 			fn, ok := st.(*FnDecl)
-			if !ok || len(fn.Generics) > 0 || fn.Extern {
+			if !ok || fn.Extern {
 				continue
 			}
 			sig := g.fnSigs[fn.Name]
-			if sig != nil && opts.ExportSigs != nil {
+			if opts.ExportSigs != nil {
 				names := make([]string, len(fn.Params))
 				for i, p := range fn.Params {
 					names[i] = p.Name
 				}
-				*opts.ExportSigs = append(*opts.ExportSigs, pyExportSig{
+				rec := pyExportSig{
 					Name:       fn.Name,
 					ParamNames: names,
-					Params:     append([]*VType(nil), sig.Params...),
-					Ret:        sig.Ret,
-				})
+					Generic:    len(fn.Generics) > 0,
+				}
+				if sig != nil {
+					rec.Params = append([]*VType(nil), sig.Params...)
+					rec.Ret = sig.Ret
+					if !rec.Generic {
+						rec.CRet = g.cType(sig.Ret, fn.GetSpan())
+						for i, cp := range sig.Params {
+							rec.CParams = append(rec.CParams, g.cType(cp, fn.Params[i].Pos))
+						}
+						g.recordPyCType(sig.Ret, map[string]bool{})
+						for _, cp := range sig.Params {
+							g.recordPyCType(cp, map[string]bool{})
+						}
+					}
+				}
+				*opts.ExportSigs = append(*opts.ExportSigs, rec)
 			}
-			if sig == nil {
+			if len(fn.Generics) > 0 || sig == nil {
 				continue
 			}
 			// A polymorphic/inferred function may exist only as
@@ -3534,7 +3720,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				if opts.Freestanding {
 					return isCABIType(t)
 				}
-				return cabiSupportedType(t, g.structInfos, map[string]bool{})
+				return cabiSupportedType(t, g.structInfos, g.enumInfos, map[string]bool{})
 			}
 			if !supported(sig.Ret) {
 				continue
@@ -3550,9 +3736,9 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				continue
 			}
 			if !opts.Freestanding {
-				hdrCollect.add(sig.Ret, g.structInfos)
+				hdrCollect.add(g, sig.Ret, g.structInfos, g.enumInfos)
 				for _, p := range sig.Params {
-					hdrCollect.add(p, g.structInfos)
+					hdrCollect.add(g, p, g.structInfos, g.enumInfos)
 				}
 			}
 			retC := g.cType(sig.Ret, fn.GetSpan())

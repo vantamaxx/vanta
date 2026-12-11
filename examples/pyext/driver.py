@@ -43,6 +43,33 @@ def main():
     assert vmath.any_true([]) is False
     assert vmath.ints([1, 2, 3]) == array("q", [1, 2, 3])
 
+    # Compound types.
+    assert vmath.increment_maybe(41) == 42
+    assert vmath.increment_maybe(None) is None
+    assert vmath.first_or([5, 6]) == 5
+    assert vmath.first_or(None) == -1
+    assert vmath.swap_pair((3, "x")) == ("x", 3)
+    assert vmath.safe_div(10, 2) == 5
+    try:
+        vmath.safe_div(1, 0)
+    except RuntimeError as exc:
+        assert "division by zero" in str(exc), exc
+    else:
+        raise AssertionError("expected RuntimeError from Err result")
+    assert vmath.total3([1.0, 2.0, 3.0]) == 6.0
+    try:
+        vmath.total3([1.0, 2.0])
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("expected TypeError for wrong fixed length")
+    assert vmath.table_total({"a": 1, "b": 2, "c": 100}) == 3
+    assert vmath.area(("Circle", 2.0)) == 12.0
+    assert vmath.area(("Rect", 3.0, 4.0)) == 12.0
+    assert vmath.area("Dot") == 0.0
+    assert vmath.score_pairs([{"a": 1, "b": 1.5, "label": "x"}, {"a": 2, "b": 2.5, "label": "y"}]) == 7.0
+    assert vmath.flatten([[1, 2], [], [3]]) == [1, 2, 3]
+
     # Vanta throws surface as RuntimeError (they do not kill the process).
     try:
         vmath.dot([1.0], [1.0, 2.0])

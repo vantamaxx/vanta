@@ -114,9 +114,10 @@ func TestPyExtUnsupportedTypeErrors(t *testing.T) {
 	pyExtPython3(t)
 	dir := t.TempDir()
 	cases := []struct{ name, src, want string }{
-		{"map param", "fn bad(m: map<string, int>) -> int { return len(m) }\n", "unsupported type"},
-		{"option param", "fn bad(x: int?) -> int { return 1 }\n", "unsupported type"},
+		{"any map value", "fn bad(m: map<string, any>) -> int { return len(m) }\n", "unsupported type"},
+		{"fn param", "fn bad(f: fn(int) -> int) -> int { return f(1) }\n", "unsupported type"},
 		{"unannotated", "fn bad(x) -> int { return x }\nfn main2() -> int { return bad(1) }\nprint(main2())\n", "cannot be exported"},
+		{"generic", "fn bad<T>(x: T) -> int { return 1 }\n", "generic"},
 	}
 	for _, c := range cases {
 		file := filepath.Join(dir, strings.ReplaceAll(c.name, " ", "_")+".vt")

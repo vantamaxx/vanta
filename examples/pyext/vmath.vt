@@ -87,3 +87,57 @@ fn any_true(xs: list<bool>) -> bool {
     }
     return false
 }
+
+// Compound types: options, tuples, results, fixed arrays, maps, enums,
+// and lists of structs all cross the boundary recursively.
+fn increment_maybe(x: int?) -> int? {
+    if x == none { return none }
+    return some((x ?? 0) + 1)
+}
+
+fn first_or(xs: list<int>?) -> int {
+    let ys = xs ?? []
+    if len(ys) == 0 { return -1 }
+    return ys[0]
+}
+
+fn swap_pair(p: (int, string)) -> (string, int) {
+    return (p.1, p.0)
+}
+
+fn safe_div(a: int, b: int) -> Result<int, string> {
+    if b == 0 { return err("division by zero") }
+    return ok(a / b)
+}
+
+fn total3(xs: [float; 3]) -> float {
+    return xs[0] + xs[1] + xs[2]
+}
+
+fn table_total(m: map<string, int>) -> int {
+    return (m["a"] ?? 0) + (m["b"] ?? 0)
+}
+
+enum Shape { Circle(float), Rect(float, float), Dot }
+
+fn area(s: Shape) -> float {
+    return match s {
+        Shape.Circle(r) => 3.0 * r * r,
+        Shape.Rect(w, h) => w * h,
+        Shape.Dot => 0.0,
+    }
+}
+
+fn score_pairs(ps: list<Pair>) -> float {
+    let mut s = 0.0
+    for p in ps { s += float(p.a) + p.b }
+    return s
+}
+
+fn flatten(xs: list<list<int>>) -> list<int> {
+    let mut out: list<int> = []
+    for row in xs {
+        for v in row { out.push(v) }
+    }
+    return out
+}

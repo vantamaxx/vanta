@@ -45,7 +45,7 @@ func runMain(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runREPL(stdin, stdout, stderr)
 	case "check":
 		return cmdCheck(argv[1:], stdout, stderr)
-<	case "fix":
+	case "fix":
 		return cmdFix(argv[1:], stdout, stderr)
 	case "prefix-check":
 		return cmdPrefixCheck(argv[1:], stdin, stdout, stderr)

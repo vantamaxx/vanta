@@ -1,0 +1,908 @@
+// Copyright 2026 ihateSAS and the Vanta contributors.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+// `vanta build --opt --python` / `vanta pyext`: build a CPython extension
+// module from a Vanta library source.
+//
+// The Vanta program is compiled with the --opt backend in C-ABI library
+// mode (TranspileOptCEx with Lib), which emits the exported `vanta_<fn>`
+// wrappers for every supported signature. The generated C is then combined
+// in a single translation unit with a generated CPython wrapper that calls
+// those exported functions, and the result is compiled with cc using the
+// flags reported by python3-config. A single translation unit is used on
+// purpose: the wrapper needs the generated runtime's exception state
+// (VTry/vrt_try_top/v_exc_msg) so a Vanta throw becomes a Python
+// RuntimeError instead of terminating the interpreter process.
+//
+// Supported exported types (see docs/python-interop.md for the full table):
+// int, float, bool, string, void (return only), list<int|float|bool|string>,
+// array<i64|f64|u8>, and structs with simple (supported) fields. Anything
+// else in an exported signature is a generation-time error.
+//
+// Ownership: wrapper inputs are copied across the boundary, except that a
+// contiguous float64/int64 buffer (NumPy array, array.array, memoryview,
+// ...) passed for an array<f64>/array<i64> or list<float>/list<int>
+// parameter is viewed in place (no copy) for the duration of the call.
+// Outputs are always fresh Python objects copied out of Vanta memory.
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+// pyExportSig is one export candidate recorded by TranspileOptCEx
+// (optBuildOpts.ExportSigs) with its inferred signature.
+type pyExportSig struct {
+	Name       string
+	ParamNames []string
+	Params     []*VType
+	Ret        *VType
+}
+
+func cmdPyExt(args []string, stdout, stderr io.Writer) int {
+	var file, out string
+	debug := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--debug" || a == "-g":
+			debug = true
+		case a == "--opt" || a == "--lib":
+			// Implied by pyext; accepted for symmetry with build.
+		case a == "--freestanding" || a == "--no-libc":
+			fmt.Fprint(stderr, "vanta pyext: --freestanding is not supported: Python extension builds are dynamic (hosted libc + libpython ABI)\n\nUsage: vanta pyext [--debug] <file.vt> [-o <module>]\n")
+			return 2
+		case a == "-o" && i+1 < len(args):
+			out = args[i+1]
+			i++
+		case strings.HasPrefix(a, "-"):
+			fmt.Fprintf(stderr, "vanta pyext: unknown flag %q\n\nUsage: vanta pyext [--debug] <file.vt> [-o <module>]\n", a)
+			return 2
+		case file == "":
+			file = a
+		default:
+			fmt.Fprintf(stderr, "vanta pyext: unexpected argument %q\n\nUsage: vanta pyext [--debug] <file.vt> [-o <module>]\n", a)
+			return 2
+		}
+	}
+	if file == "" {
+		fmt.Fprint(stderr, "vanta pyext: missing file\n\nUsage: vanta pyext [--debug] <file.vt> [-o <module>]\n")
+		return 2
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		fmt.Fprintln(stderr, "vanta pyext:", err)
+		return 1
+	}
+	outPath, err := compilePyExt(string(data), file, out, debug)
+	if err != nil {
+		fmt.Fprintln(stderr, "vanta pyext:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "built %s (%s, CPython extension)\n", outPath, file)
+	return 0
+}
+
+// compilePyExt builds the CPython extension for src (Vanta source at file).
+// out is the -o value: a module name or a path stem (e.g. "vmath" or
+// "build/vmath"); the built module is <dir>/<module><extension-suffix>.
+// It also writes <module>_pyext.c (the combined generated C + wrapper) and
+// <module>.h (the C-ABI header) beside the module. Returns the .so/.pyd path.
+func compilePyExt(src, file, out string, debug bool) (string, error) {
+	_, cfg, err := pyFindPython()
+	if err != nil {
+		return "", err
+	}
+	mod, dir, outPath, err := pyModuleAndOut(file, out, cfg.extSuffix)
+	if err != nil {
+		return "", err
+	}
+	if err := secCheckOutputNotSource(file, outPath); err != nil {
+		return "", err
+	}
+	if dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return "", err
+		}
+	}
+	prog, err := ParseSource(src, file)
+	if err != nil {
+		return "", err
+	}
+	flat, err := optFlattenImports(prog, file)
+	if err != nil {
+		return "", err
+	}
+	ffiCFlags, ffiLDFlags := optFFIFlags(flat, file)
+
+	var sigs []pyExportSig
+	cSrc, hdrSrc, terr := TranspileOptCEx(flat, file, optBuildOpts{Lib: true, Debug: debug, ExportSigs: &sigs})
+	if terr != nil {
+		return "", terr
+	}
+	structs := map[string]*structInfo{}
+	if _, _, _, _, chk := CheckAndCollect(flat, file); chk != nil && chk.structs != nil {
+		structs = chk.structs
+	}
+	if err := pyValidateSigs(sigs, structs); err != nil {
+		return "", err
+	}
+	for _, s := range sigs {
+		if !strings.Contains(cSrc, "vanta_"+s.Name+"(") {
+			return "", fmt.Errorf("pyext: function %q cannot be exported: no C-ABI wrapper vanta_%s was generated (its signature was inferred rather than declared, or it is generic); annotate its parameters and return type explicitly", s.Name, s.Name)
+		}
+	}
+
+	combined := "#define PY_SSIZE_T_CLEAN\n#include <Python.h>\n\n" +
+		"// ===== Vanta-generated C (from " + filepath.Base(file) + ", --opt --lib) =====\n" + cSrc +
+		"\n// ===== Python wrapper (generated by vanta build --python; do not edit) =====\n" +
+		genPyWrapper(mod, filepath.Base(file), sigs, structs)
+	combinedPath := filepath.Join(dir, mod+"_pyext.c")
+	if err := os.WriteFile(combinedPath, []byte(combined), 0644); err != nil {
+		return "", err
+	}
+	if hdrSrc != "" {
+		if err := os.WriteFile(filepath.Join(dir, mod+".h"), []byte(hdrSrc), 0644); err != nil {
+			return "", err
+		}
+	}
+
+	cc, err := exec.LookPath("clang")
+	if err != nil {
+		cc, err = exec.LookPath("cc")
+		if err != nil {
+			return "", fmt.Errorf("vanta --python: neither `clang` nor `cc` found in PATH")
+		}
+	}
+	args := append([]string{}, cfg.cflags...)
+	if debug {
+		args = append(args, "-g", "-O0")
+	} else {
+		args = append(args, "-O3")
+	}
+	args = append(args, "-std=c11", "-fwrapv", "-ffp-contract=off", "-DNDEBUG", "-shared", "-fPIC", "-pthread")
+	args = append(args, ffiCFlags...)
+	if runtime.GOOS == "darwin" {
+		// Extension symbols (PyArg_ParseTuple etc.) resolve from the host
+		// Python process at import time.
+		args = append(args, "-undefined", "dynamic_lookup")
+	}
+	args = append(args, combinedPath, "-o", absOut(outPath))
+	args = append(args, cfg.ldflags...)
+	args = append(args, ffiLDFlags...)
+	args = append(args, "-lm")
+	if outb, cerr := exec.Command(cc, args...).CombinedOutput(); cerr != nil {
+		return "", fmt.Errorf("C compilation of Python extension failed (combined source kept at %s):\n%s", combinedPath, string(outb))
+	}
+	return outPath, nil
+}
+
+// pyValidateSigs rejects exported signatures whose types cannot cross the
+// Python boundary, naming the offending function and parameter.
+func pyValidateSigs(sigs []pyExportSig, structs map[string]*structInfo) error {
+	if len(sigs) == 0 {
+		return fmt.Errorf("pyext: no exported functions found: declare top-level `fn name(...) -> T` functions with supported types (see docs/python-interop.md)")
+	}
+	unsupported := func(fn, where string, t *VType) error {
+		hint := ""
+		if t != nil && t.Kind == "any" {
+			hint = "; annotate the parameter explicitly (exported functions need known types)"
+		}
+		return fmt.Errorf("pyext: function %q %s has unsupported type %s across the Python boundary%s\nsupported types: int, float, bool, string, void (return only), list<int|float|bool|string>, array<i64|f64|u8>, and structs with simple fields; see docs/python-interop.md",
+			fn, where, t.String(), hint)
+	}
+	for _, s := range sigs {
+		if !cabiSupportedType(s.Ret, structs, map[string]bool{}) {
+			return unsupported(s.Name, "return", s.Ret)
+		}
+		for i, p := range s.Params {
+			if !cabiSupportedType(p, structs, map[string]bool{}) {
+				where := fmt.Sprintf("parameter %d (%s)", i+1, s.ParamNames[i])
+				return unsupported(s.Name, where, p)
+			}
+		}
+	}
+	return nil
+}
+
+type pyConfig struct {
+	cflags    []string
+	ldflags   []string
+	extSuffix string
+}
+
+// pyFindPython locates python3 and asks python3-config for build flags,
+// falling back to sysconfig when python3-config is unavailable.
+func pyFindPython() (string, pyConfig, error) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		return "", pyConfig{}, fmt.Errorf("`python3` not found in PATH (required for Python extension builds; install Python 3 and python3-config)")
+	}
+	cfgBin, _ := exec.LookPath("python3-config")
+	if cfgBin == "" {
+		cfgBin, _ = exec.LookPath("python-config")
+	}
+	if cfgBin != "" {
+		run := func(flag string) []string {
+			out, rerr := exec.Command(cfgBin, flag).Output()
+			if rerr != nil {
+				return nil
+			}
+			return strings.Fields(string(out))
+		}
+		cflags := run("--cflags")
+		ldflags := run("--ldflags")
+		var filtered []string
+		for _, f := range ldflags {
+			// Extensions resolve libpython symbols from the host process;
+			// linking -lpython would hard-require a matching shared lib.
+			if strings.HasPrefix(f, "-lpython") {
+				continue
+			}
+			filtered = append(filtered, f)
+		}
+		ext := run("--extension-suffix")
+		if len(cflags) > 0 && len(ext) > 0 {
+			return py, pyConfig{cflags: cflags, ldflags: filtered, extSuffix: ext[0]}, nil
+		}
+	}
+	// Fallback: ask sysconfig for the include dir and extension suffix.
+	cfg := pyConfig{extSuffix: ".so"}
+	if runtime.GOOS == "windows" {
+		cfg.extSuffix = ".pyd"
+	}
+	out, rerr := exec.Command(py, "-c", "import sysconfig; print(sysconfig.get_paths()['include']); print(sysconfig.get_config_var('EXT_SUFFIX') or '')").Output()
+	if rerr == nil {
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		if len(lines) >= 1 && strings.TrimSpace(lines[0]) != "" {
+			cfg.cflags = []string{"-I" + strings.TrimSpace(lines[0])}
+		}
+		if len(lines) >= 2 && strings.TrimSpace(lines[1]) != "" {
+			cfg.extSuffix = strings.TrimSpace(lines[1])
+		}
+	}
+	if len(cfg.cflags) == 0 {
+		return "", pyConfig{}, fmt.Errorf("could not determine Python include flags (python3-config missing and sysconfig fallback failed)")
+	}
+	return py, cfg, nil
+}
+
+// pyModuleAndOut resolves the module name and output path from -o/file plus
+// the interpreter's extension suffix.
+func pyModuleAndOut(file, out, extSuffix string) (mod, dir, outPath string, err error) {
+	dir = "."
+	base := ""
+	if out != "" {
+		dir = filepath.Dir(out)
+		base = filepath.Base(out)
+	} else {
+		base = strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+	}
+	s := base
+	for {
+		trimmed := s
+		for _, suf := range []string{".so", ".pyd", ".dylib", ".a"} {
+			trimmed = strings.TrimSuffix(trimmed, suf)
+		}
+		if trimmed == s {
+			break
+		}
+		s = trimmed
+	}
+	for _, marker := range []string{".cpython-", ".abi3"} {
+		if i := strings.Index(s, marker); i >= 0 {
+			s = s[:i]
+		}
+	}
+	valid := len(s) > 0
+	for i, r := range s {
+		ok := r == '_' || ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || (i > 0 && '0' <= r && r <= '9')
+		if !ok {
+			valid = false
+			break
+		}
+	}
+	if !valid {
+		return "", "", "", fmt.Errorf("pyext: module name %q is not a valid Python identifier (use -o <module> with letters, digits and '_', not starting with a digit)", s)
+	}
+	return s, dir, filepath.Join(dir, s+extSuffix), nil
+}
+
+// ---- generated wrapper ----
+
+// pyCType is the C type a supported Vanta type has in the generated code
+// (must mirror optCodegen.cType for the supported subset).
+func pyCType(t *VType) string {
+	switch t.Kind {
+	case "int":
+		return "int64_t"
+	case "float":
+		return "double"
+	case "bool":
+		return "bool"
+	case "string":
+		return "VStr"
+	case "void":
+		return "void"
+	case "list":
+		switch t.Elem.Kind {
+		case "float":
+			return "VVec_f64"
+		case "bool":
+			return "VVec_bool"
+		case "string":
+			return "VVec_str"
+		default:
+			return "VVec_i64"
+		}
+	case "array":
+		switch t.Name {
+		case "f64":
+			return "VVec_f64"
+		case "u8":
+			return "VVec_u8"
+		default:
+			return "VVec_i64"
+		}
+	case "struct":
+		return "S_" + t.Name
+	}
+	return "int64_t"
+}
+
+// pyDocType renders the Python-side type used in docstrings.
+func pyDocType(t *VType) string {
+	switch t.Kind {
+	case "int":
+		return "int"
+	case "float":
+		return "float"
+	case "bool":
+		return "bool"
+	case "string":
+		return "str"
+	case "void":
+		return "None"
+	case "list":
+		return "list[" + pyDocType(t.Elem) + "]"
+	case "array":
+		switch t.Name {
+		case "f64":
+			return "array.array('d') / float64 buffer"
+		case "u8":
+			return "array.array('B') / uint8 buffer"
+		default:
+			return "array.array('q') / int64 buffer"
+		}
+	case "struct":
+		return "dict (struct " + t.Name + ")"
+	}
+	return "Any"
+}
+
+func pyStructsUsed(sigs []pyExportSig, structs map[string]*structInfo) []string {
+	var order []string
+	seen := map[string]bool{}
+	var visitType func(t *VType)
+	var visitStruct func(name string)
+	visitStruct = func(name string) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		info := structs[name]
+		if info == nil {
+			return
+		}
+		for _, fname := range info.fieldOrder {
+			visitType(info.fields[fname])
+		}
+		order = append(order, name)
+	}
+	visitType = func(t *VType) {
+		if t != nil && t.Kind == "struct" {
+			visitStruct(t.Name)
+		}
+	}
+	for _, s := range sigs {
+		visitType(s.Ret)
+		for _, p := range s.Params {
+			visitType(p)
+		}
+	}
+	return order
+}
+
+func cStrLit(s string) string { return strconv.Quote(s) }
+
+// pyEmitToC emits a conversion from a Python object expression to the C
+// variable target (address taken), jumping to `fail` on error (Python
+// exception already set). ctxExpr is the VPyCtx* expression (&vpy_ctx in
+// wrappers, vpy_ctx in struct helpers where it is already a pointer).
+func pyEmitToC(b *strings.Builder, target string, t *VType, pyExpr, what, fail, ctxExpr string) {
+	call := ""
+	switch t.Kind {
+	case "float":
+		call = fmt.Sprintf("vpy_f64scalar_from_py(%s, &%s, %s)", pyExpr, target, cStrLit(what))
+	case "bool":
+		call = fmt.Sprintf("vpy_bool_from_py(%s, &%s, %s)", pyExpr, target, cStrLit(what))
+	case "string":
+		call = fmt.Sprintf("vpy_vstr_from_py(%s, &%s, %s, %s)", pyExpr, target, ctxExpr, cStrLit(what))
+	case "list":
+		switch t.Elem.Kind {
+		case "float":
+			call = fmt.Sprintf("vpy_f64_from_py(%s, &%s, %s, %s)", pyExpr, target, ctxExpr, cStrLit(what))
+		case "bool":
+			call = fmt.Sprintf("vpy_boolvec_from_py(%s, &%s, %s, %s)", pyExpr, target, ctxExpr, cStrLit(what))
+		case "string":
+			call = fmt.Sprintf("vpy_strvec_from_py(%s, &%s, %s, %s)", pyExpr, target, ctxExpr, cStrLit(what))
+		default:
+			call = fmt.Sprintf("vpy_i64_from_py(%s, &%s, %s, %s)", pyExpr, target, ctxExpr, cStrLit(what))
+		}
+	case "array":
+		switch t.Name {
+		case "u8":
+			call = fmt.Sprintf("vpy_u8_from_py(%s, &%s, %s, %s)", pyExpr, target, ctxExpr, cStrLit(what))
+		case "f64":
+			call = fmt.Sprintf("vpy_f64_from_py(%s, &%s, %s, %s)", pyExpr, target, ctxExpr, cStrLit(what))
+		default:
+			call = fmt.Sprintf("vpy_i64_from_py(%s, &%s, %s, %s)", pyExpr, target, ctxExpr, cStrLit(what))
+		}
+	case "struct":
+		call = fmt.Sprintf("vpy_to_S_%s(%s, &%s, %s, %s)", t.Name, pyExpr, target, ctxExpr, cStrLit(what))
+	default: // int
+		call = fmt.Sprintf("vpy_i64scalar_from_py(%s, &%s, %s)", pyExpr, target, cStrLit(what))
+	}
+	fmt.Fprintf(b, "    if (%s < 0) { %s }\n", call, fail)
+}
+
+// pyFromCExpr renders a C expression producing a new-reference PyObject*
+// from a C value expression of type t.
+func pyFromCExpr(t *VType, cExpr string) string {
+	switch t.Kind {
+	case "int":
+		return fmt.Sprintf("PyLong_FromLongLong(%s)", cExpr)
+	case "float":
+		return fmt.Sprintf("PyFloat_FromDouble(%s)", cExpr)
+	case "bool":
+		return fmt.Sprintf("PyBool_FromLong(%s)", cExpr)
+	case "string":
+		return fmt.Sprintf("vpy_unicode_from_vstr(%s)", cExpr)
+	case "list":
+		switch t.Elem.Kind {
+		case "float":
+			return fmt.Sprintf("vpy_list_f64(%s)", cExpr)
+		case "bool":
+			return fmt.Sprintf("vpy_list_bool(%s)", cExpr)
+		case "string":
+			return fmt.Sprintf("vpy_list_str(%s)", cExpr)
+		default:
+			return fmt.Sprintf("vpy_list_i64(%s)", cExpr)
+		}
+	case "array":
+		switch t.Name {
+		case "f64":
+			return fmt.Sprintf("vpy_array_f64(%s)", cExpr)
+		case "u8":
+			return fmt.Sprintf("vpy_array_u8(%s)", cExpr)
+		default:
+			return fmt.Sprintf("vpy_array_i64(%s)", cExpr)
+		}
+	case "struct":
+		return fmt.Sprintf("vpy_from_S_%s(%s)", t.Name, cExpr)
+	}
+	return "Py_None"
+}
+
+func genPyStructHelpers(b *strings.Builder, order []string, structs map[string]*structInfo) {
+	for _, name := range order {
+		info := structs[name]
+		// Python -> C
+		fmt.Fprintf(b, "static int vpy_to_S_%s(PyObject* vpy_obj, S_%s* vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {\n", name, name)
+		for _, fname := range info.fieldOrder {
+			ft := info.fields[fname]
+			objVar := "vpy_f_" + fname + "_obj"
+			refVar := "vpy_f_" + fname + "_ref"
+			fmt.Fprintf(b, "    PyObject* %s = NULL; int %s = 0;\n", objVar, refVar)
+			fmt.Fprintf(b, "    if (PyDict_Check(vpy_obj)) { %s = PyDict_GetItemString(vpy_obj, %s); }\n", objVar, cStrLit(fname))
+			fmt.Fprintf(b, "    else { %s = PyObject_GetAttrString(vpy_obj, %s); if (%s) %s = 1; }\n", objVar, cStrLit(fname), objVar, refVar)
+			fmt.Fprintf(b, "    if (!%s) { PyErr_Format(PyExc_TypeError, \"%%s: struct %s requires field '%s'\", vpy_what); return -1; }\n", objVar, name, fname)
+			fail := fmt.Sprintf("{ if (%s) Py_DECREF(%s); return -1; }", refVar, objVar)
+			pyEmitToC(b, "vpy_out->"+cIdent(fname), ft, objVar, fname, fail, "vpy_ctx")
+			fmt.Fprintf(b, "    if (%s) Py_DECREF(%s);\n", refVar, objVar)
+		}
+		b.WriteString("    return 0;\n}\n\n")
+		// C -> Python (dict)
+		fmt.Fprintf(b, "static PyObject* vpy_from_S_%s(S_%s vpy_v) {\n", name, name)
+		b.WriteString("    PyObject* vpy_d = PyDict_New(); if (!vpy_d) return NULL;\n    PyObject* vpy_o;\n")
+		for _, fname := range info.fieldOrder {
+			ft := info.fields[fname]
+			fmt.Fprintf(b, "    vpy_o = %s; if (!vpy_o) goto vpy_fail;\n", pyFromCExpr(ft, "vpy_v."+cIdent(fname)))
+			fmt.Fprintf(b, "    if (PyDict_SetItemString(vpy_d, %s, vpy_o) < 0) { Py_DECREF(vpy_o); goto vpy_fail; } Py_DECREF(vpy_o);\n", cStrLit(fname))
+		}
+		b.WriteString("    return vpy_d;\nvpy_fail:\n    Py_DECREF(vpy_d); return NULL;\n}\n\n")
+	}
+}
+
+const pyModuleDocExtra = `Type mapping (Vanta -> Python):
+  int -> int (C int64_t)          float -> float (C double)
+  bool -> bool                     string -> str (UTF-8; bytes also accepted on input)
+  void -> None (return only)
+  list<int> -> list[int]           list<float> -> list[float]
+  list<bool> -> list[bool]         list<string> -> list[str]
+  array<i64> -> array.array('q') (or a 1-D int64 buffer, e.g. NumPy)
+  array<f64> -> array.array('d') (or a 1-D float64 buffer, e.g. NumPy)
+  array<u8> -> array.array('B') (or a 1-D uint8 buffer)
+  struct S -> dict with S's field names as keys (input may also be any
+  object with matching attributes)
+
+Ownership and lifetimes:
+  Inputs are copied across the boundary before the Vanta function runs
+  and the copies are freed when the call returns, so a Vanta function
+  must not retain pointers into its arguments beyond the call.
+  EXCEPTION (zero-copy buffers): for array<f64>/array<i64>/array<u8> and
+  list<float>/list<int> parameters, a contiguous buffer with the matching
+  dtype (NumPy array, array.array, memoryview, ...) is viewed in place
+  with no copy for the duration of the call. Index assignments by the
+  Vanta function are then visible through the caller's buffer. The
+  borrowed view must not be grown (push) by the Vanta function. A
+  non-contiguous buffer or a plain Python sequence is copied instead.
+  Outputs are always fresh Python objects copied out of Vanta memory;
+  the underlying Vanta buffers are owned by the Vanta runtime for the
+  life of the process and must not be freed or retained by the caller.
+
+Errors, threading, limits:
+  A Vanta throw or runtime error is raised as RuntimeError.
+  Calls run under the GIL (serialized) and are not subinterpreter-safe.
+  Top-level statements in the Vanta source do not run in a library
+  build; only the exported functions below are callable.
+`
+
+func genPyWrapper(mod, srcBase string, sigs []pyExportSig, structs map[string]*structInfo) string {
+	var b strings.Builder
+	b.WriteString(pyHelpersC)
+	genPyStructHelpers(&b, pyStructsUsed(sigs, structs), structs)
+
+	for _, s := range sigs {
+		fmt.Fprintf(&b, "static PyObject* vpy_wrap_%s(PyObject* vpy_self, PyObject* vpy_args, PyObject* vpy_kwargs) {\n", s.Name)
+		b.WriteString("    (void)vpy_self;\n")
+		fmt.Fprintf(&b, "    if (vpy_kwargs != NULL && PyDict_Size(vpy_kwargs) > 0) { PyErr_SetString(PyExc_TypeError, %s); return NULL; }\n", cStrLit(s.Name+"() takes no keyword arguments"))
+		if len(s.Params) != 1 {
+			fmt.Fprintf(&b, "    if (PyTuple_GET_SIZE(vpy_args) != %d) { PyErr_Format(PyExc_TypeError, \"%s() takes exactly %d argument(s) (%%zd given)\", PyTuple_GET_SIZE(vpy_args)); return NULL; }\n", len(s.Params), s.Name, len(s.Params))
+		} else {
+			fmt.Fprintf(&b, "    if (PyTuple_GET_SIZE(vpy_args) != 1) { PyErr_Format(PyExc_TypeError, \"%s() takes exactly 1 argument (%%zd given)\", PyTuple_GET_SIZE(vpy_args)); return NULL; }\n", s.Name)
+		}
+		b.WriteString("    VPyCtx vpy_ctx; memset(&vpy_ctx, 0, sizeof(vpy_ctx));\n")
+		for i, p := range s.Params {
+			fmt.Fprintf(&b, "    %s vpy_a%d;\n", pyCType(p), i)
+		}
+		for i, p := range s.Params {
+			what := fmt.Sprintf("%s argument '%s' (%s)", s.Name, s.ParamNames[i], p.String())
+			pyEmitToC(&b, fmt.Sprintf("vpy_a%d", i), p, fmt.Sprintf("PyTuple_GET_ITEM(vpy_args, %d)", i), what, "{ vpy_ctx_cleanup(&vpy_ctx); return NULL; }", "&vpy_ctx")
+		}
+		// Trap Vanta throws into Python exceptions. Conversions above ran
+		// before setjmp, so ctx/args are stable across a longjmp.
+		b.WriteString("    VTry vpy_try; vpy_try.prev = vrt_try_top; vpy_try.call_depth = vrt_call_depth; vrt_try_top = &vpy_try; V_KEEP(&vpy_try); V_KEEP(&vpy_ctx);\n")
+		b.WriteString("    if (setjmp(vpy_try.jb) != 0) {\n")
+		b.WriteString("        vrt_try_top = vpy_try.prev; vrt_call_depth = vpy_try.call_depth;\n")
+		b.WriteString("        char vpy_msgbuf[1024]; int64_t vpy_ml = (!v_exc_msg.data || v_exc_msg.len < 0) ? 0 : (v_exc_msg.len > 1023 ? 1023 : v_exc_msg.len);\n")
+		b.WriteString("        if (vpy_ml > 0) memcpy(vpy_msgbuf, v_exc_msg.data, (size_t)vpy_ml); vpy_msgbuf[vpy_ml] = '\\0';\n")
+		b.WriteString("        if (vpy_ml > 0) PyErr_Format(PyExc_RuntimeError, \"%s\", vpy_msgbuf); else PyErr_SetString(PyExc_RuntimeError, \"Vanta runtime error\");\n")
+		b.WriteString("        vpy_ctx_cleanup(&vpy_ctx); return NULL;\n    }\n")
+		callArgs := make([]string, len(s.Params))
+		for i := range s.Params {
+			callArgs[i] = fmt.Sprintf("vpy_a%d", i)
+		}
+		if s.Ret.Kind == "void" {
+			fmt.Fprintf(&b, "    vanta_%s(%s);\n", s.Name, strings.Join(callArgs, ", "))
+		} else {
+			fmt.Fprintf(&b, "    %s vpy_r = vanta_%s(%s);\n", pyCType(s.Ret), s.Name, strings.Join(callArgs, ", "))
+		}
+		b.WriteString("    vrt_try_top = vpy_try.prev;\n")
+		if s.Ret.Kind == "void" {
+			b.WriteString("    PyObject* vpy_res = Py_None; Py_INCREF(vpy_res);\n")
+		} else {
+			fmt.Fprintf(&b, "    PyObject* vpy_res = %s;\n", pyFromCExpr(s.Ret, "vpy_r"))
+		}
+		b.WriteString("    vpy_ctx_cleanup(&vpy_ctx);\n    return vpy_res;\n}\n\n")
+	}
+
+	// Method table and module definition.
+	b.WriteString("static PyMethodDef vpy_mod_methods[] = {\n")
+	for _, s := range sigs {
+		params := make([]string, len(s.Params))
+		for i, p := range s.Params {
+			params[i] = s.ParamNames[i] + ": " + pyDocType(p)
+		}
+		doc := fmt.Sprintf("%s(%s) -> %s\n\nArguments are copied across the boundary (see the module docstring); numeric arguments also accept contiguous buffers (e.g. NumPy) without a copy.", s.Name, strings.Join(params, ", "), pyDocType(s.Ret))
+		fmt.Fprintf(&b, "    {%s, (PyCFunction)(void*)vpy_wrap_%s, METH_VARARGS | METH_KEYWORDS, %s},\n", cStrLit(s.Name), s.Name, cStrLit(doc))
+	}
+	b.WriteString("    {NULL, NULL, 0, NULL}\n};\n\n")
+	modDoc := fmt.Sprintf("%s -- Vanta-compiled Python extension (generated by `vanta build --opt --python` from %s).\n\n%s", mod, srcBase, pyModuleDocExtra)
+	fmt.Fprintf(&b, "static struct PyModuleDef vpy_moddef = { PyModuleDef_HEAD_INIT, %s, %s, -1, vpy_mod_methods, NULL, NULL, NULL, NULL };\n\n", cStrLit(mod), cStrLit(modDoc))
+	fmt.Fprintf(&b, "PyMODINIT_FUNC PyInit_%s(void) { return PyModule_Create(&vpy_moddef); }\n", mod)
+	return b.String()
+}
+
+// pyHelpersC is the shared conversion runtime appended after the generated
+// Vanta C. All helpers that may be unused are static inline.
+const pyHelpersC = `
+// ---- Python interop helpers (generated) ----
+// VPyCtx tracks every allocation the conversions copy across the boundary
+// (freed reverse-order at call exit) and every Py_buffer view borrowed for
+// zero-copy numeric arguments (released at call exit).
+typedef struct {
+    void** owned; int64_t nowned, capowned;
+    Py_buffer* views; int64_t nviews, capviews;
+} VPyCtx;
+static inline int vpy_track(VPyCtx* vpy_ctx, void* vpy_p) {
+    if (vpy_ctx->nowned == vpy_ctx->capowned) {
+        int64_t vpy_nc = vpy_ctx->capowned ? vpy_ctx->capowned * 2 : 16;
+        void** vpy_ni = (void**)realloc(vpy_ctx->owned, (size_t)vpy_nc * sizeof(void*));
+        if (!vpy_ni) return -1;
+        vpy_ctx->owned = vpy_ni; vpy_ctx->capowned = vpy_nc;
+    }
+    vpy_ctx->owned[vpy_ctx->nowned++] = vpy_p;
+    return 0;
+}
+static inline Py_buffer* vpy_view_slot(VPyCtx* vpy_ctx) {
+    if (vpy_ctx->nviews == vpy_ctx->capviews) {
+        int64_t vpy_nc = vpy_ctx->capviews ? vpy_ctx->capviews * 2 : 8;
+        Py_buffer* vpy_nv = (Py_buffer*)realloc(vpy_ctx->views, (size_t)vpy_nc * sizeof(Py_buffer));
+        if (!vpy_nv) return NULL;
+        vpy_ctx->views = vpy_nv; vpy_ctx->capviews = vpy_nc;
+    }
+    return &vpy_ctx->views[vpy_ctx->nviews++];
+}
+static inline void vpy_view_drop(VPyCtx* vpy_ctx) {
+    vpy_ctx->nviews--;
+    PyBuffer_Release(&vpy_ctx->views[vpy_ctx->nviews]);
+}
+static inline void vpy_ctx_cleanup(VPyCtx* vpy_ctx) {
+    for (int64_t vpy_i = vpy_ctx->nowned - 1; vpy_i >= 0; vpy_i--) free(vpy_ctx->owned[vpy_i]);
+    free(vpy_ctx->owned);
+    for (int64_t vpy_i = 0; vpy_i < vpy_ctx->nviews; vpy_i++) PyBuffer_Release(&vpy_ctx->views[vpy_i]);
+    free(vpy_ctx->views);
+    vpy_ctx->owned = NULL; vpy_ctx->views = NULL; vpy_ctx->nowned = 0; vpy_ctx->nviews = 0;
+}
+
+static inline int vpy_i64scalar_from_py(PyObject* vpy_obj, int64_t* vpy_out, const char* vpy_what) {
+    long long vpy_v = PyLong_AsLongLong(vpy_obj);
+    if (vpy_v == -1 && PyErr_Occurred()) return -1;
+    (void)vpy_what;
+    *vpy_out = (int64_t)vpy_v;
+    return 0;
+}
+static inline int vpy_f64scalar_from_py(PyObject* vpy_obj, double* vpy_out, const char* vpy_what) {
+    double vpy_v = PyFloat_AsDouble(vpy_obj);
+    if (vpy_v == -1.0 && PyErr_Occurred()) return -1;
+    (void)vpy_what;
+    *vpy_out = vpy_v;
+    return 0;
+}
+static inline int vpy_bool_from_py(PyObject* vpy_obj, bool* vpy_out, const char* vpy_what) {
+    int vpy_t = PyObject_IsTrue(vpy_obj);
+    if (vpy_t < 0) return -1;
+    (void)vpy_what;
+    *vpy_out = vpy_t != 0;
+    return 0;
+}
+static inline int vpy_vstr_from_py(PyObject* vpy_obj, VStr* vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {
+    const char* vpy_s = NULL; Py_ssize_t vpy_n = 0;
+    if (PyUnicode_Check(vpy_obj)) {
+        vpy_s = PyUnicode_AsUTF8AndSize(vpy_obj, &vpy_n);
+        if (!vpy_s) return -1;
+    } else if (PyBytes_Check(vpy_obj)) {
+        if (PyBytes_AsStringAndSize(vpy_obj, (char**)&vpy_s, &vpy_n) < 0) return -1;
+    } else {
+        PyErr_Format(PyExc_TypeError, "%s: expected str or bytes", vpy_what);
+        return -1;
+    }
+    char* vpy_copy = (char*)malloc((size_t)vpy_n + 1);
+    if (!vpy_copy) { PyErr_NoMemory(); return -1; }
+    if (vpy_n > 0) memcpy(vpy_copy, vpy_s, (size_t)vpy_n);
+    vpy_copy[vpy_n] = '\0';
+    if (vpy_track(vpy_ctx, vpy_copy) < 0) { free(vpy_copy); PyErr_NoMemory(); return -1; }
+    vpy_out->data = vpy_copy; vpy_out->len = vpy_n;
+    return 0;
+}
+static inline PyObject* vpy_unicode_from_vstr(VStr vpy_v) {
+    if (vpy_v.len <= 0 || !vpy_v.data) return PyUnicode_FromString("");
+    return PyUnicode_DecodeUTF8(vpy_v.data, (Py_ssize_t)vpy_v.len, "surrogateescape");
+}
+
+// Numeric sequences/buffers -> VVec_* views. A contiguous buffer with the
+// exact dtype (PEP 3118 format) is viewed in place (zero copy, view held
+// in ctx until the call returns); a non-contiguous matching buffer is
+// gathered into a tracked copy; anything else falls back to copying a
+// Python sequence element by element.
+typedef int (*vpy_conv_fn)(PyObject*, void*);
+static inline int vpy_conv_f64(PyObject* vpy_o, void* vpy_slot) {
+    double vpy_v = PyFloat_AsDouble(vpy_o);
+    if (vpy_v == -1.0 && PyErr_Occurred()) return -1;
+    *(double*)vpy_slot = vpy_v; return 0;
+}
+static inline int vpy_conv_i64(PyObject* vpy_o, void* vpy_slot) {
+    long long vpy_v = PyLong_AsLongLong(vpy_o);
+    if (vpy_v == -1 && PyErr_Occurred()) return -1;
+    *(int64_t*)vpy_slot = (int64_t)vpy_v; return 0;
+}
+static inline int vpy_conv_u8(PyObject* vpy_o, void* vpy_slot) {
+    long long vpy_v = PyLong_AsLongLong(vpy_o);
+    if (vpy_v == -1 && PyErr_Occurred()) return -1;
+    if (vpy_v < 0 || vpy_v > 255) { PyErr_SetString(PyExc_OverflowError, "value out of range for unsigned byte"); return -1; }
+    *(uint8_t*)vpy_slot = (uint8_t)vpy_v; return 0;
+}
+static inline int vpy_fmt_match(const char* vpy_fmt, const char* vpy_want) {
+    if (!vpy_fmt) return 0;
+    while (*vpy_fmt == '@' || *vpy_fmt == '=' || *vpy_fmt == '<' || *vpy_fmt == '>' || *vpy_fmt == '!') vpy_fmt++;
+    return vpy_fmt[0] != '\0' && vpy_fmt[1] == '\0' && strchr(vpy_want, vpy_fmt[0]) != NULL;
+}
+static inline int vpy_numeric_from_py(PyObject* vpy_obj, void** vpy_data, int64_t* vpy_len, int64_t vpy_itemsize, const char* vpy_fmts, vpy_conv_fn vpy_conv, const char* vpy_expect, VPyCtx* vpy_ctx, const char* vpy_what) {
+    *vpy_data = NULL; *vpy_len = 0;
+    Py_buffer* vpy_view = vpy_view_slot(vpy_ctx);
+    if (!vpy_view) { PyErr_NoMemory(); return -1; }
+    if (PyObject_GetBuffer(vpy_obj, vpy_view, PyBUF_STRIDES | PyBUF_FORMAT) == 0) {
+        if (vpy_view->ndim == 1 && vpy_view->itemsize == vpy_itemsize && vpy_fmt_match(vpy_view->format, vpy_fmts)) {
+            int64_t vpy_n = vpy_view->shape ? vpy_view->shape[0] : (vpy_view->len / vpy_itemsize);
+            if (PyBuffer_IsContiguous(vpy_view, 'C')) {
+                *vpy_data = vpy_view->buf; *vpy_len = vpy_n;
+                return 0; // zero-copy view; released by ctx cleanup after the call
+            }
+            if (vpy_n > 0) {
+                char* vpy_copy = (char*)malloc((size_t)vpy_n * (size_t)vpy_itemsize);
+                if (!vpy_copy) { vpy_view_drop(vpy_ctx); PyErr_NoMemory(); return -1; }
+                const char* vpy_base = (const char*)vpy_view->buf;
+                Py_ssize_t vpy_stride = vpy_view->strides ? vpy_view->strides[0] : vpy_itemsize;
+                for (int64_t vpy_i = 0; vpy_i < vpy_n; vpy_i++) memcpy(vpy_copy + vpy_i * vpy_itemsize, vpy_base + vpy_i * vpy_stride, (size_t)vpy_itemsize);
+                if (vpy_track(vpy_ctx, vpy_copy) < 0) { free(vpy_copy); vpy_view_drop(vpy_ctx); PyErr_NoMemory(); return -1; }
+                *vpy_data = vpy_copy; *vpy_len = vpy_n;
+            }
+            vpy_view_drop(vpy_ctx);
+            return 0;
+        }
+        vpy_view_drop(vpy_ctx);
+    } else {
+        PyErr_Clear();
+    }
+    PyObject* vpy_seq = PySequence_Fast(vpy_obj, "");
+    if (!vpy_seq) {
+        PyErr_Clear();
+        PyErr_Format(PyExc_TypeError, "%s: expected %s (a 1-D buffer or a sequence of numbers)", vpy_what, vpy_expect);
+        return -1;
+    }
+    Py_ssize_t vpy_n = PySequence_Fast_GET_SIZE(vpy_seq);
+    char* vpy_copy = NULL;
+    if (vpy_n > 0) {
+        vpy_copy = (char*)malloc((size_t)vpy_n * (size_t)vpy_itemsize);
+        if (!vpy_copy) { Py_DECREF(vpy_seq); PyErr_NoMemory(); return -1; }
+        for (Py_ssize_t vpy_i = 0; vpy_i < vpy_n; vpy_i++) {
+            if (vpy_conv(PySequence_Fast_GET_ITEM(vpy_seq, vpy_i), vpy_copy + vpy_i * vpy_itemsize) < 0) { free(vpy_copy); Py_DECREF(vpy_seq); return -1; }
+        }
+        if (vpy_track(vpy_ctx, vpy_copy) < 0) { free(vpy_copy); Py_DECREF(vpy_seq); PyErr_NoMemory(); return -1; }
+    }
+    Py_DECREF(vpy_seq);
+    *vpy_data = vpy_copy; *vpy_len = (int64_t)vpy_n;
+    return 0;
+}
+static inline int vpy_f64_from_py(PyObject* vpy_obj, VVec_f64* vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {
+    void* vpy_d = NULL; int64_t vpy_n = 0;
+    if (vpy_numeric_from_py(vpy_obj, &vpy_d, &vpy_n, 8, "d", vpy_conv_f64, "a 1-D float64 buffer or a sequence of floats", vpy_ctx, vpy_what) < 0) return -1;
+    vpy_out->data = (double*)vpy_d; vpy_out->len = vpy_n; vpy_out->cap = vpy_n;
+    return 0;
+}
+static inline int vpy_i64_from_py(PyObject* vpy_obj, VVec_i64* vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {
+    void* vpy_d = NULL; int64_t vpy_n = 0;
+    if (vpy_numeric_from_py(vpy_obj, &vpy_d, &vpy_n, 8, "ql", vpy_conv_i64, "a 1-D int64 buffer or a sequence of ints", vpy_ctx, vpy_what) < 0) return -1;
+    vpy_out->data = (int64_t*)vpy_d; vpy_out->len = vpy_n; vpy_out->cap = vpy_n;
+    return 0;
+}
+static inline int vpy_u8_from_py(PyObject* vpy_obj, VVec_u8* vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {
+    void* vpy_d = NULL; int64_t vpy_n = 0;
+    if (vpy_numeric_from_py(vpy_obj, &vpy_d, &vpy_n, 1, "Bc", vpy_conv_u8, "a 1-D uint8 buffer or a sequence of ints in 0..255", vpy_ctx, vpy_what) < 0) return -1;
+    vpy_out->data = (uint8_t*)vpy_d; vpy_out->len = vpy_n; vpy_out->cap = vpy_n;
+    return 0;
+}
+static inline int vpy_boolvec_from_py(PyObject* vpy_obj, VVec_bool* vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {
+    PyObject* vpy_seq = PySequence_Fast(vpy_obj, "");
+    if (!vpy_seq) { PyErr_Clear(); PyErr_Format(PyExc_TypeError, "%s: expected a sequence of bool", vpy_what); return -1; }
+    Py_ssize_t vpy_n = PySequence_Fast_GET_SIZE(vpy_seq);
+    uint8_t* vpy_data = NULL;
+    if (vpy_n > 0) {
+        vpy_data = (uint8_t*)malloc((size_t)vpy_n);
+        if (!vpy_data) { Py_DECREF(vpy_seq); PyErr_NoMemory(); return -1; }
+        for (Py_ssize_t vpy_i = 0; vpy_i < vpy_n; vpy_i++) {
+            int vpy_t = PyObject_IsTrue(PySequence_Fast_GET_ITEM(vpy_seq, vpy_i));
+            if (vpy_t < 0) { free(vpy_data); Py_DECREF(vpy_seq); return -1; }
+            vpy_data[vpy_i] = vpy_t ? 1 : 0;
+        }
+        if (vpy_track(vpy_ctx, vpy_data) < 0) { free(vpy_data); Py_DECREF(vpy_seq); PyErr_NoMemory(); return -1; }
+    }
+    Py_DECREF(vpy_seq);
+    vpy_out->data = vpy_data; vpy_out->len = (int64_t)vpy_n; vpy_out->cap = (int64_t)vpy_n;
+    return 0;
+}
+static inline int vpy_strvec_from_py(PyObject* vpy_obj, VVec_str* vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {
+    PyObject* vpy_seq = PySequence_Fast(vpy_obj, "");
+    if (!vpy_seq) { PyErr_Clear(); PyErr_Format(PyExc_TypeError, "%s: expected a sequence of str", vpy_what); return -1; }
+    Py_ssize_t vpy_n = PySequence_Fast_GET_SIZE(vpy_seq);
+    VStr* vpy_data = NULL;
+    if (vpy_n > 0) {
+        vpy_data = (VStr*)malloc((size_t)vpy_n * sizeof(VStr));
+        if (!vpy_data) { Py_DECREF(vpy_seq); PyErr_NoMemory(); return -1; }
+        if (vpy_track(vpy_ctx, vpy_data) < 0) { free(vpy_data); Py_DECREF(vpy_seq); PyErr_NoMemory(); return -1; }
+        for (Py_ssize_t vpy_i = 0; vpy_i < vpy_n; vpy_i++) {
+            if (vpy_vstr_from_py(PySequence_Fast_GET_ITEM(vpy_seq, vpy_i), &vpy_data[vpy_i], vpy_ctx, vpy_what) < 0) { Py_DECREF(vpy_seq); return -1; }
+        }
+    }
+    Py_DECREF(vpy_seq);
+    vpy_out->data = vpy_data; vpy_out->len = (int64_t)vpy_n; vpy_out->cap = (int64_t)vpy_n;
+    return 0;
+}
+
+// C -> Python outputs: always fresh objects copied out of Vanta memory.
+static inline PyObject* vpy_list_i64(VVec_i64 vpy_v) {
+    PyObject* vpy_l = PyList_New(vpy_v.len);
+    if (!vpy_l) return NULL;
+    for (int64_t vpy_i = 0; vpy_i < vpy_v.len; vpy_i++) {
+        PyObject* vpy_o = PyLong_FromLongLong(vpy_v.data[vpy_i]);
+        if (!vpy_o) { Py_DECREF(vpy_l); return NULL; }
+        PyList_SET_ITEM(vpy_l, vpy_i, vpy_o);
+    }
+    return vpy_l;
+}
+static inline PyObject* vpy_list_f64(VVec_f64 vpy_v) {
+    PyObject* vpy_l = PyList_New(vpy_v.len);
+    if (!vpy_l) return NULL;
+    for (int64_t vpy_i = 0; vpy_i < vpy_v.len; vpy_i++) {
+        PyObject* vpy_o = PyFloat_FromDouble(vpy_v.data[vpy_i]);
+        if (!vpy_o) { Py_DECREF(vpy_l); return NULL; }
+        PyList_SET_ITEM(vpy_l, vpy_i, vpy_o);
+    }
+    return vpy_l;
+}
+static inline PyObject* vpy_list_bool(VVec_bool vpy_v) {
+    PyObject* vpy_l = PyList_New(vpy_v.len);
+    if (!vpy_l) return NULL;
+    for (int64_t vpy_i = 0; vpy_i < vpy_v.len; vpy_i++) {
+        PyObject* vpy_o = PyBool_FromLong(vpy_v.data[vpy_i] ? 1 : 0);
+        if (!vpy_o) { Py_DECREF(vpy_l); return NULL; }
+        PyList_SET_ITEM(vpy_l, vpy_i, vpy_o);
+    }
+    return vpy_l;
+}
+static inline PyObject* vpy_list_str(VVec_str vpy_v) {
+    PyObject* vpy_l = PyList_New(vpy_v.len);
+    if (!vpy_l) return NULL;
+    for (int64_t vpy_i = 0; vpy_i < vpy_v.len; vpy_i++) {
+        PyObject* vpy_o = vpy_unicode_from_vstr(vpy_v.data[vpy_i]);
+        if (!vpy_o) { Py_DECREF(vpy_l); return NULL; }
+        PyList_SET_ITEM(vpy_l, vpy_i, vpy_o);
+    }
+    return vpy_l;
+}
+static inline PyObject* vpy_make_array(const char* vpy_code, const void* vpy_data, int64_t vpy_nbytes) {
+    PyObject* vpy_bytes = PyBytes_FromStringAndSize(vpy_nbytes > 0 ? (const char*)vpy_data : "", (Py_ssize_t)vpy_nbytes);
+    if (!vpy_bytes) return NULL;
+    PyObject* vpy_mod = PyImport_ImportModule("array");
+    if (!vpy_mod) { Py_DECREF(vpy_bytes); return NULL; }
+    PyObject* vpy_ctor = PyObject_GetAttrString(vpy_mod, "array");
+    Py_DECREF(vpy_mod);
+    if (!vpy_ctor) { Py_DECREF(vpy_bytes); return NULL; }
+    PyObject* vpy_o = PyObject_CallFunction(vpy_ctor, "sO", vpy_code, vpy_bytes);
+    Py_DECREF(vpy_ctor); Py_DECREF(vpy_bytes);
+    return vpy_o;
+}
+static inline PyObject* vpy_array_f64(VVec_f64 vpy_v) { return vpy_make_array("d", vpy_v.data, vpy_v.len * 8); }
+static inline PyObject* vpy_array_i64(VVec_i64 vpy_v) { return vpy_make_array("q", vpy_v.data, vpy_v.len * 8); }
+static inline PyObject* vpy_array_u8(VVec_u8 vpy_v) { return vpy_make_array("B", vpy_v.data, vpy_v.len); }
+
+`

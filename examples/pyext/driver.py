@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Python driver for the vmath example extension (examples/pyext/vmath.vt).
+
+Build the extension first, e.g.:
+
+    vanta build --opt --lib --python examples/pyext/vmath.vt -o /tmp/vmath-build/vmath
+    python3 examples/pyext/driver.py /tmp/vmath-build
+
+With no argument the driver's own directory is searched for the module.
+NumPy checks are skipped cleanly when NumPy is not installed; the
+extension itself never needs NumPy to build or run.
+"""
+
+import os
+import sys
+from array import array
+
+mod_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, mod_dir)
+
+import vmath  # noqa: E402
+
+
+def main():
+    # Scalars, strings, lists, structs.
+    assert vmath.add(19, 23) == 42
+    assert vmath.dot([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]) == 32.0
+    assert vmath.greet("vanta") == "hello, vanta!"
+    assert vmath.make_pair(7) == {"a": 7, "b": 10.5, "label": "pair"}
+    assert vmath.pair_score({"a": 7, "b": 10.5, "label": "pair"}) == 17.5
+    assert vmath.shout_all(["a", "b"]) == ["a!", "b!"]
+    assert vmath.any_true([False, True]) is True
+    assert vmath.any_true([]) is False
+    assert vmath.ints([1, 2, 3]) == array("q", [1, 2, 3])
+
+    # Vanta throws surface as RuntimeError (they do not kill the process).
+    try:
+        vmath.dot([1.0], [1.0, 2.0])
+    except RuntimeError as exc:
+        assert "length mismatch" in str(exc), exc
+    else:
+        raise AssertionError("expected RuntimeError for length mismatch")
+
+    # Arity / keyword misuse is a Python TypeError.
+    for call in (lambda: vmath.add(1), lambda: vmath.add(1, 2, 3), lambda: vmath.add(a=1, b=2)):
+        try:
+            call()
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("expected TypeError")
+
+    try:
+        import numpy as np
+    except ImportError:
+        print("numpy not available: buffer checks skipped")
+        print("vmath driver ok")
+        return
+
+    # Contiguous float64 buffers are viewed zero-copy for both
+    # array<f64> and list<float> parameters.
+    x = np.array([1.0, 2.0, 3.0])
+    y = np.array([4.0, 5.0, 6.0])
+    assert vmath.dot_array(x, y) == 32.0
+    assert vmath.dot(x, y) == 32.0
+
+    # Zero-copy proof: an in-place Vanta update is visible in the caller's
+    # NumPy buffer (and in an array.array, which is also a buffer).
+    vmath.scale_in_place(x, 10.0)
+    assert x.tolist() == [10.0, 20.0, 30.0], x
+    a = array("d", [1.0, 2.0])
+    vmath.scale_in_place(a, 5.0)
+    assert a == array("d", [5.0, 10.0]), a
+
+    # Non-contiguous buffers take the copy fallback and still compute.
+    strided = np.array([1.0, 2.0, 3.0, 4.0])[::2]
+    assert vmath.dot_array(strided, np.array([10.0, 20.0])) == 70.0
+    reversed_view = np.array([1.0, 2.0, 3.0])[::-1]
+    assert vmath.dot_array(reversed_view, np.array([10.0, 20.0, 30.0])) == 100.0
+
+    # A different dtype takes the converting sequence copy fallback.
+    assert vmath.dot_array(np.array([1, 2], dtype=np.float32), np.array([3, 4], dtype=np.float32)) == 11.0
+
+    # int64 buffers round-trip; the result is an array.array whose buffer
+    # NumPy can view without a copy.
+    out = vmath.ints(np.array([5, 6], dtype=np.int64))
+    assert out == array("q", [5, 6]), out
+    assert np.asarray(out).tolist() == [5, 6]
+
+    print("numpy buffer checks passed")
+    print("vmath driver ok")
+
+
+if __name__ == "__main__":
+    main()

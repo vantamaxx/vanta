@@ -77,6 +77,7 @@ _vanta() {
         'repl:Start interactive Vanta REPL'
         'check:Static type, borrow, ownership, and arena lifetime check'
         'build:Build standalone binary, C-ABI library, or freestanding object'
+        'pyext:Build a CPython extension module'
         'test:Discover and run *_test.vt test suites'
         'fmt:Format Vanta source code'
         'doc:Generate Markdown documentation from /// comments'
@@ -105,7 +106,10 @@ _vanta() {
             _arguments '--fast[Bytecode VM]' '--interp[Tree-walking interpreter]' '--opt[Zero-GC Clang/LLVM -O3]' '--no-check[Skip typecheck]' '-e[Evaluate inline code]:code:' '*:file:_files -g "*.(vt|vanta)"'
             ;;
         build)
-            _arguments '--native[Go native backend]' '--opt[Zero-GC Clang/LLVM -O3]' '--debug[Emit DWARF debug info]' '--lib[Build C-ABI static library + header]' '--freestanding[Build freestanding zero-libc object]' '-o[Output path]:output:_files' '*:file:_files -g "*.(vt|vanta)"'
+            _arguments '--native[Go native backend]' '--opt[Zero-GC Clang/LLVM -O3]' '--debug[Emit DWARF debug info]' '--lib[Build C-ABI static library + header]' '--python[Build CPython extension module]' '--freestanding[Build freestanding zero-libc object]' '-o[Output path]:output:_files' '*:file:_files -g "*.(vt|vanta)"'
+            ;;
+        pyext)
+            _arguments '--debug[Emit DWARF debug info]' '-o[Module name]:module:' '*:file:_files -g "*.(vt|vanta)"'
             ;;
         completion)
             _values 'shell' bash zsh fish

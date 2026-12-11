@@ -140,3 +140,28 @@ wrapper:
 vanta run --opt packages/sqlite/examples/todo.vt
 vanta test --opt packages/sqlite/tests
 ```
+
+## Example: packages/blas
+
+[`packages/blas`](../packages/blas) binds a system CBLAS (146 functions
+from `vecLib/cblas.h` on macOS): `blas_ffi.vt` is the generated output
+(`vanta bindgen vecLib/cblas.h --prefix cblas_ --link "-framework Accelerate" -o blas_ffi.vt`),
+and `blas.vt` wraps `ddot`/`dnrm2`/`dasum` over `array<f64>` buffers by
+redeclaring those kernels with `rawbuf` parameters (bindgen types buffer
+pointers as `cptr`; `rawbuf` is how a buffer crosses as `void *`).
+
+```
+vanta run --opt packages/blas/examples/dot.vt
+vanta test --opt packages/blas/tests
+```
+
+On Linux, regenerate against your `cblas.h` with `--link blas` instead.
+
+## Calling Vanta from Python
+
+The `--opt --lib` C ABI can be wrapped as a CPython extension module
+with `vanta build --opt --lib --python <src.vt> -o <module>` (or
+`vanta pyext`). Strings, scalar lists, typed arrays, and simple structs
+cross that boundary too, and contiguous `float64`/`int64` buffers
+(NumPy) are viewed without a copy. See
+[python-interop.md](python-interop.md).

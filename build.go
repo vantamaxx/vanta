@@ -317,6 +317,20 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			return exitCompile
 		}
 	}
+	python := false
+	for _, a := range rest {
+		if a == "--python" {
+			python = true
+		}
+	}
+	if python && selected != "" && selected != "opt" {
+		return usageErr("vanta build: --python is an --opt mode (cannot be combined with --native/--bytecode)")
+	}
+	if python && selected == "" {
+		// --python implies --opt --lib; its failures are final (no
+		// fallback to the native/bytecode backends).
+		selected = "opt"
+	}
 	// Explicit backend: exactly one attempt, no fallback chain.
 	if selected != "" {
 		sub := buildBackendFunc(selected)
@@ -663,6 +677,11 @@ func cmdBuildOptMode(args []string, stdout, stderr io.Writer) buildOutcome {
 			opts.Lib = true
 			continue
 		}
+		if a == "--python" {
+			opts.Python = true
+			opts.Lib = true
+			continue
+		}
 		if a == "--freestanding" || a == "--no-libc" {
 			opts.Freestanding = true
 			continue
@@ -677,13 +696,26 @@ func cmdBuildOptMode(args []string, stdout, stderr io.Writer) buildOutcome {
 		}
 	}
 	if file == "" {
-		fmt.Fprint(stderr, "vanta build --opt: missing file\n\nUsage: vanta build --opt [--debug|--lib|--freestanding] <file.vanta> [-o <out>]\n")
+		fmt.Fprint(stderr, "vanta build --opt: missing file\n\nUsage: vanta build --opt [--debug|--lib|--python|--freestanding] <file.vanta> [-o <out>]\n")
 		return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --opt: missing file")}}
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
 		fmt.Fprintln(stderr, "vanta build --opt:", err)
 		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{ioDiag(err.Error())}}
+	}
+	if opts.Python {
+		if opts.Freestanding {
+			fmt.Fprint(stderr, "vanta build --python: --freestanding is not supported: Python extension builds are dynamic (hosted libc + libpython ABI)\n\nUsage: vanta build --opt --lib --python <file.vt> [-o <module>]\n")
+			return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --python: --freestanding is not supported")}}
+		}
+		outPath, perr := compilePyExt(string(data), file, out, opts.Debug)
+		if perr != nil {
+			fmt.Fprintln(stderr, "vanta build --python:", perr)
+			return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{{Code: "VANTA099", Severity: "error", Message: perr.Error()}}}
+		}
+		fmt.Fprintf(stdout, "built %s (%s, CPython extension)\n", outPath, file)
+		return buildOutcome{rc: exitOK}
 	}
 	if out == "" {
 		base := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))

@@ -1,0 +1,44 @@
+// blas: a small safe wrapper over the generated CBLAS bindings.
+//
+// Needs --opt, a C compiler, and a system BLAS. The shipped bindings
+// target macOS's Accelerate framework (`vecLib/cblas.h`,
+// `-framework Accelerate`); on Linux regenerate them with
+// `vanta bindgen cblas.h --prefix cblas_ --link blas -o blas_ffi.vt`
+// (adjusting the wrapper's externs below the same way).
+//
+// The generated declarations type buffer pointers as `cptr` (bindgen
+// cannot know what they point at). The wrapper therefore redeclares the
+// three kernels it uses with `rawbuf` parameters, which pass the bytes
+// of a raw.alloc buffer directly; the @header/@link attributes come from
+// blas_ffi.vt, so keep that import. All other generated functions remain
+// available as `f.cblas_*` for callers who manage their own pointers.
+
+import "./blas_ffi.vt" as f
+import "array"
+import "raw"
+
+extern fn cblas_ddot(__N: i32, __X: rawbuf, __incX: i32, __Y: rawbuf, __incY: i32) -> f64
+extern fn cblas_dnrm2(__N: i32, __X: rawbuf, __incX: i32) -> f64
+extern fn cblas_dasum(__N: i32, __X: rawbuf, __incX: i32) -> f64
+
+fn to_raw(xs: array<f64>) -> rawbuf {
+    let mut b = raw.alloc(len(xs) * 8)
+    for i in 0..len(xs) { b.put_f64(i * 8, xs[i]) }
+    return b
+}
+
+// dot returns the inner product of xs and ys (BLAS ddot).
+fn dot(xs: array<f64>, ys: array<f64>) -> float {
+    if len(xs) != len(ys) { throw "blas.dot: length mismatch" }
+    return cblas_ddot(len(xs), to_raw(xs), 1, to_raw(ys), 1)
+}
+
+// norm returns the Euclidean norm of xs (BLAS dnrm2).
+fn norm(xs: array<f64>) -> float {
+    return cblas_dnrm2(len(xs), to_raw(xs), 1)
+}
+
+// sum_abs returns the sum of absolute values of xs (BLAS dasum).
+fn sum_abs(xs: array<f64>) -> float {
+    return cblas_dasum(len(xs), to_raw(xs), 1)
+}

@@ -1,0 +1,72 @@
+// vmath.vt -- a small Vanta library built as a CPython extension.
+//
+// Build it with any of:
+//   vanta build --opt --lib --python examples/pyext/vmath.vt -o vmath
+//   vanta pyext examples/pyext/vmath.vt -o vmath
+// then run the driver: python3 examples/pyext/driver.py <build-dir>
+//
+// See docs/python-interop.md for the type mapping and ownership rules.
+// Exported functions need explicit types: their signatures are the
+// Python module's API. Top-level statements do not run in library mode.
+
+import "array"
+
+struct Pair {
+    a: int,
+    b: float,
+    label: string,
+}
+
+fn add(a: int, b: int) -> int {
+    return a + b
+}
+
+fn dot(xs: list<float>, ys: list<float>) -> float {
+    if len(xs) != len(ys) { throw "dot: length mismatch" }
+    let mut s = 0.0
+    for i in 0..len(xs) { s += xs[i] * ys[i] }
+    return s
+}
+
+fn dot_array(xs: array<f64>, ys: array<f64>) -> float {
+    if len(xs) != len(ys) { throw "dot_array: length mismatch" }
+    let mut s = 0.0
+    for i in 0..len(xs) { s += xs[i] * ys[i] }
+    return s
+}
+
+// Mutates xs in place. When xs is a contiguous float64 buffer (e.g. a
+// NumPy array) the wrapper passes a zero-copy view, so the caller sees
+// the change; a plain Python list is copied first and is not affected.
+fn scale_in_place(xs: array<f64>, k: float) -> void {
+    for i in 0..len(xs) { xs[i] = xs[i] * k }
+}
+
+fn ints(xs: array<i64>) -> array<i64> {
+    return xs
+}
+
+fn greet(name: string) -> string {
+    return "hello, " + name + "!"
+}
+
+fn make_pair(a: int) -> Pair {
+    return Pair(a: a, b: float(a) * 1.5, label: "pair")
+}
+
+fn pair_score(p: Pair) -> float {
+    return float(p.a) + p.b
+}
+
+fn shout_all(xs: list<string>) -> list<string> {
+    let mut out: list<string> = []
+    for x in xs { out.push(x + "!") }
+    return out
+}
+
+fn any_true(xs: list<bool>) -> bool {
+    for x in xs {
+        if x { return true }
+    }
+    return false
+}

@@ -1,0 +1,33 @@
+// Tests for the blas package. They call C, so run them on a compiled
+// backend with a system BLAS: vanta test --opt packages/blas/tests
+
+import "../blas.vt" as blas
+import "array"
+
+fn approx(a: float, b: float) -> bool {
+    let d = a - b
+    if d < 0 { return -d < 0.000000001 }
+    return d < 0.000000001
+}
+
+fn test_dot() {
+    let x = array.f64([1.0, 2.0, 3.0])
+    let y = array.f64([4.0, 5.0, 6.0])
+    assert(approx(blas.dot(x, y), 32.0), "dot: ${blas.dot(x, y)}")
+}
+
+fn test_norm_and_sum() {
+    assert(approx(blas.norm(array.f64([3.0, 4.0])), 5.0), "norm")
+    assert(approx(blas.sum_abs(array.f64([-1.0, 2.0, -3.0])), 6.0), "sum_abs")
+    assert(blas.norm(array.f64([])) == 0.0, "empty norm")
+}
+
+fn test_length_mismatch_is_error() {
+    let mut caught = ""
+    try {
+        blas.dot(array.f64([1.0]), array.f64([1.0, 2.0]))
+    } catch e {
+        caught = "${e}"
+    }
+    assert(caught.contains("length mismatch"), "got: ${caught}")
+}

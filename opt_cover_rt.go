@@ -64,6 +64,7 @@ func (g *optCodegen) covHeader() string {
 func (g *optCodegen) covRuntime(mainBody string) string {
 	var b strings.Builder
 	b.WriteString(optCovRuntimeC)
+	b.WriteString(optCovOSRuntimeC)
 	b.WriteString("\n// ---- Go strconv.Quote for quoted strings with non-ASCII bytes ----\n")
 	uni := g.cov != nil && g.cov.quoteUni
 	if !uni {
@@ -587,3 +588,61 @@ func (g *optCodegen) covPosSet(span Span) string {
 	}
 	return fmt.Sprintf("vrt_pos = %s; ", cQuote(span.String()))
 }
+
+// os path helpers mirroring Go's filepath.Base/Dir/Ext and os.Stat checks.
+const optCovOSRuntimeC = `
+#include <sys/stat.h>
+#include <unistd.h>
+static VStr vrt_os_slice(VStr s, int64_t a, int64_t b) {
+    VStr r; r.data = s.data + a; r.len = b - a; return r;
+}
+static VStr vrt_os_basename(VStr p) {
+    if (p.len == 0) return v_str_lit(".", 1);
+    int64_t end = p.len;
+    while (end > 0 && p.data[end - 1] == '/') end--;
+    if (end == 0) return v_str_lit("/", 1);
+    int64_t i = end;
+    while (i > 0 && p.data[i - 1] != '/') i--;
+    return vrt_os_slice(p, i, end);
+}
+static VStr vrt_os_dirname(VStr p) {
+    VStr d = vrt_os_join(1, p);
+    int64_t i = d.len;
+    while (i > 0 && d.data[i - 1] != '/') i--;
+    if (i == 0) return v_str_lit(".", 1);
+    if (i == 1) return v_str_lit("/", 1);
+    VStr dir = vrt_os_slice(d, 0, i - 1);
+    if (dir.len == 0) return v_str_lit(".", 1);
+    return vrt_os_join(1, dir);
+}
+static VStr vrt_os_extname(VStr p) {
+    for (int64_t i = p.len - 1; i >= 0; i--) {
+        if (p.data[i] == '/') break;
+        if (p.data[i] == '.') return vrt_os_slice(p, i, p.len);
+    }
+    return v_str_lit("", 0);
+}
+static bool vrt_os_exists(VStr p) {
+    char* tmp = (char*)malloc((size_t)p.len + 1);
+    if (!tmp) vrt_die("out of memory");
+    memcpy(tmp, p.data, (size_t)p.len); tmp[p.len] = 0;
+    struct stat st;
+    int ok = stat(tmp, &st) == 0;
+    free(tmp);
+    return ok != 0;
+}
+static bool vrt_os_is_dir(VStr p) {
+    char* tmp = (char*)malloc((size_t)p.len + 1);
+    if (!tmp) vrt_die("out of memory");
+    memcpy(tmp, p.data, (size_t)p.len); tmp[p.len] = 0;
+    struct stat st;
+    int ok = stat(tmp, &st) == 0 && S_ISDIR(st.st_mode);
+    free(tmp);
+    return ok != 0;
+}
+static VStr vrt_os_cwd(void) {
+    char buf[4096];
+    if (!getcwd(buf, sizeof(buf))) vrt_die("cannot get cwd");
+    return v_str_lit(buf, (int64_t)strlen(buf));
+}
+`

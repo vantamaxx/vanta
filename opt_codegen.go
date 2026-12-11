@@ -7860,6 +7860,24 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 		if name == "exit" {
 			return fmt.Sprintf("exit((int)(%s))", arg(0))
 		}
+		if name == "basename" {
+			return fmt.Sprintf("vrt_os_basename(%s)", arg(0))
+		}
+		if name == "dirname" {
+			return fmt.Sprintf("vrt_os_dirname(%s)", arg(0))
+		}
+		if name == "extname" {
+			return fmt.Sprintf("vrt_os_extname(%s)", arg(0))
+		}
+		if name == "exists" {
+			return fmt.Sprintf("vrt_os_exists(%s)", arg(0))
+		}
+		if name == "is_dir" {
+			return fmt.Sprintf("vrt_os_is_dir(%s)", arg(0))
+		}
+		if name == "cwd" {
+			return "vrt_os_cwd()"
+		}
 		if name == "join" {
 			parts := make([]string, len(ex.Args))
 			for i := range ex.Args {

@@ -126,6 +126,10 @@ func (g *optCodegen) covGenCall(ex *CallExpr, span Span) (string, bool) {
 			return g.covMinMax(ex, span, false)
 		case "enumerate":
 			return g.covEnumerate(ex, span)
+		case "zip":
+			return g.covZip(ex, span)
+		case "range":
+			return g.covRange(ex, span)
 		case "float":
 			if len(ex.Args) != 1 {
 				return "", false
@@ -613,6 +617,71 @@ func (g *optCodegen) covEnumerate(ex *CallExpr, span Span) (string, bool) {
 	g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.len; %s++) {", idx, idx, lc, idx))
 	g.emit(fmt.Sprintf("        %s_push(&%s, (%s){.f0 = %s, .f1 = %s.data[%s]});", vecC, res, tupC, idx, lc, idx))
 	g.emit("    }")
+	return res, true
+}
+
+// covZip compiles zip(a, b) to a list of (a[i], b[i]) tuples.
+func (g *optCodegen) covZip(ex *CallExpr, span Span) (string, bool) {
+	if len(ex.Args) != 2 {
+		return "", false
+	}
+	at0 := g.covDeref(g.typeOf(ex.Args[0]))
+	bt0 := g.covDeref(g.typeOf(ex.Args[1]))
+	if at0.Kind != "list" || bt0.Kind != "list" || at0.Elem == nil || bt0.Elem == nil {
+		return "", false
+	}
+	tupT := &VType{Kind: "tuple", Params: []*VType{at0.Elem, bt0.Elem}}
+	tupC := g.cType(tupT, span)
+	vecC := g.cType(listOf(tupT), span)
+	acode := g.covDerefCode(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]))
+	if !optPure(ex.Args[0]) {
+		acode = g.covTmp(at0, acode, span)
+	}
+	bcode := g.covDerefCode(g.genExpr(ex.Args[1]), g.typeOf(ex.Args[1]))
+	if !optPure(ex.Args[1]) {
+		bcode = g.covTmp(bt0, bcode, span)
+	}
+	res := g.temp()
+	idx := g.temp()
+	n := g.temp()
+	g.emit(fmt.Sprintf("    %s %s = %s_new();", vecC, res, vecC))
+	g.emit(fmt.Sprintf("    int64_t %s = %s.len < %s.len ? %s.len : %s.len;", n, acode, bcode, acode, bcode))
+	g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s; %s++) {", idx, idx, n, idx))
+	g.emit(fmt.Sprintf("        %s_push(&%s, (%s){.f0 = %s.data[%s], .f1 = %s.data[%s]});", vecC, res, tupC, acode, idx, bcode, idx))
+	g.emit("    }")
+	return res, true
+}
+
+// covRange compiles range(end) / range(start, end[, step]) to a list<int>.
+func (g *optCodegen) covRange(ex *CallExpr, span Span) (string, bool) {
+	if len(ex.Args) < 1 || len(ex.Args) > 3 {
+		g.fail(span, "range expects 1-3 arguments, got %d", len(ex.Args))
+		return "", false
+	}
+	start, end, step := "0LL", "", "1LL"
+	switch len(ex.Args) {
+	case 1:
+		end = g.genExprAs(ex.Args[0], tInt, span)
+	case 2:
+		start = g.genExprAs(ex.Args[0], tInt, span)
+		end = g.genExprAs(ex.Args[1], tInt, span)
+	case 3:
+		start = g.genExprAs(ex.Args[0], tInt, span)
+		end = g.genExprAs(ex.Args[1], tInt, span)
+		step = g.genExprAs(ex.Args[2], tInt, span)
+	}
+	vecC := g.cType(listOf(tInt), span)
+	res := g.temp()
+	cur := g.temp()
+	endT := g.temp()
+	stepT := g.temp()
+	g.emit(fmt.Sprintf("    %s %s = %s_new();", vecC, res, vecC))
+	g.emit(fmt.Sprintf("    int64_t %s = %s;", cur, start))
+	g.emit(fmt.Sprintf("    int64_t %s = %s;", endT, end))
+	g.emit(fmt.Sprintf("    int64_t %s = %s;", stepT, step))
+	g.emit(fmt.Sprintf("    if (__builtin_expect(%s == 0, 0)) vrt_rt_error(\"range step cannot be zero\");", stepT))
+	g.emit(fmt.Sprintf("    if (%s > 0) { for (; %s < %s; %s += %s) %s_push(&%s, %s); }", stepT, cur, endT, cur, stepT, vecC, res, cur))
+	g.emit(fmt.Sprintf("    else { for (; %s > %s; %s += %s) %s_push(&%s, %s); }", cur, endT, cur, stepT, vecC, res, cur))
 	return res, true
 }
 

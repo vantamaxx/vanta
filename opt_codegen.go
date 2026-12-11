@@ -8162,6 +8162,34 @@ indirectFnCall:
 		}
 		return fmt.Sprintf("%s.fn(%s)", fnTmp, strings.Join(args, ", "))
 	}
+	if ft := g.typeOf(ex.Fn); ft != nil && ft.Kind != "any" && ft.Kind != "json" && ft.Kind != "typevar" {
+		// Calling a statically non-function value: evaluate callee and
+		// arguments, then the interpreter's runtime error.
+		fc := g.genExpr(ex.Fn)
+		if !optPure(ex.Fn) {
+			fc = g.covTmp(ft, fc, span)
+		}
+		_ = fc
+		for _, a := range ex.Args {
+			ac := g.genExpr(a)
+			if !optPure(a) {
+				ac = g.covTmp(g.typeOf(a), ac, span)
+			}
+			_ = ac
+		}
+		if ps := g.covPosSet(span); ps != "" {
+			g.emit("    " + ps)
+		}
+		g.emit(fmt.Sprintf("    vrt_rt_error(\"cannot call %s\");", optTypeName(ft)))
+		if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
+			return g.zeroC(zt, span)
+		}
+		if !g.opts.Freestanding {
+			g.dataInit()
+			return g.zeroC(tJSON, span)
+		}
+		return "0"
+	}
 	if ve, ok := ex.Fn.(*VarExpr); ok {
 		g.fail(span, "call to %s is not supported in --opt (use --native)", ve.Name)
 	}

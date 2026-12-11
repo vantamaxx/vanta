@@ -1890,6 +1890,15 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 			}
 		}
 	}
+	if re, ok := e.(*RecvExpr); ok {
+		ct := g.typeOf(re.Ch)
+		if ct != nil && ct.Kind == "ref" {
+			ct = ct.Elem
+		}
+		if ct != nil && ct.Kind == "chan" && ct.Elem != nil {
+			return ct.Elem
+		}
+	}
 	if ll, ok := e.(*ListLit); ok && len(ll.Elems) > 0 {
 		if first := g.typeOf(ll.Elems[0]); first != nil && first.Kind != "any" && first.Kind != "typevar" {
 			for _, el := range ll.Elems[1:] {

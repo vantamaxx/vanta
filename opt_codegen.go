@@ -1376,6 +1376,7 @@ type optVar struct {
 	isDirectFn bool
 	boxed      bool
 	dropPushed bool // a drop node for this variable is on __vdrop_top
+	paramRoot  bool // parameter (or a let alias of one): may alias caller state
 }
 
 // optTryFrame is one enclosing protected region: leaving it early (return /
@@ -4252,10 +4253,10 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 				}
 				boxN := g.temp() + "_" + p.Name
 				g.emit(fmt.Sprintf("    %s* %s = (%s*)malloc(sizeof(%s)); *%s = __args->%s;", pc, boxN, pc, pc, boxN, cn))
-				g.defineVar(p.Name, &optVar{cName: boxN, typ: pt, boxed: true})
+				g.defineVar(p.Name, &optVar{cName: boxN, typ: pt, boxed: true, paramRoot: true})
 			} else {
 				g.emit(fmt.Sprintf("    %s %s = __args->%s; (void)%s;", pc, cn, cn, cn))
-				g.defineVar(p.Name, &optVar{cName: cn, typ: pt})
+				g.defineVar(p.Name, &optVar{cName: cn, typ: pt, paramRoot: true})
 			}
 		}
 		var bodyB strings.Builder
@@ -4390,9 +4391,9 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 			}
 			boxN := g.temp() + "_" + p.Name
 			g.emit(fmt.Sprintf("    %s* %s = (%s*)malloc(sizeof(%s)); *%s = %s;", pc, boxN, pc, pc, boxN, cn))
-			g.defineVar(p.Name, &optVar{cName: boxN, typ: pt, boxed: true})
+			g.defineVar(p.Name, &optVar{cName: boxN, typ: pt, boxed: true, paramRoot: true})
 		} else {
-			v := &optVar{cName: cn, typ: pt}
+			v := &optVar{cName: cn, typ: pt, paramRoot: true}
 			if i == 0 && (isDrop || (p.Name == "self" && strings.Contains(g.curFnName, "."))) {
 				// do not auto-drop self inside drop(), nor in any other method:
 				// a method call does not move the receiver, its owner drops it
@@ -4995,6 +4996,13 @@ func (g *optCodegen) genStmt(st Stmt) {
 		} else {
 			g.emit(fmt.Sprintf("    %s %s = %s;", ct, cn, initCode))
 			g.defineVar(d.Name, &optVar{cName: cn, typ: vt})
+		}
+		if ve, ok := d.Value.(*VarExpr); ok {
+			if src := g.lookupVar(ve.Name); src != nil && src.paramRoot {
+				if nv := g.lookupVar(d.Name); nv != nil {
+					nv.paramRoot = true
+				}
+			}
 		}
 	case *LetTupleStmt:
 		vt := g.typeOf(d.Value)
@@ -6591,6 +6599,9 @@ func (g *optCodegen) genExpr(e Expr) string {
 				return "0"
 			}
 		}
+		if ps := g.covPosSet(ex.GetSpan()); ps != "" {
+			g.emit("    " + ps)
+		}
 		if ot.Kind == "list" || ot.Kind == "array" || ot.Kind == "rawbuf" {
 			// The container's C text is used twice (data + len); copy it to a
 			// temporary first unless repeating it is free of side effects.
@@ -6960,7 +6971,11 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 	rc := g.genExpr(ex.Right)
 	switch ex.Op {
 	case "+", "-", "*", "/", "%", "**":
-		return g.arithC(ex.Op, lc, rc, lt, rt, ex.Right, span)
+		code := g.arithC(ex.Op, lc, rc, lt, rt, ex.Right, span)
+		if ps := g.covPosSet(span); ps != "" {
+			return "((" + strings.TrimSuffix(ps, "; ") + ", 0), " + code + ")"
+		}
+		return code
 	case "==":
 		return g.eqExpr(lc, rc, lt, span)
 	case "!=":
@@ -6973,7 +6988,11 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 	case "&&", "||":
 		return fmt.Sprintf("((%s) %s (%s))", g.genCond(ex.Left), ex.Op, g.genCond(ex.Right))
 	case "&", "|", "^", "<<", ">>":
-		return g.arithC(ex.Op, lc, rc, lt, rt, ex.Right, span)
+		code := g.arithC(ex.Op, lc, rc, lt, rt, ex.Right, span)
+		if ps := g.covPosSet(span); ps != "" {
+			return "((" + strings.TrimSuffix(ps, "; ") + ", 0), " + code + ")"
+		}
+		return code
 	case "in":
 		if rt.Kind == "map" {
 			mc := g.cType(rt, span)

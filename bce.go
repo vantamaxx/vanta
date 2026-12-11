@@ -141,11 +141,24 @@ func bceOrderSafe(e Expr, info *VerifyInfo) bool {
 // optIndexC returns the C index to use in `oc.data[...]` for ix: the bare
 // index when the check is eliminated, else the checked vrt_idx call.
 func (g *optCodegen) optIndexC(ix *IndexExpr, ot *VType, oc, ic string) string {
-	if (ot.Kind == "list" || ot.Kind == "array") && bceDecide(g.chk.Verify, ix) {
-		return "(" + ic + ")"
+	if ot.Kind == "list" || ot.Kind == "array" {
+		// A parameter (or a let alias of one) may share storage with a
+		// caller container mutated during the call, invalidating the
+		// verifier's length facts: keep the check there.
+		if ve := rootVarOf(ix.Obj); ve != nil {
+			if v := g.lookupVar(ve.Name); v != nil && v.paramRoot {
+				bceRecord(g.chk.Verify, ix, "container is a parameter (may alias caller state)")
+				return fmt.Sprintf("vrt_idx(%s, %s.len, %d)", ic, oc, optIdxKind(ot))
+			}
+		}
+		if bceDecide(g.chk.Verify, ix) {
+			return "(" + ic + ")"
+		}
 	}
 	return fmt.Sprintf("vrt_idx(%s, %s.len, %d)", ic, oc, optIdxKind(ot))
 }
+
+
 
 // optElemAssignValue returns the C value of an element assignment
 // `xs[i] op= value`, whose value's C text val has already been generated.

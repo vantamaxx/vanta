@@ -116,7 +116,7 @@ func TestPyExtUnsupportedTypeErrors(t *testing.T) {
 	dir := t.TempDir()
 	cases := []struct{ name, src, want string }{
 		{"any map value", "fn bad(m: map<string, any>) -> int { return len(m) }\n", "unsupported type"},
-		{"fn param", "fn bad(f: fn(int) -> int) -> int { return f(1) }\n", "unsupported type"},
+		{"fn return", "fn inc(x: int) -> int { return x + 1 }\nfn bad() -> fn(int) -> int { return inc }\n", "cannot be returned"},
 		{"generic", "fn bad<T>(x: T) -> int { return 1 }\n", "generic"},
 	}
 	for _, c := range cases {

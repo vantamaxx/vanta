@@ -69,6 +69,36 @@ def main():
     assert vmath.area("Dot") == 0.0
     assert vmath.score_pairs([{"a": 1, "b": 1.5, "label": "x"}, {"a": 2, "b": 2.5, "label": "y"}]) == 7.0
     assert vmath.flatten([[1, 2], [], [3]]) == [1, 2, 3]
+    assert vmath.big_add(10**40, 5) == 10**40 + 5
+    assert vmath.big_add("12345678901234567890", 1) == 12345678901234567891
+    assert vmath.big_fact(25) == 15511210043330985984000000
+    try:
+        vmath.big_add("not-a-number", 1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for invalid bigint")
+    from decimal import Decimal
+
+    assert vmath.price2(Decimal("19.99")) == Decimal("39.98")
+    assert vmath.price2("0.1") == Decimal("0.2")
+    assert vmath.price2(1.5) == Decimal("3.0")
+    assert vmath.apply_twice(lambda v: v * 10, 5) == 100
+    # Re-entrant calls from inside a callback run inline (no deadlock).
+    assert vmath.apply_twice(lambda v: vmath.add(v, 1), 5) == 12
+    assert vmath.sum_with([1, 2, 3], lambda v: v * v) == 14
+    try:
+        vmath.apply_twice(lambda v: 1 / 0, 1)
+    except ZeroDivisionError:
+        pass
+    else:
+        raise AssertionError("expected ZeroDivisionError from callback")
+    try:
+        vmath.price2("1.2.3")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for invalid decimal")
 
     # Vanta throws surface as RuntimeError (they do not kill the process).
     try:

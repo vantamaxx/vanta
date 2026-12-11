@@ -2986,7 +2986,7 @@ func cabiSupportedType(t *VType, structs map[string]*structInfo, enums map[strin
 		return e != nil && e.Kind != "void" && cabiSupportedType(e, structs, enums, seen)
 	}
 	switch t.Kind {
-	case "int", "float", "bool", "void", "string":
+	case "int", "float", "bool", "void", "string", "bigint", "decimal":
 		return true
 	case "list", "fixedarray", "option":
 		return nonVoid(t.Elem)
@@ -3018,6 +3018,16 @@ func cabiSupportedType(t *VType, structs map[string]*structInfo, enums map[strin
 			return true
 		}
 		return false
+	case "fn":
+		if t.Ret == nil || !cabiSupportedType(t.Ret, structs, enums, seen) {
+			return false
+		}
+		for _, e := range t.Params {
+			if e == nil || e.Kind == "void" || !cabiSupportedType(e, structs, enums, seen) {
+				return false
+			}
+		}
+		return true
 	case "struct":
 		info := structs[t.Name]
 		key := "S:" + t.Name
@@ -3071,7 +3081,8 @@ func (g *optCodegen) recordPyCType(t *VType, seen map[string]bool) {
 	switch t.Kind {
 	case "list", "fixedarray", "option":
 		g.recordPyCType(t.Elem, seen)
-	case "tuple":
+	case "tuple", "fn":
+		g.recordPyCType(t.Ret, seen)
 		for _, e := range t.Params {
 			g.recordPyCType(e, seen)
 		}
@@ -3150,6 +3161,10 @@ func (c *cabiHeaderCollect) add(g *optCodegen, t *VType, structs map[string]*str
 	switch t.Kind {
 	case "string":
 		c.vstr = true
+	case "bigint":
+		c.addDef("VBigInt", "typedef struct VBigInt VBigInt;\n")
+	case "decimal":
+		c.addDef("VDecimal", "typedef struct VDecimal VDecimal;\n")
 	case "list", "fixedarray":
 		if t.Elem == nil || markVec(t.Elem.Kind) {
 			return
@@ -3192,6 +3207,21 @@ func (c *cabiHeaderCollect) add(g *optCodegen, t *VType, structs map[string]*str
 		c.add(g, t.Val, structs, enums)
 		cname := g.cType(t, Span{})
 		c.addDef(cname, fmt.Sprintf("typedef struct { %s* keys; %s* vals; uint8_t* states; int64_t len; int64_t cap; } %s;\n", g.cType(t.Key, Span{}), g.cType(t.Val, Span{}), cname))
+	case "fn":
+		c.add(g, t.Ret, structs, enums)
+		for _, e := range t.Params {
+			c.add(g, e, structs, enums)
+		}
+		cname := g.cType(t, Span{})
+		plist := "void*"
+		if len(t.Params) > 0 {
+			parts := make([]string, len(t.Params))
+			for i, e := range t.Params {
+				parts[i] = g.cType(e, Span{})
+			}
+			plist = "void*, " + strings.Join(parts, ", ")
+		}
+		c.addDef(cname, fmt.Sprintf("typedef struct { %s (*fn)(%s); void* env; } %s;\n", g.cType(t.Ret, Span{}), plist, cname))
 	case "struct":
 		key := "S:" + t.Name
 		if c.seen[key] {

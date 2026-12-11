@@ -275,6 +275,111 @@ func pyPolyVariant(cSrc string, s *pyExportSig) (string, bool) {
 	return variant, true
 }
 
+// pyContainsFn reports whether t mentions a function type anywhere.
+func pyContainsFn(t *VType, structs map[string]*structInfo, enums map[string]*enumInfo, seen map[string]bool) bool {
+	if t == nil {
+		return false
+	}
+	key := t.String()
+	if seen[key] {
+		return false
+	}
+	seen[key] = true
+	switch t.Kind {
+	case "fn":
+		return true
+	case "list", "fixedarray", "option":
+		return pyContainsFn(t.Elem, structs, enums, seen)
+	case "tuple":
+		for _, e := range t.Params {
+			if pyContainsFn(e, structs, enums, seen) {
+				return true
+			}
+		}
+	case "result":
+		return pyContainsFn(t.Elem, structs, enums, seen) || pyContainsFn(t.Val, structs, enums, seen)
+	case "map":
+		return pyContainsFn(t.Key, structs, enums, seen) || pyContainsFn(t.Val, structs, enums, seen)
+	case "struct":
+		if info := structs[t.Name]; info != nil {
+			for _, fname := range info.fieldOrder {
+				if pyContainsFn(info.fields[fname], structs, enums, seen) {
+					return true
+				}
+			}
+		}
+	case "enum":
+		if info := enums[t.Name]; info != nil {
+			for _, vname := range info.variantOrder {
+				for _, e := range info.variants[vname] {
+					if pyContainsFn(e, structs, enums, seen) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// pyFnPlacementOK reports whether fn types in an input type t are only in
+// positions the wrapper can materialise: a callback's own parameters
+// cannot be function types (Vanta would have to hand Python callables
+// for them during the callback), while its return type may be.
+func pyFnPlacementOK(t *VType, structs map[string]*structInfo, enums map[string]*enumInfo, seen map[string]bool) bool {
+	if t == nil {
+		return true
+	}
+	key := t.String()
+	if seen[key] {
+		return true
+	}
+	seen[key] = true
+	switch t.Kind {
+	case "fn":
+		for _, p := range t.Params {
+			if pyContainsFn(p, structs, enums, map[string]bool{}) {
+				return false
+			}
+			if !pyFnPlacementOK(p, structs, enums, seen) {
+				return false
+			}
+		}
+		return pyFnPlacementOK(t.Ret, structs, enums, seen)
+	case "list", "fixedarray", "option":
+		return pyFnPlacementOK(t.Elem, structs, enums, seen)
+	case "tuple":
+		for _, e := range t.Params {
+			if !pyFnPlacementOK(e, structs, enums, seen) {
+				return false
+			}
+		}
+	case "result":
+		return pyFnPlacementOK(t.Elem, structs, enums, seen) && pyFnPlacementOK(t.Val, structs, enums, seen)
+	case "map":
+		return pyFnPlacementOK(t.Key, structs, enums, seen) && pyFnPlacementOK(t.Val, structs, enums, seen)
+	case "struct":
+		if info := structs[t.Name]; info != nil {
+			for _, fname := range info.fieldOrder {
+				if !pyFnPlacementOK(info.fields[fname], structs, enums, seen) {
+					return false
+				}
+			}
+		}
+	case "enum":
+		if info := enums[t.Name]; info != nil {
+			for _, vname := range info.variantOrder {
+				for _, e := range info.variants[vname] {
+					if !pyFnPlacementOK(e, structs, enums, seen) {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
 // pyValidateSigs rejects exported signatures whose types cannot cross the
 // Python boundary, naming the offending function and parameter.
 func pyValidateSigs(sigs []pyExportSig, structs map[string]*structInfo, enums map[string]*enumInfo) error {
@@ -286,17 +391,24 @@ func pyValidateSigs(sigs []pyExportSig, structs map[string]*structInfo, enums ma
 		if t != nil && t.Kind == "any" {
 			hint = "; annotate the parameter explicitly (exported functions need known types)"
 		}
-		return fmt.Errorf("pyext: function %q %s has unsupported type %s across the Python boundary%s\nsupported types: int, float, bool, string, void (return only), list<T>, array<i64|f64|u8>, [T; N], T?, tuples, Result<T, E>, map<K, V>, structs and enums with supported fields, recursively; see docs/python-interop.md",
+		return fmt.Errorf("pyext: function %q %s has unsupported type %s across the Python boundary%s\nsupported types: int, float, bool, string, void (return only), list<T>, array<i64|f64|u8>, [T; N], T?, tuples, Result<T, E>, map<K, V>, bigint, decimal, structs and enums with supported fields, recursively; see docs/python-interop.md",
 			fn, where, t.String(), hint)
 	}
 	for _, s := range sigs {
 		if s.Generic {
 			return fmt.Errorf("pyext: function %q is generic and cannot be exported directly; add a concrete annotated wrapper function that calls it (see docs/python-interop.md)", s.Name)
 		}
+		if pyContainsFn(s.Ret, structs, enums, map[string]bool{}) {
+			return fmt.Errorf("pyext: function %q return type %s contains a function type: callbacks can be passed as inputs but Vanta function values cannot be returned to Python", s.Name, s.Ret.String())
+		}
 		if !cabiSupportedType(s.Ret, structs, enums, map[string]bool{}) {
 			return unsupported(s.Name, "return", s.Ret)
 		}
 		for i, p := range s.Params {
+			if !pyFnPlacementOK(p, structs, enums, map[string]bool{}) {
+				where := fmt.Sprintf("parameter %d (%s)", i+1, s.ParamNames[i])
+				return fmt.Errorf("pyext: function %q %s has unsupported type %s across the Python boundary: a callback's own parameters cannot be function types (they would have to be materialised as Python callables during the callback)", s.Name, where, p.String())
+			}
 			if !cabiSupportedType(p, structs, enums, map[string]bool{}) {
 				where := fmt.Sprintf("parameter %d (%s)", i+1, s.ParamNames[i])
 				return unsupported(s.Name, where, p)
@@ -628,6 +740,12 @@ func pyDocType(t *VType) string {
 		default:
 			return "array.array('q') / int64 buffer"
 		}
+	case "fn":
+		return "callable"
+	case "bigint":
+		return "int"
+	case "decimal":
+		return "decimal.Decimal"
 	case "struct":
 		return "dict (struct " + t.Name + ")"
 	case "fixedarray":
@@ -666,6 +784,8 @@ type pyGen struct {
 	enumOrder   []string
 	seenTypes   map[string]bool
 	counters    map[string]int
+	needBig     bool
+	needDec     bool
 }
 
 func newPyGen(structs map[string]*structInfo, enums map[string]*enumInfo, ctypes map[string]string) *pyGen {
@@ -706,6 +826,8 @@ func (g *pyGen) needHelper(t *VType) {
 	}
 	prefix := ""
 	switch t.Kind {
+	case "fn":
+		prefix = "fn"
 	case "option":
 		prefix = "opt"
 	case "tuple":
@@ -756,6 +878,16 @@ func (g *pyGen) collect(t *VType) {
 			}
 		}
 		g.enumOrder = append(g.enumOrder, t.Name)
+		g.needHelper(t)
+	case "bigint":
+		g.needBig = true
+	case "decimal":
+		g.needDec = true
+	case "fn":
+		g.collect(t.Ret)
+		for _, e := range t.Params {
+			g.collect(e)
+		}
 		g.needHelper(t)
 	case "list", "fixedarray":
 		if pyTrivialElem(t.Elem) {
@@ -845,9 +977,13 @@ func (g *pyGen) emitToCw(b *strings.Builder, target string, t *VType, pyExpr, wh
 		default:
 			call = helper("i64")
 		}
+	case "bigint":
+		call = helper("bigint")
+	case "decimal":
+		call = helper("decimal")
 	case "struct":
 		call = fmt.Sprintf("vpy_to_S_%s(%s, &%s, %s, %s)", t.Name, pyExpr, target, ctxExpr, whatExpr)
-	case "option", "tuple", "result", "map", "enum":
+	case "option", "tuple", "result", "map", "enum", "fn":
 		call = helper(g.helpers[t.String()])
 	default: // int
 		call = fmt.Sprintf("vpy_i64scalar_from_py(%s, &%s, %s)", pyExpr, target, whatExpr)
@@ -890,9 +1026,13 @@ func (g *pyGen) fromCExpr(t *VType, cExpr string) string {
 		default:
 			return fmt.Sprintf("vpy_array_i64(%s)", cExpr)
 		}
+	case "bigint":
+		return fmt.Sprintf("vpy_bigint_to_py(%s)", cExpr)
+	case "decimal":
+		return fmt.Sprintf("vpy_decimal_to_py(%s)", cExpr)
 	case "struct":
 		return fmt.Sprintf("vpy_from_S_%s(%s)", t.Name, cExpr)
-	case "option", "tuple", "result", "map", "enum":
+	case "option", "tuple", "result", "map", "enum", "fn":
 		return fmt.Sprintf("vpy_%s_to_py(%s)", g.helpers[t.String()], cExpr)
 	}
 	return "Py_None"
@@ -1002,6 +1142,42 @@ func (g *pyGen) genCompoundHelpers(b *strings.Builder) {
 			fmt.Fprintf(b, "        PyObject* vpy_vo = %s; if (!vpy_vo) { Py_DECREF(vpy_ko); Py_DECREF(vpy_d); return NULL; }\n", g.fromCExpr(t.Val, "vpy_v.vals[vpy_i]"))
 			b.WriteString("        int vpy_rc = PyDict_SetItem(vpy_d, vpy_ko, vpy_vo);\n        Py_DECREF(vpy_ko); Py_DECREF(vpy_vo);\n")
 			b.WriteString("        if (vpy_rc < 0) { Py_DECREF(vpy_d); return NULL; }\n    }\n    return vpy_d;\n}\n\n")
+		case "fn":
+			rc := g.cType(t.Ret)
+			voidRet := t.Ret.Kind == "void"
+			retOut := "return vpy_out;"
+			if voidRet {
+				retOut = "return;"
+			}
+			params := []string{"void* vpy_env"}
+			for i, p := range t.Params {
+				params = append(params, fmt.Sprintf("%s vpy_a%d", g.cType(p), i))
+			}
+			fmt.Fprintf(b, "static %s vpy_%s_tramp(%s) {\n", rc, suf, strings.Join(params, ", "))
+			b.WriteString("    VPyCbState* vpy_st = (VPyCbState*)vpy_env;\n")
+			if !voidRet {
+				fmt.Fprintf(b, "    %s vpy_out; memset(&vpy_out, 0, sizeof(vpy_out));\n", rc)
+			}
+			b.WriteString("    PyGILState_STATE vpy_gil = PyGILState_Ensure();\n")
+			fmt.Fprintf(b, "    PyObject* vpy_args = PyTuple_New(%d);\n", len(t.Params))
+			fmt.Fprintf(b, "    if (!vpy_args) { PyErr_Fetch(&vpy_st->vpy_et, &vpy_st->vpy_ev, &vpy_st->vpy_etb); PyGILState_Release(vpy_gil); %s }\n", retOut)
+			for i, p := range t.Params {
+				fmt.Fprintf(b, "    PyObject* vpy_o = %s; if (!vpy_o) { Py_DECREF(vpy_args); PyErr_Fetch(&vpy_st->vpy_et, &vpy_st->vpy_ev, &vpy_st->vpy_etb); PyGILState_Release(vpy_gil); %s }\n", g.fromCExpr(p, fmt.Sprintf("vpy_a%d", i)), retOut)
+				fmt.Fprintf(b, "    PyTuple_SET_ITEM(vpy_args, %d, vpy_o);\n", i)
+			}
+			b.WriteString("    PyObject* vpy_res = PyObject_CallObject(vpy_st->vpy_callable, vpy_args);\n    Py_DECREF(vpy_args);\n")
+			fmt.Fprintf(b, "    if (!vpy_res) { PyErr_Fetch(&vpy_st->vpy_et, &vpy_st->vpy_ev, &vpy_st->vpy_etb); PyGILState_Release(vpy_gil); %s }\n", retOut)
+			if !voidRet {
+				g.emitToCw(b, "vpy_out", t.Ret, "vpy_res", cStrLit("callback result"), "{ Py_DECREF(vpy_res); PyErr_Fetch(&vpy_st->vpy_et, &vpy_st->vpy_ev, &vpy_st->vpy_etb); PyGILState_Release(vpy_gil); return vpy_out; }", "vpy_st->vpy_ctx")
+			}
+			b.WriteString("    Py_DECREF(vpy_res);\n    PyGILState_Release(vpy_gil);\n")
+			fmt.Fprintf(b, "    %s\n}\n\n", retOut)
+			fmt.Fprintf(b, "static int vpy_%s_from_py(PyObject* vpy_obj, %s* vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {\n", suf, ct)
+			b.WriteString("    if (!PyCallable_Check(vpy_obj)) { PyErr_Format(PyExc_TypeError, \"%s: expected a callable\", vpy_what); return -1; }\n")
+			b.WriteString("    VPyCbState* vpy_st = (VPyCbState*)malloc(sizeof(VPyCbState));\n    if (!vpy_st) { PyErr_NoMemory(); return -1; }\n    memset(vpy_st, 0, sizeof(*vpy_st));\n    vpy_st->vpy_callable = vpy_obj; Py_INCREF(vpy_obj);\n    vpy_st->vpy_ctx = vpy_ctx;\n")
+			b.WriteString("    if (vpy_track(vpy_ctx, vpy_st) < 0 || vpy_track_ref(vpy_ctx, vpy_obj) < 0 || vpy_track_cb(vpy_ctx, vpy_st) < 0) { PyErr_NoMemory(); return -1; }\n")
+			fmt.Fprintf(b, "    vpy_out->fn = vpy_%s_tramp;\n    vpy_out->env = vpy_st;\n    return 0;\n}\n\n", suf)
+			fmt.Fprintf(b, "static PyObject* vpy_%s_to_py(%s vpy_v) {\n    (void)vpy_v;\n    PyErr_SetString(PyExc_RuntimeError, \"Vanta function values cannot be returned to Python\");\n    return NULL;\n}\n\n", suf, ct)
 		case "enum":
 			info := g.enums[t.Name]
 			fmt.Fprintf(b, "static int vpy_%s_from_py(PyObject* vpy_obj, %s* vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {\n", suf, ct)
@@ -1044,6 +1220,110 @@ func (g *pyGen) genCompoundHelpers(b *strings.Builder) {
 		}
 	}
 }
+
+// genBigDecHelpers emits bigint/decimal conversions when those types are
+// used. Parsing goes through the generated runtime's string parsers
+// under a local throw trap, so an invalid literal is a Python
+// ValueError instead of terminating the interpreter.
+func (g *pyGen) genBigDecHelpers(b *strings.Builder) {
+	if g.needBig {
+		b.WriteString(pyBigintHelpersC)
+	}
+	if g.needDec {
+		b.WriteString(pyDecimalHelpersC)
+	}
+}
+
+const pyBigintHelpersC = `
+static int vpy_bigint_from_py(PyObject* vpy_obj, VBigInt** vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {
+    (void)vpy_ctx;
+    if (PyBool_Check(vpy_obj)) { *vpy_out = vb_from_i64(PyObject_IsTrue(vpy_obj) ? 1 : 0); return 0; }
+    if (!PyLong_Check(vpy_obj) && !PyUnicode_Check(vpy_obj)) { PyErr_Format(PyExc_TypeError, "%s: expected int or str for bigint", vpy_what); return -1; }
+    PyObject* vpy_so = PyObject_Str(vpy_obj);
+    if (!vpy_so) return -1;
+    Py_ssize_t vpy_n = 0;
+    const char* vpy_s = PyUnicode_AsUTF8AndSize(vpy_so, &vpy_n);
+    if (!vpy_s) { Py_DECREF(vpy_so); return -1; }
+    VStr vpy_vs = {vpy_s, vpy_n};
+    VTry vpy_try; vpy_try.prev = vrt_try_top; vpy_try.call_depth = vrt_call_depth; vrt_try_top = &vpy_try; V_KEEP(&vpy_try); V_KEEP(&vpy_so);
+    if (setjmp(vpy_try.jb) != 0) {
+        vrt_try_top = vpy_try.prev; vrt_call_depth = vpy_try.call_depth;
+        char vpy_msgbuf[256]; int64_t vpy_ml = (!v_exc_msg.data || v_exc_msg.len < 0) ? 0 : (v_exc_msg.len > 255 ? 255 : v_exc_msg.len);
+        if (vpy_ml > 0) memcpy(vpy_msgbuf, v_exc_msg.data, (size_t)vpy_ml);
+        vpy_msgbuf[vpy_ml] = '\\0';
+        Py_DECREF(vpy_so);
+        PyErr_Format(PyExc_ValueError, "%s: %s", vpy_what, vpy_ml > 0 ? vpy_msgbuf : "invalid bigint literal");
+        return -1;
+    }
+    *vpy_out = vb_from_str(vpy_vs);
+    vrt_try_top = vpy_try.prev;
+    Py_DECREF(vpy_so);
+    return 0;
+}
+static PyObject* vpy_bigint_to_py(VBigInt* vpy_v) {
+    VStr vpy_s = vb_to_str(vpy_v);
+    PyObject* vpy_u = vpy_unicode_from_vstr(vpy_s);
+    if (!vpy_u) return NULL;
+    PyObject* vpy_r = PyNumber_Long(vpy_u);
+    Py_DECREF(vpy_u);
+    return vpy_r;
+}
+
+`
+
+const pyDecimalHelpersC = `
+static int vpy_decimal_from_py(PyObject* vpy_obj, VDecimal** vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {
+    (void)vpy_ctx;
+    if (PyFloat_Check(vpy_obj)) {
+        double vpy_d = PyFloat_AS_DOUBLE(vpy_obj);
+        VTry vpy_try; vpy_try.prev = vrt_try_top; vpy_try.call_depth = vrt_call_depth; vrt_try_top = &vpy_try; V_KEEP(&vpy_try);
+        if (setjmp(vpy_try.jb) != 0) {
+            vrt_try_top = vpy_try.prev; vrt_call_depth = vpy_try.call_depth;
+            PyErr_Format(PyExc_ValueError, "%s: cannot convert float to decimal", vpy_what);
+            return -1;
+        }
+        *vpy_out = vd_from_f64(vpy_d);
+        vrt_try_top = vpy_try.prev;
+        return 0;
+    }
+    int vpy_is_dec = strcmp(Py_TYPE(vpy_obj)->tp_name, "decimal.Decimal") == 0;
+    if (!PyLong_Check(vpy_obj) && !PyUnicode_Check(vpy_obj) && !vpy_is_dec) { PyErr_Format(PyExc_TypeError, "%s: expected int, float, str, or Decimal", vpy_what); return -1; }
+    PyObject* vpy_so = PyObject_Str(vpy_obj);
+    if (!vpy_so) return -1;
+    Py_ssize_t vpy_n = 0;
+    const char* vpy_s = PyUnicode_AsUTF8AndSize(vpy_so, &vpy_n);
+    if (!vpy_s) { Py_DECREF(vpy_so); return -1; }
+    VStr vpy_vs = {vpy_s, vpy_n};
+    VTry vpy_try; vpy_try.prev = vrt_try_top; vpy_try.call_depth = vrt_call_depth; vrt_try_top = &vpy_try; V_KEEP(&vpy_try); V_KEEP(&vpy_so);
+    if (setjmp(vpy_try.jb) != 0) {
+        vrt_try_top = vpy_try.prev; vrt_call_depth = vpy_try.call_depth;
+        char vpy_msgbuf[256]; int64_t vpy_ml = (!v_exc_msg.data || v_exc_msg.len < 0) ? 0 : (v_exc_msg.len > 255 ? 255 : v_exc_msg.len);
+        if (vpy_ml > 0) memcpy(vpy_msgbuf, v_exc_msg.data, (size_t)vpy_ml);
+        vpy_msgbuf[vpy_ml] = '\\0';
+        Py_DECREF(vpy_so);
+        PyErr_Format(PyExc_ValueError, "%s: %s", vpy_what, vpy_ml > 0 ? vpy_msgbuf : "invalid decimal literal");
+        return -1;
+    }
+    *vpy_out = vd_from_str(vpy_vs);
+    vrt_try_top = vpy_try.prev;
+    Py_DECREF(vpy_so);
+    return 0;
+}
+static PyObject* vpy_decimal_to_py(VDecimal* vpy_v) {
+    VStr vpy_s = vd_to_str(vpy_v);
+    PyObject* vpy_u = vpy_unicode_from_vstr(vpy_s);
+    if (!vpy_u) return NULL;
+    PyObject* vpy_mod = PyImport_ImportModule("decimal");
+    if (!vpy_mod) { Py_DECREF(vpy_u); return NULL; }
+    PyObject* vpy_ctor = PyObject_GetAttrString(vpy_mod, "Decimal");
+    Py_DECREF(vpy_mod);
+    if (!vpy_ctor) { Py_DECREF(vpy_u); return NULL; }
+    PyObject* vpy_r = PyObject_CallOneArg(vpy_ctor, vpy_u);
+    Py_DECREF(vpy_ctor); Py_DECREF(vpy_u);
+    return vpy_r;
+}
+
+`
 
 func (g *pyGen) genStructHelpers(b *strings.Builder) {
 	for _, name := range g.structOrder {
@@ -1124,6 +1404,7 @@ func genPyWrapper(mod, srcBase string, sigs []pyExportSig, structs map[string]*s
 	gen.genForwardDecls(&b)
 	gen.genCompoundHelpers(&b)
 	gen.genStructHelpers(&b)
+	gen.genBigDecHelpers(&b)
 
 	for _, s := range sigs {
 		nargs := len(s.Params)
@@ -1140,12 +1421,13 @@ func genPyWrapper(mod, srcBase string, sigs []pyExportSig, structs map[string]*s
 		}
 		b.WriteString("    int vpy_failed;\n    char vpy_exc[1024];\n} vpy_call_" + s.Name + ";\n")
 		fmt.Fprintf(&b, "static void* vpy_run_%s(void* vpy_p) {\n    vpy_call_%s* vpy_c = (vpy_call_%s*)vpy_p;\n    vrt_deep_ok = 1;\n", s.Name, s.Name, s.Name)
+		b.WriteString("    int vpy_prev_in_call = vpy_in_call; vpy_in_call = 1;\n")
 		b.WriteString("    VTry vpy_try; vpy_try.prev = vrt_try_top; vpy_try.call_depth = vrt_call_depth; vrt_try_top = &vpy_try; V_KEEP(&vpy_try); V_KEEP(vpy_c);\n")
 		b.WriteString("    if (setjmp(vpy_try.jb) != 0) {\n")
 		b.WriteString("        vrt_try_top = vpy_try.prev; vrt_call_depth = vpy_try.call_depth;\n")
 		b.WriteString("        int64_t vpy_ml = (!v_exc_msg.data || v_exc_msg.len < 0) ? 0 : (v_exc_msg.len > 1023 ? 1023 : v_exc_msg.len);\n")
 		b.WriteString("        if (vpy_ml > 0) memcpy(vpy_c->vpy_exc, v_exc_msg.data, (size_t)vpy_ml);\n")
-		b.WriteString("        vpy_c->vpy_exc[vpy_ml] = '\\0'; vpy_c->vpy_failed = 1;\n")
+		b.WriteString("        vpy_c->vpy_exc[vpy_ml] = '\\0'; vpy_c->vpy_failed = 1; vpy_in_call = vpy_prev_in_call;\n")
 		b.WriteString("        return NULL;\n    }\n")
 		callArgs := make([]string, nargs)
 		for i := range s.Params {
@@ -1160,7 +1442,7 @@ func genPyWrapper(mod, srcBase string, sigs []pyExportSig, structs map[string]*s
 		} else {
 			fmt.Fprintf(&b, "    vpy_c->vpy_r = %s(%s);\n", target, strings.Join(callArgs, ", "))
 		}
-		b.WriteString("    vrt_try_top = vpy_try.prev;\n    return NULL;\n}\n\n")
+		b.WriteString("    vrt_try_top = vpy_try.prev; vpy_in_call = vpy_prev_in_call;\n    return NULL;\n}\n\n")
 
 		// Argument resolution: positional and/or keyword by parameter name.
 		fmt.Fprintf(&b, "static PyObject* vpy_wrap_%s(PyObject* vpy_self, PyObject* vpy_args, PyObject* vpy_kwargs) {\n", s.Name)
@@ -1209,6 +1491,9 @@ func genPyWrapper(mod, srcBase string, sigs []pyExportSig, structs map[string]*s
 		// worker, and release the GIL while waiting for it. The mutex is
 		// unlocked BEFORE the GIL is reacquired, so a thread blocked on
 		// the mutex while holding the GIL can always make progress.
+		b.WriteString("    if (vpy_in_call) {\n")
+		fmt.Fprintf(&b, "        vpy_run_%s(&vpy_c);\n", s.Name)
+		b.WriteString("    } else {\n")
 		b.WriteString("    pthread_mutex_lock(&vpy_call_mu);\n")
 		b.WriteString("    pthread_t vpy_th;\n")
 		fmt.Fprintf(&b, "    if (vpy_spawn_big(&vpy_th, vpy_run_%s, &vpy_c) == 0) {\n", s.Name)
@@ -1218,8 +1503,13 @@ func genPyWrapper(mod, srcBase string, sigs []pyExportSig, structs map[string]*s
 		b.WriteString("        PyEval_RestoreThread(vpy_save);\n")
 		b.WriteString("    } else {\n")
 		fmt.Fprintf(&b, "        vpy_run_%s(&vpy_c);\n", s.Name)
-		b.WriteString("        pthread_mutex_unlock(&vpy_call_mu);\n    }\n")
+		b.WriteString("        pthread_mutex_unlock(&vpy_call_mu);\n    }\n    }\n")
 		b.WriteString("    if (vpy_c.vpy_failed) { PyErr_Format(PyExc_RuntimeError, \"%s\", vpy_c.vpy_exc[0] ? vpy_c.vpy_exc : \"Vanta runtime error\"); vpy_ctx_cleanup(&vpy_ctx); return NULL; }\n")
+		b.WriteString("    if (vpy_ctx.vpy_ncbs > 0) {\n")
+		b.WriteString("        for (int64_t vpy_i = 0; vpy_i < vpy_ctx.vpy_ncbs; vpy_i++) {\n")
+		b.WriteString("            VPyCbState* vpy_st = vpy_ctx.vpy_cbs[vpy_i];\n")
+		b.WriteString("            if (vpy_st->vpy_et) { PyErr_Restore(vpy_st->vpy_et, vpy_st->vpy_ev, vpy_st->vpy_etb); vpy_st->vpy_et = vpy_st->vpy_ev = vpy_st->vpy_etb = NULL; vpy_ctx_cleanup(&vpy_ctx); return NULL; }\n")
+		b.WriteString("        }\n    }\n")
 		if s.Ret.Kind == "void" {
 			b.WriteString("    PyObject* vpy_res = Py_None; Py_INCREF(vpy_res);\n")
 		} else {
@@ -1267,6 +1557,10 @@ const pyHelpersC = `
 // subinterpreters); calls run on a big-stack worker thread so recursion
 // depth matches a compiled program's main thread.
 static pthread_mutex_t vpy_call_mu = PTHREAD_MUTEX_INITIALIZER;
+// Set while a thread executes a Vanta call (the worker, or a trampoline
+// callback re-entering the extension on that same thread): nested calls
+// then run inline instead of deadlocking on vpy_call_mu.
+static _Thread_local int vpy_in_call = 0;
 static inline int vpy_spawn_big(pthread_t* vpy_th, void* (*vpy_fn)(void*), void* vpy_arg) {
     static const size_t vpy_sizes[] = {512u * 1024u * 1024u, 64u * 1024u * 1024u, 8u * 1024u * 1024u};
     for (int vpy_i = 0; vpy_i < 3; vpy_i++) {
@@ -1325,11 +1619,23 @@ static void vpy_free_tracked(void* vpy_p) {
 // VPyCtx tracks every allocation the conversions copy across the boundary
 // (freed reverse-order at call exit) and every Py_buffer view borrowed for
 // zero-copy numeric arguments (released at call exit).
+// Per-callable trampoline state (see the fn-type helpers): the callable,
+// the conversion context it must use, and a captured Python exception
+// (__PyErr_Fetch triple) to re-raise on the calling thread after the
+// Vanta call returns.
+typedef struct VPyCtx VPyCtx;
 typedef struct {
+    PyObject* vpy_callable;
+    VPyCtx* vpy_ctx;
+    PyObject* vpy_et; PyObject* vpy_ev; PyObject* vpy_etb;
+} VPyCbState;
+struct VPyCtx {
     void** owned; int64_t nowned, capowned;
     Py_buffer* views; int64_t nviews, capviews;
     int vpy_borrow_ok; // 0 while converting an argument the Vanta side may grow: force copies
-} VPyCtx;
+    PyObject** vpy_refs; int64_t vpy_nrefs, vpy_caprefs; // incref'd callables, decref'd at cleanup
+    VPyCbState** vpy_cbs; int64_t vpy_ncbs, vpy_capcbs; // trampoline states, for exception propagation
+};
 static inline int vpy_track(VPyCtx* vpy_ctx, void* vpy_p) {
     if (vpy_ctx->nowned == vpy_ctx->capowned) {
         int64_t vpy_nc = vpy_ctx->capowned ? vpy_ctx->capowned * 2 : 16;
@@ -1339,6 +1645,26 @@ static inline int vpy_track(VPyCtx* vpy_ctx, void* vpy_p) {
     }
     vpy_ctx->owned[vpy_ctx->nowned++] = vpy_p;
     (void)vpy_reg_add(vpy_p);
+    return 0;
+}
+static inline int vpy_track_ref(VPyCtx* vpy_ctx, PyObject* vpy_o) {
+    if (vpy_ctx->vpy_nrefs == vpy_ctx->vpy_caprefs) {
+        int64_t vpy_nc = vpy_ctx->vpy_caprefs ? vpy_ctx->vpy_caprefs * 2 : 8;
+        PyObject** vpy_ni = (PyObject**)realloc(vpy_ctx->vpy_refs, (size_t)vpy_nc * sizeof(PyObject*));
+        if (!vpy_ni) return -1;
+        vpy_ctx->vpy_refs = vpy_ni; vpy_ctx->vpy_caprefs = vpy_nc;
+    }
+    vpy_ctx->vpy_refs[vpy_ctx->vpy_nrefs++] = vpy_o;
+    return 0;
+}
+static inline int vpy_track_cb(VPyCtx* vpy_ctx, VPyCbState* vpy_st) {
+    if (vpy_ctx->vpy_ncbs == vpy_ctx->vpy_capcbs) {
+        int64_t vpy_nc = vpy_ctx->vpy_capcbs ? vpy_ctx->vpy_capcbs * 2 : 8;
+        VPyCbState** vpy_ni = (VPyCbState**)realloc(vpy_ctx->vpy_cbs, (size_t)vpy_nc * sizeof(VPyCbState*));
+        if (!vpy_ni) return -1;
+        vpy_ctx->vpy_cbs = vpy_ni; vpy_ctx->vpy_capcbs = vpy_nc;
+    }
+    vpy_ctx->vpy_cbs[vpy_ctx->vpy_ncbs++] = vpy_st;
     return 0;
 }
 static inline Py_buffer* vpy_view_slot(VPyCtx* vpy_ctx) {
@@ -1355,7 +1681,10 @@ static inline void vpy_view_drop(VPyCtx* vpy_ctx) {
     PyBuffer_Release(&vpy_ctx->views[vpy_ctx->nviews]);
 }
 static inline void vpy_ctx_cleanup(VPyCtx* vpy_ctx) {
+    for (int64_t vpy_i = vpy_ctx->vpy_nrefs - 1; vpy_i >= 0; vpy_i--) Py_DECREF(vpy_ctx->vpy_refs[vpy_i]);
+    free(vpy_ctx->vpy_refs);
     for (int64_t vpy_i = vpy_ctx->nowned - 1; vpy_i >= 0; vpy_i--) vpy_free_tracked(vpy_ctx->owned[vpy_i]);
+    free(vpy_ctx->vpy_cbs);
     free(vpy_ctx->owned);
     for (int64_t vpy_i = 0; vpy_i < vpy_ctx->nviews; vpy_i++) PyBuffer_Release(&vpy_ctx->views[vpy_i]);
     free(vpy_ctx->views);

@@ -142,6 +142,32 @@ fn score_pairs(ps: list<Pair>) -> float {
     return s
 }
 
+fn big_add(a: bigint, b: bigint) -> bigint {
+    return a + b
+}
+
+fn big_fact(n: int) -> bigint {
+    let mut f = bigint(1)
+    for i in 2..n + 1 { f *= bigint(i) }
+    return f
+}
+
+fn price2(d: decimal) -> decimal {
+    return d * 2
+}
+
+// Python callables can be passed as fn-typed arguments; exceptions they
+// raise propagate back to the Python caller unchanged.
+fn apply_twice(f: fn(int) -> int, x: int) -> int {
+    return f(x) + f(x)
+}
+
+fn sum_with(xs: list<int>, f: fn(int) -> int) -> int {
+    let mut s = 0
+    for x in xs { s += f(x) }
+    return s
+}
+
 fn flatten(xs: list<list<int>>) -> list<int> {
     let mut out: list<int> = []
     for row in xs {

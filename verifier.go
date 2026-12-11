@@ -85,9 +85,13 @@ type svLoop struct {
 // still comes from the interval/zone domain -- it identifies the
 // derivation for explanations and for the step-overflow edge rule.
 type counterPat struct {
-	Var   string
-	Step  int64 // signed: +2 increasing, -1 decreasing
-	Guard string
+	Var     string
+	Step    int64 // signed: +2 increasing, -1 decreasing
+	Guard   string
+	GuardOp string // guard operator ("<", "!=" , ...)
+	Counter *VarExpr
+	Bound   Expr
+	NeqSafe bool // != guard with entry-interval proof (see whileLoop)
 }
 
 func (p *counterPat) desc() string {
@@ -935,9 +939,34 @@ func (v *staticVerifier) returnPath(rv aval, env *vEnv) {
 func (v *staticVerifier) whileLoop(d *WhileStmt, env *vEnv) {
 	pat := v.recognizeCounter(d)
 	entry := env.clone()
+	// Light `!=` counter detection (see recognizeNeqCounter): the full
+	// pattern above rejects bodies whose calls merely mention the bound
+	// (e.g. print(xs[i])), which is too strict for the entry-checked
+	// unit-step narrowing below.
+	neqCounter, neqBound, neqStep, neqOK := v.recognizeNeqCounter(d)
+	neqSafe := false
+	if neqOK {
+		ca := v.expr(neqCounter, entry)
+		ba := v.expr(neqBound, entry)
+		cb, bb := entry.bounds(ca), entry.bounds(ba)
+		if neqStep == 1 {
+			neqSafe = cb.hi != vPosInf && bb.lo != vNegInf && cb.hi <= bb.lo
+		} else {
+			neqSafe = cb.lo != vNegInf && bb.hi != vPosInf && cb.lo >= bb.hi
+		}
+	}
 	iterate := func(head *vEnv) (back, exit *vEnv) {
 		s := head.clone()
 		t, f := v.cond(d.Cond, s)
+		if neqSafe {
+			ca := v.expr(neqCounter, t)
+			ba := v.expr(neqBound, t)
+			if neqStep == 1 {
+				v.assumeLE(t, ca, ba, 1)
+			} else {
+				v.assumeLE(t, ba, ca, 1)
+			}
+		}
 		lf := v.enterLoop()
 		if pat != nil {
 			v.counterPats = append(v.counterPats, pat)
@@ -969,6 +998,7 @@ func (v *staticVerifier) recognizeCounter(d *WhileStmt) *counterPat {
 	var counter *VarExpr
 	var bound Expr
 	increasing := false
+	guardOp := cond.Op
 	switch cond.Op {
 	case "<", "<=":
 		if ve, ok := cond.Left.(*VarExpr); ok {
@@ -977,6 +1007,10 @@ func (v *staticVerifier) recognizeCounter(d *WhileStmt) *counterPat {
 	case ">", ">=":
 		if ve, ok := cond.Left.(*VarExpr); ok {
 			counter, bound = ve, cond.Right
+		}
+	case "!=":
+		if ve, ok := cond.Left.(*VarExpr); ok {
+			counter, bound, increasing = ve, cond.Right, true
 		}
 	}
 	if counter == nil {
@@ -987,6 +1021,10 @@ func (v *staticVerifier) recognizeCounter(d *WhileStmt) *counterPat {
 				counter, bound = ve, cond.Left
 			}
 		case ">", ">=":
+			if ve, ok := cond.Right.(*VarExpr); ok {
+				counter, bound, increasing = ve, cond.Left, true
+			}
+		case "!=":
 			if ve, ok := cond.Right.(*VarExpr); ok {
 				counter, bound, increasing = ve, cond.Left, true
 			}
@@ -1042,7 +1080,11 @@ func (v *staticVerifier) recognizeCounter(d *WhileStmt) *counterPat {
 		case *AssignExpr:
 			root := placeRootName(ex.Target)
 			if root == counter.Name {
-				if st, ok := v.counterStep(ex, counter.Name, increasing); ok {
+				st, ok := v.counterStep(ex, counter.Name, increasing)
+				if !ok && guardOp == "!=" {
+					st, ok = v.counterStep(ex, counter.Name, false)
+				}
+				if ok {
 					steps++
 					stepVal = st
 				} else {
@@ -1097,7 +1139,137 @@ func (v *staticVerifier) recognizeCounter(d *WhileStmt) *counterPat {
 	if bad || steps != 1 {
 		return nil
 	}
-	return &counterPat{Var: counter.Name, Step: stepVal, Guard: contractExprText(d.Cond)}
+	return &counterPat{Var: counter.Name, Step: stepVal, Guard: contractExprText(d.Cond),
+		GuardOp: guardOp, Counter: counter, Bound: bound}
+}
+
+// recognizeNeqCounter detects `while c != B { ...; c += 1; ... }` (or
+// the -1 / mirrored forms) for entry-checked loop narrowing: c is
+// advanced by exactly one unit step, B is pure and counter-free, and
+// the body never writes c (beyond the step), B's variables, or passes
+// either to an opaque call. Builtin print is whitelisted: it cannot
+// mutate its arguments. Anything else returns ok=false and the general
+// fixpoint applies without the != narrowing.
+func (v *staticVerifier) recognizeNeqCounter(d *WhileStmt) (*VarExpr, Expr, int64, bool) {
+	cond, ok := d.Cond.(*BinaryExpr)
+	if !ok || cond.Op != "!=" {
+		return nil, nil, 0, false
+	}
+	var counter *VarExpr
+	var bound Expr
+	if ve, ok := cond.Left.(*VarExpr); ok {
+		counter, bound = ve, cond.Right
+	} else if ve, ok := cond.Right.(*VarExpr); ok {
+		counter, bound = ve, cond.Left
+	}
+	if counter == nil || counter.Name == "" || counter.Name == "_" {
+		return nil, nil, 0, false
+	}
+	if !v.pureBoundExpr(bound) {
+		return nil, nil, 0, false
+	}
+	boundVars := map[string]bool{}
+	walkExprNames(bound, func(n string) { boundVars[n] = true })
+	if boundVars[counter.Name] || v.escaped[counter.Name] || v.neverTrack[counter.Name] {
+		return nil, nil, 0, false
+	}
+	steps := 0
+	var stepVal int64
+	bad := false
+	mentionsAny := func(e Expr, set map[string]bool) bool {
+		found := false
+		walkExprNames(e, func(n string) {
+			if set[n] {
+				found = true
+			}
+		})
+		return found
+	}
+	w := &astWalker{}
+	w.visitS = func(s Stmt) bool {
+		switch st := s.(type) {
+		case *LetStmt:
+			if st.Name == counter.Name || boundVars[st.Name] {
+				bad = true
+			}
+		case *LetTupleStmt:
+			for _, n := range st.Names {
+				if n == counter.Name || boundVars[n] {
+					bad = true
+				}
+			}
+		case *ForStmt:
+			if st.Var == counter.Name || boundVars[st.Var] {
+				bad = true
+			}
+		case *FnDecl:
+			if st.Name == counter.Name || boundVars[st.Name] {
+				bad = true
+			}
+		case *TryStmt:
+			if st.CatchVar == counter.Name || boundVars[st.CatchVar] {
+				bad = true
+			}
+		}
+		return !bad
+	}
+	w.visitE = func(e Expr) bool {
+		switch ex := e.(type) {
+		case *AssignExpr:
+			root := placeRootName(ex.Target)
+			if root == counter.Name {
+				st, ok := v.counterStep(ex, counter.Name, true)
+				if !ok {
+					st, ok = v.counterStep(ex, counter.Name, false)
+				}
+				if ok {
+					steps++
+					stepVal = st
+				} else {
+					bad = true
+				}
+			} else if boundVars[root] {
+				bad = true
+			}
+		case *UnaryExpr:
+			if ex.Op == "&mut" {
+				root := placeRootName(ex.Expr)
+				if root == counter.Name || boundVars[root] {
+					bad = true
+				}
+			}
+		case *CallExpr:
+			if v.pureBuiltinCall(ex) {
+				break
+			}
+			if fv, ok := ex.Fn.(*VarExpr); ok && fv.Name == "print" && v.isBuiltin("print") {
+				break
+			}
+			if fe, ok := ex.Fn.(*FieldExpr); ok {
+				r := placeRootName(fe.Obj)
+				if boundVars[r] || r == counter.Name {
+					bad = true
+				}
+			}
+			for _, a := range ex.Args {
+				if mentionsAny(a, boundVars) {
+					bad = true
+				}
+				names := map[string]bool{counter.Name: true}
+				if mentionsAny(a, names) {
+					bad = true
+				}
+			}
+		case *SpawnExpr:
+			bad = true
+		}
+		return !bad
+	}
+	w.stmts(d.Body)
+	if bad || steps != 1 || (stepVal != 1 && stepVal != -1) {
+		return nil, nil, 0, false
+	}
+	return counter, bound, stepVal, true
 }
 
 // counterStep reports whether assignment ae advances counter name by
@@ -2054,6 +2226,9 @@ func (v *staticVerifier) pureVal(e Expr, env *vEnv) aval {
 			return v.arith(ex.Op, v.pureVal(ex.Left, env), v.pureVal(ex.Right, env))
 		}
 	case *CallExpr:
+		if n, ok := v.fixedLenCall(ex); ok {
+			return avConst(n)
+		}
 		if n, ok := v.lenTarget(ex); ok {
 			if v.trackLen(env, n) {
 				return aval{r: env.get(lenTerm(n)), sym: lenTerm(n)}
@@ -2278,6 +2453,8 @@ func (v *staticVerifier) index(ix *IndexExpr, env *vEnv, _ bool) {
 		lenV = avRange(itv{0, vPosInf})
 	}
 	proven := known && env.bounds(idx).lo >= 0 && env.proveLE(idx, lenV, 1)
+	if v.rec && !proven {
+	}
 	if v.rec {
 		if v.boundsExplain[ix] == nil {
 			objText := objName
@@ -2377,6 +2554,9 @@ func (v *staticVerifier) lenOf(e Expr, env *vEnv) (aval, bool) {
 		return avConst(int64(len(ex.Elems))), true
 	case *VarExpr:
 		v.expr(ex, env) // shares it
+		if vt := v.typeOf(ex); vt != nil && vt.Kind == "fixedarray" {
+			return avConst(int64(vt.Len)), false
+		}
 		if k := contKind(v.typeOf(ex)); (k == 'l' || k == 'a') && v.trackLen(env, ex.Name) {
 			lt := lenTerm(ex.Name)
 			return aval{r: env.get(lt), sym: lt}, false
@@ -2534,8 +2714,50 @@ var lenPreserving = map[string]bool{
 	"sorted": true, "reverse": true, "sort": true, "slice": true, "to_list": true, "is_empty": true,
 }
 
+// fixedLenCall returns the compile-time length when ce is len(x) /
+// x.len() over a fixed-array-typed variable.
+func (v *staticVerifier) fixedLenCall(ce *CallExpr) (int64, bool) {
+	var target Expr
+	if fv, ok := ce.Fn.(*VarExpr); ok && fv.Name == "len" && len(ce.Args) == 1 {
+		target = ce.Args[0]
+	} else if fe, ok := ce.Fn.(*FieldExpr); ok && fe.Name == "len" && len(ce.Args) == 0 {
+		target = fe.Obj
+	}
+	if tv, ok := target.(*VarExpr); ok {
+		if t := v.typeOf(tv); t != nil && t.Kind == "fixedarray" {
+			return int64(t.Len), true
+		}
+		// Fallback for passes where this VarExpr node has no recorded
+		// type (e.g. method receivers in cloned/speculative passes):
+		// use the length only when every recorded type for this name
+		// agrees on one fixed length.
+		if v.chk != nil && v.chk.exprT != nil {
+			length, seen, conflict := int64(-1), false, false
+			for e, t := range v.chk.exprT {
+				ve, isVar := e.(*VarExpr)
+				if !isVar || ve.Name != tv.Name || t == nil || t.Kind != "fixedarray" {
+					continue
+				}
+				if !seen {
+					length, seen = int64(t.Len), true
+				} else if int64(t.Len) != length {
+					conflict = true
+					break
+				}
+			}
+			if seen && !conflict {
+				return length, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func (v *staticVerifier) call(ce *CallExpr, env *vEnv) aval {
 	v.notePure(ce)
+	if n, ok := v.fixedLenCall(ce); ok {
+		return avConst(n)
+	}
 	// len(x) / x.len()
 	if n, ok := v.lenTarget(ce); ok {
 		if v.trackLen(env, n) {
@@ -2936,7 +3158,7 @@ func (v *staticVerifier) contractSubEnv(ce *CallExpr, decl *FnDecl, args []aval,
 // callee body assigns are skipped, because the callee may have
 // changed what they denote between entry and return. The returned
 // value is a plain interval (no symbolic term leaks into the caller
-//env), tagged with src = the callee for explanations. avTop when
+// env), tagged with src = the callee for explanations. avTop when
 // nothing sound can be derived.
 func (v *staticVerifier) ensuresResult(ce *CallExpr, decl *FnDecl, args []aval, env *vEnv) aval {
 	if decl == nil || decl.Body == nil || decl.Extern || decl.Memo ||

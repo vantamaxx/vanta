@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -8825,6 +8826,90 @@ func compileOptBinaryWithOpts(src, file, binPath string, debugInfo bool) error {
 	return compileOptArtifact(src, file, binPath, optBuildOpts{Debug: debugInfo})
 }
 
+// optOpenSSL is the result of probing for a usable OpenSSL (headers + libs).
+type optOpenSSL struct {
+	have    bool
+	cflags  []string // -DVRT_HAVE_OPENSSL plus any -I flags
+	ldflags []string // -L/-l flags for -lssl -lcrypto
+}
+
+var (
+	optSSLProbeMu    sync.Mutex
+	optSSLProbeCache = map[string]optOpenSSL{}
+)
+
+// optProbeOpenSSL compiles+links a tiny OpenSSL client snippet with cc and
+// reports the flags that worked: first the default search paths, then
+// pkg-config's, then well-known prefixes (/opt/homebrew, /usr/local, /usr).
+// Results are cached per compiler. VANTA_OPT_NO_OPENSSL forces "unavailable".
+func optProbeOpenSSL(cc string) optOpenSSL {
+	if os.Getenv("VANTA_OPT_NO_OPENSSL") != "" {
+		return optOpenSSL{}
+	}
+	optSSLProbeMu.Lock()
+	defer optSSLProbeMu.Unlock()
+	if v, ok := optSSLProbeCache[cc]; ok {
+		return v
+	}
+	res := optProbeOpenSSLUncached(cc)
+	optSSLProbeCache[cc] = res
+	return res
+}
+
+func optProbeOpenSSLUncached(cc string) optOpenSSL {
+	const snippet = "#include <openssl/ssl.h>\nint main(void) { SSL_CTX* c = SSL_CTX_new(TLS_client_method()); (void)c; return 0; }\n"
+	dir, err := os.MkdirTemp("", "vanta-ssl-*")
+	if err != nil {
+		return optOpenSSL{}
+	}
+	defer os.RemoveAll(dir)
+	src := filepath.Join(dir, "probe.c")
+	exe := filepath.Join(dir, "probe")
+	if err := os.WriteFile(src, []byte(snippet), 0644); err != nil {
+		return optOpenSSL{}
+	}
+	try := func(extra []string) bool {
+		args := append([]string{"-std=c11"}, extra...)
+		args = append(args, "-o", exe, src, "-lssl", "-lcrypto")
+		return exec.Command(cc, args...).Run() == nil
+	}
+	mk := func(cflags, ldflags []string) optOpenSSL {
+		return optOpenSSL{have: true,
+			cflags:  append([]string{"-DVRT_HAVE_OPENSSL"}, cflags...),
+			ldflags: append(append([]string{}, ldflags...), "-lssl", "-lcrypto")}
+	}
+	if try(nil) {
+		return mk(nil, nil)
+	}
+	if pc, err := exec.LookPath("pkg-config"); err == nil {
+		if out, err := exec.Command(pc, "--cflags", "--libs", "openssl").Output(); err == nil {
+			var cflags, ldflags []string
+			for _, f := range strings.Fields(string(out)) {
+				switch {
+				case strings.HasPrefix(f, "-I"):
+					cflags = append(cflags, f)
+				case strings.HasPrefix(f, "-L"), strings.HasPrefix(f, "-l"):
+					ldflags = append(ldflags, f)
+				}
+			}
+			if try(append(append([]string{}, cflags...), ldflags...)) {
+				return mk(cflags, ldflags)
+			}
+		}
+	}
+	for _, p := range []string{"/opt/homebrew", "/usr/local", "/usr"} {
+		if _, err := os.Stat(filepath.Join(p, "include", "openssl", "ssl.h")); err != nil {
+			continue
+		}
+		cflags := []string{"-I" + filepath.Join(p, "include")}
+		ldflags := []string{"-L" + filepath.Join(p, "lib")}
+		if try(append(append([]string{}, cflags...), ldflags...)) {
+			return mk(cflags, ldflags)
+		}
+	}
+	return optOpenSSL{}
+}
+
 // compileOptArtifact builds an executable, C-ABI static/shared library (+ .h header),
 // or zero-libc freestanding object file (+ .h header) via Clang/LLVM.
 func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
@@ -8905,6 +8990,15 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		hdrPath := strings.TrimSuffix(outPath, filepath.Ext(outPath)) + ".h"
 		return os.WriteFile(hdrPath, []byte(hdrSrc), 0644)
 	}
+	// Executable builds link OpenSSL when the probe finds it, so https works;
+	// lib/freestanding builds keep the runtime's "TLS unavailable" error.
+	ccCFlags, ccLDFlags := ffiCFlags, ffiLDFlags
+	if strings.Contains(cSrc, "static VHttpResp* vrt_http_do") {
+		if ssl := optProbeOpenSSL(cc); ssl.have {
+			ccCFlags = append(append([]string{}, ffiCFlags...), ssl.cflags...)
+			ccLDFlags = append(append([]string{}, ffiLDFlags...), ssl.ldflags...)
+		}
+	}
 	var args []string
 	if opts.Debug {
 		args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
@@ -8914,7 +9008,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	if os.Getenv("VANTA_OPT_TSAN") != "" {
 		args = optTSanArgs(outPath, cFile)
 	}
-	cmd := exec.Command(cc, optCCArgs(args, ffiCFlags, ffiLDFlags, true)...)
+	cmd := exec.Command(cc, optCCArgs(args, ccCFlags, ccLDFlags, true)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		// Retry without native arch flag for portable compilers
@@ -8924,7 +9018,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		} else {
 			fallback = []string{"-O3", "-std=c11", "-fwrapv", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
 		}
-		cmd2 := exec.Command(cc, optCCArgs(fallback, ffiCFlags, ffiLDFlags, true)...)
+		cmd2 := exec.Command(cc, optCCArgs(fallback, ccCFlags, ccLDFlags, true)...)
 		out2, err2 := cmd2.CombinedOutput()
 		if err2 != nil {
 			return fmt.Errorf("C compilation failed:\n%s\n%s", string(out), string(out2))

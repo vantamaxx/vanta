@@ -6,12 +6,14 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -774,8 +776,21 @@ c.close()
 	}
 }
 
-// http.get against https is reported as unsupported by --opt (no TLS).
-func TestOptSysHTTPSUnsupported(t *testing.T) {
+// sysOptOpenSSL reports whether the --opt probe found OpenSSL for cc.
+func sysOptOpenSSL() bool {
+	cc, err := exec.LookPath("clang")
+	if err != nil {
+		cc, _ = exec.LookPath("cc")
+	}
+	if cc == "" {
+		return false
+	}
+	return optProbeOpenSSL(cc).have
+}
+
+// https to a refused port fails at the TCP dial stage, like the interpreter;
+// without OpenSSL the build keeps the "TLS unavailable" error instead.
+func TestOptSysHTTPSRefused(t *testing.T) {
 	if !sysHaveCC() {
 		t.Skip("no C compiler in PATH")
 	}
@@ -787,8 +802,73 @@ try {
     print(e)
 }
 `, nil)
-	if code != 0 || got != "http request failed: Get \"https://127.0.0.1:1/\": https is not supported by the --opt backend (TLS unavailable)\n" {
-		t.Fatalf("got %q (exit %d)", got, code)
+	want := "http request failed: Get \"https://127.0.0.1:1/\": https is not supported by the --opt backend (TLS unavailable)\n"
+	if sysOptOpenSSL() {
+		want = "http request failed: Get \"https://127.0.0.1:1/\": dial tcp 127.0.0.1:1: connect: connection refused\n"
+	}
+	if code != 0 || got != want {
+		t.Fatalf("got %q (exit %d), want %q", got, code, want)
+	}
+}
+
+// https GET/POST against a local TLS server: with the server cert trusted via
+// SSL_CERT_FILE (honored by both Go and OpenSSL) the fetch succeeds; without
+// trust it fails with Go's unknown-authority message.
+func TestOptSysHTTPSLocalServer(t *testing.T) {
+	if !sysHaveCC() {
+		t.Skip("no C compiler in PATH")
+	}
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+		}
+		fmt.Fprintf(w, "hello https:%s", b)
+	}))
+	defer ts.Close()
+
+	url := ts.URL + "/"
+	src := fmt.Sprintf(`
+import "http"
+try {
+    let g = http.get(%q)
+    print(g.status, g.body)
+    let p = http.post(%q, "ping")
+    print(p.status, p.body)
+} catch e {
+    print(e)
+}
+`, url, url)
+
+	if !sysOptOpenSSL() {
+		got, _, code := sysRunOpt(t, src, nil)
+		want := fmt.Sprintf("http request failed: Get %q: https is not supported by the --opt backend (TLS unavailable)\n", url)
+		if code != 0 || got != want {
+			t.Fatalf("no-OpenSSL: got %q (exit %d), want %q", got, code, want)
+		}
+		return
+	}
+
+	// Trusted: SSL_CERT_FILE points at the (self-signed) server cert.
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw})
+	certFile := filepath.Join(t.TempDir(), "cert.pem")
+	if err := os.WriteFile(certFile, pemBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, stderr, code := sysRunOpt(t, src, []string{"SSL_CERT_FILE=" + certFile})
+	if code != 0 || got != "200 hello https:\n201 hello https:ping\n" {
+		t.Fatalf("trusted https: got %q (exit %d, stderr %q)", got, code, stderr)
+	}
+
+	// Untrusted: an empty cert file leaves the pool empty.
+	emptyFile := filepath.Join(t.TempDir(), "empty.pem")
+	if err := os.WriteFile(emptyFile, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, _, code = sysRunOpt(t, src, []string{"SSL_CERT_FILE=" + emptyFile})
+	want := fmt.Sprintf("http request failed: Get %q: tls: failed to verify certificate: x509: certificate signed by unknown authority\n", url)
+	if code != 0 || got != want {
+		t.Fatalf("untrusted https: got %q (exit %d), want %q", got, code, want)
 	}
 }
 

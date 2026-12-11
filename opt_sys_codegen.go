@@ -170,9 +170,346 @@ func (g *optCodegen) sysRuntimeC() string {
 	}
 	if g.sys.mods["net"] || g.sys.mods["http"] || g.sys.mods["proc"] {
 		b.WriteString(optNetRuntime())
+		b.WriteString(optTLSRuntimeC())
 	}
 	return b.String()
 }
+
+// optTLSRuntimeC is the OpenSSL client behind https in --opt. It is spliced
+// after the net runtime (whose VRtBuf / vrt_wait_fd it uses) and compiles to
+// nothing unless the build defined VRT_HAVE_OPENSSL (see optProbeOpenSSL in
+// opt_codegen.go); without OpenSSL, https keeps its "TLS unavailable" error.
+// Error texts mirror Go's net/http + crypto/tls where feasible.
+func optTLSRuntimeC() string { return optRtTLSC }
+
+const optRtTLSC = `
+// ---- HTTPS client (OpenSSL; only when VRT_HAVE_OPENSSL) ----
+#ifdef VRT_HAVE_OPENSSL
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+static SSL_CTX* vrt_tls_ctx_g = NULL;
+static pthread_once_t vrt_tls_once = PTHREAD_ONCE_INIT;
+// The leaf cert is captured through the verify callback: after a handshake
+// aborted for a verification failure, SSL_get1_peer_certificate returns NULL.
+typedef struct { X509* leaf; } VRTlsCapture;
+static int vrt_tls_ex_idx = -1;
+static void vrt_tls_ex_free(void* parent, void* ptr, CRYPTO_EX_DATA* ad, int idx, long argl, void* argp) {
+    (void)parent; (void)ad; (void)idx; (void)argl; (void)argp;
+    VRTlsCapture* cap = (VRTlsCapture*)ptr;
+    if (cap) {
+        if (cap->leaf) X509_free(cap->leaf);
+        free(cap);
+    }
+}
+static int vrt_tls_verify_cb(int pre_ok, X509_STORE_CTX* ctx) {
+    SSL* ssl = (SSL*)X509_STORE_CTX_get_ex_data(ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+    if (ssl && vrt_tls_ex_idx >= 0 && X509_STORE_CTX_get_error_depth(ctx) == 0) {
+        VRTlsCapture* cap = (VRTlsCapture*)SSL_get_ex_data(ssl, vrt_tls_ex_idx);
+        X509* c = X509_STORE_CTX_get_current_cert(ctx);
+        if (cap && c && !cap->leaf) {
+            cap->leaf = c;
+            X509_up_ref(c);
+        }
+    }
+    return pre_ok;
+}
+static X509* vrt_tls_captured_leaf(SSL* ssl) {
+    if (vrt_tls_ex_idx < 0) return NULL;
+    VRTlsCapture* cap = (VRTlsCapture*)SSL_get_ex_data(ssl, vrt_tls_ex_idx);
+    return cap ? cap->leaf : NULL;
+}
+static void vrt_tls_init_ctx(void) {
+    vrt_tls_ex_idx = SSL_get_ex_new_index(0, NULL, NULL, NULL, vrt_tls_ex_free);
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return;
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, vrt_tls_verify_cb);
+    SSL_CTX_set_default_verify_paths(ctx);
+#ifdef TLS1_2_VERSION
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+#endif
+    vrt_tls_ctx_g = ctx;
+}
+static SSL_CTX* vrt_tls_ctx(void) {
+    pthread_once(&vrt_tls_once, vrt_tls_init_ctx);
+    return vrt_tls_ctx_g;
+}
+
+static bool vrt_tls_is_ip(const char* h) {
+    unsigned char b[16];
+    return inet_pton(AF_INET, h, b) == 1 || inet_pton(AF_INET6, h, b) == 1;
+}
+
+// Pop the oldest OpenSSL error and append Go-style text for it.
+static void vrt_tls_format_error(VRtBuf* out) {
+    unsigned long er = ERR_get_error();
+    const char* r = er ? ERR_reason_error_string(er) : NULL;
+    if (!r) r = "";
+    if (strstr(r, "http request") || strstr(r, "wrong version") || strstr(r, "record layer failure") ||
+        strstr(r, "packet length too long") || strstr(r, "invalid record") || strstr(r, "bad record type") ||
+        strstr(r, "unexpected record")) {
+        vrt_buf_str(out, "tls: first record does not look like a TLS handshake");
+    } else if (strstr(r, "alert")) {
+        if (strstr(r, "protocol version")) vrt_buf_str(out, "remote error: tls: protocol version not supported");
+        else if (strstr(r, "unknown ca")) vrt_buf_str(out, "remote error: tls: unknown certificate authority");
+        else if (strstr(r, "access denied")) vrt_buf_str(out, "remote error: tls: access denied");
+        else if (strstr(r, "internal error")) vrt_buf_str(out, "remote error: tls: internal error");
+        else if (strstr(r, "decode error")) vrt_buf_str(out, "remote error: tls: decode error");
+        else if (strstr(r, "decrypt")) vrt_buf_str(out, "remote error: tls: bad record MAC");
+        else vrt_buf_str(out, "remote error: tls: handshake failure");
+    } else if (strstr(r, "unsupported protocol") || strstr(r, "no protocols available")) {
+        vrt_buf_str(out, "tls: server selected unsupported protocol version");
+    } else {
+        vrt_buf_str(out, "tls: handshake failure");
+    }
+    while (ERR_get_error()) { /* drain */ }
+}
+
+static void vrt_tls_fmt_time(const ASN1_TIME* t, char* out, size_t n) {
+    out[0] = 0;
+    if (!t) return;
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+    struct tm tmv;
+    if (ASN1_TIME_to_tm(t, &tmv)) {
+        strftime(out, n, "%Y-%m-%dT%H:%M:%SZ", &tmv);
+        return;
+    }
+#endif
+    BIO* bio = BIO_new(BIO_s_mem());
+    if (!bio) return;
+    if (ASN1_TIME_print(bio, t) == 1) {
+        char* p = NULL;
+        long len = BIO_get_mem_data(bio, &p);
+        if (len > 0 && (size_t)len < n) { memcpy(out, p, (size_t)len); out[len] = 0; }
+    }
+    BIO_free(bio);
+}
+static void vrt_tls_now(char* out, size_t n) {
+    time_t now = time(NULL);
+    struct tm g;
+    gmtime_r(&now, &g);
+    strftime(out, n, "%Y-%m-%dT%H:%M:%SZ", &g);
+}
+
+// Go's wildcard rule: "*.example.com" matches "foo.example.com" only.
+static bool vrt_tls_wild_match(const char* pat, const char* host) {
+    if (pat[0] != '*' || pat[1] != '.') return strcmp(pat, host) == 0;
+    const char* suffix = pat + 1; // ".example.com"
+    size_t hl = strlen(host), sl = strlen(suffix);
+    if (hl <= sl) return false;
+    if (strcmp(host + hl - sl, suffix) != 0) return false;
+    // exactly one label before the suffix
+    return memchr(host, '.', hl - sl) == NULL;
+}
+
+static X509* vrt_tls_peer_cert(SSL* ssl) {
+    X509* c = vrt_tls_captured_leaf(ssl);
+    if (c) { X509_up_ref(c); return c; }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    return SSL_get1_peer_certificate(ssl);
+#else
+    return SSL_get_peer_certificate(ssl);
+#endif
+}
+
+// Append "tls: failed to verify certificate: x509: ..." for verify result vfy.
+static void vrt_tls_cert_error(SSL* ssl, const char* hostname, long vfy, VRtBuf* err) {
+    vrt_buf_str(err, "tls: failed to verify certificate: ");
+    X509* cert = vrt_tls_peer_cert(ssl);
+    if (vfy == X509_V_ERR_CERT_HAS_EXPIRED && cert) {
+        char now[32], after[64];
+        vrt_tls_now(now, sizeof now);
+        vrt_tls_fmt_time(X509_getm_notAfter(cert), after, sizeof after);
+        vrt_buf_fmt(err, "x509: certificate has expired or is not yet valid: current time %s is after %s", now, after);
+    } else if (vfy == X509_V_ERR_CERT_NOT_YET_VALID && cert) {
+        char now[32], before[64];
+        vrt_tls_now(now, sizeof now);
+        vrt_tls_fmt_time(X509_getm_notBefore(cert), before, sizeof before);
+        vrt_buf_fmt(err, "x509: certificate has expired or is not yet valid: current time %s is before %s", now, before);
+    } else if (cert && (vfy == X509_V_ERR_HOSTNAME_MISMATCH
+#ifdef X509_V_ERR_IP_ADDRESS_MISMATCH
+                         || vfy == X509_V_ERR_IP_ADDRESS_MISMATCH
+#endif
+                         )) {
+        VRtBuf dns = {0}, ips = {0};
+        int ndns = 0, nips = 0;
+        GENERAL_NAMES* sans = (GENERAL_NAMES*)X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+        if (sans) {
+            int cnt = sk_GENERAL_NAME_num(sans);
+            for (int i = 0; i < cnt; i++) {
+                GENERAL_NAME* gn = sk_GENERAL_NAME_value(sans, i);
+                if (gn->type == GEN_DNS) {
+                    const unsigned char* d = ASN1_STRING_get0_data(gn->d.dNSName);
+                    int ln = ASN1_STRING_length(gn->d.dNSName);
+                    if (ln > 0) { if (ndns++) vrt_buf_str(&dns, ", "); vrt_buf_add(&dns, d, ln); }
+                } else if (gn->type == GEN_IPADD) {
+                    const unsigned char* d = ASN1_STRING_get0_data(gn->d.ip);
+                    int ln = ASN1_STRING_length(gn->d.ip);
+                    char ipb[INET6_ADDRSTRLEN];
+                    const char* s = NULL;
+                    if (ln == 4) s = inet_ntop(AF_INET, d, ipb, sizeof ipb);
+                    else if (ln == 16) s = inet_ntop(AF_INET6, d, ipb, sizeof ipb);
+                    if (s) { if (nips++) vrt_buf_str(&ips, ", "); vrt_buf_str(&ips, s); }
+                }
+            }
+            sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+        }
+        if (vrt_tls_is_ip(hostname)) {
+            if (nips == 0) vrt_buf_fmt(err, "x509: cannot validate certificate for %s because it doesn't contain any IP SANs", hostname);
+            else vrt_buf_fmt(err, "x509: certificate is valid for %.*s, not %s", (int)ips.n, ips.p ? ips.p : "", hostname);
+        } else if (ndns > 0) {
+            vrt_buf_fmt(err, "x509: certificate is valid for %.*s, not %s", (int)dns.n, dns.p ? dns.p : "", hostname);
+        } else {
+            char cn[256];
+            int cnlen = X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName, cn, sizeof cn);
+            if (cnlen <= 0) {
+                vrt_buf_fmt(err, "x509: certificate is not valid for any names, but wanted to match %s", hostname);
+            } else if (vrt_tls_wild_match(cn, hostname)) {
+                vrt_buf_str(err, "x509: certificate relies on legacy Common Name field, use SANs instead");
+            } else {
+                vrt_buf_fmt(err, "x509: certificate is valid for %s, not %s", cn, hostname);
+            }
+        }
+        vrt_buf_free(&dns);
+        vrt_buf_free(&ips);
+    } else {
+        vrt_buf_str(err, "x509: certificate signed by unknown authority");
+    }
+    if (cert) X509_free(cert);
+}
+
+// TLS handshake on a connected fd. Returns the SSL* (BIO_NOCLOSE: caller still
+// owns and closes fd; free with SSL_free) or NULL with err filled (Go-style,
+// without the op/url prefix). *timed_out is set when the deadline passed.
+static SSL* vrt_tls_handshake(int fd, const char* hostname, const char* addr, int64_t deadline, VRtBuf* err, bool* timed_out) {
+    if (timed_out) *timed_out = false;
+    SSL_CTX* ctx = vrt_tls_ctx();
+    if (!ctx) { vrt_buf_str(err, "tls: handshake failure"); return NULL; }
+    SSL* ssl = SSL_new(ctx);
+    if (!ssl) { vrt_buf_str(err, "tls: handshake failure"); return NULL; }
+    BIO* bio = BIO_new_socket(fd, BIO_NOCLOSE);
+    SSL_set_bio(ssl, bio, bio);
+    if (vrt_tls_ex_idx >= 0) {
+        VRTlsCapture* cap = (VRTlsCapture*)calloc(1, sizeof(VRTlsCapture));
+        if (cap) SSL_set_ex_data(ssl, vrt_tls_ex_idx, cap);
+    }
+    if (!vrt_tls_is_ip(hostname)) SSL_set_tlsext_host_name(ssl, hostname);
+    {
+        X509_VERIFY_PARAM* param = SSL_get0_param(ssl);
+        if (param) {
+#ifdef X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS
+            X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+#endif
+            if (vrt_tls_is_ip(hostname)) {
+                unsigned char ipb[16];
+                int iplen = 0;
+                if (inet_pton(AF_INET, hostname, ipb) == 1) iplen = 4;
+                else if (inet_pton(AF_INET6, hostname, ipb) == 1) iplen = 16;
+                if (iplen) X509_VERIFY_PARAM_set1_ip(param, ipb, (size_t)iplen);
+            } else {
+                X509_VERIFY_PARAM_set1_host(param, hostname, 0);
+            }
+        }
+    }
+    {
+        static const unsigned char alpn[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+        SSL_set_alpn_protos(ssl, alpn, (unsigned)sizeof alpn);
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int rr = 0, serr = 0;
+    for (;;) {
+        ERR_clear_error();
+        rr = SSL_connect(ssl);
+        if (rr == 1) break;
+        serr = SSL_get_error(ssl, rr);
+        if (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE) {
+            int w = vrt_wait_fd(fd, serr == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline);
+            if (w == 0) { if (timed_out) *timed_out = true; break; }
+            if (w < 0 && errno != EINTR) { serr = SSL_ERROR_SYSCALL; break; }
+            continue;
+        }
+        break;
+    }
+    if (fl >= 0) fcntl(fd, F_SETFL, fl);
+    if (timed_out && *timed_out) { SSL_free(ssl); return NULL; }
+    long vfy = SSL_get_verify_result(ssl);
+    if (vfy != X509_V_OK) {
+        vrt_tls_cert_error(ssl, hostname, vfy, err);
+        SSL_free(ssl);
+        return NULL;
+    }
+    if (rr != 1) {
+        if (serr == SSL_ERROR_ZERO_RETURN) {
+            vrt_buf_str(err, "EOF");
+        } else if (serr == SSL_ERROR_SYSCALL) {
+            if (ERR_peek_error() == 0 && rr == 0) {
+                vrt_buf_str(err, "EOF");
+            } else if (errno != 0) {
+                vrt_buf_fmt(err, "read tcp ->%s: read: ", addr);
+                vrt_buf_errno(err, errno);
+                ERR_clear_error();
+            } else {
+                vrt_buf_str(err, "EOF");
+            }
+        } else {
+            vrt_tls_format_error(err);
+        }
+        SSL_free(ssl);
+        return NULL;
+    }
+    return ssl;
+}
+
+// Write all bytes over TLS. Returns 0, an errno, or -1 on a TLS error.
+static int vrt_tls_write_all(SSL* ssl, const char* p, int64_t n) {
+    while (n > 0) {
+        int chunk = n > (1 << 20) ? (1 << 20) : (int)n;
+        ERR_clear_error();
+        int w = SSL_write(ssl, p, chunk);
+        if (w > 0) { p += w; n -= w; continue; }
+        int e = SSL_get_error(ssl, w);
+        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) continue;
+        if (e == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        if (e == SSL_ERROR_SYSCALL) return errno ? errno : EIO;
+        ERR_clear_error();
+        return -1;
+    }
+    return 0;
+}
+
+// Read some decrypted bytes. Returns 1 data (*out_n), 0 EOF, -1 timeout,
+// -2 syscall error (*err_out = errno), -3 TLS error (errbuf filled).
+static int vrt_tls_read_some(SSL* ssl, int fd, int64_t deadline, char* buf, int64_t cap, ssize_t* out_n, int* err_out, VRtBuf* errbuf) {
+    for (;;) {
+        if (!SSL_has_pending(ssl) && deadline > 0) {
+            int w = vrt_wait_fd(fd, POLLIN, deadline);
+            if (w == 0) return -1;
+            if (w < 0) { *err_out = errno; return -2; }
+        }
+        ERR_clear_error();
+        int n = SSL_read(ssl, buf, (int)cap);
+        if (n > 0) { *out_n = n; return 1; }
+        int e = SSL_get_error(ssl, n);
+        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+            int w = vrt_wait_fd(fd, e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline);
+            if (w == 0) return -1;
+            if (w < 0 && errno != EINTR) { *err_out = errno; return -2; }
+            continue;
+        }
+        if (e == SSL_ERROR_ZERO_RETURN) return 0;
+        if (e == SSL_ERROR_SYSCALL) {
+            if (n == 0) return 0;
+            if (errno == EINTR) continue;
+            *err_out = errno;
+            return -2;
+        }
+        vrt_tls_format_error(errbuf);
+        return -3;
+    }
+}
+#endif
+`
 
 func (g *optCodegen) sysModOf(e Expr) string {
 	if g.sys == nil {

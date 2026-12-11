@@ -54,6 +54,10 @@ const optRtNetC = `// ---- net / http / proc runtime (POSIX sockets, pthreads, p
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#ifdef VRT_HAVE_OPENSSL
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#endif
 extern char** environ;
 
 // Global interpreter lock: taken by the main thread when the first HTTP server
@@ -118,6 +122,13 @@ static void vrt_buf_fmt(VRtBuf* b, const char* fmt, ...) {
     free(big);
 }
 static void vrt_buf_free(VRtBuf* b) { free(b->p); b->p = NULL; b->n = b->cap = 0; }
+
+#ifdef VRT_HAVE_OPENSSL
+// Defined in the TLS chunk spliced after this runtime (opt_sys_codegen.go).
+static SSL* vrt_tls_handshake(int fd, const char* hostname, const char* addr, int64_t deadline, VRtBuf* err, bool* timed_out);
+static int vrt_tls_write_all(SSL* ssl, const char* p, int64_t n);
+static int vrt_tls_read_some(SSL* ssl, int fd, int64_t deadline, char* buf, int64_t cap, ssize_t* out_n, int* err_out, VRtBuf* errbuf);
+#endif
 
 // Copy heap bytes into a Vanta string (caller holds the GIL, if any).
 static VStr vrt_arena_str(const char* s, int64_t n) {
@@ -719,11 +730,15 @@ static void vrt_hdrs_write(VRtBuf* out, const VRtHdrs* h, const char* const* exc
 // ---- HTTP: buffered reader with deadline ----
 typedef struct {
     int fd;
+#ifdef VRT_HAVE_OPENSSL
+    SSL* ssl;           // non-NULL for https client reads
+#endif
     char* buf;
     int64_t len, pos, cap;
     int64_t deadline;   // ms; 0 = none
     bool timeout, eof, failed;
     int err;
+    char tls_err[512];  // TLS record error text, when the failure was not an errno
 } VRtRd;
 
 static bool vrt_rd_fill(VRtRd* r) {
@@ -739,6 +754,24 @@ static bool vrt_rd_fill(VRtRd* r) {
             if (!r->buf) vrt_die("out of memory");
         }
     }
+#ifdef VRT_HAVE_OPENSSL
+    if (r->ssl) {
+        ssize_t got = 0;
+        int se = 0;
+        VRtBuf te = {0};
+        int rc = vrt_tls_read_some(r->ssl, r->fd, r->deadline, r->buf + r->len, r->cap - r->len, &got, &se, &te);
+        if (rc == 1) { r->len += got; return true; }
+        if (rc == 0) r->eof = true;
+        else if (rc == -1) { r->timeout = true; r->failed = true; }
+        else if (rc == -2) { r->err = se; r->failed = true; }
+        else {
+            r->failed = true;
+            if (te.p) snprintf(r->tls_err, sizeof r->tls_err, "%s", te.p);
+        }
+        vrt_buf_free(&te);
+        return false;
+    }
+#endif
     if (r->deadline > 0) {
         int w = vrt_wait_fd(r->fd, POLLIN, r->deadline);
         if (w == 0) { r->timeout = true; r->failed = true; return false; }
@@ -2101,7 +2134,8 @@ static int vrt_http_exchange(const VRtURL* u, const char* method, const char* bo
                              const VRtHdrs* uh, int64_t deadline, VRtResp* resp, VRtBuf* err, bool* body_err) {
     *body_err = false;
     char addr[600];
-    const char* port = u->port && u->port[0] ? u->port : "80";
+    bool is_tls = strcmp(u->scheme, "https") == 0;
+    const char* port = u->port && u->port[0] ? u->port : (is_tls ? "443" : "80");
     if (strchr(u->hostname, ':')) snprintf(addr, sizeof addr, "[%s]:%s", u->hostname, port);
     else snprintf(addr, sizeof addr, "%s:%s", u->hostname, port);
     bool to = false;
@@ -2113,6 +2147,23 @@ static int vrt_http_exchange(const VRtURL* u, const char* method, const char* bo
         vrt_buf_free(&derr);
         return 1;
     }
+#ifdef VRT_HAVE_OPENSSL
+    SSL* ssl = NULL;
+    if (is_tls) {
+        bool tto = false;
+        ssl = vrt_tls_handshake(fd, u->hostname, addr, deadline, err, &tto);
+        if (!ssl) {
+            if (tto) {
+                vrt_buf_free(err);
+                vrt_buf_str(err, "context deadline exceeded (Client.Timeout exceeded while awaiting headers)");
+            }
+            close(fd);
+            return 1;
+        }
+    }
+#else
+    (void)is_tls;
+#endif
     VRtBuf rq = {0};
     vrt_buf_fmt(&rq, "%s %s%s%s%s HTTP/1.1\r\nHost: %s\r\n", method, u->path[0] ? "" : "/", u->path, u->query ? "?" : "", u->query ? u->query : "", u->host);
     const char* ua = vrt_hdrs_get(uh, "User-Agent");
@@ -2125,12 +2176,20 @@ static int vrt_http_exchange(const VRtURL* u, const char* method, const char* bo
     if (gz) vrt_buf_str(&rq, "Accept-Encoding: gzip\r\n");
     vrt_buf_add(&rq, "\r\n", 2);
     if (has_body) vrt_buf_add(&rq, body, blen);
-    int se = vrt_send_all(fd, rq.p, rq.n);
+    int se;
+#ifdef VRT_HAVE_OPENSSL
+    se = ssl ? vrt_tls_write_all(ssl, rq.p, rq.n) : vrt_send_all(fd, rq.p, rq.n);
+#else
+    se = vrt_send_all(fd, rq.p, rq.n);
+#endif
     vrt_buf_free(&rq);
     (void)se;  // a failed write surfaces as a read error below, like Go
     VRtRd rd;
     memset(&rd, 0, sizeof rd);
     rd.fd = fd;
+#ifdef VRT_HAVE_OPENSSL
+    rd.ssl = ssl;
+#endif
     rd.deadline = deadline;
     VRtBuf line = {0};
     int rc = 0;
@@ -2139,6 +2198,7 @@ static int vrt_http_exchange(const VRtURL* u, const char* method, const char* bo
             if (rd.timeout) vrt_buf_str(err, "context deadline exceeded (Client.Timeout exceeded while awaiting headers)");
             else if (rd.eof && line.n == 0) vrt_buf_str(err, "EOF");
             else if (rd.eof) vrt_buf_str(err, "unexpected EOF");
+            else if (rd.tls_err[0]) { vrt_buf_fmt(err, "read tcp ->%s: ", addr); vrt_buf_str(err, rd.tls_err); }
             else { vrt_buf_fmt(err, "read tcp ->%s: read: ", addr); vrt_buf_errno(err, rd.err); }
             rc = 1;
             break;
@@ -2255,6 +2315,7 @@ static int vrt_http_exchange(const VRtURL* u, const char* method, const char* bo
             if (berr == 4) vrt_buf_str(err, "context deadline exceeded (Client.Timeout or context cancellation while reading body)");
             else if (berr == 5) vrt_buf_str(err, "gzip: invalid header");
             else if (berr == 1) vrt_buf_str(err, "unexpected EOF");
+            else if (rd.tls_err[0]) { vrt_buf_str(err, rd.tls_err); }
             else { vrt_buf_str(err, "read: "); vrt_buf_errno(err, rd.err); }
             rc = 1;
         }
@@ -2262,6 +2323,12 @@ static int vrt_http_exchange(const VRtURL* u, const char* method, const char* bo
     }
     vrt_buf_free(&line);
     free(rd.buf);
+#ifdef VRT_HAVE_OPENSSL
+    if (ssl) {
+        SSL_set_quiet_shutdown(ssl, 1);
+        SSL_free(ssl);
+    }
+#endif
     close(fd);
     return rc;
 }
@@ -2306,15 +2373,20 @@ static VHttpResp* vrt_http_do(const char* method0, VStr url, VStr body, int64_t 
         char* shown = vrt_url_string(&u);
         free(cur);
         cur = shown;
-        if (strcmp(u.scheme, "http") != 0) {
-            if (strcmp(u.scheme, "https") == 0)
-                vrt_buf_fmt(&err, "%s \"%s\": https is not supported by the --opt backend (TLS unavailable)", op, cur);
-            else
-                vrt_buf_fmt(&err, "%s \"%s\": unsupported protocol scheme \"%s\"", op, cur, u.scheme);
+        if (strcmp(u.scheme, "http") != 0 && strcmp(u.scheme, "https") != 0) {
+            vrt_buf_fmt(&err, "%s \"%s\": unsupported protocol scheme \"%s\"", op, cur, u.scheme);
             kind = 2;
             vrt_url_free(&u);
             break;
         }
+#ifndef VRT_HAVE_OPENSSL
+        if (strcmp(u.scheme, "https") == 0) {
+            vrt_buf_fmt(&err, "%s \"%s\": https is not supported by the --opt backend (TLS unavailable)", op, cur);
+            kind = 2;
+            vrt_url_free(&u);
+            break;
+        }
+#endif
         if (u.host[0] == 0) {
             vrt_buf_fmt(&err, "%s \"%s\": http: no Host in request URL", op, cur);
             kind = 2;

@@ -371,6 +371,8 @@ func TestPrefixCheckCases(t *testing.T) {
 		{"operator then stmt", "let x = 1 +\nlet y = 2\nprint(y)\n", prefixInvalid},
 		{"bad let name", "let 4x = 1\nprint(1)\n", prefixInvalid},
 		{"garbage mid-file", "let x = 1\n@@@\nprint(x)\n", prefixInvalid},
+		{"permissions partial directive", "permissions {\n    fs.r", prefixIncomplete},
+		{"permissions unknown directive mid-file", "permissions {\n    netwrok.none\n}\nprint(1)\n", prefixInvalid},
 	}
 	for _, tc := range cases {
 		res := checkPrefixSource(tc.src, "t.vt")

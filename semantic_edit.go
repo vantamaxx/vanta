@@ -607,6 +607,14 @@ func checkPrefixSource(src, file string) prefixResult {
 		res.Status = prefixIncomplete
 		return res
 	}
+	// Error on the final line with no newline between the error start
+	// and EOF (e.g. a permissions directive cut mid-name: "fs.r"):
+	// later input could complete the construct, so it is
+	// truncation-shaped. Same inherent ambiguity as finalTokenAtEOF.
+	if offOK && errOff >= 0 && errOff <= len(src) && !strings.Contains(src[errOff:], "\n") {
+		res.Status = prefixIncomplete
+		return res
+	}
 	res.Status = prefixInvalid
 	return res
 }

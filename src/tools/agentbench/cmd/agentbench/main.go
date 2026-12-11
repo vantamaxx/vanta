@@ -2,7 +2,7 @@
 //
 // It measures — never asserts — how coding agents perform in, and choose
 // between, programming languages on a fixed, versioned task set under
-// bench/agentbench/tasks/. See bench/agentbench/README.md for the fairness
+// src/tools/agentbench/tasks/. See src/tools/agentbench/README.md for the fairness
 // rules, the failure-categorization table, and how to run Tracks A and B.
 //
 // Track A (language ability): for each (task, language) the agent is given
@@ -733,7 +733,7 @@ type record struct {
 // ------------------------------------------------------------------ run flow
 
 func docsBundle(cfg config, lang string) string {
-	// docs/ sits next to tasks/ under bench/agentbench/.
+	// docs/ sits next to tasks/ under src/tools/agentbench/.
 	docsPath := filepath.Join(filepath.Dir(cfg.tasksDir), "docs", lang+".md")
 	data, err := os.ReadFile(docsPath)
 	if err != nil {
@@ -1069,7 +1069,7 @@ func summarize(records []record, cfg config, runID string) string {
 func main() {
 	var cfg config
 	fs := flag.NewFlagSet("agentbench", flag.ContinueOnError)
-	fs.StringVar(&cfg.tasksDir, "tasks", "", "tasks directory (default: bench/agentbench/tasks next to this package layout)")
+	fs.StringVar(&cfg.tasksDir, "tasks", "", "tasks directory (default: src/tools/agentbench/tasks next to this package layout)")
 	fs.StringVar(&cfg.track, "track", "a", "track: a, b, or both")
 	fs.StringVar(&cfg.agent, "agent", "scripted", "agent: scripted (built-in reference) or custom")
 	fs.StringVar(&cfg.agentCmd, "agent-cmd", "", "external agent command with {taskdir} {lang} {turn} {phase} {prompt} {failure} {choice} placeholders")
@@ -1109,10 +1109,10 @@ func main() {
 		}
 	}
 	if cfg.tasksDir == "" {
-		// bench/agentbench/cmd/agentbench -> bench/agentbench/tasks.
-		// Fall back to ./bench/agentbench/tasks from cwd.
-		if _, err := os.Stat("bench/agentbench/tasks"); err == nil {
-			cfg.tasksDir = "bench/agentbench/tasks"
+		// src/tools/agentbench/cmd/agentbench -> src/tools/agentbench/tasks.
+		// Fall back to ./src/tools/agentbench/tasks from cwd.
+		if _, err := os.Stat("src/tools/agentbench/tasks"); err == nil {
+			cfg.tasksDir = "src/tools/agentbench/tasks"
 		} else {
 			cfg.tasksDir = "tasks"
 		}

@@ -6,6 +6,13 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- **Repository layout reorganized Rust-style** (`docs/repo-layout.md`):
+  build scripts moved to `src/bootstrap/`, AgentBench/editors/packaging to
+  `src/tools/`, bindgen fixtures to `tests/testdata/`, research to
+  `docs/research/`, with `compiler/`+`library/` crate maps for the phased
+  Go package split. No behavior change.
+
 ### Added
 - **Machine-readable compiler interaction (`--json`).** `vanta check`,
   `vanta build`, `vanta test`, and `vanta run` accept `--json` and emit one

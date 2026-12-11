@@ -479,16 +479,16 @@ extern const char * __attribute__((visibility("default"))) name_of(S *s) __asm__
 
 func TestBindgenFixture(t *testing.T) {
 	ffiNeedCC(t)
-	res, err := runBindgen(bindgenOpts{header: "testdata/bindgen/fixture.h", prefix: "vx_", out: "testdata/bindgen/fixture.vt"})
+	res, err := runBindgen(bindgenOpts{header: "tests/testdata/bindgen/fixture.h", prefix: "vx_", out: "tests/testdata/bindgen/fixture.vt"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	golden, err := os.ReadFile("testdata/bindgen/fixture.vt")
+	golden, err := os.ReadFile("tests/testdata/bindgen/fixture.vt")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.src != string(golden) {
-		t.Fatalf("bindgen output differs from testdata/bindgen/fixture.vt (regenerate with `vanta bindgen testdata/bindgen/fixture.h --prefix vx_ -o testdata/bindgen/fixture.vt`):\n%s", res.src)
+		t.Fatalf("bindgen output differs from testdata/bindgen/fixture.vt (regenerate with `vanta bindgen tests/testdata/bindgen/fixture.h --prefix vx_ -o tests/testdata/bindgen/fixture.vt`):\n%s", res.src)
 	}
 	if res.functions != 18 || res.types != 1 || res.constants != 11 {
 		t.Errorf("counts: %d functions, %d types, %d constants", res.functions, res.types, res.constants)
@@ -506,7 +506,7 @@ func TestBindgenFixture(t *testing.T) {
 		t.Errorf("generated bindings do not check: %v", errs)
 	}
 	// determinism
-	res2, err := runBindgen(bindgenOpts{header: "testdata/bindgen/fixture.h", prefix: "vx_", out: "testdata/bindgen/fixture.vt"})
+	res2, err := runBindgen(bindgenOpts{header: "tests/testdata/bindgen/fixture.h", prefix: "vx_", out: "tests/testdata/bindgen/fixture.vt"})
 	if err != nil || res2.src != res.src {
 		t.Errorf("bindgen is not deterministic")
 	}
@@ -531,7 +531,7 @@ func TestBindgenFixtureEndToEnd(t *testing.T) {
 	}
 	dir := t.TempDir()
 	for _, f := range []string{"fixture.h", "fixture.c"} {
-		data, err := os.ReadFile(filepath.Join("testdata", "bindgen", f))
+		data, err := os.ReadFile(filepath.Join("tests", "testdata", "bindgen", f))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the AgentBench task set (bench/agentbench/tasks/).
+"""Generate the AgentBench task set (src/tools/agentbench/tasks/).
 
 Each task is defined once here with:
   - a language-neutral prompt (spec + worked example derived from case 1),
@@ -8,8 +8,8 @@ Each task is defined once here with:
   - hidden test cases (tests/cases.json) whose expected outputs are computed
     by an independent Python oracle (`expect`), not by running the refs.
 
-Re-run:  python3 bench/agentbench/tools/generate_tasks.py
-Output:  bench/agentbench/tasks/<id>/  and  bench/agentbench/tasks/heldout/<id>/
+Re-run:  python3 src/tools/agentbench/tools/generate_tasks.py
+Output:  src/tools/agentbench/tasks/<id>/  and  src/tools/agentbench/tasks/heldout/<id>/
 """
 import json
 import os

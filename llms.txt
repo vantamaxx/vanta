@@ -36,4 +36,4 @@
 ## Optional
 
 - [docs/vanta.1](docs/vanta.1): Unix man page for the `vanta` command.
-- [research/report.md](research/report.md): 100%-Vanta N-body astrophysics study (context, not needed to write Vanta).
+- [docs/research/report.md](docs/research/report.md): 100%-Vanta N-body astrophysics study (context, not needed to write Vanta).

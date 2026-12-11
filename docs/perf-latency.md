@@ -4,7 +4,7 @@ How long the everyday commands take, and how `vanta build --opt` avoids
 re-invoking clang when nothing changed. Re-measure any time with:
 
 ```
-scripts/bench-latency.sh        # VANTA_BIN=... REPS=7 to vary
+src/bootstrap/bench-latency.sh        # VANTA_BIN=... REPS=7 to vary
 ```
 
 ## The `--opt` cache (Milestone C prep)
@@ -47,7 +47,7 @@ content-addressed on disk. A hit skips the clang invocation entirely
 
 ## Methodology
 
-`scripts/bench-latency.sh` builds vanta once, then times each command
+`src/bootstrap/bench-latency.sh` builds vanta once, then times each command
 with a Python `perf_counter` harness: 1 warm-up + `REPS` (default 5)
 timed runs, reporting median/min. "Cold" `--opt` builds use a fresh
 `VANTA_CACHE_DIR` per repetition (full clang run); "warm" builds share

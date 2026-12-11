@@ -24,7 +24,7 @@ Created by [Daniel Huang](https://djhuang.cv). Open source under
   <img src="docs/img/galaxy-merger.svg" width="860" alt="Four frames of a simulated collision between two galaxies of 512 stars each: approach, first passage, tidal bridges, merged core.">
   <br>
   <sub>Two galaxies colliding: a 1,024-body gravity simulation computed and drawn by one Vanta program
-  (<a href="research/nbody_research.vanta">source</a>, <a href="research/report.md">write-up</a>).
+  (<a href="docs/research/nbody_research.vanta">source</a>, <a href="docs/research/report.md">write-up</a>).
   The chart above is drawn by <a href="examples/bench_chart.vt">a Vanta program</a> too.</sub>
 </p>
 
@@ -74,7 +74,7 @@ vanta bench                                                  # benchmark vs Rust
 
 See [VANTA_SPEC.md](VANTA_SPEC.md) for the 1-page AI-ready language specification,
 [CHANGELOG.md](CHANGELOG.md) for release notes, and
-[research/report.md](research/report.md) for a full computational astrophysics
+[docs/research/report.md](docs/research/report.md) for a full computational astrophysics
 N-body simulation & scaling study built 100% in Vanta.
 
 ## Why Vanta
@@ -426,10 +426,10 @@ Run `vanta lsp` from any editor supporting LSP (VS Code, Neovim, Zed, Helix, Ema
 
 ## Release & Homebrew packaging
 
-- Formula: `packaging/homebrew/vanta.rb` (installs `vanta`, `docs/vanta.1` man page, and `bash`/`zsh`/`fish` completions)
-- Release helper: `./scripts/release.sh 1.1.0 vantamaxx`
+- Formula: `src/tools/packaging/homebrew/vanta.rb` (installs `vanta`, `docs/vanta.1` man page, and `bash`/`zsh`/`fish` completions)
+- Release helper: `./src/bootstrap/release.sh 1.1.0 vantamaxx`
 - GitHub Actions: `.github/workflows/ci.yml` (macOS + Linux `-race` CI) and `.github/workflows/release.yml` (tagged `v*` cross-compiled release archives + `SHA256SUMS.txt`)
-- Editor & GitHub Linguist support: `editors/vscode/` TextMate grammar, `.gitattributes`, and `editors/linguist-grammar.yml`
+- Editor & GitHub Linguist support: `src/tools/editors/vscode/` TextMate grammar, `.gitattributes`, and `src/tools/editors/linguist-grammar.yml`
 
 ## Project layout
 
@@ -462,10 +462,16 @@ value.go            runtime values shared by interpreter/VM
 main.go             CLI entry point (`-e`, run, repl, check, build, profile, debug, ...)
 build.go            `vanta build` (default `--opt` -> `--native` -> `--bytecode`, `--debug`, `--lib`, `--freestanding`)
 bench.go            `vanta bench` (vanta-opt vs rust vs vanta-nat vs vm vs node vs python3)
-packaging/homebrew/ Homebrew formula (`vanta.rb`)
-editors/            VS Code TextMate grammar + GitHub Linguist definition
+compiler/README.md  rustc-analogue crate map (phased Go package split; see docs/repo-layout.md)
+library/README.md   std-analogue map (Go stdlib runtime files + packages/)
+src/bootstrap/      build/release scripts (bench-latency.sh, release.sh)
+src/tools/agentbench/  AgentBench evaluation suite (100 tasks + held-out set)
+src/tools/packaging/  Homebrew formula (`vanta.rb`)
+src/tools/editors/    VS Code TextMate grammar + GitHub Linguist definition
+tests/testdata/     bindgen fixtures (Go tests stay beside their package)
 docs/vanta.1        Unix man page
-research/           100% Vanta-computed N-body astrophysics research project & figures
+docs/research/      100% Vanta-computed N-body astrophysics research project & figures
+docs/repo-layout.md Rust-style repository organization + phased package-split plan
 examples/           runnable programs (`modern.vt`, `systems.vt`, `ownership.vt`, ...)
 *_test.go           full multi-backend, borrow-checker, --opt, and CLI test suites
 ```

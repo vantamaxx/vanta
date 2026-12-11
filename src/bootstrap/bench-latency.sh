@@ -3,7 +3,7 @@
 # gate the edit->run loop: check, run --interp, run --fast, run --opt,
 # build --opt (cold vs cache-warm), and `vanta test` (VM + --opt).
 #
-# Usage:  scripts/bench-latency.sh
+# Usage:  src/bootstrap/bench-latency.sh
 # Env:    VANTA_BIN=/path/to/vanta   reuse a binary instead of `go build`
 #         REPS=5                     repetitions per cell (default 5)
 # Needs:  go (unless VANTA_BIN), python3, clang or cc. Runs in well under

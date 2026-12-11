@@ -5,8 +5,8 @@
 # solution for ${AGENTBENCH_LANG:-} / the Track-B choice.
 #
 # Usage (validation only): copy_reference.sh needs to know where the
-# committed references live. Point DEMO_REF_ROOT at bench/agentbench/tasks:
-#   DEMO_REF_ROOT=$PWD/bench/agentbench/tasks \
+# committed references live. Point DEMO_REF_ROOT at src/tools/agentbench/tasks:
+#   DEMO_REF_ROOT=$PWD/src/tools/agentbench/tasks \
 #     agentbench --agent custom --agent-cmd "<this script> {taskdir} {lang} {phase}" ...
 #
 # Track B choose phase: writes a deterministic language (vanta if a Vanta
@@ -16,7 +16,7 @@ set -eu
 taskdir=$1
 lang=$2
 phase=$3
-root=${DEMO_REF_ROOT:?set DEMO_REF_ROOT to bench/agentbench/tasks}
+root=${DEMO_REF_ROOT:?set DEMO_REF_ROOT to src/tools/agentbench/tasks}
 task=${AGENTBENCH_TASK_ID:?AGENTBENCH_TASK_ID not set}
 
 if [ "$phase" = "choose" ]; then

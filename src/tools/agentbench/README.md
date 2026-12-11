@@ -18,7 +18,7 @@ made by this directory. Run it with a real agent to get numbers.
 ## Layout
 
 ```
-bench/agentbench/
+src/tools/agentbench/
   tasks/                  100 tasks (20 per category) + heldout/ (6 tasks)
     <id>/prompt.md        language-neutral spec + one worked example
     <id>/metadata.yaml    id, category, difficulty, languages, budgets
@@ -45,7 +45,7 @@ no randomness, no platform-dependent ordering — sorts/ties are specified).
 
 ```sh
 make build                                   # or: go build -o vanta .
-go build -o /tmp/agentbench ./bench/agentbench/cmd/agentbench
+go build -o /tmp/agentbench ./src/tools/agentbench/cmd/agentbench
 
 # Smoke mode: built-in scripted agent (copies references; validates the
 # harness and that every task is solvable as specified). NOT an agent result.
@@ -164,14 +164,14 @@ any coding agent:
 | Track A scripted, held-out, Vanta (6 tasks) | 6/6 final | — |
 | External `--agent-cmd` demo agent (Track A+B, 3 tasks × vanta/python) | 9/9 final | — |
 | Repair demo (broken first attempt → fixed on repair turn 1) | pass@1=false, final=true, repair_turns=1 | — |
-| `go test ./bench/agentbench/cmd/agentbench/` | pass (classify, float-tolerance, ordering, substitution, token parsing) | — |
+| `go test ./src/tools/agentbench/cmd/agentbench/` | pass (classify, float-tolerance, ordering, substitution, token parsing) | — |
 
 No frontier-model evaluation was run here (no API keys in this environment);
 the harness is runnable end-to-end locally with any `--agent-cmd`.
 
 ## Regenerating tasks
 
-`python3 bench/agentbench/tools/generate_tasks.py` rewrites `tasks/` (100 +
+`python3 src/tools/agentbench/tools/generate_tasks.py` rewrites `tasks/` (100 +
 6 held-out) from the task definitions and oracles in that file. Edit task
 definitions there, regenerate, and re-run the Vanta smoke above — the smoke
 must stay at 100% (references are validation that tasks are solvable today).

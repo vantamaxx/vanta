@@ -1668,6 +1668,21 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 				}
 				return res
 			}
+			if ve.Name == "set" && g.lookupVar(ve.Name) == nil {
+				if len(ce.Args) == 1 {
+					if at := g.covDeref(g.typeOf(ce.Args[0])); at.Kind == "list" && at.Elem != nil && at.Elem.Kind != "any" {
+						return &VType{Kind: "set", Elem: at.Elem}
+					}
+				}
+				if len(ce.Args) > 0 {
+					if at := g.covDeref(g.typeOf(ce.Args[0])); at != nil && at.Kind != "any" && at.Kind != "typevar" {
+						return &VType{Kind: "set", Elem: at}
+					}
+				}
+				if et := g.covInferSetElemFor(ce); et != nil {
+					return &VType{Kind: "set", Elem: et}
+				}
+			}
 			if ve.Name == "sum" && len(ce.Args) == 1 && g.lookupVar(ve.Name) == nil {
 				ot := g.typeOf(ce.Args[0])
 				if ot.Kind == "ref" {
@@ -2875,7 +2890,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 					}
 				}
 			}
-			if d.RetType == nil {
+			if d.RetType == nil || (sig.Ret != nil && sig.Ret.Kind == "any" && ContainsYield(d.Body)) {
 				sig.Ret = g.genInferRet(d.Body)
 			}
 			g.fnSigs[d.Name] = sig
@@ -4257,8 +4272,16 @@ func (g *optCodegen) emitFnDefWithCaps(cName string, params []Param, sig *VType,
 		g.dropScopes = [][]string{nil}
 	}
 
+	isGen := sig.Ret != nil && sig.Ret.Kind == "generator"
+	if sig.Ret != nil && sig.Ret.Kind == "any" && ContainsYield(body) {
+		// Declared `-> any` generator: infer the generator type.
+		sig2 := *sig
+		sig = &sig2
+		sig.Ret = g.genInferRet(body)
+		isGen = sig.Ret != nil && sig.Ret.Kind == "generator"
+	}
 	retC := g.cType(sig.Ret, span)
-	if sig.Ret != nil && sig.Ret.Kind == "generator" {
+	if isGen {
 		if g.opts.Freestanding {
 			g.fail(span, "generators are not supported in --freestanding mode")
 		}
@@ -4611,7 +4634,13 @@ func (g *optCodegen) genLambda(ex *FnExpr, span Span) string {
 		} else if g.lamSigOverride != nil && i < len(g.lamSigOverride.Params) {
 			pt = g.lamSigOverride.Params[i]
 			fromOverride = true
-		} else if ft != nil && ft.Kind == "fn" && i < len(ft.Params) {
+		} else if g.gen != nil {
+			if w := g.gen.want[ex]; w != nil && w.Kind == "fn" && i < len(w.Params) {
+				pt = w.Params[i]
+				fromOverride = true
+			}
+		}
+		if pt == nil && ft != nil && ft.Kind == "fn" && i < len(ft.Params) {
 			pt = ft.Params[i]
 		}
 		if pt != nil && pt.Kind == "any" && fromOverride && !g.opts.Freestanding {
@@ -4627,6 +4656,14 @@ func (g *optCodegen) genLambda(ex *FnExpr, span Span) string {
 		retT = g.genResolveType(ex.RetType)
 	} else if g.lamSigOverride != nil && g.lamSigOverride.Ret != nil {
 		retT = g.lamSigOverride.Ret
+	} else if g.gen != nil {
+		if w := g.gen.want[ex]; w != nil && w.Kind == "fn" && w.Ret != nil && w.Ret.Kind != "any" {
+			retT = w.Ret
+		} else if ft != nil && ft.Kind == "fn" && ft.Ret != nil && ft.Ret.Kind != "any" {
+			retT = ft.Ret
+		} else {
+			retT = g.inferRetType(ex.Body)
+		}
 	} else if ft != nil && ft.Kind == "fn" && ft.Ret != nil && ft.Ret.Kind != "any" {
 		retT = ft.Ret
 	} else {

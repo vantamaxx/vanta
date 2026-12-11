@@ -432,7 +432,25 @@ func (g *optCodegen) covPush(ex *CallExpr, span Span) (string, bool) {
 	at0 := g.typeOf(ex.Args[0])
 	lt := g.covDeref(at0)
 	if lt.Kind != "list" || lt.Elem == nil {
-		return "", false
+		// push on a non-list: the interpreter's runtime error (reached
+		// through dynamic clones), evaluating both arguments first.
+		for _, a := range ex.Args {
+			if !optPure(a) {
+				ac := g.genExpr(a)
+				if ac != "" {
+					g.emit(fmt.Sprintf("    (void)(%s);", ac))
+				}
+			}
+		}
+		g.emit(fmt.Sprintf("    vrt_rt_error(\"push list must be a list, got %s\");", optTypeName(lt)))
+		if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
+			return g.zeroC(zt, span), true
+		}
+		if !g.opts.Freestanding {
+			g.dataInit()
+			return g.zeroC(tJSON, span), true
+		}
+		return "0", true
 	}
 	vc := g.genExprAs(ex.Args[1], lt.Elem, span)
 	vecC := g.cType(lt, span)

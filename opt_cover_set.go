@@ -112,6 +112,83 @@ func (g *optCodegen) covSetCType(t *VType, span Span) string {
 	return g.covSetType(t.Elem, span) + "*"
 }
 
+// covInferSetElemFor finds the variable bound by ctor call ex (a let or
+// assignment) and infers the set's element type from later add/push/has
+// calls on that variable. Returns nil when no consistent type is found.
+func (g *optCodegen) covInferSetElemFor(ex *CallExpr) *VType {
+	var names []string
+	optWalkAllStmts(g.prog, func(st Stmt) {
+		if d, ok := st.(*LetStmt); ok && d.Value == ex {
+			names = append(names, d.Name)
+		}
+	})
+	optWalkExprs(g.prog, func(e Expr) {
+		if ae, ok := e.(*AssignExpr); ok && ae.Value == ex {
+			if ve, ok := ae.Target.(*VarExpr); ok {
+				names = append(names, ve.Name)
+			}
+		}
+	})
+	for _, name := range names {
+		if et := g.covInferSetElem(name); et != nil {
+			return et
+		}
+	}
+	return nil
+}
+
+// covInferSetElem infers a set element type from push/add/has-style calls
+// on the named variable anywhere in the program.
+func (g *optCodegen) covInferSetElem(name string) *VType {
+	var found *VType
+	conflict := false
+	optWalkExprs(g.prog, func(e Expr) {
+		if conflict {
+			return
+		}
+		ce, ok := e.(*CallExpr)
+		if !ok {
+			return
+		}
+		fe, ok := ce.Fn.(*FieldExpr)
+		if !ok {
+			return
+		}
+		ve, ok := fe.Obj.(*VarExpr)
+		if !ok || ve.Name != name {
+			return
+		}
+		switch fe.Name {
+		case "add", "push", "insert", "has", "contains", "remove", "discard", "delete":
+		default:
+			return
+		}
+		if len(ce.Args) != 1 {
+			return
+		}
+		at := g.covDeref(g.typeOf(ce.Args[0]))
+		if at == nil || at.Kind == "any" || at.Kind == "typevar" {
+			return
+		}
+		if found == nil {
+			found = at
+			return
+		}
+		if found.String() == at.String() {
+			return
+		}
+		if (found.Kind == "int" || found.Kind == "float") && (at.Kind == "int" || at.Kind == "float") {
+			found = tFloat
+			return
+		}
+		conflict = true
+	})
+	if conflict {
+		return nil
+	}
+	return found
+}
+
 // covSetCtor compiles set(a, b, ...) and set(list).
 func (g *optCodegen) covSetCtor(ex *CallExpr, span Span) (string, bool) {
 	t := g.typeOf(ex)
@@ -132,6 +209,9 @@ func (g *optCodegen) covSetCtor(ex *CallExpr, span Span) (string, bool) {
 		} else {
 			et = at
 		}
+	}
+	if et == nil && len(ex.Args) == 0 {
+		et = g.covInferSetElemFor(ex)
 	}
 	if et == nil {
 		g.fail(span, "cannot determine the element type of set() in --opt (annotate it, e.g. `let s: set<string> = set()`)")
@@ -171,7 +251,13 @@ func (g *optCodegen) covSetMethod(fe *FieldExpr, ex *CallExpr, st *VType, recv f
 	switch fe.Name {
 	case "add":
 		if n == 1 {
-			return fmt.Sprintf("%s_add(%s, %s)", name, recv(), arg(0)), true
+			// the interpreter's add returns the set itself
+			rc := recv()
+			if !optPure(fe.Obj) {
+				rc = g.covTmp(st, rc, span)
+			}
+			g.emit(fmt.Sprintf("    %s_add(%s, %s);", name, rc, arg(0)))
+			return rc, true
 		}
 	case "remove", "discard", "delete":
 		if n == 1 {
@@ -191,7 +277,12 @@ func (g *optCodegen) covSetMethod(fe *FieldExpr, ex *CallExpr, st *VType, recv f
 		}
 	case "clear":
 		if n == 0 {
-			return fmt.Sprintf("%s_clear(%s)", name, recv()), true
+			rc := recv()
+			if !optPure(fe.Obj) {
+				rc = g.covTmp(st, rc, span)
+			}
+			g.emit(fmt.Sprintf("    %s_clear(%s);", name, rc))
+			return rc, true
 		}
 	case "to_list":
 		if n == 0 {

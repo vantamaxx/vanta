@@ -1640,6 +1640,26 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 			if mr := g.genMethodRetType(ce); mr != nil {
 				return mr
 			}
+			{
+				ot := g.typeOf(fe.Obj)
+				if ve, ok := fe.Obj.(*VarExpr); ok {
+					if v := g.lookupVar(ve.Name); v != nil && v.typ != nil && v.typ.Kind == "set" {
+						ot = v.typ
+					}
+				}
+				if ot != nil && ot.Kind == "set" && ot.Elem != nil && ot.Elem.Kind != "any" {
+					switch fe.Name {
+					case "has", "contains", "is_empty", "remove", "discard", "delete":
+						return tBool
+					case "len":
+						return tInt
+					case "to_list":
+						return listOf(ot.Elem)
+					case "add", "clear", "union", "intersect", "difference":
+						return ot
+					}
+				}
+			}
 			if len(ce.Args) == 0 && (fe.Name == "first" || fe.Name == "last") {
 				ot := g.typeOf(fe.Obj)
 				if ot.Kind == "ref" {
@@ -4759,6 +4779,19 @@ func (g *optCodegen) genStmt(st Stmt) {
 			vt = g.typeOf(d.Value)
 		} else {
 			vt = tInt
+		}
+		if vt != nil && (vt.Kind == "any" || (vt.Kind == "set" && (vt.Elem == nil || vt.Elem.Kind == "any"))) {
+			isSetCtor := false
+			if ce, ok := d.Value.(*CallExpr); ok {
+				if ve, ok2 := ce.Fn.(*VarExpr); ok2 && ve.Name == "set" && g.lookupVar("set") == nil {
+					isSetCtor = true
+				}
+			}
+			if isSetCtor {
+				if et := g.covInferSetElem(d.Name); et != nil {
+					vt = &VType{Kind: "set", Elem: et}
+				}
+			}
 		}
 		ct := g.cType(vt, span)
 		cn := cIdent(d.Name)

@@ -1802,6 +1802,15 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 					return optionOf(ot.Val)
 				}
 			}
+			if fe.Name == "addr" && len(ce.Args) == 0 {
+				ot := g.typeOf(fe.Obj)
+				if ot != nil && ot.Kind == "ref" {
+					ot = ot.Elem
+				}
+				if ot != nil && (ot.Kind == "http-server" || ot.Kind == "listener") {
+					return tString
+				}
+			}
 			if len(ce.Args) == 0 && (fe.Name == "first" || fe.Name == "last") {
 				ot := g.typeOf(fe.Obj)
 				if ot.Kind == "ref" {

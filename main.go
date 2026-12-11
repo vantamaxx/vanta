@@ -287,7 +287,7 @@ func runSourceModeSandbox(src, file string, fast bool, check bool, stdin io.Read
 		return execProgramSandbox(prog, file, fast, stdin, stdout, stderr, progArgs, sb)
 	}
 	var capBuf bytes.Buffer
-	rc := execProgramSandbox(prog, file, fast, stdin, stdout, stderr, progArgs, sb)
+	rc := execProgramSandbox(prog, file, fast, stdin, stdout, &capBuf, progArgs, sb)
 	captured := capBuf.String()
 	if rc == 0 {
 		io.WriteString(stderr, captured)

@@ -116,6 +116,16 @@ func (g *optCodegen) covGenCall(ex *CallExpr, span Span) (string, bool) {
 			}
 			lc := g.covDerefCode(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]))
 			return g.covSorted(lc, lt, span), true
+		case "push":
+			return g.covPush(ex, span)
+		case "sum":
+			return g.covSum(ex, span)
+		case "min":
+			return g.covMinMax(ex, span, true)
+		case "max":
+			return g.covMinMax(ex, span, false)
+		case "enumerate":
+			return g.covEnumerate(ex, span)
 		case "float":
 			if len(ex.Args) != 1 {
 				return "", false
@@ -402,6 +412,174 @@ func (g *optCodegen) covSorted(listC string, lt *VType, span Span) string {
 	g.emit(fmt.Sprintf("    %s %s = %s_slice(%s, 0, 0, false, false);", ct, out, ct, listC))
 	g.emit(fmt.Sprintf("    vrt_msort(%s.data, %s.len, sizeof(%s), %s_q);", out, out, ec, cmp))
 	return out
+}
+
+// covPush compiles push(list, v): appends in place, returns the list.
+func (g *optCodegen) covPush(ex *CallExpr, span Span) (string, bool) {
+	if len(ex.Args) != 2 {
+		return "", false
+	}
+	at0 := g.typeOf(ex.Args[0])
+	lt := g.covDeref(at0)
+	if lt.Kind != "list" || lt.Elem == nil {
+		return "", false
+	}
+	vc := g.genExprAs(ex.Args[1], lt.Elem, span)
+	vecC := g.cType(lt, span)
+	if ve, ok := ex.Args[0].(*VarExpr); ok {
+		if v := g.lookupVar(ve.Name); v != nil && !v.movedAway {
+			if at0.Kind == "ref" {
+				rc := g.genExpr(ex.Args[0])
+				g.emit(fmt.Sprintf("    %s_push(%s, %s);", vecC, rc, vc))
+				return "(*(" + rc + "))", true
+			}
+			if v.boxed {
+				g.emit(fmt.Sprintf("    %s_push(%s, %s);", vecC, v.cName, vc))
+				return "(*(" + v.cName + "))", true
+			}
+			g.emit(fmt.Sprintf("    %s_push(&%s, %s);", vecC, v.cName, vc))
+			return v.cName, true
+		}
+	}
+	lc := g.covDerefCode(g.genExpr(ex.Args[0]), at0)
+	if !optPure(ex.Args[0]) {
+		lc = g.covTmp(lt, lc, span)
+	}
+	g.emit(fmt.Sprintf("    %s_push(&%s, %s);", vecC, lc, vc))
+	return lc, true
+}
+
+// covSum compiles sum(xs) for numeric lists/arrays.
+func (g *optCodegen) covSum(ex *CallExpr, span Span) (string, bool) {
+	if len(ex.Args) != 1 {
+		return "", false
+	}
+	at0 := g.typeOf(ex.Args[0])
+	at := g.covDeref(at0)
+	if at.Kind != "list" && at.Kind != "array" {
+		return "", false
+	}
+	elemT := optElemType(at)
+	if elemT.Kind != "int" && elemT.Kind != "float" {
+		return "", false
+	}
+	lc := g.covDerefCode(g.genExpr(ex.Args[0]), at0)
+	switch g.cType(at, span) {
+	case "VVec_i64":
+		return fmt.Sprintf("v_vec_i64_sum(%s)", lc), true
+	case "VVec_f64":
+		return fmt.Sprintf("v_vec_f64_sum(%s)", lc), true
+	}
+	if !optPure(ex.Args[0]) {
+		lc = g.covTmp(at, lc, span)
+	}
+	acc := g.temp()
+	idx := g.temp()
+	zero := "0"
+	if elemT.Kind == "float" {
+		zero = "0.0"
+	}
+	g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(elemT, span), acc, zero))
+	g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.len; %s++) {", idx, idx, lc, idx))
+	if elemT.Kind == "float" {
+		g.emit(fmt.Sprintf("        %s += (double)%s.data[%s];", acc, lc, idx))
+	} else {
+		g.emit(fmt.Sprintf("        %s = vrt_iadd(%s, (int64_t)%s.data[%s]);", acc, acc, lc, idx))
+	}
+	g.emit("    }")
+	return acc, true
+}
+
+// covMinMax compiles min/max: one list/array argument, or variadic numeric
+// arguments (the winning value keeps its own numeric type).
+func (g *optCodegen) covMinMax(ex *CallExpr, span Span, isMin bool) (string, bool) {
+	name := "max"
+	op := ">"
+	if isMin {
+		name = "min"
+		op = "<"
+	}
+	if len(ex.Args) == 0 {
+		g.emit(fmt.Sprintf("    vrt_rt_error(\"%s expects at least 1 argument\");", name))
+		return "0", true
+	}
+	at0 := g.typeOf(ex.Args[0])
+	at := g.covDeref(at0)
+	if len(ex.Args) == 1 && (at.Kind == "list" || at.Kind == "array") {
+		elemT := optElemType(at)
+		if elemT.Kind != "int" && elemT.Kind != "float" {
+			return "", false
+		}
+		lc := g.covDerefCode(g.genExpr(ex.Args[0]), at0)
+		if !optPure(ex.Args[0]) {
+			lc = g.covTmp(at, lc, span)
+		}
+		acc := g.temp()
+		idx := g.temp()
+		g.emit(fmt.Sprintf("    if (__builtin_expect(%s.len == 0, 0)) vrt_rt_error(\"%s of empty list\");", lc, name))
+		conv := ""
+		if elemT.Kind == "float" {
+			conv = "(double)"
+		}
+		g.emit(fmt.Sprintf("    %s %s = %s%s.data[0];", g.cType(elemT, span), acc, conv, lc))
+		g.emit(fmt.Sprintf("    for (int64_t %s = 1; %s < %s.len; %s++) {", idx, idx, lc, idx))
+		g.emit(fmt.Sprintf("        if (%s%s.data[%s] %s %s) %s = %s%s.data[%s];", conv, lc, idx, op, acc, acc, conv, lc, idx))
+		g.emit("    }")
+		return acc, true
+	}
+	isFloat := false
+	for _, a := range ex.Args {
+		at := g.covDeref(g.typeOf(a))
+		if at.Kind == "float" {
+			isFloat = true
+		} else if at.Kind != "int" {
+			return "", false
+		}
+	}
+	resT := tInt
+	if isFloat {
+		resT = tFloat
+	}
+	acc := g.temp()
+	first := g.genExprAs(ex.Args[0], resT, span)
+	if !optPure(ex.Args[0]) {
+		first = g.covTmp(resT, first, span)
+	}
+	g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(resT, span), acc, first))
+	for _, a := range ex.Args[1:] {
+		vc := g.genExprAs(a, resT, span)
+		if !optPure(a) {
+			vc = g.covTmp(resT, vc, span)
+		}
+		g.emit(fmt.Sprintf("    if (%s %s %s) %s = %s;", vc, op, acc, acc, vc))
+	}
+	return acc, true
+}
+
+// covEnumerate compiles enumerate(xs) to a list of (index, element) tuples.
+func (g *optCodegen) covEnumerate(ex *CallExpr, span Span) (string, bool) {
+	if len(ex.Args) != 1 {
+		return "", false
+	}
+	at0 := g.typeOf(ex.Args[0])
+	at := g.covDeref(at0)
+	if at.Kind != "list" || at.Elem == nil {
+		return "", false
+	}
+	tupT := &VType{Kind: "tuple", Params: []*VType{tInt, at.Elem}}
+	tupC := g.cType(tupT, span)
+	vecC := g.cType(listOf(tupT), span)
+	lc := g.covDerefCode(g.genExpr(ex.Args[0]), at0)
+	if !optPure(ex.Args[0]) {
+		lc = g.covTmp(at, lc, span)
+	}
+	res := g.temp()
+	idx := g.temp()
+	g.emit(fmt.Sprintf("    %s %s = %s_new();", vecC, res, vecC))
+	g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.len; %s++) {", idx, idx, lc, idx))
+	g.emit(fmt.Sprintf("        %s_push(&%s, (%s){.f0 = %s, .f1 = %s.data[%s]});", vecC, res, tupC, idx, lc, idx))
+	g.emit("    }")
+	return res, true
 }
 
 // covContains is xs.contains(x) / contains(xs, x) / x in xs on lists,

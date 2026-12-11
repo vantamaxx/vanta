@@ -1540,12 +1540,51 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 					return substTypeVars(sig.Ret, subst)
 				}
 			}
-			if (ve.Name == "min" || ve.Name == "max") && len(ce.Args) >= 2 {
-				t0, t1 := g.typeOf(ce.Args[0]), g.typeOf(ce.Args[1])
-				if t0.Kind == "float" || t1.Kind == "float" {
-					return tFloat
+			if (ve.Name == "min" || ve.Name == "max") && len(ce.Args) >= 1 && g.lookupVar(ve.Name) == nil {
+				if len(ce.Args) == 1 {
+					ot := g.typeOf(ce.Args[0])
+					if ot.Kind == "ref" {
+						ot = ot.Elem
+					}
+					if ot.Kind == "list" || ot.Kind == "array" {
+						return optElemType(ot)
+					}
+					return ot
 				}
-				return t0
+				res := tInt
+				for _, a := range ce.Args {
+					if g.typeOf(a).Kind == "float" {
+						res = tFloat
+					}
+				}
+				return res
+			}
+			if ve.Name == "sum" && len(ce.Args) == 1 && g.lookupVar(ve.Name) == nil {
+				ot := g.typeOf(ce.Args[0])
+				if ot.Kind == "ref" {
+					ot = ot.Elem
+				}
+				if ot.Kind == "list" || ot.Kind == "array" {
+					return optElemType(ot)
+				}
+			}
+			if ve.Name == "push" && len(ce.Args) == 2 && g.lookupVar(ve.Name) == nil {
+				ot := g.typeOf(ce.Args[0])
+				if ot.Kind == "ref" {
+					ot = ot.Elem
+				}
+				if ot.Kind == "list" {
+					return ot
+				}
+			}
+			if ve.Name == "enumerate" && len(ce.Args) == 1 && g.lookupVar(ve.Name) == nil {
+				ot := g.typeOf(ce.Args[0])
+				if ot.Kind == "ref" {
+					ot = ot.Elem
+				}
+				if ot.Kind == "list" && ot.Elem != nil {
+					return listOf(&VType{Kind: "tuple", Params: []*VType{tInt, ot.Elem}})
+				}
 			}
 			if ve.Name == "filter" && len(ce.Args) == 2 {
 				ot := g.typeOf(ce.Args[0])
@@ -3368,6 +3407,78 @@ func (g *optCodegen) fnThunk(v *optVar, span Span) string {
 		fmt.Fprintf(&g.fnDefs, "static %s %s(%s) {\n    (void)__env;\n    return %s;\n}\n\n", retC, tn, strings.Join(ps, ", "), callExpr)
 	}
 	return fmt.Sprintf("(%s){%s, NULL}", fnC, tn)
+}
+
+// genBuiltinFnValue materializes a conversion builtin (str/int/float)
+// used as a function value where a concrete fn type is expected,
+// emitting an adapter thunk with the wanted signature.
+func (g *optCodegen) genBuiltinFnValue(name string, want *VType, span Span) (string, bool) {
+	if len(want.Params) != 1 {
+		return "", false
+	}
+	pt := want.Params[0]
+	var body string
+	switch name {
+	case "str":
+		switch pt.Kind {
+		case "int":
+			body = "v_i64_str(__a0)"
+		case "float":
+			body = "v_f64_str(__a0)"
+		case "bool":
+			body = "v_bool_str(__a0)"
+		case "string":
+			body = "__a0"
+		default:
+			return "", false
+		}
+	case "int":
+		switch pt.Kind {
+		case "float":
+			body = "vrt_f2i(__a0)"
+		case "string":
+			if g.opts.Freestanding {
+				return "", false
+			}
+			body = "vrt_s2i(__a0)"
+		case "int":
+			body = "__a0"
+		case "bool":
+			body = "((int64_t)(__a0))"
+		default:
+			return "", false
+		}
+	case "float":
+		switch pt.Kind {
+		case "string":
+			if g.opts.Freestanding {
+				return "", false
+			}
+			body = "vrt_s2f(__a0)"
+		case "int":
+			body = "((double)(__a0))"
+		case "float":
+			body = "__a0"
+		case "bool":
+			body = "((__a0) ? 1.0 : 0.0)"
+		default:
+			return "", false
+		}
+	default:
+		return "", false
+	}
+	fnC := g.cType(want, span)
+	retC := g.cType(want.Ret, span)
+	key := "builtin:" + name + ":" + fnC
+	if tn, ok := g.emittedThunks[key]; ok {
+		return fmt.Sprintf("(%s){%s, NULL}", fnC, tn), true
+	}
+	tn := "__builtin_" + name + "_" + fnC
+	g.emittedThunks[key] = tn
+	ps := []string{"void* __env", g.cType(pt, span) + " __a0"}
+	fmt.Fprintf(&g.fnDecls, "static %s %s(%s);\n", retC, tn, strings.Join(ps, ", "))
+	fmt.Fprintf(&g.fnDefs, "static %s %s(%s) {\n    (void)__env;\n    return %s;\n}\n\n", retC, tn, strings.Join(ps, ", "), body)
+	return fmt.Sprintf("(%s){%s, NULL}", fnC, tn), true
 }
 
 func emitUnicodeCaseRuntime() string {
@@ -6212,6 +6323,13 @@ func (g *optCodegen) genExpr(e Expr) string {
 // literals carry no element type of their own and take it from want.
 func (g *optCodegen) genExprAs(e Expr, want *VType, span Span) string {
 	g.genSetWant(e, want)
+	if want != nil && want.Kind == "fn" {
+		if ve, ok := e.(*VarExpr); ok && g.lookupVar(ve.Name) == nil {
+			if c, ok := g.genBuiltinFnValue(ve.Name, want, span); ok {
+				return c
+			}
+		}
+	}
 	if want != nil {
 		switch lit := e.(type) {
 		case *ListLit:
@@ -6868,7 +6986,9 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 							errMsg = "v_bool_str(" + tmp + ".err_val)"
 						}
 					}
-					g.emit(fmt.Sprintf("    if (__builtin_expect(!%s.ok, 0)) v_throw_str(%s);", tmp, errMsg))
+					// The interpreter throws the err payload with no
+					// source position; clear vrt_pos for this raise.
+					g.emit(fmt.Sprintf("    if (__builtin_expect(!%s.ok, 0)) { vrt_pos = NULL; v_throw_str(%s); }", tmp, errMsg))
 				}
 				return tmp + ".ok_val"
 			}

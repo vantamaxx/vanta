@@ -45,6 +45,8 @@ func runMain(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runREPL(stdin, stdout, stderr)
 	case "check":
 		return cmdCheck(argv[1:], stdout, stderr)
+	case "fix":
+		return cmdFix(argv[1:], stdout, stderr)
 	case "build":
 		return cmdBuild(argv[1:], stdout, stderr)
 	case "bench":
@@ -125,6 +127,9 @@ Usage:
   vanta repl                  interactive interpreter (default with no args)
   vanta check [--strict|--verify] [--json] <file.vanta>
                               parse + type/borrow/ownership/arena check
+  vanta fix [--dry-run|--apply] [--json] [--expect-sha256 <hash>] <file.vt>
+                              structured automatic repairs (dry-run default;
+                              --apply writes hash-guarded, rechecked patches)
   vanta build [--strict] [--opt|--native|--bytecode|--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--debug|--lib|--freestanding] <file.vanta> -o <out>
                               (default: tries --opt, then --native, then bytecode;
                                --opt results are cached under $VANTA_CACHE_DIR or

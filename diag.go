@@ -526,7 +526,8 @@ func diagCodeForMessage(msg string) string {
 		return "VANTA020"
 	case strings.Contains(msg, "static contract violation"):
 		return "VANTA021"
-	case strings.Contains(msg, "immutable"):
+	case strings.Contains(msg, "immutable"), strings.Contains(msg, "cannot mutate"),
+		strings.Contains(msg, "not declared `mut`"):
 		return "VANTA012"
 	case strings.Contains(msg, "outside a loop"), strings.Contains(msg, "outside a function"):
 		return "VANTA013"

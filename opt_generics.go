@@ -328,6 +328,10 @@ func (g *optCodegen) genEnc(t *VType) string {
 		return "v"
 	case "none":
 		return "n"
+	case "bigint":
+		return "G"
+	case "decimal":
+		return "H"
 	case "arena":
 		return "Q"
 	case "rawbuf":
@@ -1458,12 +1462,17 @@ func (g *optCodegen) genStructural(e Expr) *VType {
 	case *ListLit:
 		if len(x.Elems) > 0 {
 			if et := g.typeOf(x.Elems[0]); g.optGenConcrete(et) {
+				u := et
 				for _, el := range x.Elems[1:] {
-					if et2 := g.typeOf(el); et2 != nil && !optConvOK(et2, et) {
-						return listOf(tAny)
+					if et2 := g.typeOf(el); et2 != nil {
+						u2 := unify(u, et2)
+						if u2 == nil || u2.Kind == "any" || !optConvOK(et2, u2) {
+							return listOf(tAny)
+						}
+						u = u2
 					}
 				}
-				return listOf(et)
+				return listOf(u)
 			}
 		}
 	case *DictLit:

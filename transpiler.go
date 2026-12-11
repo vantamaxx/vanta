@@ -977,7 +977,7 @@ func (t *transpiler) convert(code string, from, to *VType) string {
 		// Some generators produce `any`-typed Go values (vCallMethod,
 		// vIndex, prelude helpers, ...) even when the Vanta type is
 		// concrete: adapt with vAs* (primitives) or vAssert (composites).
-		for _, pfx := range []string{"vGetProp(", "vCallMethod(", "vIndex(", "vSlice(", "vCall1(", "vCall2(", "vSumList(", "vSortedList(", "vMapList(", "vFilterList(", "vReduceList(", "vNumOp(", "vAdd(", "vNeg(", "vPInt(", "vPFloat(", "vAbs(", "vMinMax(", "vContains(", "vKeysOf(", "vValuesOf(", "vJoinList(", "vSplitStr(", "vRangeList(", "pMath", "pStrings", "pJSON", "pIOReadFile", "pOS", "pTime", "pRandom", "pRe", "pDT", "pNet", "pHTTP", "pArray", "pURL", "pProc", "pCrypto", "pRandomBytes(", "pOS", "vReadline(", "vSpawn(", "vFiberJoin("} {
+		for _, pfx := range []string{"vGetProp(", "vCallMethod(", "vIndex(", "vSlice(", "vCall1(", "vCall2(", "vSumList(", "vSortedList(", "vMapList(", "vFilterList(", "vReduceList(", "vNumOp(", "vAdd(", "vNeg(", "vPInt(", "vPFloat(", "vAbs(", "vMinMax(", "vContains(", "vKeysOf(", "vValuesOf(", "vJoinList(", "vSplitStr(", "vRangeList(", "pMath", "pStrings", "pJSON", "pIOReadFile", "pOS", "pTime", "pRandom", "pRe", "pDT", "pNet", "pHTTP", "pArray", "pURL", "pProc", "pCrypto", "pRandomBytes(", "pOS", "vReadline(", "vSpawn(", "vFiberJoin(", "pBigIntOf(", "pDecimalOf("} {
 			if strings.HasPrefix(code, pfx) {
 				switch to.Kind {
 				case "int":

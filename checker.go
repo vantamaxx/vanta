@@ -4665,6 +4665,10 @@ func (c *Checker) checkBuiltinCall(name string, argTypes []*VType, ex *CallExpr,
 		return tInt
 	case "float":
 		return tFloat
+	case "bigint":
+		return &VType{Kind: "bigint"}
+	case "decimal":
+		return &VType{Kind: "decimal"}
 	case "cptr":
 		if len(argTypes) == 1 && !compatible(tInt, argTypes[0]) {
 			c.errAt(ex.GetSpan(), "cptr() takes an int address, got %s", argTypes[0])
@@ -4676,7 +4680,7 @@ func (c *Checker) checkBuiltinCall(name string, argTypes []*VType, ex *CallExpr,
 		return tString
 	case "abs":
 		at := one()
-		if at.Kind == "int" || at.Kind == "float" {
+		if at.Kind == "int" || at.Kind == "float" || at.Kind == "bigint" || at.Kind == "decimal" {
 			return at
 		}
 		return tAny

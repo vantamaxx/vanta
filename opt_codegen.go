@@ -1504,6 +1504,7 @@ type optCodegen struct {
 	ffi             *optFFIState  // C interop (opt_ffi.go)
 	gen             *optGenState  // monomorphized generics (opt_generics.go)
 	usesFibers      bool          // spawn / chan / fiber: run main on the fiber scheduler (opt_fiber.go)
+	usesBigInt      bool          // bigint/decimal used: emit the runtime (opt_bigint.go)
 	data            *optDataState // json / strings / datetime / url / crypto (opt_stdlib_data.go)
 	sys             *optSys       // re / net / http / proc state (opt_sys_codegen.go)
 	cov             *optCovState  // builtins / equality / sets / str() coverage (opt_cover*.go)
@@ -1716,6 +1717,30 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 					return resultOf(okT, at)
 				}
 			}
+			if g.lookupVar(ve.Name) == nil && g.genericFns[ve.Name] == nil && len(ce.Args) == 1 {
+				switch ve.Name {
+				case "bigint":
+					return &VType{Kind: "bigint"}
+				case "decimal":
+					return &VType{Kind: "decimal"}
+				case "int", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64":
+					if at := g.covDeref(g.typeOf(ce.Args[0])); at != nil && optIsBigDecKind(at.Kind) {
+						return tInt
+					}
+				case "float":
+					if at := g.covDeref(g.typeOf(ce.Args[0])); at != nil && optIsBigDecKind(at.Kind) {
+						return tFloat
+					}
+				case "bool":
+					if at := g.covDeref(g.typeOf(ce.Args[0])); at != nil && optIsBigDecKind(at.Kind) {
+						return tBool
+					}
+				case "abs":
+					if at := g.covDeref(g.typeOf(ce.Args[0])); at != nil && (optIsBigDecKind(at.Kind) || at.Kind == "int" || at.Kind == "float") {
+						return at
+					}
+				}
+			}
 			if gd, isGen := g.genericFns[ve.Name]; isGen {
 				subst := g.inferGenericSubst(gd, ce)
 				savedGen := g.chk.generics
@@ -1738,10 +1763,23 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 					return ot
 				}
 				res := tInt
+				hasBig, hasDec, hasFloat := false, false, false
 				for _, a := range ce.Args {
-					if g.typeOf(a).Kind == "float" {
-						res = tFloat
+					switch g.covDeref(g.typeOf(a)).Kind {
+					case "float":
+						hasFloat = true
+					case "bigint":
+						hasBig = true
+					case "decimal":
+						hasBig, hasDec = true, true
 					}
+				}
+				if hasFloat {
+					res = tFloat
+				} else if hasDec {
+					res = &VType{Kind: "decimal"}
+				} else if hasBig {
+					res = &VType{Kind: "bigint"}
 				}
 				return res
 			}
@@ -1767,6 +1805,11 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 				}
 				if ot.Kind == "list" || ot.Kind == "array" {
 					return optElemType(ot)
+				}
+			}
+			if ve.Name == "sorted" && len(ce.Args) == 1 && g.lookupVar(ve.Name) == nil {
+				if ot := g.covDeref(g.typeOf(ce.Args[0])); ot != nil && ot.Kind == "list" {
+					return ot
 				}
 			}
 			if ve.Name == "push" && len(ce.Args) == 2 && g.lookupVar(ve.Name) == nil {
@@ -1831,6 +1874,11 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 			}
 			if mr := g.genMethodRetType(ce); mr != nil {
 				return mr
+			}
+			if len(ce.Args) == 0 && (fe.Name == "sort" || fe.Name == "sorted" || fe.Name == "reverse" || fe.Name == "reversed") {
+				if ot := g.covDeref(g.typeOf(fe.Obj)); ot != nil && ot.Kind == "list" {
+					return ot
+				}
 			}
 			{
 				ot := g.typeOf(fe.Obj)
@@ -1938,11 +1986,19 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 				}
 			}
 			if fe.Name == "abs" && len(ce.Args) == 1 {
-				at := g.typeOf(ce.Args[0])
-				if at.Kind == "int" || at.Kind == "float" {
+				at := g.covDeref(g.typeOf(ce.Args[0]))
+				if at.Kind == "int" || at.Kind == "float" || optIsBigDecKind(at.Kind) {
 					return at
 				}
 				return tFloat
+			}
+			if len(ce.Args) == 0 && (fe.Name == "abs" || fe.Name == "to_int") {
+				if ot := g.covDeref(g.typeOf(fe.Obj)); ot != nil && optIsBigDecKind(ot.Kind) {
+					if fe.Name == "to_int" {
+						return tInt
+					}
+					return ot
+				}
 			}
 			if fe.Name == "filter" && len(ce.Args) == 1 {
 				ot := g.typeOf(fe.Obj)
@@ -2015,8 +2071,11 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 	if ll, ok := e.(*ListLit); ok && len(ll.Elems) > 0 {
 		if first := g.typeOf(ll.Elems[0]); first != nil && first.Kind != "any" && first.Kind != "typevar" {
 			for _, el := range ll.Elems[1:] {
-				if et := g.typeOf(el); et != nil && !optConvOK(et, first) {
-					return listOf(tAny)
+				if et := g.typeOf(el); et != nil {
+					u := unify(first, et)
+					if u == nil || u.Kind == "any" || !optConvOK(et, u) {
+						return listOf(tAny)
+					}
 				}
 			}
 		}
@@ -2116,6 +2175,12 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 			if lt.Kind == "float" || rt.Kind == "float" {
 				return tFloat
 			}
+			if lt.Kind == "decimal" || rt.Kind == "decimal" {
+				return &VType{Kind: "decimal"}
+			}
+			if lt.Kind == "bigint" || rt.Kind == "bigint" {
+				return &VType{Kind: "bigint"}
+			}
 			if lt != nil && lt.Kind != "any" {
 				return lt
 			}
@@ -2190,6 +2255,12 @@ func (g *optCodegen) cType(t *VType, span Span) string {
 		return "VRawPtr"
 	case "rawbuf":
 		return "VRawBuf"
+	case "bigint":
+		g.bigNeed(span)
+		return "VBigInt*"
+	case "decimal":
+		g.bigNeed(span)
+		return "VDecimal*"
 	case "fixedarray":
 		return g.cType(listOf(t.Elem), span)
 	case "array":
@@ -2487,7 +2558,14 @@ func optConvOK(from, to *VType) bool {
 		return true
 	}
 	num := func(k string) bool { return k == "int" || k == "float" }
-	return num(from.Kind) && num(to.Kind)
+	if num(from.Kind) && num(to.Kind) {
+		return true
+	}
+	// Exact-numeric widenings convertC performs (checker compatible()).
+	if from.Kind == "int" && (to.Kind == "bigint" || to.Kind == "decimal") {
+		return true
+	}
+	return from.Kind == "bigint" && to.Kind == "decimal"
 }
 
 // arenaAllocParts recognizes `arena.alloc(x)` (non-rawbuf): the call and
@@ -2684,6 +2762,12 @@ func (g *optCodegen) zeroC(t *VType, span Span) string {
 		return fmt.Sprintf("(%s){0}", g.cType(t, span))
 	case "set":
 		return g.covSetZero(t, span)
+	case "bigint":
+		g.bigNeed(span)
+		return "vb_zero()"
+	case "decimal":
+		g.bigNeed(span)
+		return "vd_zero()"
 	}
 	return "0"
 }
@@ -2719,6 +2803,9 @@ func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
 		return "((double)(" + code + "))"
 	}
 	if c, ok := g.optLiftConv(code, from, to, span); ok {
+		return c
+	}
+	if c, ok := g.bigConvertC(code, from, to, span); ok {
 		return c
 	}
 	if to.Kind == "option" && from.Kind == "none" {
@@ -3214,6 +3301,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			out.WriteString(optFiberRuntime)
 		}
 		out.WriteString(g.covRuntime(mainBody.String()))
+		out.WriteString(g.bigIntRuntime())
 		out.WriteString(g.optDataRuntime())
 		out.WriteString(g.optThrowJSONRuntime())
 		out.WriteString(g.sysRuntimeC())
@@ -4075,6 +4163,65 @@ func (g *optCodegen) genBuiltinFnValue(name string, want *VType, span Span) (str
 			body = "v_bool_str(__a0)"
 		case "string":
 			body = "__a0"
+		case "bigint":
+			body = "vb_to_str(__a0)"
+		case "decimal":
+			body = "vd_to_str(__a0)"
+		default:
+			return "", false
+		}
+	case "bigint", "decimal":
+		dec := name == "decimal"
+		switch pt.Kind {
+		case "int":
+			if dec {
+				body = "vd_from_i64(__a0)"
+			} else {
+				body = "vb_from_i64(__a0)"
+			}
+		case "float":
+			if dec {
+				body = "vd_from_f64(__a0)"
+			} else {
+				body = "vb_from_f64(__a0)"
+			}
+		case "string":
+			if dec {
+				body = "vd_from_str(__a0)"
+			} else {
+				body = "vb_from_str(__a0)"
+			}
+		case "bigint":
+			if dec {
+				body = "vd_from_bigint(__a0)"
+			} else {
+				body = "vb_clone(__a0)"
+			}
+		case "decimal":
+			if dec {
+				body = "vd_clone(__a0)"
+			} else {
+				body = "vb_bad_bigint(__a0, \"decimal\")"
+			}
+		case "bool":
+			if dec {
+				body = "vd_bad_decimal(__a0, \"bool\")"
+			} else {
+				body = "vb_from_i64((int64_t)(__a0))"
+			}
+		default:
+			return "", false
+		}
+	case "abs":
+		switch pt.Kind {
+		case "bigint":
+			body = "vb_abs(__a0)"
+		case "decimal":
+			body = "vd_abs(__a0)"
+		case "int":
+			body = "vrt_iabs(__a0)"
+		case "float":
+			body = "fabs(__a0)"
 		default:
 			return "", false
 		}
@@ -4091,6 +4238,10 @@ func (g *optCodegen) genBuiltinFnValue(name string, want *VType, span Span) (str
 			body = "__a0"
 		case "bool":
 			body = "((int64_t)(__a0))"
+		case "bigint":
+			body = "vb_to_i64(__a0)"
+		case "decimal":
+			body = "vd_to_i64(__a0)"
 		default:
 			return "", false
 		}
@@ -4107,6 +4258,10 @@ func (g *optCodegen) genBuiltinFnValue(name string, want *VType, span Span) (str
 			body = "__a0"
 		case "bool":
 			body = "((__a0) ? 1.0 : 0.0)"
+		case "bigint":
+			body = "vf_bad_float(\"bigint\")"
+		case "decimal":
+			body = "vf_bad_float(\"decimal\")"
 		default:
 			return "", false
 		}
@@ -6865,6 +7020,12 @@ func (g *optCodegen) emitCompoundAssign(place string, placeT *VType, ae *AssignE
 		g.emit(fmt.Sprintf("    %s = %s;", place, g.arithC(op, place, val, placeT, vt, ae.Value, span)))
 		return
 	}
+	if (placeT != nil && optIsBigDecKind(placeT.Kind)) || (vt != nil && optIsBigDecKind(vt.Kind)) {
+		if c, ok := g.bigArithC(op, place, val, placeT, vt, ae.Value, span); ok {
+			g.emit(fmt.Sprintf("    %s = %s;", place, c))
+			return
+		}
+	}
 	switch op {
 	case "+", "-", "*", "/":
 		g.emit(fmt.Sprintf("    %s %s= %s;", place, op, val))
@@ -6894,6 +7055,9 @@ func optIntConst(e Expr) (int64, bool) {
 // negative count behave like the interpreter. rightE (may be nil) is the
 // right operand's AST, used to skip checks for safe literal operands.
 func (g *optCodegen) arithC(op, lc, rc string, lt, rt *VType, rightE Expr, span Span) string {
+	if c, ok := g.bigArithC(op, lc, rc, lt, rt, rightE, span); ok {
+		return c
+	}
 	// Only reject operands that are definitely not numbers; unresolved (any /
 	// type-variable) operands are left to the C compiler as before.
 	isNum := func(t *VType) bool {
@@ -7005,6 +7169,14 @@ func (g *optCodegen) genCond(e Expr) string {
 	if t.Kind == "int" || t.Kind == "float" {
 		return "(" + c + " != 0)"
 	}
+	if t.Kind == "bigint" {
+		g.bigNeed(e.GetSpan())
+		return "(!vb_is_zero(" + c + "))"
+	}
+	if t.Kind == "decimal" {
+		g.bigNeed(e.GetSpan())
+		return "(!vd_is_zero(" + c + "))"
+	}
 	if t.Kind == "option" {
 		return "(" + c + ").some"
 	}
@@ -7029,6 +7201,12 @@ func (g *optCodegen) eqExpr(lc, rc string, t *VType, span Span) string {
 		return "(" + lc + " == " + rc + ")"
 	case "string":
 		return "v_str_eq(" + lc + ", " + rc + ")"
+	case "bigint":
+		g.bigNeed(span)
+		return "(vb_cmp(" + lc + ", " + rc + ") == 0)"
+	case "decimal":
+		g.bigNeed(span)
+		return "(vd_cmp(" + lc + ", " + rc + ") == 0)"
 	case "json":
 		return "vj_eq(" + lc + ", " + rc + ")"
 	case "enum":
@@ -7168,10 +7346,25 @@ func (g *optCodegen) genExpr(e Expr) string {
 				}
 				return fmt.Sprintf("vrt_ineg(%s)", ec)
 			}
+			if at := g.covDeref(g.typeOf(ex.Expr)); at != nil && optIsBigDecKind(at.Kind) {
+				g.bigNeed(span)
+				ec = g.covDerefCode(ec, g.typeOf(ex.Expr))
+				if at.Kind == "decimal" {
+					return fmt.Sprintf("vd_neg(%s)", ec)
+				}
+				return fmt.Sprintf("vb_neg(%s)", ec)
+			}
 			return "(-(" + ec + "))"
 		case "!":
 			return "(!(" + g.genCond(ex.Expr) + "))"
 		case "~":
+			if at := g.covDeref(g.typeOf(ex.Expr)); at != nil && optIsBigDecKind(at.Kind) {
+				g.bigNeed(span)
+				g.emit(fmt.Sprintf("    (void)(%s);", ec))
+				msg := fmt.Sprintf("operator ~ requires an int operand, got %s", optTypeName(at))
+				g.emit(fmt.Sprintf("    vrt_rt_error(%s);", cQuote(msg)))
+				return g.zeroC(at, span)
+			}
 			return "(~(" + ec + "))"
 		}
 	case *BinaryExpr:
@@ -7651,6 +7844,12 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 	lc := g.genExpr(ex.Left)
 	rc := g.genExpr(ex.Right)
 	switch ex.Op {
+	case "==", "!=", "<", "<=", ">", ">=":
+		if code, ok := g.bigCmpExpr(ex.Op, lc, rc, lt, rt, span); ok {
+			return code
+		}
+	}
+	switch ex.Op {
 	case "+", "-", "*", "/", "%", "**":
 		code := g.arithC(ex.Op, lc, rc, lt, rt, ex.Right, span)
 		if ps := g.covPosSet(span); ps != "" {
@@ -7820,6 +8019,9 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 		return g.genMakeChan(ex, span)
 	}
 	if c, ok := g.sysGenCall(ex, span); ok {
+		return c
+	}
+	if c, ok := g.bigGenCall(ex, span); ok {
 		return c
 	}
 	if c, ok := g.covGenCall(ex, span); ok {
@@ -8405,6 +8607,10 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 					valStr = "v_bool_str(" + tmp + ".val)"
 				case "string":
 					valStr = tmp + ".val"
+				case "bigint":
+					valStr = "vb_to_str(" + tmp + ".val)"
+				case "decimal":
+					valStr = "vd_to_str(" + tmp + ".val)"
 				}
 				if valStr != "" {
 					return fmt.Sprintf("(%s.some ? %s : v_str_lit(\"none\", 4))", tmp, valStr)
@@ -8424,6 +8630,12 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				return "v_bool_str(" + ac + ")"
 			case "string":
 				return ac
+			case "bigint":
+				g.bigNeed(span)
+				return "vb_to_str(" + ac + ")"
+			case "decimal":
+				g.bigNeed(span)
+				return "vd_to_str(" + ac + ")"
 			}
 		case "len":
 			at := g.typeOf(ex.Args[0])
@@ -9093,6 +9305,12 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 		fmt.Fprintf(w, "    v_print_f64(%s);\n", code)
 	case "bool":
 		fmt.Fprintf(w, "    v_print_bool(%s);\n", code)
+	case "bigint":
+		g.bigNeed(span)
+		fmt.Fprintf(w, "    v_print_bigint(%s);\n", code)
+	case "decimal":
+		g.bigNeed(span)
+		fmt.Fprintf(w, "    v_print_decimal(%s);\n", code)
 	case "string":
 		if quoted {
 			fmt.Fprintf(w, "    vrt_print_str_q(%s);\n", code)

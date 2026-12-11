@@ -1405,7 +1405,7 @@ func (t *transpiler) genSpawn(ex *SpawnExpr, span Span) string {
 }
 
 func isAnyReturningCall(code string) bool {
-	for _, pfx := range []string{anyIIFEPrefix, "vGetProp(", "vJoinList(", "vPush(", "vCall(", "vNeg(", "vBitNot(", "vBitOp(", "vCallMethod(", "vIndex(", "vSlice(", "vCall1(", "vCall2(", "vNumOp(", "vAdd(", "vPInt(", "vPFloat(", "vAbs(", "vMinMax(", "pMath", "pStrings", "pJSON", "pIO", "pOS", "pTime", "pRandom", "pRe", "pDT", "pNet", "pHTTP", "vReadline(", "vFiberJoin("} {
+	for _, pfx := range []string{anyIIFEPrefix, "vGetProp(", "vJoinList(", "vPush(", "vCall(", "vNeg(", "vBitNot(", "vBitOp(", "vCallMethod(", "vIndex(", "vSlice(", "vCall1(", "vCall2(", "vNumOp(", "vAdd(", "vPInt(", "vPFloat(", "vAbs(", "vMinMax(", "pMath", "pStrings", "pJSON", "pIO", "pOS", "pTime", "pRandom", "pRe", "pDT", "pNet", "pHTTP", "vReadline(", "vFiberJoin(", "pBigIntOf(", "pDecimalOf("} {
 		if strings.HasPrefix(code, pfx) {
 			return true
 		}

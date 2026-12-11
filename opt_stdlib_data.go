@@ -178,6 +178,23 @@ func (g *optCodegen) dataDynLit(e Expr) bool {
 		if len(ex.Elems) == 0 {
 			return false
 		}
+		// A homogeneous bigint/decimal literal is a typed list in --opt
+		// even when the checker records list<any> for it (for example in
+		// contexts where its element type was widened); it must not
+		// become a dynamic json list (opt_bigint.go).
+		if et := g.covDeref(g.typeOf(ex.Elems[0])); et != nil && optIsBigDecKind(et.Kind) {
+			homogeneous := true
+			for _, el := range ex.Elems[1:] {
+				et2 := g.covDeref(g.typeOf(el))
+				if et2 == nil || !optConvOK(et2, et) {
+					homogeneous = false
+					break
+				}
+			}
+			if homogeneous {
+				return false
+			}
+		}
 		if optTypeHasAny(g.types[e]) {
 			return true
 		}
@@ -198,6 +215,21 @@ func (g *optCodegen) dataDynLit(e Expr) bool {
 		for _, k := range ex.Keys {
 			if kt := g.typeOf(k); kt.Kind != "string" {
 				return false
+			}
+		}
+		if len(ex.Values) > 0 {
+			if et := g.covDeref(g.typeOf(ex.Values[0])); et != nil && optIsBigDecKind(et.Kind) {
+				homogeneous := true
+				for _, v := range ex.Values[1:] {
+					et2 := g.covDeref(g.typeOf(v))
+					if et2 == nil || !optConvOK(et2, et) {
+						homogeneous = false
+						break
+					}
+				}
+				if homogeneous {
+					return false
+				}
 			}
 		}
 		if optTypeHasAny(g.types[e]) {

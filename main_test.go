@@ -1097,6 +1097,10 @@ print(big > 100)
 			t.Fatalf("native got %q want %q", out, want)
 		}
 	}
+	optOut := runOptSrc(t, src)
+	if optOut != want {
+		t.Fatalf("opt got %q want %q", optOut, want)
+	}
 }
 
 func TestTypedArrays(t *testing.T) {

@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "task_id": "cli-09-dedup-args",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "b",
+        "a",
+        "b",
+        "c",
+        "a"
+      ],
+      "inputs": {},
+      "stdout": "b a c\n",
+      "exit_code": 0
+    },
+    {
+      "name": "all-same",
+      "args": [
+        "x",
+        "x",
+        "x"
+      ],
+      "inputs": {},
+      "stdout": "x\n",
+      "exit_code": 0
+    },
+    {
+      "name": "already-unique",
+      "args": [
+        "one",
+        "two"
+      ],
+      "inputs": {},
+      "stdout": "one two\n",
+      "exit_code": 0
+    }
+  ]
+}

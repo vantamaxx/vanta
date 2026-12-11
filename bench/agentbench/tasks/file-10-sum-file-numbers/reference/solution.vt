@@ -1,0 +1,17 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut total = 0
+for line in input_lines() {
+    if line != "" { total += int(line.trim()) }
+}
+print(total)

@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "task_id": "num-03-gcd",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "48",
+        "36"
+      ],
+      "inputs": {},
+      "stdout": "12\n",
+      "exit_code": 0
+    },
+    {
+      "name": "coprime",
+      "args": [
+        "7",
+        "13"
+      ],
+      "inputs": {},
+      "stdout": "1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "with-zero",
+      "args": [
+        "0",
+        "5"
+      ],
+      "inputs": {},
+      "stdout": "5\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negatives",
+      "args": [
+        "-12",
+        "18"
+      ],
+      "inputs": {},
+      "stdout": "6\n",
+      "exit_code": 0
+    }
+  ]
+}

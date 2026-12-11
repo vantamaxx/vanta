@@ -1,0 +1,17 @@
+fn join_space(xs) {
+    let mut s = ""
+    for i in 0..xs.len() {
+        if i > 0 { s += " " }
+        s += str(xs[i])
+    }
+    return s
+}
+
+let nums = [int(a) for a in args.slice(1, args.len())]
+if nums.len() > 0 {
+    let mut k = int(args[0]) % nums.len()
+    if k < 0 { k += nums.len() }
+    let mut out: list<int> = []
+    for i in 0..nums.len() { out.push(nums[(k + i) % nums.len()]) }
+    print(join_space(out))
+}

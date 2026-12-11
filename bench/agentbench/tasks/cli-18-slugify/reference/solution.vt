@@ -1,0 +1,14 @@
+let mut text = ""
+for i in 0..args.len() {
+    if i > 0 { text += " " }
+    text += args[i].lower()
+}
+let mut slug = ""
+for c in text.chars() {
+    if c == " " {
+        slug += "-"
+    } else if (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c == "-" {
+        slug += c
+    }
+}
+print(slug)

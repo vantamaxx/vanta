@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "ds-13-stack-sim",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "PUSH 1\nPUSH 2\nPEEK\nPOP\nSIZE\nPOP\nPOP\n"
+      },
+      "stdout": "2\n2\n1\n1\nempty\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty-ops",
+      "args": [],
+      "inputs": {
+        "input.txt": "POP\nPEEK\nSIZE\n"
+      },
+      "stdout": "empty\nempty\n0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "push-only",
+      "args": [],
+      "inputs": {
+        "input.txt": "PUSH 7\n"
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

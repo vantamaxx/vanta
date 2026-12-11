@@ -1,0 +1,14 @@
+let parts = args[0].split(".")
+let mut ok = parts.len() == 4
+if ok {
+    for p in parts {
+        if p == "" {
+            ok = false
+        } else if p.len() > 1 && p.starts_with("0") {
+            ok = false
+        } else if int(p) > 255 {
+            ok = false
+        }
+    }
+}
+print(ok)

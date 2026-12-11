@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-07-dedup-lines",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "a\nb\na\nc\nb\n"
+      },
+      "stdout": "a\nb\nc\n",
+      "exit_code": 0
+    },
+    {
+      "name": "all-same",
+      "args": [],
+      "inputs": {
+        "input.txt": "x\nx\nx\n"
+      },
+      "stdout": "x\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

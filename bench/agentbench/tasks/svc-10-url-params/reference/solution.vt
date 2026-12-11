@@ -1,0 +1,17 @@
+let url = args[0].split("#")[0]
+let parts = url.split("?")
+if parts.len() > 1 {
+    let mut pairs: list<string> = []
+    for part in parts[1].split("&") {
+        if part != "" { pairs.push(part) }
+    }
+    pairs = pairs.sorted()
+    for p in pairs {
+        let kv = p.split("=")
+        if kv.len() > 1 {
+            print("${kv[0]}=${kv[1]}")
+        } else {
+            print("${kv[0]}=")
+        }
+    }
+}

@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "task_id": "held-05-word-wrap",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "10",
+        "the",
+        "quick",
+        "brown",
+        "fox"
+      ],
+      "inputs": {},
+      "stdout": "the quick\nbrown fox\n",
+      "exit_code": 0
+    },
+    {
+      "name": "long-word",
+      "args": [
+        "5",
+        "abcdefghij",
+        "hi"
+      ],
+      "inputs": {},
+      "stdout": "abcdefghij\nhi\n",
+      "exit_code": 0
+    },
+    {
+      "name": "exact-fit",
+      "args": [
+        "5",
+        "aa",
+        "bb",
+        "cc"
+      ],
+      "inputs": {},
+      "stdout": "aa bb\ncc\n",
+      "exit_code": 0
+    }
+  ]
+}

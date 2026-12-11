@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "task_id": "ds-08-merge-intervals",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "1 3\n2 6\n8 10\n15 18\n"
+      },
+      "stdout": "1 6\n8 10\n15 18\n",
+      "exit_code": 0
+    },
+    {
+      "name": "unsorted",
+      "args": [],
+      "inputs": {
+        "input.txt": "8 10\n1 3\n2 6\n"
+      },
+      "stdout": "1 6\n8 10\n",
+      "exit_code": 0
+    },
+    {
+      "name": "touching",
+      "args": [],
+      "inputs": {
+        "input.txt": "1 4\n4 7\n9 10\n"
+      },
+      "stdout": "1 7\n9 10\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

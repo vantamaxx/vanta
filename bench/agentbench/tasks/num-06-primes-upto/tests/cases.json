@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "num-06-primes-upto",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "20"
+      ],
+      "inputs": {},
+      "stdout": "2 3 5 7 11 13 17 19\n",
+      "exit_code": 0
+    },
+    {
+      "name": "small",
+      "args": [
+        "2"
+      ],
+      "inputs": {},
+      "stdout": "2\n",
+      "exit_code": 0
+    },
+    {
+      "name": "below-two",
+      "args": [
+        "1"
+      ],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

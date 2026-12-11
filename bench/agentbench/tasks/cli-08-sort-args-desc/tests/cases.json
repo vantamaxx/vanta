@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "task_id": "cli-08-sort-args-desc",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "5",
+        "1",
+        "4",
+        "1"
+      ],
+      "inputs": {},
+      "stdout": "5 4 1 1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative",
+      "args": [
+        "0",
+        "-3",
+        "7"
+      ],
+      "inputs": {},
+      "stdout": "7 0 -3\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single",
+      "args": [
+        "42"
+      ],
+      "inputs": {},
+      "stdout": "42\n",
+      "exit_code": 0
+    }
+  ]
+}

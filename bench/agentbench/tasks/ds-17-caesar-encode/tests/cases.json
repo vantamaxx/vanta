@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "task_id": "ds-17-caesar-encode",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "3",
+        "hello",
+        "world"
+      ],
+      "inputs": {},
+      "stdout": "khoor zruog\n",
+      "exit_code": 0
+    },
+    {
+      "name": "wrap",
+      "args": [
+        "5",
+        "xyz"
+      ],
+      "inputs": {},
+      "stdout": "cde\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative",
+      "args": [
+        "-1",
+        "bcd"
+      ],
+      "inputs": {},
+      "stdout": "abc\n",
+      "exit_code": 0
+    },
+    {
+      "name": "mixed",
+      "args": [
+        "1",
+        "AbC",
+        "zZ!"
+      ],
+      "inputs": {},
+      "stdout": "BcD aA!\n",
+      "exit_code": 0
+    }
+  ]
+}

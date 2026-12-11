@@ -1,0 +1,29 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut bal = 0
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    if parts[0] == "DEPOSIT" {
+        bal += int(parts[1])
+    } else if parts[0] == "WITHDRAW" {
+        if int(parts[1]) <= bal {
+            bal -= int(parts[1])
+            print("OK")
+        } else {
+            print("INSUFFICIENT")
+        }
+    } else if parts[0] == "BALANCE" {
+        print(bal)
+    }
+}

@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "cli-10-upper-args",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "hello",
+        "World"
+      ],
+      "inputs": {},
+      "stdout": "HELLO WORLD\n",
+      "exit_code": 0
+    },
+    {
+      "name": "mixed",
+      "args": [
+        "aBc",
+        "DEF"
+      ],
+      "inputs": {},
+      "stdout": "ABC DEF\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-04-router",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "ROUTE GET /users/<id>\nROUTE GET /users/new\nROUTE POST /users/<id>\nREQ GET /users/42\nREQ GET /users/new\nREQ DELETE /users/42\nREQ GET /nope\n"
+      },
+      "stdout": "/users/<id>\n/users/<id>\n404\n404\n",
+      "exit_code": 0
+    },
+    {
+      "name": "no-routes",
+      "args": [],
+      "inputs": {
+        "input.txt": "REQ GET /x\n"
+      },
+      "stdout": "404\n",
+      "exit_code": 0
+    },
+    {
+      "name": "segment-count",
+      "args": [],
+      "inputs": {
+        "input.txt": "ROUTE GET /a/<x>/c\nREQ GET /a/b\nREQ GET /a/b/c\n"
+      },
+      "stdout": "404\n/a/<x>/c\n",
+      "exit_code": 0
+    }
+  ]
+}

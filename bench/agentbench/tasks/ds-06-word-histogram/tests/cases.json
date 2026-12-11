@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "task_id": "ds-06-word-histogram",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "b",
+        "a",
+        "b",
+        "c",
+        "a",
+        "b"
+      ],
+      "inputs": {},
+      "stdout": "a: 2\nb: 3\nc: 1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single",
+      "args": [
+        "only"
+      ],
+      "inputs": {},
+      "stdout": "only: 1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

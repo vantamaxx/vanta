@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "task_id": "svc-07-template-render",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "name=Ada",
+        "item=book"
+      ],
+      "inputs": {
+        "input.txt": "Hello {{name}}, you bought a {{item}}. Bye {{name}}."
+      },
+      "stdout": "Hello Ada, you bought a book. Bye Ada.\n",
+      "exit_code": 0
+    },
+    {
+      "name": "unknown-kept",
+      "args": [
+        "x=1"
+      ],
+      "inputs": {
+        "input.txt": "Value {{y}} and {{x}}"
+      },
+      "stdout": "Value {{y}} and 1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "no-args-match",
+      "args": [],
+      "inputs": {
+        "input.txt": "static text"
+      },
+      "stdout": "static text\n",
+      "exit_code": 0
+    }
+  ]
+}

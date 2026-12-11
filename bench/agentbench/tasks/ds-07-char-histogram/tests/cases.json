@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "ds-07-char-histogram",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "banana"
+      ],
+      "inputs": {},
+      "stdout": "a: 3\nb: 1\nn: 2\n",
+      "exit_code": 0
+    },
+    {
+      "name": "digits",
+      "args": [
+        "a1a2"
+      ],
+      "inputs": {},
+      "stdout": "1: 1\n2: 1\na: 2\n",
+      "exit_code": 0
+    },
+    {
+      "name": "one-char",
+      "args": [
+        "zzzz"
+      ],
+      "inputs": {},
+      "stdout": "z: 4\n",
+      "exit_code": 0
+    }
+  ]
+}

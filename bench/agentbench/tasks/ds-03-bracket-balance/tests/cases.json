@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "task_id": "ds-03-bracket-balance",
+  "cases": [
+    {
+      "name": "balanced",
+      "args": [
+        "{[()]}"
+      ],
+      "inputs": {},
+      "stdout": "true\n",
+      "exit_code": 0
+    },
+    {
+      "name": "mismatch",
+      "args": [
+        "([)]"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    },
+    {
+      "name": "with-text",
+      "args": [
+        "a{b[c]d}e"
+      ],
+      "inputs": {},
+      "stdout": "true\n",
+      "exit_code": 0
+    },
+    {
+      "name": "unclosed",
+      "args": [
+        "(([]"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "num-07-sum-to-n",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "100"
+      ],
+      "inputs": {},
+      "stdout": "5050\n",
+      "exit_code": 0
+    },
+    {
+      "name": "zero",
+      "args": [
+        "0"
+      ],
+      "inputs": {},
+      "stdout": "0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "one",
+      "args": [
+        "1"
+      ],
+      "inputs": {},
+      "stdout": "1\n",
+      "exit_code": 0
+    }
+  ]
+}

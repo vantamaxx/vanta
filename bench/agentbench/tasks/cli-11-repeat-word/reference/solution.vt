@@ -1,0 +1,14 @@
+fn join_space(xs) {
+    let mut s = ""
+    for i in 0..xs.len() {
+        if i > 0 { s += " " }
+        s += str(xs[i])
+    }
+    return s
+}
+
+let word = args[0]
+let n = int(args[1])
+let mut xs: list<string> = []
+for _ in 0..n { xs.push(word) }
+if n > 0 { print(join_space(xs)) }

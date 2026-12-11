@@ -1,0 +1,40 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+fn join_space(xs) {
+    let mut s = ""
+    for i in 0..xs.len() {
+        if i > 0 { s += " " }
+        s += str(xs[i])
+    }
+    return s
+}
+
+let lines = input_lines()
+let first = lines[0].split(" ")
+let r1 = int(first[0])
+let c1 = int(first[1])
+let second = lines[1 + r1].split(" ")
+let c2 = int(second[1])
+for i in 0..r1 {
+    let mut outrow: list<int> = []
+    for j in 0..c2 {
+        let mut total = 0
+        for k in 0..c1 {
+            let a = int(lines[1 + i].split(" ")[k])
+            let b = int(lines[2 + r1 + k].split(" ")[j])
+            total += a * b
+        }
+        outrow.push(total)
+    }
+    print(join_space(outrow))
+}

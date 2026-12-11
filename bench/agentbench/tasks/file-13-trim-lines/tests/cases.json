@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-13-trim-lines",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "  hello  \n\tworld \n"
+      },
+      "stdout": "hello\nworld\n",
+      "exit_code": 0
+    },
+    {
+      "name": "already-trim",
+      "args": [],
+      "inputs": {
+        "input.txt": "clean\n"
+      },
+      "stdout": "clean\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

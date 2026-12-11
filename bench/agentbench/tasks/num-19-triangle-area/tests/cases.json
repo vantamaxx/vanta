@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "task_id": "num-19-triangle-area",
+  "float_tol": 1e-06,
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "6.0",
+        "4.0"
+      ],
+      "inputs": {},
+      "stdout": "12.0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "fractional",
+      "args": [
+        "2.5",
+        "3.0"
+      ],
+      "inputs": {},
+      "stdout": "3.75\n",
+      "exit_code": 0
+    },
+    {
+      "name": "zero",
+      "args": [
+        "0.0",
+        "9.0"
+      ],
+      "inputs": {},
+      "stdout": "0.0\n",
+      "exit_code": 0
+    }
+  ]
+}

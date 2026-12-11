@@ -1,0 +1,37 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+fn join_space(xs) {
+    let mut s = ""
+    for i in 0..xs.len() {
+        if i > 0 { s += " " }
+        s += str(xs[i])
+    }
+    return s
+}
+
+let mut rows: list<list<int>> = []
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let mut row: list<int> = []
+    for tok in line.split(" ") {
+        if tok != "" { row.push(int(tok)) }
+    }
+    rows.push(row)
+}
+if rows.len() > 0 {
+    for c in 0..rows[0].len() {
+        let mut outrow: list<int> = []
+        for r in 0..rows.len() { outrow.push(rows[r][c]) }
+        print(join_space(outrow))
+    }
+}

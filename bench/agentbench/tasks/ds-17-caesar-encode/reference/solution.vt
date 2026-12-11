@@ -1,0 +1,32 @@
+import "raw"
+fn shift_text(text: string, shift: int) -> string {
+    let lower = "abcdefghijklmnopqrstuvwxyz"
+    let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let bytes = raw.from_string(text)
+    let mut out = ""
+    for i in 0..bytes.len() {
+        let code = bytes[i]
+        if code >= 97 && code <= 122 {
+            let idx = (code - 97 + shift) % 26
+            let fixed = if idx < 0 { idx + 26 } else { idx }
+            out += lower[fixed]
+        } else if code >= 65 && code <= 90 {
+            let idx = (code - 65 + shift) % 26
+            let fixed = if idx < 0 { idx + 26 } else { idx }
+            out += upper[fixed]
+        } else {
+            out += text.chars()[i]
+        }
+    }
+    return out
+}
+fn joined_args() -> string {
+    let mut t = ""
+    for i in 1..args.len() {
+        if i > 1 { t += " " }
+        t += args[i]
+    }
+    return t
+}
+
+print(shift_text(joined_args(), int(args[0])))

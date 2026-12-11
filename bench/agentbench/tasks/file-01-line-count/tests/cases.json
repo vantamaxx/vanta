@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-01-line-count",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "alpha\nbeta\ngamma\n"
+      },
+      "stdout": "3\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "no-trailing",
+      "args": [],
+      "inputs": {
+        "input.txt": "one\ntwo"
+      },
+      "stdout": "2\n",
+      "exit_code": 0
+    }
+  ]
+}

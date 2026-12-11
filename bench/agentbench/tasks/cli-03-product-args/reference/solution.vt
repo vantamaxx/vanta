@@ -1,0 +1,4 @@
+let nums = [int(a) for a in args]
+let mut p = 1
+for n in nums { p *= n }
+print(p)

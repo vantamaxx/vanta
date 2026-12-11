@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "task_id": "ds-15-palindrome",
+  "cases": [
+    {
+      "name": "palindrome",
+      "args": [
+        "racecar"
+      ],
+      "inputs": {},
+      "stdout": "true\n",
+      "exit_code": 0
+    },
+    {
+      "name": "not-palindrome",
+      "args": [
+        "hello"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    },
+    {
+      "name": "even-length",
+      "args": [
+        "abba"
+      ],
+      "inputs": {},
+      "stdout": "true\n",
+      "exit_code": 0
+    },
+    {
+      "name": "case-matters",
+      "args": [
+        "Racecar"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+let text = args[0]
+let cs = text.chars()
+let mut out = ""
+let mut i = 0
+while i < cs.len() {
+    let ch = cs[i]
+    i += 1
+    let mut n = 0
+    while i < cs.len() && cs[i] >= "0" && cs[i] <= "9" {
+        n = n * 10 + int(cs[i])
+        i += 1
+    }
+    for _ in 0..n { out += ch }
+}
+print(out)

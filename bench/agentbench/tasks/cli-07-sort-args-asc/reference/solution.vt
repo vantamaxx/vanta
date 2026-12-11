@@ -1,0 +1,12 @@
+fn join_space(xs) {
+    let mut s = ""
+    for i in 0..xs.len() {
+        if i > 0 { s += " " }
+        s += str(xs[i])
+    }
+    return s
+}
+
+let mut nums = [int(a) for a in args]
+nums = nums.sorted()
+if nums.len() > 0 { print(join_space(nums)) }

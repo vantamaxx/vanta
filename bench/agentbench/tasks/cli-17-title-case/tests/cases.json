@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "cli-17-title-case",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "hELLO",
+        "wORLD"
+      ],
+      "inputs": {},
+      "stdout": "Hello World\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single-chars",
+      "args": [
+        "a",
+        "B"
+      ],
+      "inputs": {},
+      "stdout": "A B\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

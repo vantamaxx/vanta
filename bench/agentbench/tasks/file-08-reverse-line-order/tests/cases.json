@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-08-reverse-line-order",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "one\ntwo\nthree\n"
+      },
+      "stdout": "three\ntwo\none\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single",
+      "args": [],
+      "inputs": {
+        "input.txt": "only\n"
+      },
+      "stdout": "only\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

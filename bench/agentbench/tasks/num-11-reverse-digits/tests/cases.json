@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "num-11-reverse-digits",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "1234"
+      ],
+      "inputs": {},
+      "stdout": "4321\n",
+      "exit_code": 0
+    },
+    {
+      "name": "trailing-zero",
+      "args": [
+        "120"
+      ],
+      "inputs": {},
+      "stdout": "21\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative",
+      "args": [
+        "-45"
+      ],
+      "inputs": {},
+      "stdout": "54\n",
+      "exit_code": 0
+    }
+  ]
+}

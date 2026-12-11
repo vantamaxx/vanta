@@ -1,0 +1,35 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut users: list<string> = []
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    if parts[0] == "JOIN" {
+        if users.contains(parts[1]) == false { users.push(parts[1]) }
+    } else if parts[0] == "LEAVE" {
+        let mut kept: list<string> = []
+        for u in users {
+            if u != parts[1] { kept.push(u) }
+        }
+        users = kept
+    } else if parts[0] == "SEND" {
+        if users.contains(parts[1]) {
+            let mut text = ""
+            for i in 2..parts.len() {
+                if i > 2 { text += " " }
+                text += parts[i]
+            }
+            print("${parts[1]}: ${text}")
+        }
+    }
+}

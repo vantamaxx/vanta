@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "task_id": "cli-16-char-count",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "l",
+        "hello",
+        "world"
+      ],
+      "inputs": {},
+      "stdout": "3\n",
+      "exit_code": 0
+    },
+    {
+      "name": "absent",
+      "args": [
+        "z",
+        "hello"
+      ],
+      "inputs": {},
+      "stdout": "0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "spaces",
+      "args": [
+        " ",
+        "a",
+        "b",
+        "c"
+      ],
+      "inputs": {},
+      "stdout": "2\n",
+      "exit_code": 0
+    }
+  ]
+}

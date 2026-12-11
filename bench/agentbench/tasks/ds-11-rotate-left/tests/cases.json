@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "task_id": "ds-11-rotate-left",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "2",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5"
+      ],
+      "inputs": {},
+      "stdout": "3 4 5 1 2\n",
+      "exit_code": 0
+    },
+    {
+      "name": "wrap",
+      "args": [
+        "7",
+        "1",
+        "2",
+        "3"
+      ],
+      "inputs": {},
+      "stdout": "2 3 1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative",
+      "args": [
+        "-1",
+        "1",
+        "2",
+        "3"
+      ],
+      "inputs": {},
+      "stdout": "3 1 2\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty-list",
+      "args": [
+        "3"
+      ],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

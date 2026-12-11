@@ -1,0 +1,7 @@
+let sep = args[0]
+let mut out = ""
+for i in 1..args.len() {
+    if i > 1 { out += sep }
+    out += args[i]
+}
+print(out)

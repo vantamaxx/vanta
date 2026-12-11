@@ -1,0 +1,11 @@
+let mut text = ""
+for i in 0..args.len() {
+    if i > 0 { text += " " }
+    text += args[i]
+}
+let mut count = 0
+for c in text.chars() {
+    let lc = c.lower()
+    if lc == "a" || lc == "e" || lc == "i" || lc == "o" || lc == "u" { count += 1 }
+}
+print(count)

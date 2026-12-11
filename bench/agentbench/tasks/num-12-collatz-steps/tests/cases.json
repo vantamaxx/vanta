@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "num-12-collatz-steps",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "6"
+      ],
+      "inputs": {},
+      "stdout": "8\n",
+      "exit_code": 0
+    },
+    {
+      "name": "one",
+      "args": [
+        "1"
+      ],
+      "inputs": {},
+      "stdout": "0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "larger",
+      "args": [
+        "27"
+      ],
+      "inputs": {},
+      "stdout": "111\n",
+      "exit_code": 0
+    }
+  ]
+}

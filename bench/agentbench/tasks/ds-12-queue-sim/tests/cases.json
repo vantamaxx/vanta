@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "ds-12-queue-sim",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "ENQ 1\nENQ 2\nFRONT\nDEQ\nSIZE\nDEQ\nDEQ\n"
+      },
+      "stdout": "1\n1\n1\n2\nempty\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty-ops",
+      "args": [],
+      "inputs": {
+        "input.txt": "DEQ\nFRONT\nSIZE\n"
+      },
+      "stdout": "empty\nempty\n0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "enqueue-only",
+      "args": [],
+      "inputs": {
+        "input.txt": "ENQ 9\nENQ 8\n"
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

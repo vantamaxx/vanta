@@ -1,0 +1,17 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let n = int(args[0])
+let ls = input_lines()
+let mut start = ls.len() - n
+if start < 0 { start = 0 }
+for i in start..ls.len() { print(ls[i]) }

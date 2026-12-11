@@ -1,0 +1,9 @@
+let needle = args[0]
+let mut text = ""
+for i in 1..args.len() {
+    if i > 1 { text += " " }
+    text += args[i]
+}
+let mut count = 0
+for c in text.chars() { if c == needle { count += 1 } }
+print(count)

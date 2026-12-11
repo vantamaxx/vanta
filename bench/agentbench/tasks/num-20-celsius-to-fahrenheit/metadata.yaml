@@ -1,0 +1,14 @@
+id: num-20-celsius-to-fahrenheit
+category: numerical-kernels
+difficulty: easy
+title: "Celsius to Fahrenheit"
+languages: [vanta, python, rust]
+budgets:
+  agent_turn_seconds: 300
+  token_budget: 20000
+  case_timeout_seconds: 10
+  repair_turns_recommended: 3
+interface: args
+deterministic: true
+network: none
+float_tol: 1e-06

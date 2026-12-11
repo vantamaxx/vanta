@@ -1,0 +1,11 @@
+fn gcd(a0: int, b0: int) -> int {
+    let mut a = if a0 < 0 { -a0 } else { a0 }
+    let mut b = if b0 < 0 { -b0 } else { b0 }
+    while b != 0 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    return a
+}
+print(gcd(int(args[0]), int(args[1])))

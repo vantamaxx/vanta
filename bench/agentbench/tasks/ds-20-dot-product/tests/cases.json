@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "task_id": "ds-20-dot-product",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "3",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6"
+      ],
+      "inputs": {},
+      "stdout": "32\n",
+      "exit_code": 0
+    },
+    {
+      "name": "with-negatives",
+      "args": [
+        "2",
+        "-1",
+        "3",
+        "4",
+        "-5"
+      ],
+      "inputs": {},
+      "stdout": "-19\n",
+      "exit_code": 0
+    },
+    {
+      "name": "zero-length",
+      "args": [
+        "0"
+      ],
+      "inputs": {},
+      "stdout": "0\n",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "task_id": "ds-14-cumulative-sum",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "1",
+        "2",
+        "3",
+        "4"
+      ],
+      "inputs": {},
+      "stdout": "1 3 6 10\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negatives",
+      "args": [
+        "5",
+        "-2",
+        "10"
+      ],
+      "inputs": {},
+      "stdout": "5 3 13\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

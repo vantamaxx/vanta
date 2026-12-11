@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-05-sort-lines",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "banana\napple\ncherry\n"
+      },
+      "stdout": "apple\nbanana\ncherry\n",
+      "exit_code": 0
+    },
+    {
+      "name": "already-sorted",
+      "args": [],
+      "inputs": {
+        "input.txt": "a\nb\nc\n"
+      },
+      "stdout": "a\nb\nc\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut flags: map<string, bool> = {}
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    if parts[0] == "ENABLE" {
+        flags[parts[1]] = true
+    } else if parts[0] == "DISABLE" {
+        flags[parts[1]] = false
+    } else if parts[0] == "CHECK" {
+        if parts[1] in flags { print(flags[parts[1]]) } else { print(false) }
+    }
+}

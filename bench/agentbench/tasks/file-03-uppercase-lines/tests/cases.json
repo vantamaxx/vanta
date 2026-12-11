@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-03-uppercase-lines",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "hello\nWorld\n"
+      },
+      "stdout": "HELLO\nWORLD\n",
+      "exit_code": 0
+    },
+    {
+      "name": "with-blank",
+      "args": [],
+      "inputs": {
+        "input.txt": "a\n\nb\n"
+      },
+      "stdout": "A\n\nB\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

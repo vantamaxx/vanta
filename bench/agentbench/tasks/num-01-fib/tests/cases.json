@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "num-01-fib",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "10"
+      ],
+      "inputs": {},
+      "stdout": "55\n",
+      "exit_code": 0
+    },
+    {
+      "name": "base",
+      "args": [
+        "0"
+      ],
+      "inputs": {},
+      "stdout": "0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "larger",
+      "args": [
+        "25"
+      ],
+      "inputs": {},
+      "stdout": "75025\n",
+      "exit_code": 0
+    }
+  ]
+}

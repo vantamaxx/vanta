@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "num-08-sum-squares",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "10"
+      ],
+      "inputs": {},
+      "stdout": "385\n",
+      "exit_code": 0
+    },
+    {
+      "name": "zero",
+      "args": [
+        "0"
+      ],
+      "inputs": {},
+      "stdout": "0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "five",
+      "args": [
+        "5"
+      ],
+      "inputs": {},
+      "stdout": "55\n",
+      "exit_code": 0
+    }
+  ]
+}

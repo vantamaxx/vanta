@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-09-counter",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "INC\nINC\nGET\nDEC\nGET\nRESET\nGET\n"
+      },
+      "stdout": "2\n1\n0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative",
+      "args": [],
+      "inputs": {
+        "input.txt": "DEC\nDEC\nGET\n"
+      },
+      "stdout": "-2\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

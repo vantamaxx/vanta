@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "cli-12-countdown",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "4"
+      ],
+      "inputs": {},
+      "stdout": "4\n3\n2\n1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "one",
+      "args": [
+        "1"
+      ],
+      "inputs": {},
+      "stdout": "1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "zero",
+      "args": [
+        "0"
+      ],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "task_id": "cli-02-sum-args",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "1",
+        "2",
+        "3",
+        "4"
+      ],
+      "inputs": {},
+      "stdout": "10\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {},
+      "stdout": "0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative",
+      "args": [
+        "10",
+        "-3",
+        "2"
+      ],
+      "inputs": {},
+      "stdout": "9\n",
+      "exit_code": 0
+    }
+  ]
+}

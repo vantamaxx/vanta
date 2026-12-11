@@ -1,0 +1,7 @@
+let text = args[0]
+let cs = text.chars()
+let mut ok = true
+for i in 0..cs.len() {
+    if cs[i] != cs[cs.len() - 1 - i] { ok = false }
+}
+print(ok)

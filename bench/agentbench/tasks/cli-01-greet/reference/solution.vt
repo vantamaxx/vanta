@@ -1,0 +1,2 @@
+let name = if args.len() > 0 { args[0] } else { "world" }
+print("Hello, ${name}!")

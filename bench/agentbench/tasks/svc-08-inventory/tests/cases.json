@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-08-inventory",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "ADD apples 10\nSELL apples 4\nSTOCK apples\nSELL apples 9\nSTOCK apples\nSTOCK pears\n"
+      },
+      "stdout": "OK\n6\nINSUFFICIENT\n6\n0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "sell-unknown",
+      "args": [],
+      "inputs": {
+        "input.txt": "SELL ghost 1\n"
+      },
+      "stdout": "INSUFFICIENT\n",
+      "exit_code": 0
+    },
+    {
+      "name": "add-accumulates",
+      "args": [],
+      "inputs": {
+        "input.txt": "ADD x 2\nADD x 3\nSTOCK x\n"
+      },
+      "stdout": "5\n",
+      "exit_code": 0
+    }
+  ]
+}

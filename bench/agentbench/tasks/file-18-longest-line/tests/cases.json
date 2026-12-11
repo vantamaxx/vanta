@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-18-longest-line",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "short\nlonger line\nmid\n"
+      },
+      "stdout": "longer line\n",
+      "exit_code": 0
+    },
+    {
+      "name": "tie-first",
+      "args": [],
+      "inputs": {
+        "input.txt": "ab\ncd\na\n"
+      },
+      "stdout": "ab\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

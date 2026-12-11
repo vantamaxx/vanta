@@ -1,0 +1,32 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let ls = input_lines()
+if ls.len() > 0 {
+    let key = ls[0].split(" ")
+    let mut idx = 0
+    let mut correct = 0
+    for li in 1..ls.len() {
+        let line = ls[li]
+        if line.trim() == "" { continue }
+        let parts = line.split(" ")
+        if parts[0] == "ANSWER" {
+            let mut ok = false
+            if 1 + idx < key.len() && parts[1] == key[1 + idx] { ok = true }
+            if ok { correct += 1 }
+            print(ok)
+            idx += 1
+        } else if parts[0] == "SCORE" {
+            print("${correct}/${idx}")
+        }
+    }
+}

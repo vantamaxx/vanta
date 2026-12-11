@@ -1,0 +1,41 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut methods: list<string> = []
+let mut patterns: list<string> = []
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    if parts[0] == "ROUTE" {
+        methods.push(parts[1])
+        patterns.push(parts[2])
+    } else if parts[0] == "REQ" {
+        let psegs = parts[2].split("/")
+        let mut hit = "404"
+        for r in 0..patterns.len() {
+            if methods[r] != parts[1] { continue }
+            let rsegs = patterns[r].split("/")
+            if rsegs.len() != psegs.len() { continue }
+            let mut ok = true
+            for i in 0..rsegs.len() {
+                let seg = rsegs[i]
+                if seg.starts_with("<") && seg.ends_with(">") {
+                    if psegs[i] == "" { ok = false }
+                } else if seg != psegs[i] {
+                    ok = false
+                }
+            }
+            if ok && hit == "404" { hit = patterns[r] }
+        }
+        print(hit)
+    }
+}

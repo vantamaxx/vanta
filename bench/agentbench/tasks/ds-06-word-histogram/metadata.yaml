@@ -1,0 +1,14 @@
+id: ds-06-word-histogram
+category: data-structures
+difficulty: easy
+title: "Word histogram"
+languages: [vanta, python, rust]
+budgets:
+  agent_turn_seconds: 300
+  token_budget: 20000
+  case_timeout_seconds: 10
+  repair_turns_recommended: 3
+interface: args
+deterministic: true
+network: none
+reference_python: true

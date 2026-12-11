@@ -1,0 +1,7 @@
+let n = int(args[0])
+let h = n / 3600
+let m = (n % 3600) / 60
+let s = n % 60
+let ms = if m < 10 { "0${m}" } else { str(m) }
+let ss = if s < 10 { "0${s}" } else { str(s) }
+print("${h}:${ms}:${ss}")

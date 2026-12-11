@@ -1,0 +1,26 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut st: list<int> = []
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    if parts[0] == "PUSH" {
+        st.push(int(parts[1]))
+    } else if parts[0] == "POP" {
+        if st.len() == 0 { print("empty") } else { print(st.pop()) }
+    } else if parts[0] == "PEEK" {
+        if st.len() == 0 { print("empty") } else { print(st[st.len() - 1]) }
+    } else if parts[0] == "SIZE" {
+        print(st.len())
+    }
+}

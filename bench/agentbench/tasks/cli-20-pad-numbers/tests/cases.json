@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "task_id": "cli-20-pad-numbers",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "5",
+        "7",
+        "42",
+        "123"
+      ],
+      "inputs": {},
+      "stdout": "    7\n   42\n  123\n",
+      "exit_code": 0
+    },
+    {
+      "name": "exact-width",
+      "args": [
+        "3",
+        "100",
+        "-5"
+      ],
+      "inputs": {},
+      "stdout": "100\n -5\n",
+      "exit_code": 0
+    },
+    {
+      "name": "none",
+      "args": [
+        "4"
+      ],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

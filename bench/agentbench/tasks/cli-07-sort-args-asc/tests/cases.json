@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "task_id": "cli-07-sort-args-asc",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "5",
+        "1",
+        "4",
+        "1"
+      ],
+      "inputs": {},
+      "stdout": "1 1 4 5\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative",
+      "args": [
+        "0",
+        "-3",
+        "7"
+      ],
+      "inputs": {},
+      "stdout": "-3 0 7\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

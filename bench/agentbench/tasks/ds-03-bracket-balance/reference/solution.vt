@@ -1,0 +1,18 @@
+let text = args[0]
+let mut stack: list<string> = []
+let mut ok = true
+for c in text.chars() {
+    if c == "(" || c == "[" || c == "{" {
+        stack.push(c)
+    } else if c == ")" || c == "]" || c == "}" {
+        if stack.len() == 0 {
+            ok = false
+        } else {
+            let top = stack.pop()
+            if c == ")" && top != "(" { ok = false }
+            if c == "]" && top != "[" { ok = false }
+            if c == "}" && top != "{" { ok = false }
+        }
+    }
+}
+print(ok && stack.len() == 0)

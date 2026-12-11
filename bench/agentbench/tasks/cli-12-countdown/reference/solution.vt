@@ -1,0 +1,6 @@
+let n = int(args[0])
+let mut i = n
+while i >= 1 {
+    print(i)
+    i -= 1
+}

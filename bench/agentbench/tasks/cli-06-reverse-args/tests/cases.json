@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "cli-06-reverse-args",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "alpha",
+        "beta",
+        "gamma"
+      ],
+      "inputs": {},
+      "stdout": "gamma beta alpha\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single",
+      "args": [
+        "only"
+      ],
+      "inputs": {},
+      "stdout": "only\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

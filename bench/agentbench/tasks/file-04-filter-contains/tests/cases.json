@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "task_id": "file-04-filter-contains",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "error"
+      ],
+      "inputs": {
+        "input.txt": "ok start\nerror here\nall good\nanother error!\n"
+      },
+      "stdout": "error here\nanother error!\n",
+      "exit_code": 0
+    },
+    {
+      "name": "no-match",
+      "args": [
+        "zzz"
+      ],
+      "inputs": {
+        "input.txt": "alpha\nbeta\n"
+      },
+      "stdout": "",
+      "exit_code": 0
+    },
+    {
+      "name": "empty-file",
+      "args": [
+        "x"
+      ],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

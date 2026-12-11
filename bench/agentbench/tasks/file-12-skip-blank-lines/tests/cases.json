@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-12-skip-blank-lines",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "a\n\nb\n\n\nc\n"
+      },
+      "stdout": "a\nb\nc\n",
+      "exit_code": 0
+    },
+    {
+      "name": "all-blank",
+      "args": [],
+      "inputs": {
+        "input.txt": "\n\n"
+      },
+      "stdout": "",
+      "exit_code": 0
+    },
+    {
+      "name": "no-blanks",
+      "args": [],
+      "inputs": {
+        "input.txt": "x\ny\n"
+      },
+      "stdout": "x\ny\n",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+let mut stack: list<int> = []
+for tok in args {
+    if tok == "+" {
+        let b = stack.pop()
+        let a = stack.pop()
+        stack.push(a + b)
+    } else if tok == "-" {
+        let b = stack.pop()
+        let a = stack.pop()
+        stack.push(a - b)
+    } else if tok == "*" {
+        let b = stack.pop()
+        let a = stack.pop()
+        stack.push(a * b)
+    } else if tok == "/" {
+        let b = stack.pop()
+        let a = stack.pop()
+        stack.push(a / b)
+    } else {
+        stack.push(int(tok))
+    }
+}
+print(stack[0])

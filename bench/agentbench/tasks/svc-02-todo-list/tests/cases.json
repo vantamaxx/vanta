@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-02-todo-list",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "ADD buy milk\nADD code\nLIST\nCOUNT\nDONE 1\nLIST\n"
+      },
+      "stdout": "1. buy milk\n2. code\n2\n1. code\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty-list",
+      "args": [],
+      "inputs": {
+        "input.txt": "LIST\nCOUNT\n"
+      },
+      "stdout": "0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "bad-done",
+      "args": [],
+      "inputs": {
+        "input.txt": "ADD x\nDONE 5\nLIST\n"
+      },
+      "stdout": "1. x\n",
+      "exit_code": 0
+    }
+  ]
+}

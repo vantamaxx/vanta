@@ -1,0 +1,16 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut ls = input_lines()
+ls = ls.sorted()
+ls = ls.reverse()
+for line in ls { print(line) }

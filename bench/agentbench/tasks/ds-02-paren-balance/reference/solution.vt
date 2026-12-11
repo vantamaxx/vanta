@@ -1,0 +1,11 @@
+let text = args[0]
+let mut depth = 0
+let mut ok = true
+for c in text.chars() {
+    if c == "(" { depth += 1 }
+    if c == ")" {
+        depth -= 1
+        if depth < 0 { ok = false }
+    }
+}
+print(ok && depth == 0)

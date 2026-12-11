@@ -1,0 +1,8 @@
+if args.len() == 0 {
+    print("none")
+} else {
+    let nums = [int(a) for a in args]
+    let mut best = nums[0]
+    for n in nums { if n > best { best = n } }
+    print(best)
+}

@@ -1,0 +1,9 @@
+fn sorted_keys(m) {
+    return sorted(m.keys())
+}
+
+let mut m: map<string, int> = {}
+for c in args[0].chars() {
+    if c in m { m[c] = m[c] + 1 } else { m[c] = 1 }
+}
+for k in sorted_keys(m) { print("${k}: ${m[k]}") }

@@ -1,0 +1,28 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut floor = 1
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    if parts[0] == "FLOOR" {
+        let n = int(parts[1])
+        if n >= 1 && n <= 10 {
+            floor = n
+            print(n)
+        } else {
+            print("ERROR")
+        }
+    } else if parts[0] == "STATE" {
+        print(floor)
+    }
+}

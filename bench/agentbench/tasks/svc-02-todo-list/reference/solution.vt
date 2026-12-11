@@ -1,0 +1,38 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut items: list<string> = []
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    if parts[0] == "ADD" {
+        let mut text = ""
+        for i in 1..parts.len() {
+            if i > 1 { text += " " }
+            text += parts[i]
+        }
+        items.push(text)
+    } else if parts[0] == "LIST" {
+        for i in 0..items.len() { print("${i + 1}. ${items[i]}") }
+    } else if parts[0] == "DONE" {
+        let n = int(parts[1])
+        if n >= 1 && n <= items.len() {
+            let mut kept: list<string> = []
+            for i in 0..items.len() {
+                if i != n - 1 { kept.push(items[i]) }
+            }
+            items = kept
+        }
+    } else if parts[0] == "COUNT" {
+        print(items.len())
+    }
+}

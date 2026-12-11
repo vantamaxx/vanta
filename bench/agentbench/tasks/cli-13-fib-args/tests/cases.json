@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "task_id": "cli-13-fib-args",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "0",
+        "1",
+        "2",
+        "5",
+        "10"
+      ],
+      "inputs": {},
+      "stdout": "0 1 1 5 55\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single",
+      "args": [
+        "15"
+      ],
+      "inputs": {},
+      "stdout": "610\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

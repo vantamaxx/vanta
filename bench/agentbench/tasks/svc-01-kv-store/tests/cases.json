@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-01-kv-store",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "SET a 1\nSET b 2\nGET a\nGET c\nKEYS\nDEL a\nGET a\nKEYS\n"
+      },
+      "stdout": "1\nNULL\na b\nOK\nNULL\nb\n",
+      "exit_code": 0
+    },
+    {
+      "name": "overwrite",
+      "args": [],
+      "inputs": {
+        "input.txt": "SET x 1\nSET x 9\nGET x\n"
+      },
+      "stdout": "9\n",
+      "exit_code": 0
+    },
+    {
+      "name": "del-missing",
+      "args": [],
+      "inputs": {
+        "input.txt": "DEL nope\nKEYS\n"
+      },
+      "stdout": "NULL\n\n",
+      "exit_code": 0
+    }
+  ]
+}

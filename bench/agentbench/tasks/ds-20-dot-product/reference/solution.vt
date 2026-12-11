@@ -1,0 +1,6 @@
+let n = int(args[0])
+let mut total = 0
+for i in 0..n {
+    total += int(args[1 + i]) * int(args[1 + n + i])
+}
+print(total)

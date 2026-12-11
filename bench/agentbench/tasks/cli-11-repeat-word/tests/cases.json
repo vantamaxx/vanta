@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "task_id": "cli-11-repeat-word",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "ha",
+        "3"
+      ],
+      "inputs": {},
+      "stdout": "ha ha ha\n",
+      "exit_code": 0
+    },
+    {
+      "name": "once",
+      "args": [
+        "go",
+        "1"
+      ],
+      "inputs": {},
+      "stdout": "go\n",
+      "exit_code": 0
+    },
+    {
+      "name": "zero",
+      "args": [
+        "go",
+        "0"
+      ],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

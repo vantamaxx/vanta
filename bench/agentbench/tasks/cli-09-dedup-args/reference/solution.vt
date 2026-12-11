@@ -1,0 +1,14 @@
+fn join_space(xs) {
+    let mut s = ""
+    for i in 0..xs.len() {
+        if i > 0 { s += " " }
+        s += str(xs[i])
+    }
+    return s
+}
+
+let mut seen: list<string> = []
+for a in args {
+    if seen.contains(a) == false { seen.push(a) }
+}
+if seen.len() > 0 { print(join_space(seen)) }

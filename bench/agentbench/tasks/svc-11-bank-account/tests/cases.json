@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-11-bank-account",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "DEPOSIT 100\nBALANCE\nWITHDRAW 30\nBALANCE\nWITHDRAW 100\nBALANCE\n"
+      },
+      "stdout": "100\nOK\n70\nINSUFFICIENT\n70\n",
+      "exit_code": 0
+    },
+    {
+      "name": "overdraw-empty",
+      "args": [],
+      "inputs": {
+        "input.txt": "WITHDRAW 5\nBALANCE\n"
+      },
+      "stdout": "INSUFFICIENT\n0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

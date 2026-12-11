@@ -1,0 +1,22 @@
+fn join_space(xs) {
+    let mut s = ""
+    for i in 0..xs.len() {
+        if i > 0 { s += " " }
+        s += str(xs[i])
+    }
+    return s
+}
+
+fn fib(n: int) -> int {
+    let mut a = 0
+    let mut b = 1
+    for _ in 0..n {
+        let t = a + b
+        a = b
+        b = t
+    }
+    return a
+}
+let mut out: list<int> = []
+for a in args { out.push(fib(int(a))) }
+if out.len() > 0 { print(join_space(out)) }

@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "task_id": "num-15-quadratic-roots",
+  "float_tol": 1e-06,
+  "cases": [
+    {
+      "name": "two-roots",
+      "args": [
+        "1.0",
+        "-3.0",
+        "2.0"
+      ],
+      "inputs": {},
+      "stdout": "2.0 1.0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "double-root",
+      "args": [
+        "1.0",
+        "-2.0",
+        "1.0"
+      ],
+      "inputs": {},
+      "stdout": "1.0 1.0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative-roots",
+      "args": [
+        "2.0",
+        "3.0",
+        "-2.0"
+      ],
+      "inputs": {},
+      "stdout": "0.5 -2.0\n",
+      "exit_code": 0
+    }
+  ]
+}

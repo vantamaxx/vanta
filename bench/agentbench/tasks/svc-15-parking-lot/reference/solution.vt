@@ -1,0 +1,54 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+fn sorted_keys(m) {
+    return sorted(m.keys())
+}
+
+let cap = int(args[0])
+let mut parked: list<string> = []
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    if parts[0] == "ENTER" {
+        if parked.contains(parts[1]) {
+            print("OK")
+        } else if parked.len() >= cap {
+            print("FULL")
+        } else {
+            parked.push(parts[1])
+            print("OK")
+        }
+    } else if parts[0] == "EXIT" {
+        if parked.contains(parts[1]) {
+            print("OK")
+            let mut kept: list<string> = []
+            for p in parked {
+                if p != parts[1] { kept.push(p) }
+            }
+            parked = kept
+        } else {
+            print("NOT_FOUND")
+        }
+    } else if parts[0] == "LIST" {
+        let mut sorted_parked = copy(parked)
+        sorted_parked = sorted_parked.sorted()
+        let mut s = ""
+        for i in 0..sorted_parked.len() {
+            if i > 0 { s += " " }
+            s += sorted_parked[i]
+        }
+        print(s)
+    } else if parts[0] == "COUNT" {
+        print(parked.len())
+    }
+}

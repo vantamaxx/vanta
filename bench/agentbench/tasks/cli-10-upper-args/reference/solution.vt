@@ -1,0 +1,5 @@
+if args.len() > 0 {
+    let mut out = args[0].upper()
+    for i in 1..args.len() { out += " " + args[i].upper() }
+    print(out)
+}

@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "task_id": "held-02-ipv4-validate",
+  "cases": [
+    {
+      "name": "valid",
+      "args": [
+        "192.168.0.1"
+      ],
+      "inputs": {},
+      "stdout": "true\n",
+      "exit_code": 0
+    },
+    {
+      "name": "leading-zero",
+      "args": [
+        "010.0.0.1"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    },
+    {
+      "name": "too-big",
+      "args": [
+        "256.1.1.1"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    },
+    {
+      "name": "three-parts",
+      "args": [
+        "1.2.3"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "task_id": "cli-19-join-with",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "-",
+        "a",
+        "b",
+        "c"
+      ],
+      "inputs": {},
+      "stdout": "a-b-c\n",
+      "exit_code": 0
+    },
+    {
+      "name": "none",
+      "args": [
+        "-"
+      ],
+      "inputs": {},
+      "stdout": "\n",
+      "exit_code": 0
+    },
+    {
+      "name": "colon",
+      "args": [
+        ":",
+        "x",
+        "y"
+      ],
+      "inputs": {},
+      "stdout": "x:y\n",
+      "exit_code": 0
+    }
+  ]
+}

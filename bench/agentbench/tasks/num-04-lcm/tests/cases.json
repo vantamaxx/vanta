@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "task_id": "num-04-lcm",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "4",
+        "6"
+      ],
+      "inputs": {},
+      "stdout": "12\n",
+      "exit_code": 0
+    },
+    {
+      "name": "coprime",
+      "args": [
+        "7",
+        "13"
+      ],
+      "inputs": {},
+      "stdout": "91\n",
+      "exit_code": 0
+    },
+    {
+      "name": "with-zero",
+      "args": [
+        "0",
+        "5"
+      ],
+      "inputs": {},
+      "stdout": "0\n",
+      "exit_code": 0
+    }
+  ]
+}

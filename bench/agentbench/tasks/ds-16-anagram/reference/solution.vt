@@ -1,0 +1,21 @@
+fn sorted_keys(m) {
+    return sorted(m.keys())
+}
+
+if args[0].len() != args[1].len() {
+    print(false)
+} else {
+    let mut a: map<string, int> = {}
+    let mut bmap: map<string, int> = {}
+    for c in args[0].chars() {
+        if c in a { a[c] = a[c] + 1 } else { a[c] = 1 }
+    }
+    for c in args[1].chars() {
+        if c in bmap { bmap[c] = bmap[c] + 1 } else { bmap[c] = 1 }
+    }
+    let mut ok = true
+    for k in a.keys() {
+        if (k in bmap) == false || bmap[k] != a[k] { ok = false }
+    }
+    print(ok)
+}

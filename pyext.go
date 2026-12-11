@@ -560,10 +560,17 @@ Ownership and lifetimes:
   life of the process and must not be freed or retained by the caller.
 
 Errors, threading, limits:
+  Arguments may be passed positionally and/or by keyword (parameter
+  names); wrong arity, duplicate, missing, or unexpected keyword
+  arguments raise TypeError.
   A Vanta throw or runtime error is raised as RuntimeError.
-  Calls run under the GIL (serialized) and are not subinterpreter-safe.
-  Top-level statements in the Vanta source do not run in a library
-  build; only the exported functions below are callable.
+  Top-level statements in the Vanta source run once at import time
+  (vanta_init); a throw there fails the import.
+  Calls are serialized process-wide (the runtime state is shared,
+  including across subinterpreters, which may import this module) and
+  the GIL is released while a call executes, so other Python threads
+  run concurrently; the Vanta call itself runs on a big-stack worker
+  thread, so recursion depth matches a compiled program.
 `
 
 func genPyWrapper(mod, srcBase string, sigs []pyExportSig, structs map[string]*structInfo) string {
@@ -572,45 +579,93 @@ func genPyWrapper(mod, srcBase string, sigs []pyExportSig, structs map[string]*s
 	genPyStructHelpers(&b, pyStructsUsed(sigs, structs), structs)
 
 	for _, s := range sigs {
-		fmt.Fprintf(&b, "static PyObject* vpy_wrap_%s(PyObject* vpy_self, PyObject* vpy_args, PyObject* vpy_kwargs) {\n", s.Name)
-		b.WriteString("    (void)vpy_self;\n")
-		fmt.Fprintf(&b, "    if (vpy_kwargs != NULL && PyDict_Size(vpy_kwargs) > 0) { PyErr_SetString(PyExc_TypeError, %s); return NULL; }\n", cStrLit(s.Name+"() takes no keyword arguments"))
-		if len(s.Params) != 1 {
-			fmt.Fprintf(&b, "    if (PyTuple_GET_SIZE(vpy_args) != %d) { PyErr_Format(PyExc_TypeError, \"%s() takes exactly %d argument(s) (%%zd given)\", PyTuple_GET_SIZE(vpy_args)); return NULL; }\n", len(s.Params), s.Name, len(s.Params))
-		} else {
-			fmt.Fprintf(&b, "    if (PyTuple_GET_SIZE(vpy_args) != 1) { PyErr_Format(PyExc_TypeError, \"%s() takes exactly 1 argument (%%zd given)\", PyTuple_GET_SIZE(vpy_args)); return NULL; }\n", s.Name)
-		}
-		b.WriteString("    VPyCtx vpy_ctx; memset(&vpy_ctx, 0, sizeof(vpy_ctx));\n")
+		nargs := len(s.Params)
+		// Per-function call frame + worker entry point. The Vanta call
+		// runs on a big-stack worker thread (like a compiled program's
+		// main) with the throw trap installed there, so deep recursion
+		// matches the interpreter and a throw becomes data, not exit(1).
+		fmt.Fprintf(&b, "typedef struct {\n")
 		for i, p := range s.Params {
 			fmt.Fprintf(&b, "    %s vpy_a%d;\n", pyCType(p), i)
 		}
-		for i, p := range s.Params {
-			what := fmt.Sprintf("%s argument '%s' (%s)", s.Name, s.ParamNames[i], p.String())
-			pyEmitToC(&b, fmt.Sprintf("vpy_a%d", i), p, fmt.Sprintf("PyTuple_GET_ITEM(vpy_args, %d)", i), what, "{ vpy_ctx_cleanup(&vpy_ctx); return NULL; }", "&vpy_ctx")
+		if s.Ret.Kind != "void" {
+			fmt.Fprintf(&b, "    %s vpy_r;\n", pyCType(s.Ret))
 		}
-		// Trap Vanta throws into Python exceptions. Conversions above ran
-		// before setjmp, so ctx/args are stable across a longjmp.
-		b.WriteString("    VTry vpy_try; vpy_try.prev = vrt_try_top; vpy_try.call_depth = vrt_call_depth; vrt_try_top = &vpy_try; V_KEEP(&vpy_try); V_KEEP(&vpy_ctx);\n")
+		b.WriteString("    int vpy_failed;\n    char vpy_exc[1024];\n} vpy_call_" + s.Name + ";\n")
+		fmt.Fprintf(&b, "static void* vpy_run_%s(void* vpy_p) {\n    vpy_call_%s* vpy_c = (vpy_call_%s*)vpy_p;\n    vrt_deep_ok = 1;\n", s.Name, s.Name, s.Name)
+		b.WriteString("    VTry vpy_try; vpy_try.prev = vrt_try_top; vpy_try.call_depth = vrt_call_depth; vrt_try_top = &vpy_try; V_KEEP(&vpy_try); V_KEEP(vpy_c);\n")
 		b.WriteString("    if (setjmp(vpy_try.jb) != 0) {\n")
 		b.WriteString("        vrt_try_top = vpy_try.prev; vrt_call_depth = vpy_try.call_depth;\n")
-		b.WriteString("        char vpy_msgbuf[1024]; int64_t vpy_ml = (!v_exc_msg.data || v_exc_msg.len < 0) ? 0 : (v_exc_msg.len > 1023 ? 1023 : v_exc_msg.len);\n")
-		b.WriteString("        if (vpy_ml > 0) memcpy(vpy_msgbuf, v_exc_msg.data, (size_t)vpy_ml); vpy_msgbuf[vpy_ml] = '\\0';\n")
-		b.WriteString("        if (vpy_ml > 0) PyErr_Format(PyExc_RuntimeError, \"%s\", vpy_msgbuf); else PyErr_SetString(PyExc_RuntimeError, \"Vanta runtime error\");\n")
-		b.WriteString("        vpy_ctx_cleanup(&vpy_ctx); return NULL;\n    }\n")
-		callArgs := make([]string, len(s.Params))
+		b.WriteString("        int64_t vpy_ml = (!v_exc_msg.data || v_exc_msg.len < 0) ? 0 : (v_exc_msg.len > 1023 ? 1023 : v_exc_msg.len);\n")
+		b.WriteString("        if (vpy_ml > 0) memcpy(vpy_c->vpy_exc, v_exc_msg.data, (size_t)vpy_ml);\n")
+		b.WriteString("        vpy_c->vpy_exc[vpy_ml] = '\\0'; vpy_c->vpy_failed = 1;\n")
+		b.WriteString("        return NULL;\n    }\n")
+		callArgs := make([]string, nargs)
 		for i := range s.Params {
-			callArgs[i] = fmt.Sprintf("vpy_a%d", i)
+			callArgs[i] = fmt.Sprintf("vpy_c->vpy_a%d", i)
 		}
 		if s.Ret.Kind == "void" {
 			fmt.Fprintf(&b, "    vanta_%s(%s);\n", s.Name, strings.Join(callArgs, ", "))
 		} else {
-			fmt.Fprintf(&b, "    %s vpy_r = vanta_%s(%s);\n", pyCType(s.Ret), s.Name, strings.Join(callArgs, ", "))
+			fmt.Fprintf(&b, "    vpy_c->vpy_r = vanta_%s(%s);\n", s.Name, strings.Join(callArgs, ", "))
 		}
-		b.WriteString("    vrt_try_top = vpy_try.prev;\n")
+		b.WriteString("    vrt_try_top = vpy_try.prev;\n    return NULL;\n}\n\n")
+
+		// Argument resolution: positional and/or keyword by parameter name.
+		fmt.Fprintf(&b, "static PyObject* vpy_wrap_%s(PyObject* vpy_self, PyObject* vpy_args, PyObject* vpy_kwargs) {\n", s.Name)
+		b.WriteString("    (void)vpy_self;\n")
+		fmt.Fprintf(&b, "    const int64_t vpy_nargs = (int64_t)PyTuple_GET_SIZE(vpy_args);\n")
+		fmt.Fprintf(&b, "    if (vpy_nargs > %d) { PyErr_Format(PyExc_TypeError, \"%s() takes %d positional argument(s) but %%zd were given\", vpy_nargs); return NULL; }\n", nargs, s.Name, nargs)
+		arrSize := nargs
+		if arrSize < 1 {
+			arrSize = 1
+		}
+		fmt.Fprintf(&b, "    PyObject* vpy_params[%d];\n", arrSize)
+		fmt.Fprintf(&b, "    for (int64_t vpy_i = 0; vpy_i < %d; vpy_i++) vpy_params[vpy_i] = vpy_i < vpy_nargs ? PyTuple_GET_ITEM(vpy_args, vpy_i) : NULL;\n", nargs)
+		b.WriteString("    if (vpy_kwargs != NULL && PyDict_Size(vpy_kwargs) > 0) {\n")
+		b.WriteString("        PyObject *vpy_k, *vpy_v; Py_ssize_t vpy_pos = 0;\n")
+		b.WriteString("        while (PyDict_Next(vpy_kwargs, &vpy_pos, &vpy_k, &vpy_v)) {\n")
+		b.WriteString("            const char* vpy_ks = PyUnicode_AsUTF8(vpy_k);\n            if (!vpy_ks) return NULL;\n")
+		b.WriteString("            int64_t vpy_idx = -1;\n")
+		for i := range s.Params {
+			kw := "if"
+			if i > 0 {
+				kw = "else if"
+			}
+			fmt.Fprintf(&b, "            %s (strcmp(vpy_ks, %s) == 0) vpy_idx = %d;\n", kw, cStrLit(s.ParamNames[i]), i)
+		}
+		fmt.Fprintf(&b, "            if (vpy_idx < 0) { PyErr_Format(PyExc_TypeError, \"%s() got an unexpected keyword argument '%%s'\", vpy_ks); return NULL; }\n", s.Name)
+		fmt.Fprintf(&b, "            if (vpy_params[vpy_idx] != NULL) { PyErr_Format(PyExc_TypeError, \"%s() got multiple values for argument '%%s'\", vpy_ks); return NULL; }\n", s.Name)
+		b.WriteString("            vpy_params[vpy_idx] = vpy_v;\n        }\n    }\n")
+		for i := range s.Params {
+			fmt.Fprintf(&b, "    if (!vpy_params[%d]) { PyErr_SetString(PyExc_TypeError, %s); return NULL; }\n", i, cStrLit(fmt.Sprintf("%s() missing a required argument: '%s'", s.Name, s.ParamNames[i])))
+		}
+		b.WriteString("    VPyCtx vpy_ctx; memset(&vpy_ctx, 0, sizeof(vpy_ctx));\n")
+		fmt.Fprintf(&b, "    vpy_call_%s vpy_c; memset(&vpy_c, 0, sizeof(vpy_c));\n", s.Name)
+		for i, p := range s.Params {
+			what := fmt.Sprintf("%s argument '%s' (%s)", s.Name, s.ParamNames[i], p.String())
+			pyEmitToC(&b, fmt.Sprintf("vpy_c.vpy_a%d", i), p, fmt.Sprintf("vpy_params[%d]", i), what, "{ vpy_ctx_cleanup(&vpy_ctx); return NULL; }", "&vpy_ctx")
+		}
+		// Serialize Vanta execution process-wide (the runtime's arenas
+		// and globals are not concurrent-call safe), run on a big-stack
+		// worker, and release the GIL while waiting for it. The mutex is
+		// unlocked BEFORE the GIL is reacquired, so a thread blocked on
+		// the mutex while holding the GIL can always make progress.
+		b.WriteString("    pthread_mutex_lock(&vpy_call_mu);\n")
+		b.WriteString("    pthread_t vpy_th;\n")
+		fmt.Fprintf(&b, "    if (vpy_spawn_big(&vpy_th, vpy_run_%s, &vpy_c) == 0) {\n", s.Name)
+		b.WriteString("        PyThreadState* vpy_save = PyEval_SaveThread();\n")
+		b.WriteString("        pthread_join(vpy_th, NULL);\n")
+		b.WriteString("        pthread_mutex_unlock(&vpy_call_mu);\n")
+		b.WriteString("        PyEval_RestoreThread(vpy_save);\n")
+		b.WriteString("    } else {\n")
+		fmt.Fprintf(&b, "        vpy_run_%s(&vpy_c);\n", s.Name)
+		b.WriteString("        pthread_mutex_unlock(&vpy_call_mu);\n    }\n")
+		b.WriteString("    if (vpy_c.vpy_failed) { PyErr_Format(PyExc_RuntimeError, \"%s\", vpy_c.vpy_exc[0] ? vpy_c.vpy_exc : \"Vanta runtime error\"); vpy_ctx_cleanup(&vpy_ctx); return NULL; }\n")
 		if s.Ret.Kind == "void" {
 			b.WriteString("    PyObject* vpy_res = Py_None; Py_INCREF(vpy_res);\n")
 		} else {
-			fmt.Fprintf(&b, "    PyObject* vpy_res = %s;\n", pyFromCExpr(s.Ret, "vpy_r"))
+			fmt.Fprintf(&b, "    PyObject* vpy_res = %s;\n", pyFromCExpr(s.Ret, "vpy_c.vpy_r"))
 		}
 		b.WriteString("    vpy_ctx_cleanup(&vpy_ctx);\n    return vpy_res;\n}\n\n")
 	}
@@ -628,7 +683,20 @@ func genPyWrapper(mod, srcBase string, sigs []pyExportSig, structs map[string]*s
 	b.WriteString("    {NULL, NULL, 0, NULL}\n};\n\n")
 	modDoc := fmt.Sprintf("%s -- Vanta-compiled Python extension (generated by `vanta build --opt --python` from %s).\n\n%s", mod, srcBase, pyModuleDocExtra)
 	fmt.Fprintf(&b, "static struct PyModuleDef vpy_moddef = { PyModuleDef_HEAD_INIT, %s, %s, -1, vpy_mod_methods, NULL, NULL, NULL, NULL };\n\n", cStrLit(mod), cStrLit(modDoc))
-	fmt.Fprintf(&b, "PyMODINIT_FUNC PyInit_%s(void) { return PyModule_Create(&vpy_moddef); }\n", mod)
+	// Import runs the Vanta top-level statements once (vanta_init, the
+	// same entry a C host calls); a throw there fails the import.
+	fmt.Fprintf(&b, "PyMODINIT_FUNC PyInit_%s(void) {\n", mod)
+	b.WriteString("    pthread_mutex_lock(&vpy_call_mu);\n")
+	b.WriteString("    VTry vpy_try; vpy_try.prev = vrt_try_top; vpy_try.call_depth = vrt_call_depth; vrt_try_top = &vpy_try; V_KEEP(&vpy_try);\n")
+	b.WriteString("    if (setjmp(vpy_try.jb) != 0) {\n")
+	b.WriteString("        vrt_try_top = vpy_try.prev; vrt_call_depth = vpy_try.call_depth;\n")
+	b.WriteString("        char vpy_msgbuf[1024]; int64_t vpy_ml = (!v_exc_msg.data || v_exc_msg.len < 0) ? 0 : (v_exc_msg.len > 1023 ? 1023 : v_exc_msg.len);\n")
+	b.WriteString("        if (vpy_ml > 0) memcpy(vpy_msgbuf, v_exc_msg.data, (size_t)vpy_ml); vpy_msgbuf[vpy_ml] = '\\0';\n")
+	b.WriteString("        pthread_mutex_unlock(&vpy_call_mu);\n")
+	b.WriteString("        PyErr_Format(PyExc_RuntimeError, \"%s\", vpy_ml > 0 ? vpy_msgbuf : \"Vanta runtime error\");\n")
+	b.WriteString("        return NULL;\n    }\n")
+	b.WriteString("    vrt_deep_ok = 1;\n    vanta_init();\n    vrt_try_top = vpy_try.prev;\n    pthread_mutex_unlock(&vpy_call_mu);\n")
+	b.WriteString("    return PyModule_Create(&vpy_moddef);\n}\n")
 	return b.String()
 }
 
@@ -636,6 +704,23 @@ func genPyWrapper(mod, srcBase string, sigs []pyExportSig, structs map[string]*s
 // Vanta C. All helpers that may be unused are static inline.
 const pyHelpersC = `
 // ---- Python interop helpers (generated) ----
+// Vanta execution is serialized process-wide (the runtime's arenas and
+// globals are not safe for concurrent calls, including across
+// subinterpreters); calls run on a big-stack worker thread so recursion
+// depth matches a compiled program's main thread.
+static pthread_mutex_t vpy_call_mu = PTHREAD_MUTEX_INITIALIZER;
+static inline int vpy_spawn_big(pthread_t* vpy_th, void* (*vpy_fn)(void*), void* vpy_arg) {
+    static const size_t vpy_sizes[] = {512u * 1024u * 1024u, 64u * 1024u * 1024u, 8u * 1024u * 1024u};
+    for (int vpy_i = 0; vpy_i < 3; vpy_i++) {
+        pthread_attr_t vpy_attr;
+        if (pthread_attr_init(&vpy_attr) != 0) return -1;
+        pthread_attr_setstacksize(&vpy_attr, vpy_sizes[vpy_i]);
+        int vpy_rc = pthread_create(vpy_th, &vpy_attr, vpy_fn, vpy_arg);
+        pthread_attr_destroy(&vpy_attr);
+        if (vpy_rc == 0) return 0;
+    }
+    return -1;
+}
 // VPyCtx tracks every allocation the conversions copy across the boundary
 // (freed reverse-order at call exit) and every Py_buffer view borrowed for
 // zero-copy numeric arguments (released at call exit).

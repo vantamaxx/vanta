@@ -22,6 +22,16 @@ import vmath  # noqa: E402
 
 
 def main():
+    # Top-level statements ran once at import (counter starts at 42).
+    assert vmath.next_counter() == 43
+    assert vmath.next_counter() == 44
+
+    # Deep recursion (big-stack worker thread) and keyword arguments.
+    assert vmath.sum_to(100000) == 5000050000
+    assert vmath.add(a=19, b=23) == 42
+    assert vmath.add(19, b=23) == 42
+    assert vmath.dot([1.0, 2.0], ys=[3.0, 4.0]) == 11.0
+
     # Scalars, strings, lists, structs.
     assert vmath.add(19, 23) == 42
     assert vmath.dot([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]) == 32.0
@@ -42,13 +52,30 @@ def main():
         raise AssertionError("expected RuntimeError for length mismatch")
 
     # Arity / keyword misuse is a Python TypeError.
-    for call in (lambda: vmath.add(1), lambda: vmath.add(1, 2, 3), lambda: vmath.add(a=1, b=2)):
+    for call in (
+        lambda: vmath.add(1),
+        lambda: vmath.add(1, 2, 3),
+        lambda: vmath.add(1, a=2),
+        lambda: vmath.add(1, 2, c=3),
+        lambda: vmath.add(),
+    ):
         try:
             call()
         except TypeError:
             pass
         else:
             raise AssertionError("expected TypeError")
+
+    # Concurrent calls from many threads are serialized safely (the GIL
+    # is released during each call, so threads interleave).
+    from concurrent.futures import ThreadPoolExecutor
+
+    def work(i):
+        return vmath.add(i, 1), vmath.dot([1.0, 2.0], [3.0, 4.0]), vmath.greet("t")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for i, (a, d, g) in enumerate(pool.map(work, range(200))):
+            assert a == i + 1 and d == 11.0 and g == "hello, t!", (i, a, d, g)
 
     try:
         import numpy as np

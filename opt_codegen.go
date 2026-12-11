@@ -3573,6 +3573,17 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				fmt.Fprintf(&out, "%s { return fn_%s(%s); }\n", proto, fn.Name, strings.Join(as, ", "))
 			}
 		}
+		if opts.Lib && !opts.Freestanding {
+			// Hosted libraries run the program's top-level statements
+			// exactly once, when the host calls vanta_init (the Python
+			// extension does so at import). Without this, top-level
+			// `let mut` initializers and statements were silently dropped.
+			hdrProtos.WriteString("void vanta_init(void);\n")
+			out.WriteString("\n// ---- Library initialization (top-level statements, run once) ----\n")
+			out.WriteString("void vanta_init(void) {\n    static int vanta_init_done = 0;\n    if (vanta_init_done) return;\n    vanta_init_done = 1;\n")
+			out.WriteString(mainBody.String())
+			out.WriteString("}\n")
+		}
 		if defs := hdrCollect.defs(g); defs != "" {
 			hdr.WriteString("// Value types carried across the C-ABI boundary (borrowed views;\n// see docs/python-interop.md for the ownership rules).\n")
 			hdr.WriteString(defs)

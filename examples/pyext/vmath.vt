@@ -7,9 +7,26 @@
 //
 // See docs/python-interop.md for the type mapping and ownership rules.
 // Exported functions need explicit types: their signatures are the
-// Python module's API. Top-level statements do not run in library mode.
+// Python module's API. Top-level statements run once at import.
 
 import "array"
+
+// Top-level statements run once at import (the same vanta_init a C host
+// would call), so the counter starts at 42 in every fresh process.
+let mut counter = 40
+counter += 2
+
+fn next_counter() -> int {
+    counter += 1
+    return counter
+}
+
+// Deep recursion runs on a big-stack worker thread, like a compiled
+// program's main, and matches the interpreter's recursion limit.
+fn sum_to(n: int) -> int {
+    if n <= 0 { return 0 }
+    return n + sum_to(n - 1)
+}
 
 struct Pair {
     a: int,

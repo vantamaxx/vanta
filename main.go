@@ -139,7 +139,7 @@ Usage:
   vanta profile [--trace out.json] <file.vanta>   profile function hotspots (+ Chrome Trace)
   vanta debug <file.vanta>    interactive source-level step debugger
   vanta lsp                   start Language Server Protocol (JSON-RPC stdio)
-  vanta mcp                   start MCP server (stdio) for coding agents: check/test/symbols/run/format tools
+  vanta mcp                   start MCP server (stdio) for coding agents: check/test/symbols/run/format/verify/docs/build/repair tools
   vanta bench                 run the benchmark suite vs Rust / Python 3 / Node
   vanta fmt [-w] <file.vanta> format source (stdout, or -w to rewrite)
   vanta bindgen <header.h> [-o out.vt] [--prefix p] [-I dir]...  generate extern

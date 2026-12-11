@@ -357,7 +357,7 @@ static inline void vrt_check_alive(void* p, const char* pos) {
     for (int i = 0; i < vrt_freed_count; i++) {
         if (a >= vrt_freed_ranges[i].lo && a < vrt_freed_ranges[i].hi) {
             char buf[1024];
-            int n = snprintf(buf, sizeof(buf), "%s: use after arena free\n", pos);
+            int n = (pos && pos[0]) ? snprintf(buf, sizeof(buf), "%s: use after arena free\n", pos) : snprintf(buf, sizeof(buf), "use after arena free\n");
             if (n > 0) { ssize_t w = write(2, buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1); (void)w; }
             _exit(1);
         }
@@ -6742,6 +6742,11 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 		}
 		g.fail(span, "index assignment on %s not supported in --opt", ot)
 	case *FieldExpr:
+		if ve, ok := tgt.Obj.(*VarExpr); ok && !g.opts.Freestanding {
+			if v := g.lookupVar(ve.Name); v != nil && v.boxed {
+				g.emit(fmt.Sprintf("    vrt_check_alive(%s, %s);", v.cName, cQuote(tgt.GetSpan().String())))
+			}
+		}
 		if ie, isIdx := tgt.Obj.(*IndexExpr); isIdx {
 			if mt := g.covDeref(g.typeOf(ie.Obj)); mt.Kind == "map" {
 				// m[k].f = v: copy the element out, mutate, set back
@@ -7079,7 +7084,8 @@ func (g *optCodegen) genExpr(e Expr) string {
 		code := v.cName
 		if v.boxed {
 			if !g.opts.Freestanding {
-				g.emit(fmt.Sprintf("    vrt_check_alive(%s, %s);", v.cName, cQuote(ex.GetSpan().String())))
+				// Whole-variable reads report no span, like the interpreter.
+				g.emit(fmt.Sprintf("    vrt_check_alive(%s, \"\");", v.cName))
 			}
 			code = fmt.Sprintf("(*(%s))", v.cName)
 		}
@@ -7829,6 +7835,11 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 		if c, ok := g.optOptionalCall(ex, fe, span); ok {
 			return c
 		}
+		if ve, ok := fe.Obj.(*VarExpr); ok && !g.opts.Freestanding {
+			if v := g.lookupVar(ve.Name); v != nil && v.boxed {
+				g.emit(fmt.Sprintf("    vrt_check_alive(%s, %s);", v.cName, cQuote(ex.GetSpan().String())))
+			}
+		}
 		rt := g.refAwareType(fe.Obj)
 		isRefRecv := false
 		rawRecv := ""
@@ -8168,6 +8179,9 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 					tmp := g.temp()
 					g.emit(fmt.Sprintf("    VRawBuf %s = %s;", tmp, rc))
 					rc = tmp
+				}
+				if ps := g.covPosSet(ex.GetSpan()); ps != "" {
+					g.emit("    " + ps)
 				}
 				g.emit(fmt.Sprintf("    v_check_raw_arena(%s);", rc))
 				return fmt.Sprintf("(%s.len)", rc)

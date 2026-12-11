@@ -262,6 +262,11 @@ func (g *optCodegen) covSetHas(setC string, st *VType, item Expr, span Span) str
 
 // covSetMethod compiles the set methods of the interpreter.
 func (g *optCodegen) covSetMethod(fe *FieldExpr, ex *CallExpr, st *VType, recv func() string, span Span) (string, bool) {
+	if ve, ok := fe.Obj.(*VarExpr); ok && !g.opts.Freestanding {
+		if v := g.lookupVar(ve.Name); v != nil && v.boxed {
+			g.emit(fmt.Sprintf("    vrt_check_alive(%s, %s);", v.cName, cQuote(ex.GetSpan().String())))
+		}
+	}
 	name := g.covSetType(st.Elem, span)
 	arg := func(i int) string { return g.genExprAs(ex.Args[i], st.Elem, span) }
 	other := func() string {

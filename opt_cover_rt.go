@@ -234,7 +234,7 @@ static void vrt_report_uncaught(const char* data, int64_t len, const char* kind)
     const char* k = kind;
     if (strcmp(kind, "runtime error: ") == 0) {
         static const char* const positioned[] = {"list index out of range", "integer overflow", "division by zero", "modulo by zero",
-            "string index out of range", "stack overflow", "index out of range", "array index out of range", "negative shift", "called unwrap on none", "match is non-exhaustive", NULL};
+            "string index out of range", "stack overflow", "index out of range", "array index out of range", "negative shift", "called unwrap on none", "match is non-exhaustive", "use after arena free", NULL};
         bool p = false;
         for (int i = 0; positioned[i]; i++) {
             size_t n = strlen(positioned[i]);

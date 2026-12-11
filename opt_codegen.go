@@ -1524,6 +1524,19 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 	if t := g.sysTypeOf(e); t != nil {
 		return t
 	}
+	if be, ok := e.(*BinaryExpr); ok && be.Op == "??" {
+		lt := g.typeOf(be.Left)
+		rt := g.typeOf(be.Right)
+		if lt != nil && lt.Kind == "option" && lt.Elem != nil {
+			if optConvOK(rt, lt.Elem) {
+				if rt != nil && rt.Kind == "float" && lt.Elem.Kind == "int" {
+					return tFloat
+				}
+				return lt.Elem
+			}
+			return tJSON
+		}
+	}
 	// int ** <negative literal> is a float, as in the interpreter (2 ** -1 == 0.5).
 	if be, ok := e.(*BinaryExpr); ok && be.Op == "**" {
 		if cv, isConst := optIntConst(be.Right); isConst && cv < 0 {
@@ -1767,6 +1780,14 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 					return tInt
 				}
 			}
+		}
+	}
+	if fe, ok := e.(*FieldExpr); ok && fe.Optional {
+		if ot := g.typeOf(fe.Obj); ot != nil && ot.Kind == "none" {
+			if rt := g.types[fe]; rt != nil && rt.Kind == "option" && rt.Elem != nil && rt.Elem.Kind != "any" && rt.Elem.Kind != "typevar" {
+				return rt
+			}
+			return optionOf(tInt)
 		}
 	}
 	if me, ok := e.(*MatchExpr); ok {
@@ -2169,6 +2190,23 @@ func (g *optCodegen) refAwareType(e Expr) *VType {
 		}
 	}
 	return g.typeOf(e)
+}
+
+// optConvOK reports whether a value of type from can be converted to
+// type to with convertC (same kind, or numeric int/float widening, or an
+// unresolved source type that convertC passes through).
+func optConvOK(from, to *VType) bool {
+	if from == nil || to == nil {
+		return true
+	}
+	if from.Kind == "any" || from.Kind == "typevar" || to.Kind == "any" || to.Kind == "typevar" {
+		return true
+	}
+	if from.Kind == to.Kind {
+		return true
+	}
+	num := func(k string) bool { return k == "int" || k == "float" }
+	return num(from.Kind) && num(to.Kind)
 }
 
 // optAddrPlace reports whether e is a variable, field or list-element path
@@ -6697,6 +6735,19 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 		tmp := g.temp()
 		optT := lt
 		g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(optT, span), tmp, g.genExpr(ex.Left)))
+		if !optConvOK(rt, lt.Elem) {
+			// Heterogeneous branches: the result is dynamically typed,
+			// boxed as json like the heterogeneous-match rule.
+			if g.opts.Freestanding {
+				g.fail(span, "?? with mismatched branch types is not supported in --freestanding mode")
+			}
+			g.dataInit()
+			rc := g.genExpr(ex.Right)
+			if !optPure(ex.Right) {
+				rc = g.covTmp(rt, rc, span)
+			}
+			return fmt.Sprintf("(%s.some ? %s : %s)", tmp, g.jsonEncode(tmp+".val", lt.Elem, span), g.jsonEncode(rc, rt, span))
+		}
 		return fmt.Sprintf("(%s.some ? %s.val : %s)", tmp, tmp, g.genExprAs(ex.Right, lt.Elem, span))
 	}
 	if (ex.Op == "==" || ex.Op == "!=") && (lt.Kind == "option" || rt.Kind == "option") && lt.Kind != "none" && rt.Kind != "none" {
@@ -6768,6 +6819,15 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 	if rt.Kind == "ref" {
 		oc = "(*(" + oc + "))"
 		rt = rt.Elem
+	}
+	if ex.Optional && rt.Kind == "none" {
+		// b?.f where b is none: always none (the element type is
+		// unknowable statically and irrelevant when printing none).
+		resT := g.typeOf(ex)
+		if resT == nil || resT.Kind != "option" || resT.Elem == nil || resT.Elem.Kind == "any" || resT.Elem.Kind == "typevar" {
+			resT = optionOf(tInt)
+		}
+		return fmt.Sprintf("(%s){.some = false}", g.cType(resT, span))
 	}
 	if rt.Kind == "tuple" {
 		return fmt.Sprintf("(%s.f%s)", oc, ex.Name)
@@ -8025,6 +8085,11 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 		g.emitPrintValue(w, tmp+".err_val", t.Val, span, true)
 		fmt.Fprintf(w, "    putchar(')'); } }\n")
 	default:
+		if t.Kind == "any" && g.data != nil {
+			// A dynamically typed value already boxed as json.
+			g.emitPrintValue(w, code, tJSON, span, quoted)
+			return
+		}
 		g.fail(span, "print of a value of type %s is not supported in --opt (annotate its type, or use --native)", t)
 	}
 }

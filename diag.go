@@ -274,7 +274,9 @@ func isIdentByte(c byte) bool {
 //	VANTA070 runtime error        VANTA071 test failure
 //	VANTA080 usage error          VANTA081 I/O error
 //	VANTA090 unsupported backend feature
-//	VANTA091 toolchain failure    VANTA099 generic compile error
+//	VANTA091 toolchain failure    VANTA092 permission denied (sandbox/manifest;
+//	                              carries capability + path fields)
+//	VANTA099 generic compile error
 // ---------------------------------------------------------------------------
 
 // diagSchemaID is the versioned schema identifier emitted with --json.
@@ -434,6 +436,12 @@ type jsonDiagnostic struct {
 	Related  []jsonRelated `json:"related,omitempty"`
 	Proof    *jsonProof    `json:"proof,omitempty"`
 	Edit     *jsonEdit     `json:"edit,omitempty"`
+	// Capability/Path are set on VANTA092 permission-denied diagnostics:
+	// the denied capability ("fs.read", "fs.write", "network",
+	// "subprocess", "ffi", "time", "memory", "output") and, for the
+	// filesystem capabilities, the offending path.
+	Capability string `json:"capability,omitempty"`
+	Path       string `json:"path,omitempty"`
 }
 
 // jsonFallback describes a backend fallback in build's default chain.

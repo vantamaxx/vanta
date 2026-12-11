@@ -28,6 +28,9 @@ const (
 	sandboxErrFFI     = "sandbox: FFI access denied"
 	sandboxErrTime    = "sandbox: execution time limit exceeded"
 	sandboxErrMemory  = "sandbox: memory limit exceeded"
+	sandboxErrOutput  = "sandbox: output limit exceeded"
+	sandboxErrFSRead  = "sandbox: filesystem read denied"
+	sandboxErrFSWrite = "sandbox: filesystem write denied for path"
 )
 
 // SandboxConfig is plain data so it can be gob-embedded in a bytecode
@@ -41,6 +44,21 @@ type SandboxConfig struct {
 	AllowFFI     bool
 	MemLimitMB   int64   // 0 = unlimited
 	TimeLimitSec float64 // 0 = unlimited
+	// OutputLimitBytes caps total program stdout+stderr bytes (0 =
+	// unlimited). Enforced by writers in interp/VM; in --opt it is a
+	// compile-time diagnostic (see permissions.go / docs/sandbox.md).
+	OutputLimitBytes int64
+	// FSReadRoots/FSWriteRoots are the manifest-granted relative path
+	// roots (see permissions.go). Nil means "no manifest restriction":
+	// reads are allowed everywhere, writes follow AllowWrite. Non-nil
+	// (even empty) means a manifest is in force and only paths under
+	// one of the roots are permitted for that capability.
+	FSReadRoots  []string
+	FSWriteRoots []string
+	// ManifestPresent records that an in-language permissions{} block
+	// was present (possibly granting nothing), so an empty root list
+	// still denies rather than falling back to unrestricted.
+	ManifestPresent bool
 }
 
 func (c *SandboxConfig) active() bool { return c != nil && c.Enabled }

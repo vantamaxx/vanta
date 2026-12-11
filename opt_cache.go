@@ -157,6 +157,17 @@ func optCacheKey(cSrc, hdrSrc string, opts optBuildOpts, kind, cc, ccVersion str
 	optCacheWriteField(h, optNativeArchFlag(runtime.GOARCH))
 	fmt.Fprintf(h, "debug=%v lib=%v freestanding=%v tsan=%v\x00",
 		opts.Debug, opts.Lib, opts.Freestanding, os.Getenv("VANTA_OPT_TSAN") != "")
+	// Sandbox config changes the artifact (rlimits helper in the C source
+	// plus -DVRT_SANDBOX_* guards supplied at compile time, which are not
+	// part of cSrc), so it must be part of the key — otherwise a denied
+	// build could be served for an allowed one (and vice versa).
+	if opts.Sandbox.active() {
+		sb := opts.Sandbox
+		fmt.Fprintf(h, "sandbox=on net=%v proc=%v write=%v ffi=%v memMB=%d timeSec=%g outBytes=%d fsRead=%q fsWrite=%q\x00",
+			sb.AllowNet, sb.AllowProc, sb.AllowWrite, sb.AllowFFI, sb.MemLimitMB, sb.TimeLimitSec, sb.OutputLimitBytes, sb.FSReadRoots, sb.FSWriteRoots)
+	} else {
+		h.Write([]byte("sandbox=off\x00"))
+	}
 	if opts.Debug {
 		// DWARF comp_dir is the compiler's working directory.
 		if wd, err := os.Getwd(); err == nil {

@@ -1,22 +1,35 @@
-# compiler/ — Vanta compiler crates (Rust `compiler/` analogue)
+# compiler/ — Vanta compiler package (Rust `compiler/` analogue)
 
-Status: **planned home**. Today the compiler is a single Go `package main`
-at the repository root (117 files). This directory documents the target
-crate split, mirroring rustc's organization; extraction is phased because
-checker internals (`VType`, scopes, alias/disjoint sets) are reached
-directly by every backend.
+Status: **Phase 1 shipped** — this is a real Go package (`package compiler`),
+verified by `go test ./compiler/`. The rest of the toolchain in root
+`package main` uses it through alias shims in `compiler_shim.go`, so
+existing call sites are unchanged.
 
-| Rust crate | Vanta files (current root home) |
+## In this package today
+
+| Rust crate | Files |
 |---|---|
-| `rustc_middle` (shared AST + types) | `ast.go`, `checker.go` (`VType`), `span` in `ast.go` |
+| `rustc_middle` (shared AST + types) | `ast.go`, `vtype.go` (VType + constructors/compatibility, extracted from `checker.go`) |
 | `rustc_parse` | `lexer.go`, `parser.go`, `printer.go` (`vanta fmt`) |
-| `rustc_hir_typeck` | `checker*.go`, `lang_rules.go`, `option_sema.go`, `spawn_borrow.go`, `alias*.go`, `disjoint*.go` |
-| `rustc_const_eval` / verifier | `verifier*.go`, `bce.go`, `consteval*.go`, `verifier_proof.go` |
-| `rustc_mir::interpret` | `interpreter.go`, `vm*.go`, `compiler.go` (bytecode), `value.go` |
-| `rustc_codegen_cranelift` | `transpiler*.go`, `prelude*.go` (native Go backend, `--native`) |
-| `rustc_codegen_llvm` | `opt_*.go` (C11/LLVM `--opt` backend), `opt_bigint.go` |
-| `rustc_driver` | `main.go`, `build.go`, `diag.go`, `mcp.go`, `lsp.go`, `test_runner.go` (→ future `src/vanta/`) |
+| (shared helpers) | `permissions.go` (`ValidatePermissionPath`, used by the parser for `permissions {}` blocks) |
 
-Extraction order: (1) `rustc_middle`+parse into `package compiler` with
-type-alias shims at root; (2) checker; (3) interpret/vm; (4) codegen
-backends; (5) driver into `src/vanta/`. See `docs/repo-layout.md`.
+Entry points exported for the driver/backends: `ParseSource`, `LexAll`,
+`FormatSource`, `FormatProgram`, `SetDynWant`, plus the `VType` constructors
+(`ListOf`, `OptionOf`, `FnType`, …) and compatibility predicates
+(`Compatible`, `FnCompatible`, `IsConcrete`, `CptrString`, …).
+
+## Remaining phases (not yet extracted)
+
+| Rust crate | Files (current root home) | Blocker |
+|---|---|---|
+| `rustc_hir_typeck` | `checker.go`, `lang_rules.go`, `option_sema.go`, `spawn_borrow.go`, `alias*.go`, `disjoint*.go` | checker + `consteval.go` need `Value`, whose `CallCtx` methods live in the runtime (`builtins.go`, interpreter, VM) — Go forbids methods on a foreign type across packages |
+| verifier / const-eval | `verifier*.go`, `bce.go` (`bce.go` also reads opt/transpiler structs, so it stays with the backends) | same `Value`/`CallCtx` split |
+| `rustc_mir::interpret` | `interpreter.go`, `vm*.go`, `compiler.go` (bytecode), `value.go` | `CallCtx` method surface |
+| codegen backends | `transpiler*.go`, `prelude*.go`, `opt_*.go` | read checker/verifier registries directly |
+| `rustc_driver` | `main.go`, `build.go`, `diag.go`, `mcp.go`, `lsp.go`, `test_runner.go` | moves last, to `src/vanta/` |
+
+**Next step for Phase 2** (attempted and reverted — see git history):
+split `value.go` into pure data types (stay movable to `compiler/`) vs
+`CallCtx` runtime hooks (behind an interface the backends implement), then
+move checker+verifier. Until that split, `checker.go`/`verifier*.go` stay
+in `package main` and reach `VType` through the shim aliases.

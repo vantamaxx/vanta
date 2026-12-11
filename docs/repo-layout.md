@@ -8,7 +8,7 @@ package split is phased (see `compiler/README.md`).
 
 | rust-lang/rust | Vanta | Notes |
 |---|---|---|
-| `compiler/` (rustc crates) | `compiler/README.md` → future Go packages | crate map + phased extraction plan |
+| `compiler/` (rustc crates) | `compiler/` Go package (Phase 1 shipped) | frontend+VType extracted; checker/verifier blocked on Value/CallCtx split (see compiler/README.md) |
 | `library/` (std) | `library/README.md`; `packages/` | Go stdlib runtime at root for now; self-hosted packages already in-tree |
 | `src/bootstrap/` + `x.py` | `Makefile` + `src/bootstrap/` | `make build/test`; release + latency scripts |
 | `src/tools/` | `src/tools/agentbench/`, `editors/`, `packaging/` | AgentBench harness, editor grammars, Homebrew formula |
@@ -38,12 +38,14 @@ packages/            self-hosted std packages (cli, csv, router, ...)
                      VANTA_SPEC.md, AGENTS.md, llms.txt, CHANGELOG.md
 ```
 
-## Phased Go package split (future work)
+## Phased Go package split
 
-1. `compiler` package: `ast.go`, `lexer.go`, `parser.go`, `printer.go`
-   (+ `VType` from `checker.go`); root keeps type-alias shims.
-2. Checker + verifier into `compiler` (export `Checker` surface used by
-   backends: types, structs, contracts, proof obligations).
+1. ✅ `compiler` package: `ast.go`, `lexer.go`, `parser.go`, `printer.go`
+   (+ `VType` from `checker.go`); root keeps type-alias shims
+   (`compiler_shim.go`). Verified by `go test ./compiler/` + full subsets.
+2. Checker + verifier into `compiler` — **blocked** on splitting
+   `value.go`'s pure data types from `CallCtx` runtime hooks (methods in
+   `builtins.go`/interpreter/VM). Attempted; see `compiler/README.md`.
 3. Interpreter/VM/bytecode into `compiler` (or sibling `runtime` package).
 4. Native + `--opt` codegen packages; driver (`main.go`, `build.go`,
    `diag.go`, `mcp.go`) into `src/vanta/` as `package main`.

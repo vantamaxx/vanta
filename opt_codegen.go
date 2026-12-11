@@ -1743,6 +1743,23 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 					}
 				}
 			}
+			if fe.Name == "alloc" && len(ce.Args) == 1 {
+				if ot := g.typeOf(fe.Obj); ot != nil && ot.Kind == "arena" {
+					return g.typeOf(ce.Args[0])
+				}
+			}
+			if fe.Name == "get" && len(ce.Args) == 1 {
+				ot := g.typeOf(fe.Obj)
+				if ot.Kind == "ref" {
+					ot = ot.Elem
+				}
+				if ot != nil && ot.Kind == "map" && ot.Val != nil {
+					if ot.Val.Kind == "option" {
+						return ot.Val
+					}
+					return optionOf(ot.Val)
+				}
+			}
 			if len(ce.Args) == 0 && (fe.Name == "first" || fe.Name == "last") {
 				ot := g.typeOf(fe.Obj)
 				if ot.Kind == "ref" {
@@ -7055,9 +7072,31 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 		return fmt.Sprintf("(%s){.some = false}", g.cType(resT, span))
 	}
 	if rt.Kind == "tuple" {
-		return fmt.Sprintf("(%s.f%s)", oc, ex.Name)
+		miss := func(msg string) string {
+			g.emit(fmt.Sprintf("    vrt_rt_error(%s);", cQuote(msg)))
+			if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
+				return g.zeroC(zt, span)
+			}
+			g.dataInit()
+			return g.zeroC(tJSON, span)
+		}
+		if idx, err := strconv.Atoi(ex.Name); err == nil && strconv.Itoa(idx) == ex.Name {
+			if idx < 0 || idx >= len(rt.Params) {
+				return miss(fmt.Sprintf("tuple index %d out of range", idx))
+			}
+			return fmt.Sprintf("(%s.f%s)", oc, ex.Name)
+		}
+		return miss("tuple has no field '" + ex.Name + "'")
 	}
 	if rt.Kind == "struct" {
+		if info := g.structInfos[rt.Name]; info == nil || info.fields[ex.Name] == nil {
+			g.emit(fmt.Sprintf("    vrt_rt_error(\"struct %s has no field or method '%s'\");", rt.Name, ex.Name))
+			if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
+				return g.zeroC(zt, span)
+			}
+			g.dataInit()
+			return g.zeroC(tJSON, span)
+		}
 		return fmt.Sprintf("(%s.%s)", oc, cIdent(ex.Name))
 	}
 	if c, ok := g.optOptionalField(ex, oc, rt, span); ok {
@@ -7067,11 +7106,12 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 	case "int", "float", "bool", "string", "list", "array", "map", "rawbuf":
 		// Dynamic field access on a scalar clone: runtime error like
 		// the interpreter instead of invalid C.
-		g.emit(fmt.Sprintf("    vrt_rt_error(\"%s has no field '%s'\");", optTypeName(rt), ex.Name))
+		g.emit(fmt.Sprintf("    vrt_rt_error(\"%s has no field or method '%s'\");", optTypeName(rt), ex.Name))
 		if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
 			return g.zeroC(zt, span)
 		}
-		return "0"
+		g.dataInit()
+		return g.zeroC(tJSON, span)
 	}
 	g.fail(span, "field access .%s on %s not supported in --opt", ex.Name, rt)
 	return "0"

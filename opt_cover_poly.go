@@ -266,6 +266,7 @@ func (g *optCodegen) covPolyOf(ex *CallExpr) *optCovPoly {
 func (g *optCodegen) covPolySpec(p *optCovPoly, args []Expr) *optCovPolySpec {
 	params := make([]*VType, len(p.decl.Params))
 	var key []string
+	anyMapped := false
 	for i := range p.decl.Params {
 		pt := p.base.Params[i]
 		ai := i - p.argOff
@@ -273,6 +274,10 @@ func (g *optCodegen) covPolySpec(p *optCovPoly, args []Expr) *optCovPolySpec {
 			if at := g.genLower(g.typeOf(args[ai])); covConcrete(at) && g.optGenConcrete(at) {
 				pt = at
 			}
+		}
+		if pt != nil && pt.Kind == "any" && !g.opts.Freestanding {
+			pt = tJSON
+			anyMapped = true
 		}
 		params[i] = pt
 		key = append(key, pt.String())
@@ -287,6 +292,13 @@ func (g *optCodegen) covPolySpec(p *optCovPoly, args []Expr) *optCovPolySpec {
 		s.inferring = true
 		s.sig.Ret = g.covPolyInferRet(p.decl, params)
 		s.inferring = false
+	}
+	if s.sig.Ret != nil && s.sig.Ret.Kind == "any" && !g.opts.Freestanding {
+		s.sig.Ret = tJSON
+		anyMapped = true
+	}
+	if anyMapped {
+		g.dataInit()
 	}
 	return s
 }

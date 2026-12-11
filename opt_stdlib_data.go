@@ -274,7 +274,7 @@ func (g *optCodegen) dataHelper(cache map[string]string, ct, prefix string) (str
 // jsonEncode converts a static value to VJson exactly like jsonFromValue.
 func (g *optCodegen) jsonEncode(code string, t *VType, span Span) string {
 	switch t.Kind {
-	case "json":
+	case "json", "any":
 		return code
 	case "int":
 		return "vj_int(" + code + ")"

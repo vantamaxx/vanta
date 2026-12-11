@@ -113,6 +113,11 @@ type VMFunction struct {
 type VMClosure struct {
 	Fn       *VMFunction
 	Upvalues []*VMUpvalue
+	// definingFn is the prototype of the frame that executed OpClosure
+	// to create this closure (nil for ad-hoc method closures). Return
+	// drop sweeps use it to tell whether the immediate caller frame is
+	// the callee's lexical parent.
+	definingFn *VMFunction
 }
 
 // VMUpvalue references a stack slot by absolute index while "open";
@@ -131,6 +136,9 @@ type callFrame struct {
 	IP      int
 	Slots   int // index in vm.stack of slot 0
 	Defers  []deferEntry
+	// HasSelf reports whether slot 1 holds a borrowed method receiver
+	// rather than an owned first parameter.
+	HasSelf bool
 }
 
 type deferEntry struct {
@@ -543,7 +551,7 @@ func (vm *VM) CallValue(fn Value, args []Value, span Span) (result Value, err er
 			for _, a := range args {
 				vm.push(a)
 			}
-			vm.callFrame(cl, len(args)+1, nil, false)
+			vm.callFrame(cl, len(args)+1, nil, true)
 			return vm.runUntil(stop)
 		}
 		return vm.callMethodValue(f.Recv, f.Name, args, span)
@@ -574,7 +582,6 @@ func constructStructPositional(stt *StructTypeVal, args []Value, span Span) (Val
 // caller has already inserted receiver at callee+1 and passes argc including self.
 func (vm *VM) callFrame(cl *VMClosure, argc int, self Value, hasSelf bool) {
 	_ = self
-	_ = hasSelf
 	if cl.Fn.ExternNoBody {
 		// every call path (direct, module member, function value) ends here
 		var span Span
@@ -584,7 +591,7 @@ func (vm *VM) callFrame(cl *VMClosure, argc int, self Value, hasSelf bool) {
 		panic(rtErr(span, "%s", externNeedsCompiledBackend(cl.Fn.Name)))
 	}
 	slots := len(vm.stack) - argc - 1
-	vm.frames = append(vm.frames, callFrame{Closure: cl, IP: 0, Slots: slots})
+	vm.frames = append(vm.frames, callFrame{Closure: cl, IP: 0, Slots: slots, HasSelf: hasSelf})
 }
 
 // runUntil runs the dispatch loop until frame count drops to stopFrames,
@@ -679,6 +686,14 @@ func (vm *VM) vmReachable(sv *VStruct, extraRoots []Value, maxFrame int, topLimi
 	for i := 0; i < maxFrame && i < len(vm.frames); i++ {
 		fr := &vm.frames[i]
 		end := fr.Slots + fr.Closure.Fn.Locals
+		// A frame's live stack region ends where the next frame begins;
+		// the compile-time Locals count can extend past it into the
+		// callee's slots (which hold the call's receiver/argument copies).
+		if i+1 < len(vm.frames) {
+			if ns := vm.frames[i+1].Slots; ns < end {
+				end = ns
+			}
+		}
 		if end > len(vm.stack) {
 			end = len(vm.stack)
 		}
@@ -746,9 +761,72 @@ func (vm *VM) dropCandidatesRes(frame callFrame, roots []Value, maxFrame int) []
 		if slot < 0 || slot >= len(vm.stack) {
 			continue
 		}
+		// Unwinding sweep: a borrowed self receiver is owned by the
+		// caller (or leaked for temporaries when the call throws,
+		// matching the interpreter); never drop it here.
+		if frame.HasSelf && slot == frame.Slots+1 {
+			continue
+		}
 		v := vm.stack[slot]
 		if v.tag != vtObj {
 			continue
+		}
+		out = vm.tryAppendDrop(out, v.obj, roots, maxFrame, -1)
+	}
+	return out
+}
+
+// returnDropCandidates computes the drop entries for the top frame
+// exiting by return (or tail-call replacement), mirroring the
+// interpreter's callee-exit sweep (runEnvDrops) plus its temporary
+// receiver drop (dropTempReceiver):
+//
+//   - Ownership roots are the result (roots), globals, and outer
+//     frames' locals — except the immediate caller frame, whose
+//     locals are roots only for the borrowed self receiver and when
+//     the callee closure was defined in that caller frame. A plain
+//     parameter is owned by the callee: passing a named variable
+//     moves it, so it drops here even though the caller's slot still
+//     references it (the dropped set prevents a second drop when the
+//     caller's own sweep runs).
+//   - The self receiver is borrowed: it drops here only when no
+//     outer local (or the result) still references it, which drops
+//     temporaries (R(...).method()) right after the call while place
+//     receivers (vars, fields, elements) stay owned by their scope.
+//
+// Must be called with the exiting frame still on top of vm.frames.
+func (vm *VM) returnDropCandidates(frame callFrame, roots []Value) []deferEntry {
+	if !vm.hasDrops {
+		return nil
+	}
+	calleeIdx := len(vm.frames) - 1
+	callerIdx := calleeIdx - 1
+	includeCaller := false
+	if callerIdx >= 0 && frame.Closure != nil && frame.Closure.definingFn != nil &&
+		frame.Closure.definingFn == vm.frames[callerIdx].Closure.Fn {
+		includeCaller = true
+	}
+	var out []deferEntry
+	n := frame.Closure.Fn.Locals
+	// Appended in declaration order; runDeferEntries iterates backwards (LIFO).
+	for slot := frame.Slots + 1; slot < frame.Slots+n; slot++ {
+		if slot < 0 || slot >= len(vm.stack) {
+			continue
+		}
+		v := vm.stack[slot]
+		if v.tag != vtObj {
+			continue
+		}
+		if frame.HasSelf && slot == frame.Slots+1 {
+			// An explicit drop() call already ran the drop body; the
+			// interpreter exempts it from the temporary-receiver drop.
+			if sv, ok := v.obj.(*VStruct); ok && vm.program.Methods[sv.Type.Name]["drop"] == frame.Closure.Fn {
+				continue
+			}
+		}
+		maxFrame := callerIdx
+		if includeCaller || (frame.HasSelf && slot == frame.Slots+1) {
+			maxFrame = calleeIdx
 		}
 		out = vm.tryAppendDrop(out, v.obj, roots, maxFrame, -1)
 	}
@@ -862,7 +940,7 @@ func (vm *VM) execParFor(cl *VMClosure, lo, hi int64, incl bool, span Span) {
 			for i, v := range vals {
 				uvs[i] = &VMUpvalue{Index: -1, Closed: v, immutable: true}
 			}
-			workerClosures[w] = &VMClosure{Fn: cl.Fn, Upvalues: uvs}
+			workerClosures[w] = &VMClosure{Fn: cl.Fn, Upvalues: uvs, definingFn: cl.definingFn}
 		}
 	} else {
 		for w := 0; w < nworkers; w++ {
@@ -1735,6 +1813,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 						nf.IP = 0
 						nf.Slots = base
 						nf.Defers = nil
+						nf.HasSelf = false
 					} else {
 						vm.frames = append(vm.frames, callFrame{Closure: cl, IP: 0, Slots: base})
 					}
@@ -1785,6 +1864,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 							nf.IP = 0
 							nf.Slots = calleeIdx
 							nf.Defers = nil
+							nf.HasSelf = false
 						} else {
 							vm.frames = append(vm.frames, callFrame{Closure: c, IP: 0, Slots: calleeIdx})
 						}
@@ -1919,7 +1999,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			vm.doCallStructNames(names, vm.spanAtIP(f, ip))
 		case OpClosure:
 			proto := consts[int(instr.Arg)].obj.(*VMFunction)
-			cl := &VMClosure{Fn: proto, Upvalues: make([]*VMUpvalue, proto.UpvalCnt)}
+			cl := &VMClosure{Fn: proto, Upvalues: make([]*VMUpvalue, proto.UpvalCnt), definingFn: f.Closure.Fn}
 			vm.pushVal(vmObj(cl))
 			for i := 0; i < proto.UpvalCnt; i++ {
 				desc := code[ip]
@@ -2806,7 +2886,7 @@ func (vm *VM) doCall(argc int, span Span) {
 				panic(rtErr(span, "stack overflow (call depth exceeded)"))
 			}
 			cl := &VMClosure{Fn: c.VMFn}
-			vm.callFrame(cl, argc+1, nil, false)
+			vm.callFrame(cl, argc+1, nil, true)
 		} else {
 			var args []Value
 			if argc > 0 {
@@ -2895,7 +2975,7 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 				panic(rtErr(span, "stack overflow (call depth exceeded)"))
 			}
 			cl := &VMClosure{Fn: proto}
-			vm.callFrame(cl, argc+1, nil, false)
+			vm.callFrame(cl, argc+1, nil, true)
 			return
 		}
 		panic(rtErr(span, "enum %s has no method '%s'", ev.EnumName, name))
@@ -2910,7 +2990,7 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 				panic(rtErr(span, "stack overflow (call depth exceeded)"))
 			}
 			cl := &VMClosure{Fn: proto}
-			vm.callFrame(cl, argc+1, nil, false)
+			vm.callFrame(cl, argc+1, nil, true)
 			return
 		}
 		if idx, ok := sv.Type.FieldIdx[name]; ok {
@@ -2979,7 +3059,7 @@ func (vm *VM) callMethodValue(recv Value, name string, args []Value, span Span) 
 			for _, a := range args {
 				vm.push(a)
 			}
-			vm.callFrame(cl, len(args)+1, nil, false)
+			vm.callFrame(cl, len(args)+1, nil, true)
 			return vm.runUntil(stop)
 		}
 		return nil, rtErr(span, "enum %s has no method '%s'", ev.EnumName, name)
@@ -2996,7 +3076,7 @@ func (vm *VM) callMethodValue(recv Value, name string, args []Value, span Span) 
 			for _, a := range args {
 				vm.push(a)
 			}
-			vm.callFrame(cl, len(args)+1, nil, false)
+			vm.callFrame(cl, len(args)+1, nil, true)
 			return vm.runUntil(stop)
 		}
 		if idx, ok := sv.Type.FieldIdx[name]; ok {
@@ -3306,7 +3386,7 @@ func (vm *VM) doReturnSequence(stopFrames int, span Span) (Value, bool) {
 		if resVal.tag == vtObj && resVal.obj != nil {
 			retRoots = []Value{resVal.obj}
 		}
-		dropEntries = vm.dropCandidatesRes(frameCopy, retRoots, len(vm.frames)-1)
+		dropEntries = vm.returnDropCandidates(frameCopy, retRoots)
 	}
 	vm.closeUpvalues(frameCopy.Slots)
 	vm.frames = vm.frames[:len(vm.frames)-1]
@@ -3395,7 +3475,7 @@ func (vm *VM) doTailCall(argc int, stopFrames int, span Span) (Value, bool) {
 				dropArgs[i] = a.toValue()
 			}
 		}
-		dropEntries := vm.dropCandidatesRes(frameCopy, nil, len(vm.frames)-1)
+		dropEntries := vm.returnDropCandidates(frameCopy, nil)
 		filtered = dropEntries[:0]
 		for _, de := range dropEntries {
 			keep := false
@@ -3439,6 +3519,6 @@ func (vm *VM) doTailCall(argc int, stopFrames int, span Span) (Value, bool) {
 	for _, a := range rawArgs {
 		vm.pushVal(a)
 	}
-	vm.frames = append(vm.frames, callFrame{Closure: cl, IP: 0, Slots: frameCopy.Slots})
+	vm.frames = append(vm.frames, callFrame{Closure: cl, IP: 0, Slots: frameCopy.Slots, HasSelf: hasBound})
 	return nil, false
 }

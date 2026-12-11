@@ -1035,7 +1035,7 @@ static inline void v_io_write_file(VStr path, VStr content) {
     FILE* f = fopen(p, "wb");
     int __e = errno;
     free(p);
-    if (!f) { char* msg = (char*)malloc((size_t)path.len + 128); int n = snprintf(msg, (size_t)path.len + 128, "io.write_file: open %.*s: %s", (int)path.len, path.data, strerror(__e)); VStr m; m.data = msg; m.len = n; vrt_raise(m, "runtime error: "); }
+    if (!f) { const char* rs = strerror(__e); char fb[128]; size_t rl = strlen(rs); if (rl >= sizeof(fb)) rl = sizeof(fb)-1; memcpy(fb, rs, rl); fb[rl] = 0; if (rl && fb[0] >= 'A' && fb[0] <= 'Z') fb[0] = (char)(fb[0] - 'A' + 'a'); char* msg = (char*)malloc((size_t)path.len + 128); int n = snprintf(msg, (size_t)path.len + 128, "io.write_file: open %.*s: " "%s", (int)path.len, path.data, fb); VStr m; m.data = msg; m.len = n; vrt_raise(m, "runtime error: "); }
     if (content.len > 0) fwrite(content.data, 1, (size_t)content.len, f);
     fclose(f);
 }
@@ -1045,7 +1045,7 @@ static inline VStr v_io_read_file(VStr path) {
     FILE* f = fopen(p, "rb");
     int __e = errno;
     free(p);
-    if (!f) { char* msg = (char*)malloc((size_t)path.len + 128); int n = snprintf(msg, (size_t)path.len + 128, "io.read_file: open %.*s: %s", (int)path.len, path.data, strerror(__e)); VStr m; m.data = msg; m.len = n; vrt_raise(m, "runtime error: "); }
+    if (!f) { const char* rs = strerror(__e); char fb[128]; size_t rl = strlen(rs); if (rl >= sizeof(fb)) rl = sizeof(fb)-1; memcpy(fb, rs, rl); fb[rl] = 0; if (rl && fb[0] >= 'A' && fb[0] <= 'Z') fb[0] = (char)(fb[0] - 'A' + 'a'); char* msg = (char*)malloc((size_t)path.len + 128); int n = snprintf(msg, (size_t)path.len + 128, "io.read_file: open %.*s: " "%s", (int)path.len, path.data, fb); VStr m; m.data = msg; m.len = n; vrt_raise(m, "runtime error: "); }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);

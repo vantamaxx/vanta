@@ -6171,7 +6171,23 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 		ot := g.refAwareType(tgt.Obj)
 		oc := g.genExpr(tgt.Obj)
 		if ot.Kind == "ref" {
+			ot = ot.Elem
 			oc = "(*(" + oc + "))"
+		}
+		switch ot.Kind {
+		case "int", "float", "bool", "string", "list", "array", "map", "rawbuf":
+			// Field assignment on a scalar clone: evaluate the RHS,
+			// then the interpreter's runtime error.
+			vt2 := g.typeOf(tgt)
+			var vc string
+			if vt2 != nil && vt2.Kind != "any" && vt2.Kind != "void" {
+				vc = g.genExprAs(ae.Value, vt2, span)
+			} else {
+				vc = g.genExpr(ae.Value)
+			}
+			g.emit(fmt.Sprintf("    { __typeof__(%s) __v = %s; (void)__v; }", vc, vc))
+			g.emit(fmt.Sprintf("    vrt_rt_error(\"%s has no field '%s'\");", optTypeName(ot), tgt.Name))
+			return
 		}
 		place := fmt.Sprintf("%s.%s", oc, cIdent(tgt.Name))
 		if ae.Op == "=" {
@@ -6560,6 +6576,21 @@ func (g *optCodegen) genExpr(e Expr) string {
 			ot = ot.Elem
 		}
 		ic := g.genExpr(ex.Index)
+		if ot.Kind == "list" || ot.Kind == "array" || ot.Kind == "string" || ot.Kind == "rawbuf" {
+			it := g.typeOf(ex.Index)
+			if it != nil && it.Kind == "ref" {
+				it = it.Elem
+			}
+			if it != nil && it.Kind != "int" && it.Kind != "any" && it.Kind != "typevar" {
+				// Dynamic index of the wrong type: a runtime error like
+				// the interpreter (reachable through any-typed clones).
+				g.emit(fmt.Sprintf("    vrt_rt_error(\"%s index must be int, got %s\");", ot.Kind, optTypeName(it)))
+				if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
+					return g.zeroC(zt, span)
+				}
+				return "0"
+			}
+		}
 		if ot.Kind == "list" || ot.Kind == "array" || ot.Kind == "rawbuf" {
 			// The container's C text is used twice (data + len); copy it to a
 			// temporary first unless repeating it is free of side effects.
@@ -7012,6 +7043,16 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 	}
 	if c, ok := g.optOptionalField(ex, oc, rt, span); ok {
 		return c
+	}
+	switch rt.Kind {
+	case "int", "float", "bool", "string", "list", "array", "map", "rawbuf":
+		// Dynamic field access on a scalar clone: runtime error like
+		// the interpreter instead of invalid C.
+		g.emit(fmt.Sprintf("    vrt_rt_error(\"%s has no field '%s'\");", optTypeName(rt), ex.Name))
+		if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
+			return g.zeroC(zt, span)
+		}
+		return "0"
 	}
 	g.fail(span, "field access .%s on %s not supported in --opt", ex.Name, rt)
 	return "0"

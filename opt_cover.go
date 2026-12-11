@@ -128,8 +128,10 @@ func (g *optCodegen) covGenCall(ex *CallExpr, span Span) (string, bool) {
 			return g.covEnumerate(ex, span)
 		case "zip":
 			return g.covZip(ex, span)
-		case "range":
-			return g.covRange(ex, span)
+		case "range", "__range":
+			return g.covRange(ex, span, false)
+		case "__range_incl":
+			return g.covRange(ex, span, true)
 		case "float":
 			if len(ex.Args) != 1 {
 				return "", false
@@ -653,7 +655,7 @@ func (g *optCodegen) covZip(ex *CallExpr, span Span) (string, bool) {
 }
 
 // covRange compiles range(end) / range(start, end[, step]) to a list<int>.
-func (g *optCodegen) covRange(ex *CallExpr, span Span) (string, bool) {
+func (g *optCodegen) covRange(ex *CallExpr, span Span, incl bool) (string, bool) {
 	if len(ex.Args) < 1 || len(ex.Args) > 3 {
 		g.fail(span, "range expects 1-3 arguments, got %d", len(ex.Args))
 		return "", false
@@ -680,8 +682,12 @@ func (g *optCodegen) covRange(ex *CallExpr, span Span) (string, bool) {
 	g.emit(fmt.Sprintf("    int64_t %s = %s;", endT, end))
 	g.emit(fmt.Sprintf("    int64_t %s = %s;", stepT, step))
 	g.emit(fmt.Sprintf("    if (__builtin_expect(%s == 0, 0)) vrt_rt_error(\"range step cannot be zero\");", stepT))
-	g.emit(fmt.Sprintf("    if (%s > 0) { for (; %s < %s; %s += %s) %s_push(&%s, %s); }", stepT, cur, endT, cur, stepT, vecC, res, cur))
-	g.emit(fmt.Sprintf("    else { for (; %s > %s; %s += %s) %s_push(&%s, %s); }", cur, endT, cur, stepT, vecC, res, cur))
+	fwdOp, bwdOp := "<", ">"
+	if incl {
+		fwdOp, bwdOp = "<=", ">="
+	}
+	g.emit(fmt.Sprintf("    if (%s > 0) { for (; %s %s %s; %s += %s) %s_push(&%s, %s); }", stepT, cur, fwdOp, endT, cur, stepT, vecC, res, cur))
+	g.emit(fmt.Sprintf("    else { for (; %s %s %s; %s += %s) %s_push(&%s, %s); }", cur, bwdOp, endT, cur, stepT, vecC, res, cur))
 	return res, true
 }
 

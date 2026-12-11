@@ -46,6 +46,7 @@ const optRuntimeHeader = `#if defined(__APPLE__)
 #include <pthread.h>
 #include <unistd.h>
 #include <setjmp.h>
+#include <errno.h>
 
 // One print statement writes its whole line at once when fibers run in parallel.
 #ifdef VRT_FIBERS
@@ -1032,8 +1033,9 @@ static inline void v_io_write_file(VStr path, VStr content) {
     char* p = (char*)malloc((size_t)path.len + 1);
     memcpy(p, path.data, (size_t)path.len); p[path.len] = '\0';
     FILE* f = fopen(p, "wb");
+    int __e = errno;
     free(p);
-    if (!f) vrt_rt_error("io.write_file: failed to open file");
+    if (!f) { char* msg = (char*)malloc((size_t)path.len + 128); int n = snprintf(msg, (size_t)path.len + 128, "io.write_file: open %.*s: %s", (int)path.len, path.data, strerror(__e)); VStr m; m.data = msg; m.len = n; vrt_raise(m, "runtime error: "); }
     if (content.len > 0) fwrite(content.data, 1, (size_t)content.len, f);
     fclose(f);
 }
@@ -1041,8 +1043,9 @@ static inline VStr v_io_read_file(VStr path) {
     char* p = (char*)malloc((size_t)path.len + 1);
     memcpy(p, path.data, (size_t)path.len); p[path.len] = '\0';
     FILE* f = fopen(p, "rb");
+    int __e = errno;
     free(p);
-    if (!f) vrt_rt_error("io.read_file: failed to open file");
+    if (!f) { char* msg = (char*)malloc((size_t)path.len + 128); int n = snprintf(msg, (size_t)path.len + 128, "io.read_file: open %.*s: %s", (int)path.len, path.data, strerror(__e)); VStr m; m.data = msg; m.len = n; vrt_raise(m, "runtime error: "); }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);

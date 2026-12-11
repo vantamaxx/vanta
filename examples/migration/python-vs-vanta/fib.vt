@@ -1,0 +1,17 @@
+// Python: fib.py — plain recursion recomputes exponentially.
+// Vanta: `memo fn` caches automatically, on every backend.
+memo fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+// A list you push into must be `let mut` (deep immutability): a plain
+// `let out = []` would reject out.push(...) at check time.
+fn first_fibs(k: int) -> list<int> {
+    let mut out = []
+    for i in 0..k { out.push(fib(i)) }
+    return out
+}
+
+print(first_fibs(7))
+print(fib(10))

@@ -1,0 +1,19 @@
+// Rust: csv.rs — split + parse::<i64>() with ? on Option/Result.
+// Vanta: map lookup of a missing key is `none` (an Option), `??`
+// supplies the default, and checked int(...) throws catchably —
+// no unwrap panics. The score table is a plain value map.
+let text = "name,score\nalice,3\nbob,4\n"
+let mut total = 0
+let mut count = 0
+for line in text.split("\n") {
+    if line == "" { continue }
+    let parts = line.split(",")
+    let name = parts[0]
+    if name == "name" { continue }
+    let scores = {"alice": 3, "bob": 4}
+    let score = scores[name] ?? int(parts[1])
+    total += score
+    count += 1
+    print(name, score)
+}
+print("total", total, "count", count)

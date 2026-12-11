@@ -1,0 +1,7119 @@
+{
+  "schema": "vanta-stdlib/1",
+  "generatedFrom": "checker.go registries: builtinCheckSigs, stdlibModuleType, builtinMemberNames/methodTypeOn, mutatingMethods/builtinMutates (via vanta docgen)",
+  "backends": [
+    "interp",
+    "vm",
+    "native",
+    "opt",
+    "freestanding"
+  ],
+  "conventions": "backends maps each backend (interp|vm|native|opt|freestanding) to supported=true/false; partial (◐) capability-matrix cells collapse to a boolean with the caveat in notes. effects lists only statically derivable effects ([] when none is derivable); exampleRef is an examples.jsonl id or docs/api.md when no snippet was curated.",
+  "records": [
+    {
+      "name": "Err",
+      "qualified": "Err",
+      "kind": "global-function",
+      "signature": "Err(e) -\u003e Result\u003cany, E\u003e",
+      "params": [
+        {
+          "name": "e",
+          "type": "any"
+        }
+      ],
+      "return": "Result\u003cany, E\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "Ok",
+      "qualified": "Ok",
+      "kind": "global-function",
+      "signature": "Ok(v) -\u003e Result\u003cT, any\u003e",
+      "params": [
+        {
+          "name": "v",
+          "type": "any"
+        }
+      ],
+      "return": "Result\u003cT, any\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "Some",
+      "qualified": "Some",
+      "kind": "global-function",
+      "signature": "Some(v) -\u003e T?",
+      "params": [
+        {
+          "name": "v",
+          "type": "any"
+        }
+      ],
+      "return": "T?",
+      "effects": [],
+      "exampleRef": "options",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "abs",
+      "qualified": "abs",
+      "kind": "global-function",
+      "signature": "abs(any) -\u003e any",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "exampleRef": "global-basics",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "alloc",
+      "qualified": "arena.alloc",
+      "kind": "method",
+      "receiver": "arena",
+      "signature": "arena.alloc(any) -\u003e any",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "free",
+      "qualified": "arena.free",
+      "kind": "method",
+      "receiver": "arena",
+      "signature": "arena.free() -\u003e void",
+      "params": [],
+      "return": "void",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "new",
+      "qualified": "arena.new",
+      "kind": "module-function",
+      "module": "arena",
+      "signature": "arena.new() -\u003e arena",
+      "params": [],
+      "return": "arena",
+      "effects": [],
+      "exampleRef": "array-raw-arena",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "args",
+      "qualified": "args",
+      "kind": "global-value",
+      "signature": "args: list\u003cstring\u003e",
+      "params": [],
+      "return": "list\u003cstring\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "f64",
+      "qualified": "array.f64",
+      "kind": "module-function",
+      "module": "array",
+      "signature": "array.f64(list\u003cany\u003e) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "list\u003cany\u003e"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "get",
+      "qualified": "array.get",
+      "kind": "method",
+      "receiver": "array",
+      "signature": "array.get(int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "i64",
+      "qualified": "array.i64",
+      "kind": "module-function",
+      "module": "array",
+      "signature": "array.i64(list\u003cany\u003e) -\u003e array\u003ci64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "list\u003cany\u003e"
+        }
+      ],
+      "return": "array\u003ci64\u003e",
+      "effects": [],
+      "exampleRef": "array-raw-arena",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "len",
+      "qualified": "array.len",
+      "kind": "method",
+      "receiver": "array",
+      "signature": "array.len() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "max",
+      "qualified": "array.max",
+      "kind": "method",
+      "receiver": "array",
+      "signature": "array.max() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "min",
+      "qualified": "array.min",
+      "kind": "method",
+      "receiver": "array",
+      "signature": "array.min() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "push",
+      "qualified": "array.push",
+      "kind": "method",
+      "receiver": "array",
+      "signature": "array.push(int) -\u003e array\u003ci64\u003e",
+      "params": [
+        {
+          "name": "xs",
+          "type": "int"
+        }
+      ],
+      "return": "array\u003ci64\u003e",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "set",
+      "qualified": "array.set",
+      "kind": "method",
+      "receiver": "array",
+      "signature": "array.set(int, int) -\u003e int",
+      "params": [
+        {
+          "name": "values",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "split_at_mut",
+      "qualified": "array.split_at_mut",
+      "kind": "method",
+      "receiver": "array",
+      "signature": "array.split_at_mut(int) -\u003e (array\u003ci64\u003e, array\u003ci64\u003e)",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "(array\u003ci64\u003e, array\u003ci64\u003e)",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sum",
+      "qualified": "array.sum",
+      "kind": "method",
+      "receiver": "array",
+      "signature": "array.sum() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "to_list",
+      "qualified": "array.to_list",
+      "kind": "method",
+      "receiver": "array",
+      "signature": "array.to_list() -\u003e list\u003cint\u003e",
+      "params": [],
+      "return": "list\u003cint\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "u8",
+      "qualified": "array.u8",
+      "kind": "module-function",
+      "module": "array",
+      "signature": "array.u8(list\u003cany\u003e) -\u003e array\u003cu8\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "list\u003cany\u003e"
+        }
+      ],
+      "return": "array\u003cu8\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "zeros",
+      "qualified": "array.zeros",
+      "kind": "module-function",
+      "module": "array",
+      "signature": "array.zeros(int) -\u003e array\u003ci64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "array\u003ci64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "assert",
+      "qualified": "assert",
+      "kind": "global-function",
+      "signature": "assert(any, any...) -\u003e void",
+      "params": [
+        {
+          "name": "cond",
+          "type": "any"
+        },
+        {
+          "name": "msg",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "void",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "assert_eq",
+      "qualified": "assert_eq",
+      "kind": "global-function",
+      "signature": "assert_eq(any, any, any...) -\u003e void",
+      "params": [
+        {
+          "name": "got",
+          "type": "any"
+        },
+        {
+          "name": "want",
+          "type": "any"
+        },
+        {
+          "name": "msg",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "void",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "assert_ne",
+      "qualified": "assert_ne",
+      "kind": "global-function",
+      "signature": "assert_ne(any, any, any...) -\u003e void",
+      "params": [
+        {
+          "name": "got",
+          "type": "any"
+        },
+        {
+          "name": "want",
+          "type": "any"
+        },
+        {
+          "name": "msg",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "void",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "bigint",
+      "qualified": "bigint",
+      "kind": "global-function",
+      "signature": "bigint(any) -\u003e bigint",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "bigint",
+      "effects": [],
+      "exampleRef": "numeric-checked",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "abs",
+      "qualified": "bigint.abs",
+      "kind": "method",
+      "receiver": "bigint",
+      "signature": "bigint.abs() -\u003e bigint",
+      "params": [],
+      "return": "bigint",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "to_int",
+      "qualified": "bigint.to_int",
+      "kind": "method",
+      "receiver": "bigint",
+      "signature": "bigint.to_int() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "bool",
+      "qualified": "bool",
+      "kind": "global-function",
+      "signature": "bool(any) -\u003e bool",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "bool",
+      "effects": [],
+      "exampleRef": "global-basics",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": false,
+        "vm": true
+      },
+      "notes": "Free form missing in --opt."
+    },
+    {
+      "name": "close",
+      "qualified": "chan.close",
+      "kind": "method",
+      "receiver": "chan",
+      "signature": "chan.close() -\u003e void",
+      "params": [],
+      "return": "void",
+      "effects": [],
+      "exampleRef": "fibers-channels",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "close",
+      "qualified": "conn.close",
+      "kind": "method",
+      "receiver": "conn",
+      "signature": "conn.close() -\u003e void",
+      "params": [],
+      "return": "void",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "read",
+      "qualified": "conn.read",
+      "kind": "method",
+      "receiver": "conn",
+      "signature": "conn.read(int) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "read_line",
+      "qualified": "conn.read_line",
+      "kind": "method",
+      "receiver": "conn",
+      "signature": "conn.read_line() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "write",
+      "qualified": "conn.write",
+      "kind": "method",
+      "receiver": "conn",
+      "signature": "conn.write(string) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "contains",
+      "qualified": "contains",
+      "kind": "global-function",
+      "signature": "contains(any, any) -\u003e bool",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        },
+        {
+          "name": "v",
+          "type": "any"
+        }
+      ],
+      "return": "bool",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "copy",
+      "qualified": "copy",
+      "kind": "global-function",
+      "signature": "copy(any) -\u003e any",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "cptr",
+      "qualified": "cptr",
+      "kind": "global-function",
+      "signature": "cptr(int) -\u003e cptr",
+      "params": [
+        {
+          "name": "addr",
+          "type": "int"
+        }
+      ],
+      "return": "cptr",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "hmac_sha256_hex",
+      "qualified": "crypto.hmac_sha256_hex",
+      "kind": "module-function",
+      "module": "crypto",
+      "signature": "crypto.hmac_sha256_hex(any, any) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "md5_hex",
+      "qualified": "crypto.md5_hex",
+      "kind": "module-function",
+      "module": "crypto",
+      "signature": "crypto.md5_hex(any) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "random_bytes",
+      "qualified": "crypto.random_bytes",
+      "kind": "module-function",
+      "module": "crypto",
+      "signature": "crypto.random_bytes(int) -\u003e bytes",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "bytes",
+      "effects": [
+        "uses-randomness"
+      ],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sha1_hex",
+      "qualified": "crypto.sha1_hex",
+      "kind": "module-function",
+      "module": "crypto",
+      "signature": "crypto.sha1_hex(any) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sha256_hex",
+      "qualified": "crypto.sha256_hex",
+      "kind": "module-function",
+      "module": "crypto",
+      "signature": "crypto.sha256_hex(any) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "exampleRef": "crypto-url-proc",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "add_days",
+      "qualified": "datetime.add_days",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.add_days(int) -\u003e datetime",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "datetime",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "add_seconds",
+      "qualified": "datetime.add_seconds",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.add_seconds(any) -\u003e datetime",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "datetime",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "day",
+      "qualified": "datetime.day",
+      "kind": "field",
+      "receiver": "datetime",
+      "signature": "datetime.day",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "format",
+      "qualified": "datetime.format",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.format(string) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "exampleRef": "datetime-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "from_timestamp",
+      "qualified": "datetime.from_timestamp",
+      "kind": "module-function",
+      "module": "datetime",
+      "signature": "datetime.from_timestamp(any) -\u003e datetime",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "datetime",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "hour",
+      "qualified": "datetime.hour",
+      "kind": "field",
+      "receiver": "datetime",
+      "signature": "datetime.hour",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "minute",
+      "qualified": "datetime.minute",
+      "kind": "field",
+      "receiver": "datetime",
+      "signature": "datetime.minute",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "month",
+      "qualified": "datetime.month",
+      "kind": "field",
+      "receiver": "datetime",
+      "signature": "datetime.month",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "now",
+      "qualified": "datetime.now",
+      "kind": "module-function",
+      "module": "datetime",
+      "signature": "datetime.now() -\u003e datetime",
+      "params": [],
+      "return": "datetime",
+      "effects": [
+        "reads-clock"
+      ],
+      "exampleRef": "datetime-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "parse",
+      "qualified": "datetime.parse",
+      "kind": "module-function",
+      "module": "datetime",
+      "signature": "datetime.parse(string, string) -\u003e datetime",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ],
+      "return": "datetime",
+      "effects": [],
+      "exampleRef": "datetime-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "second",
+      "qualified": "datetime.second",
+      "kind": "field",
+      "receiver": "datetime",
+      "signature": "datetime.second",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "timestamp",
+      "qualified": "datetime.timestamp",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.timestamp() -\u003e float",
+      "params": [],
+      "return": "float",
+      "effects": [],
+      "exampleRef": "datetime-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "weekday",
+      "qualified": "datetime.weekday",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.weekday() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "year",
+      "qualified": "datetime.year",
+      "kind": "field",
+      "receiver": "datetime",
+      "signature": "datetime.year",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "dbg",
+      "qualified": "dbg",
+      "kind": "global-function",
+      "signature": "dbg(any) -\u003e any",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [
+        "writes-stdout"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "decimal",
+      "qualified": "decimal",
+      "kind": "global-function",
+      "signature": "decimal(any) -\u003e decimal",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "decimal",
+      "effects": [],
+      "exampleRef": "numeric-checked",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "abs",
+      "qualified": "decimal.abs",
+      "kind": "method",
+      "receiver": "decimal",
+      "signature": "decimal.abs() -\u003e decimal",
+      "params": [],
+      "return": "decimal",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "to_int",
+      "qualified": "decimal.to_int",
+      "kind": "method",
+      "receiver": "decimal",
+      "signature": "decimal.to_int() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "enumerate",
+      "qualified": "enumerate",
+      "kind": "global-function",
+      "signature": "enumerate(any) -\u003e list\u003c(int, any)\u003e",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        }
+      ],
+      "return": "list\u003c(int, any)\u003e",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "eprint",
+      "qualified": "eprint",
+      "kind": "global-function",
+      "signature": "eprint(any...) -\u003e void",
+      "params": [
+        {
+          "name": "values",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "void",
+      "variadic": true,
+      "effects": [
+        "writes-stdout"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "err",
+      "qualified": "err",
+      "kind": "global-function",
+      "signature": "err(e) -\u003e Result\u003cany, E\u003e",
+      "params": [
+        {
+          "name": "e",
+          "type": "any"
+        }
+      ],
+      "return": "Result\u003cany, E\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "exit",
+      "qualified": "exit",
+      "kind": "global-function",
+      "signature": "exit(int) -\u003e void",
+      "params": [
+        {
+          "name": "code",
+          "type": "int"
+        }
+      ],
+      "return": "void",
+      "effects": [
+        "terminates-process"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "await",
+      "qualified": "fiber.await",
+      "kind": "method",
+      "receiver": "fiber",
+      "signature": "fiber.await() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "done",
+      "qualified": "fiber.done",
+      "kind": "method",
+      "receiver": "fiber",
+      "signature": "fiber.done() -\u003e bool",
+      "params": [],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "join",
+      "qualified": "fiber.join",
+      "kind": "method",
+      "receiver": "fiber",
+      "signature": "fiber.join() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "exampleRef": "fibers-channels",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "wait",
+      "qualified": "fiber.wait",
+      "kind": "method",
+      "receiver": "fiber",
+      "signature": "fiber.wait() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "filter",
+      "qualified": "filter",
+      "kind": "global-function",
+      "signature": "filter(any, any) -\u003e any",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        },
+        {
+          "name": "f",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "get",
+      "qualified": "fixedarray.get",
+      "kind": "method",
+      "receiver": "fixedarray",
+      "signature": "fixedarray.get(int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "len",
+      "qualified": "fixedarray.len",
+      "kind": "method",
+      "receiver": "fixedarray",
+      "signature": "fixedarray.len() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "max",
+      "qualified": "fixedarray.max",
+      "kind": "method",
+      "receiver": "fixedarray",
+      "signature": "fixedarray.max() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "min",
+      "qualified": "fixedarray.min",
+      "kind": "method",
+      "receiver": "fixedarray",
+      "signature": "fixedarray.min() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "set",
+      "qualified": "fixedarray.set",
+      "kind": "method",
+      "receiver": "fixedarray",
+      "signature": "fixedarray.set(int, int) -\u003e int",
+      "params": [
+        {
+          "name": "values",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sum",
+      "qualified": "fixedarray.sum",
+      "kind": "method",
+      "receiver": "fixedarray",
+      "signature": "fixedarray.sum() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "to_list",
+      "qualified": "fixedarray.to_list",
+      "kind": "method",
+      "receiver": "fixedarray",
+      "signature": "fixedarray.to_list() -\u003e list\u003cint\u003e",
+      "params": [],
+      "return": "list\u003cint\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "float",
+      "qualified": "float",
+      "kind": "global-function",
+      "signature": "float(any) -\u003e float",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "exampleRef": "global-basics",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "close",
+      "qualified": "generator.close",
+      "kind": "method",
+      "receiver": "generator",
+      "signature": "generator.close() -\u003e void",
+      "params": [],
+      "return": "void",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "next",
+      "qualified": "generator.next",
+      "kind": "method",
+      "receiver": "generator",
+      "signature": "generator.next() -\u003e int?",
+      "params": [],
+      "return": "int?",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "body",
+      "qualified": "http-request.body",
+      "kind": "field",
+      "receiver": "http-request",
+      "signature": "http-request.body",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "headers",
+      "qualified": "http-request.headers",
+      "kind": "field",
+      "receiver": "http-request",
+      "signature": "http-request.headers",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "method",
+      "qualified": "http-request.method",
+      "kind": "field",
+      "receiver": "http-request",
+      "signature": "http-request.method",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "path",
+      "qualified": "http-request.path",
+      "kind": "field",
+      "receiver": "http-request",
+      "signature": "http-request.path",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "body",
+      "qualified": "http-response.body",
+      "kind": "field",
+      "receiver": "http-response",
+      "signature": "http-response.body",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "headers",
+      "qualified": "http-response.headers",
+      "kind": "field",
+      "receiver": "http-response",
+      "signature": "http-response.headers",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "status",
+      "qualified": "http-response.status",
+      "kind": "field",
+      "receiver": "http-response",
+      "signature": "http-response.status",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "addr",
+      "qualified": "http-server.addr",
+      "kind": "method",
+      "receiver": "http-server",
+      "signature": "http-server.addr() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "close",
+      "qualified": "http-server.close",
+      "kind": "method",
+      "receiver": "http-server",
+      "signature": "http-server.close() -\u003e void",
+      "params": [],
+      "return": "void",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "get",
+      "qualified": "http.get",
+      "kind": "module-function",
+      "module": "http",
+      "signature": "http.get(string) -\u003e http-response",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "http-response",
+      "effects": [
+        "network"
+      ],
+      "exampleRef": "net-http-loopback",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "listen",
+      "qualified": "http.listen",
+      "kind": "module-function",
+      "module": "http",
+      "signature": "http.listen(string, any) -\u003e http-server",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "http-server",
+      "effects": [
+        "network"
+      ],
+      "exampleRef": "net-http-loopback",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "post",
+      "qualified": "http.post",
+      "kind": "module-function",
+      "module": "http",
+      "signature": "http.post(string, string, any...) -\u003e http-response",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "http-response",
+      "variadic": true,
+      "effects": [
+        "network"
+      ],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "response",
+      "qualified": "http.response",
+      "kind": "module-function",
+      "module": "http",
+      "signature": "http.response(any, any, any...) -\u003e http-response",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "http-response",
+      "variadic": true,
+      "effects": [
+        "network"
+      ],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "input",
+      "qualified": "input",
+      "kind": "global-function",
+      "signature": "input(string) -\u003e string",
+      "params": [
+        {
+          "name": "prompt",
+          "type": "string"
+        }
+      ],
+      "return": "string",
+      "effects": [
+        "reads-stdin"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "int",
+      "qualified": "int",
+      "kind": "global-function",
+      "signature": "int(any) -\u003e int",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "exampleRef": "global-basics",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "int16",
+      "qualified": "int16",
+      "kind": "global-function",
+      "signature": "int16(any) -\u003e int",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "int32",
+      "qualified": "int32",
+      "kind": "global-function",
+      "signature": "int32(any) -\u003e int",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "int64",
+      "qualified": "int64",
+      "kind": "global-function",
+      "signature": "int64(any) -\u003e int",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "int8",
+      "qualified": "int8",
+      "kind": "global-function",
+      "signature": "int8(any) -\u003e int",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "eprint",
+      "qualified": "io.eprint",
+      "kind": "module-function",
+      "module": "io",
+      "signature": "io.eprint(any...) -\u003e void",
+      "params": [
+        {
+          "name": "values",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "void",
+      "variadic": true,
+      "effects": [
+        "writes-stdout"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "print",
+      "qualified": "io.print",
+      "kind": "module-function",
+      "module": "io",
+      "signature": "io.print(any...) -\u003e void",
+      "params": [
+        {
+          "name": "values",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "void",
+      "variadic": true,
+      "effects": [
+        "writes-stdout"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "read_file",
+      "qualified": "io.read_file",
+      "kind": "module-function",
+      "module": "io",
+      "signature": "io.read_file(string) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "string",
+      "effects": [
+        "reads-filesystem"
+      ],
+      "exampleRef": "os-io",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "readline",
+      "qualified": "io.readline",
+      "kind": "module-function",
+      "module": "io",
+      "signature": "io.readline() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [
+        "reads-stdin"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "write_file",
+      "qualified": "io.write_file",
+      "kind": "module-function",
+      "module": "io",
+      "signature": "io.write_file(string, string) -\u003e void",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ],
+      "return": "void",
+      "effects": [
+        "writes-filesystem"
+      ],
+      "exampleRef": "os-io",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "join",
+      "qualified": "join",
+      "kind": "global-function",
+      "signature": "join(any, any) -\u003e string",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        },
+        {
+          "name": "sep",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "join(list, sep); the inverse is split(s, sep)."
+    },
+    {
+      "name": "parse",
+      "qualified": "json.parse",
+      "kind": "module-function",
+      "module": "json",
+      "signature": "json.parse(string) -\u003e any",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "exampleRef": "json-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "stringify",
+      "qualified": "json.stringify",
+      "kind": "module-function",
+      "module": "json",
+      "signature": "json.stringify(any) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "exampleRef": "json-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "keys",
+      "qualified": "keys",
+      "kind": "global-function",
+      "signature": "keys(any) -\u003e list\u003cany\u003e",
+      "params": [
+        {
+          "name": "m",
+          "type": "any"
+        }
+      ],
+      "return": "list\u003cany\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": false,
+        "vm": true
+      },
+      "notes": "Free form missing in --opt (undefined variable); use m.keys()/m.values()."
+    },
+    {
+      "name": "len",
+      "qualified": "len",
+      "kind": "global-function",
+      "signature": "len(any) -\u003e int",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "exampleRef": "global-basics",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "Free len(set) throws on interp/VM but works on native/opt; use s.len() everywhere."
+    },
+    {
+      "name": "append",
+      "qualified": "list.append",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.append(int) -\u003e list\u003cint\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "list\u003cint\u003e",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "contains",
+      "qualified": "list.contains",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.contains(int) -\u003e bool",
+      "params": [
+        {
+          "name": "xs",
+          "type": "int"
+        }
+      ],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "filter",
+      "qualified": "list.filter",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.filter(any) -\u003e list\u003cint\u003e",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        }
+      ],
+      "return": "list\u003cint\u003e",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "first",
+      "qualified": "list.first",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.first() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "index",
+      "qualified": "list.index",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.index(int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "join",
+      "qualified": "list.join",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.join(string) -\u003e string",
+      "params": [
+        {
+          "name": "xs",
+          "type": "string"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "last",
+      "qualified": "list.last",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.last() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "len",
+      "qualified": "list.len",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.len() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "map",
+      "qualified": "list.map",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.map(any) -\u003e list\u003cany\u003e",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        }
+      ],
+      "return": "list\u003cany\u003e",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "pop",
+      "qualified": "list.pop",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.pop() -\u003e int",
+      "params": [],
+      "return": "int",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "push",
+      "qualified": "list.push",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.push(int) -\u003e list\u003cint\u003e",
+      "params": [
+        {
+          "name": "xs",
+          "type": "int"
+        }
+      ],
+      "return": "list\u003cint\u003e",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "reduce",
+      "qualified": "list.reduce",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.reduce(any, any) -\u003e any",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        },
+        {
+          "name": "f",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "reverse",
+      "qualified": "list.reverse",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.reverse() -\u003e list\u003cint\u003e",
+      "params": [],
+      "return": "list\u003cint\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "slice",
+      "qualified": "list.slice",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.slice(int, int) -\u003e list\u003cint\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ],
+      "return": "list\u003cint\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sort",
+      "qualified": "list.sort",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.sort() -\u003e list\u003cint\u003e",
+      "params": [],
+      "return": "list\u003cint\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sorted",
+      "qualified": "list.sorted",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.sorted() -\u003e list\u003cint\u003e",
+      "params": [],
+      "return": "list\u003cint\u003e",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "split_at_mut",
+      "qualified": "list.split_at_mut",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.split_at_mut(int) -\u003e (list\u003cint\u003e, list\u003cint\u003e)",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "(list\u003cint\u003e, list\u003cint\u003e)",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sum",
+      "qualified": "list.sum",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.sum() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "accept",
+      "qualified": "listener.accept",
+      "kind": "method",
+      "receiver": "listener",
+      "signature": "listener.accept() -\u003e conn",
+      "params": [],
+      "return": "conn",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "addr",
+      "qualified": "listener.addr",
+      "kind": "method",
+      "receiver": "listener",
+      "signature": "listener.addr() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "close",
+      "qualified": "listener.close",
+      "kind": "method",
+      "receiver": "listener",
+      "signature": "listener.close() -\u003e void",
+      "params": [],
+      "return": "void",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "map",
+      "qualified": "map",
+      "kind": "global-function",
+      "signature": "map(any, any) -\u003e list\u003cany\u003e",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        },
+        {
+          "name": "f",
+          "type": "any"
+        }
+      ],
+      "return": "list\u003cany\u003e",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "delete",
+      "qualified": "map.delete",
+      "kind": "method",
+      "receiver": "map",
+      "signature": "map.delete(string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "entries",
+      "qualified": "map.entries",
+      "kind": "method",
+      "receiver": "map",
+      "signature": "map.entries() -\u003e list\u003c(string, int)\u003e",
+      "params": [],
+      "return": "list\u003c(string, int)\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "get",
+      "qualified": "map.get",
+      "kind": "method",
+      "receiver": "map",
+      "signature": "map.get(string) -\u003e int?",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "int?",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "has",
+      "qualified": "map.has",
+      "kind": "method",
+      "receiver": "map",
+      "signature": "map.has(string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "keys",
+      "qualified": "map.keys",
+      "kind": "method",
+      "receiver": "map",
+      "signature": "map.keys() -\u003e list\u003cstring\u003e",
+      "params": [],
+      "return": "list\u003cstring\u003e",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "len",
+      "qualified": "map.len",
+      "kind": "method",
+      "receiver": "map",
+      "signature": "map.len() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "remove",
+      "qualified": "map.remove",
+      "kind": "method",
+      "receiver": "map",
+      "signature": "map.remove(string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "values",
+      "qualified": "map.values",
+      "kind": "method",
+      "receiver": "map",
+      "signature": "map.values() -\u003e list\u003cint\u003e",
+      "params": [],
+      "return": "list\u003cint\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "abs",
+      "qualified": "math.abs",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.abs(any) -\u003e any",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "atan2",
+      "qualified": "math.atan2",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.atan2(any, any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "ceil",
+      "qualified": "math.ceil",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.ceil(any) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "cos",
+      "qualified": "math.cos",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.cos(any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "e",
+      "qualified": "math.e",
+      "kind": "module-value",
+      "module": "math",
+      "signature": "math.e: float",
+      "params": [],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "exp",
+      "qualified": "math.exp",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.exp(any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "floor",
+      "qualified": "math.floor",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.floor(any) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "exampleRef": "math-module",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "log",
+      "qualified": "math.log",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.log(any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "log10",
+      "qualified": "math.log10",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.log10(any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "max",
+      "qualified": "math.max",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.max(any, any, any...) -\u003e any",
+      "params": [
+        {
+          "name": "values",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "any",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "min",
+      "qualified": "math.min",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.min(any, any, any...) -\u003e any",
+      "params": [
+        {
+          "name": "values",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "any",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "pi",
+      "qualified": "math.pi",
+      "kind": "module-value",
+      "module": "math",
+      "signature": "math.pi: float",
+      "params": [],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "pow",
+      "qualified": "math.pow",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.pow(any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": false,
+        "native": false,
+        "opt": false,
+        "vm": false
+      },
+      "notes": "Checker declares 1 parameter and rejects checked calls on all backends; use the ** operator (2.0 ** 10.0)."
+    },
+    {
+      "name": "round",
+      "qualified": "math.round",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.round(any) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sin",
+      "qualified": "math.sin",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.sin(any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sqrt",
+      "qualified": "math.sqrt",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.sqrt(any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "exampleRef": "math-module",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "tan",
+      "qualified": "math.tan",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.tan(any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "tau",
+      "qualified": "math.tau",
+      "kind": "module-value",
+      "module": "math",
+      "signature": "math.tau: float",
+      "params": [],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "max",
+      "qualified": "max",
+      "kind": "global-function",
+      "signature": "max(any...) -\u003e any",
+      "params": [
+        {
+          "name": "values",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "any",
+      "variadic": true,
+      "effects": [],
+      "exampleRef": "global-basics",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "memo_clear",
+      "qualified": "memo_clear",
+      "kind": "global-function",
+      "signature": "memo_clear(any) -\u003e void",
+      "params": [
+        {
+          "name": "f",
+          "type": "any"
+        }
+      ],
+      "return": "void",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "memo_stats",
+      "qualified": "memo_stats",
+      "kind": "global-function",
+      "signature": "memo_stats(any) -\u003e map\u003cstring, int\u003e",
+      "params": [
+        {
+          "name": "f",
+          "type": "any"
+        }
+      ],
+      "return": "map\u003cstring, int\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "min",
+      "qualified": "min",
+      "kind": "global-function",
+      "signature": "min(any...) -\u003e any",
+      "params": [
+        {
+          "name": "values",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "any",
+      "variadic": true,
+      "effects": [],
+      "exampleRef": "global-basics",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "dial",
+      "qualified": "net.dial",
+      "kind": "module-function",
+      "module": "net",
+      "signature": "net.dial(string) -\u003e conn",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "conn",
+      "effects": [
+        "network"
+      ],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "listen",
+      "qualified": "net.listen",
+      "kind": "module-function",
+      "module": "net",
+      "signature": "net.listen(string) -\u003e listener",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "listener",
+      "effects": [
+        "network"
+      ],
+      "exampleRef": "net-http-loopback",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "ok",
+      "qualified": "ok",
+      "kind": "global-function",
+      "signature": "ok(v) -\u003e Result\u003cT, any\u003e",
+      "params": [
+        {
+          "name": "v",
+          "type": "any"
+        }
+      ],
+      "return": "Result\u003cT, any\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "is_none",
+      "qualified": "option.is_none",
+      "kind": "method",
+      "receiver": "option",
+      "signature": "option.is_none() -\u003e bool",
+      "params": [],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "is_some",
+      "qualified": "option.is_some",
+      "kind": "method",
+      "receiver": "option",
+      "signature": "option.is_some() -\u003e bool",
+      "params": [],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "map",
+      "qualified": "option.map",
+      "kind": "method",
+      "receiver": "option",
+      "signature": "option.map(any) -\u003e any",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "exampleRef": "options",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "unwrap",
+      "qualified": "option.unwrap",
+      "kind": "method",
+      "receiver": "option",
+      "signature": "option.unwrap() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "exampleRef": "options",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "unwrap_or",
+      "qualified": "option.unwrap_or",
+      "kind": "method",
+      "receiver": "option",
+      "signature": "option.unwrap_or(int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "args",
+      "qualified": "os.args",
+      "kind": "module-value",
+      "module": "os",
+      "signature": "os.args: list\u003cstring\u003e",
+      "params": [],
+      "return": "list\u003cstring\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "basename",
+      "qualified": "os.basename",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.basename(string) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "exampleRef": "os-io",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "cwd",
+      "qualified": "os.cwd",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.cwd() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [
+        "reads-environment"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "dirname",
+      "qualified": "os.dirname",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.dirname(string) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "env",
+      "qualified": "os.env",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.env() -\u003e map\u003cstring, string\u003e",
+      "params": [],
+      "return": "map\u003cstring, string\u003e",
+      "effects": [
+        "reads-environment"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "exists",
+      "qualified": "os.exists",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.exists(string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "effects": [
+        "reads-filesystem"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "exit",
+      "qualified": "os.exit",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.exit(int) -\u003e void",
+      "params": [
+        {
+          "name": "code",
+          "type": "int"
+        }
+      ],
+      "return": "void",
+      "effects": [
+        "terminates-process"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "extname",
+      "qualified": "os.extname",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.extname(string) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "getenv",
+      "qualified": "os.getenv",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.getenv(string) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "string",
+      "effects": [
+        "reads-environment"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "is_dir",
+      "qualified": "os.is_dir",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.is_dir(string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "effects": [
+        "reads-filesystem"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "join",
+      "qualified": "os.join",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.join(string...) -\u003e string",
+      "params": [
+        {
+          "name": "xs",
+          "type": "string",
+          "variadic": true
+        }
+      ],
+      "return": "string",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "list_dir",
+      "qualified": "os.list_dir",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.list_dir(string) -\u003e list\u003cstring\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "list\u003cstring\u003e",
+      "effects": [
+        "reads-filesystem"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "mkdir_all",
+      "qualified": "os.mkdir_all",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.mkdir_all(string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "effects": [
+        "writes-filesystem"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "remove",
+      "qualified": "os.remove",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.remove(string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "effects": [
+        "writes-filesystem"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "pop",
+      "qualified": "pop",
+      "kind": "global-function",
+      "signature": "pop(any) -\u003e any",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": false,
+        "vm": true
+      },
+      "notes": "Free form missing in --opt; use xs.pop(). Needs let mut xs."
+    },
+    {
+      "name": "print",
+      "qualified": "print",
+      "kind": "global-function",
+      "signature": "print(any...) -\u003e void",
+      "params": [
+        {
+          "name": "values",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "void",
+      "variadic": true,
+      "effects": [
+        "writes-stdout"
+      ],
+      "exampleRef": "global-basics",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "run",
+      "qualified": "proc.run",
+      "kind": "module-function",
+      "module": "proc",
+      "signature": "proc.run(list\u003cstring\u003e) -\u003e map\u003cstring, any\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "list\u003cstring\u003e"
+        }
+      ],
+      "return": "map\u003cstring, any\u003e",
+      "effects": [
+        "spawns-subprocess"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "run_shell",
+      "qualified": "proc.run_shell",
+      "kind": "module-function",
+      "module": "proc",
+      "signature": "proc.run_shell(string) -\u003e map\u003cstring, any\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "map\u003cstring, any\u003e",
+      "effects": [
+        "spawns-subprocess"
+      ],
+      "exampleRef": "crypto-url-proc",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "push",
+      "qualified": "push",
+      "kind": "global-function",
+      "signature": "push(any, any) -\u003e any",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        },
+        {
+          "name": "v",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "Needs a let mut list."
+    },
+    {
+      "name": "choice",
+      "qualified": "random.choice",
+      "kind": "module-function",
+      "module": "random",
+      "signature": "random.choice(any) -\u003e any",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [
+        "uses-randomness"
+      ],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": false,
+        "vm": true
+      },
+      "notes": "Unsupported in --opt (not yet supported in --opt (use --native)); plain vanta build falls back."
+    },
+    {
+      "name": "rand",
+      "qualified": "random.rand",
+      "kind": "module-function",
+      "module": "random",
+      "signature": "random.rand() -\u003e float",
+      "params": [],
+      "return": "float",
+      "effects": [
+        "uses-randomness"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "randint",
+      "qualified": "random.randint",
+      "kind": "module-function",
+      "module": "random",
+      "signature": "random.randint(int, int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [
+        "uses-randomness"
+      ],
+      "exampleRef": "time-random",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "seed",
+      "qualified": "random.seed",
+      "kind": "module-function",
+      "module": "random",
+      "signature": "random.seed(int) -\u003e void",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "void",
+      "effects": [
+        "uses-randomness"
+      ],
+      "exampleRef": "time-random",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "shuffle",
+      "qualified": "random.shuffle",
+      "kind": "module-function",
+      "module": "random",
+      "signature": "random.shuffle(any) -\u003e void",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "void",
+      "effects": [
+        "uses-randomness"
+      ],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": false,
+        "vm": true
+      },
+      "notes": "Unsupported in --opt (not yet supported in --opt (use --native)); plain vanta build falls back."
+    },
+    {
+      "name": "range",
+      "qualified": "range",
+      "kind": "global-function",
+      "signature": "range(int, int) -\u003e list\u003cint\u003e",
+      "params": [
+        {
+          "name": "a",
+          "type": "int"
+        },
+        {
+          "name": "b",
+          "type": "int"
+        }
+      ],
+      "return": "list\u003cint\u003e",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "range(a, b) builds a list; a..b / a..=b ranges in loops do not."
+    },
+    {
+      "name": "alloc",
+      "qualified": "raw.alloc",
+      "kind": "module-function",
+      "module": "raw",
+      "signature": "raw.alloc(int) -\u003e bytes",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "bytes",
+      "effects": [],
+      "exampleRef": "array-raw-arena",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "from_string",
+      "qualified": "raw.from_string",
+      "kind": "module-function",
+      "module": "raw",
+      "signature": "raw.from_string(string) -\u003e bytes",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bytes",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "ptr",
+      "qualified": "raw.ptr",
+      "kind": "module-function",
+      "module": "raw",
+      "signature": "raw.ptr(bytes, int) -\u003e rawptr",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "bytes"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ],
+      "return": "rawptr",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "append_str",
+      "qualified": "rawbuf.append_str",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.append_str(string) -\u003e bytes",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bytes",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "f64_at",
+      "qualified": "rawbuf.f64_at",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.f64_at(int) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "get",
+      "qualified": "rawbuf.get",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.get(int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "len",
+      "qualified": "rawbuf.len",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.len() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "put_f64",
+      "qualified": "rawbuf.put_f64",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.put_f64(int, float) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "float"
+        }
+      ],
+      "return": "float",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "put_u16",
+      "qualified": "rawbuf.put_u16",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.put_u16(int, int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "put_u32",
+      "qualified": "rawbuf.put_u32",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.put_u32(int, int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "put_u64",
+      "qualified": "rawbuf.put_u64",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.put_u64(int, int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "set",
+      "qualified": "rawbuf.set",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.set(int, int) -\u003e int",
+      "params": [
+        {
+          "name": "values",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "slice",
+      "qualified": "rawbuf.slice",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.slice(int, int) -\u003e bytes",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ],
+      "return": "bytes",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "to_string",
+      "qualified": "rawbuf.to_string",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.to_string() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "u16_at",
+      "qualified": "rawbuf.u16_at",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.u16_at(int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "u32_at",
+      "qualified": "rawbuf.u32_at",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.u32_at(int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "u64_at",
+      "qualified": "rawbuf.u64_at",
+      "kind": "method",
+      "receiver": "rawbuf",
+      "signature": "rawbuf.u64_at(int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "add",
+      "qualified": "rawptr.add",
+      "kind": "method",
+      "receiver": "rawptr",
+      "signature": "rawptr.add(int) -\u003e rawptr",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "rawptr",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "base",
+      "qualified": "rawptr.base",
+      "kind": "method",
+      "receiver": "rawptr",
+      "signature": "rawptr.base() -\u003e bytes",
+      "params": [],
+      "return": "bytes",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "get_f64",
+      "qualified": "rawptr.get_f64",
+      "kind": "method",
+      "receiver": "rawptr",
+      "signature": "rawptr.get_f64() -\u003e float",
+      "params": [],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "get_u32",
+      "qualified": "rawptr.get_u32",
+      "kind": "method",
+      "receiver": "rawptr",
+      "signature": "rawptr.get_u32() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "get_u8",
+      "qualified": "rawptr.get_u8",
+      "kind": "method",
+      "receiver": "rawptr",
+      "signature": "rawptr.get_u8() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "offset",
+      "qualified": "rawptr.offset",
+      "kind": "method",
+      "receiver": "rawptr",
+      "signature": "rawptr.offset() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "remaining",
+      "qualified": "rawptr.remaining",
+      "kind": "method",
+      "receiver": "rawptr",
+      "signature": "rawptr.remaining() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "set_f64",
+      "qualified": "rawptr.set_f64",
+      "kind": "method",
+      "receiver": "rawptr",
+      "signature": "rawptr.set_f64(float) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "float"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "set_u32",
+      "qualified": "rawptr.set_u32",
+      "kind": "method",
+      "receiver": "rawptr",
+      "signature": "rawptr.set_u32(int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "set_u8",
+      "qualified": "rawptr.set_u8",
+      "kind": "method",
+      "receiver": "rawptr",
+      "signature": "rawptr.set_u8(int) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "compile",
+      "qualified": "re.compile",
+      "kind": "module-function",
+      "module": "re",
+      "signature": "re.compile(string) -\u003e regex",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "regex",
+      "effects": [],
+      "exampleRef": "re-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "find",
+      "qualified": "re.find",
+      "kind": "module-function",
+      "module": "re",
+      "signature": "re.find(string, string) -\u003e string?",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ],
+      "return": "string?",
+      "effects": [],
+      "exampleRef": "re-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "find_all",
+      "qualified": "re.find_all",
+      "kind": "module-function",
+      "module": "re",
+      "signature": "re.find_all(string, string) -\u003e list\u003cstring\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ],
+      "return": "list\u003cstring\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "match",
+      "qualified": "re.match",
+      "kind": "module-function",
+      "module": "re",
+      "signature": "re.match(string, string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "effects": [],
+      "exampleRef": "re-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "replace",
+      "qualified": "re.replace",
+      "kind": "module-function",
+      "module": "re",
+      "signature": "re.replace(string, string, string) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        },
+        {
+          "name": "arg3",
+          "type": "string"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "exampleRef": "re-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "reduce",
+      "qualified": "reduce",
+      "kind": "global-function",
+      "signature": "reduce(any, any, any) -\u003e any",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        },
+        {
+          "name": "f",
+          "type": "any"
+        },
+        {
+          "name": "init",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "find",
+      "qualified": "regex.find",
+      "kind": "method",
+      "receiver": "regex",
+      "signature": "regex.find(string) -\u003e string?",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "string?",
+      "effects": [],
+      "exampleRef": "re-module",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "find_all",
+      "qualified": "regex.find_all",
+      "kind": "method",
+      "receiver": "regex",
+      "signature": "regex.find_all(string) -\u003e list\u003cstring\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "list\u003cstring\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "groups",
+      "qualified": "regex.groups",
+      "kind": "method",
+      "receiver": "regex",
+      "signature": "regex.groups(string) -\u003e list\u003cstring\u003e?",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "list\u003cstring\u003e?",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "match",
+      "qualified": "regex.match",
+      "kind": "method",
+      "receiver": "regex",
+      "signature": "regex.match(string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "effects": [],
+      "exampleRef": "re-module",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "replace",
+      "qualified": "regex.replace",
+      "kind": "method",
+      "receiver": "regex",
+      "signature": "regex.replace(string, string) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "split",
+      "qualified": "regex.split",
+      "kind": "method",
+      "receiver": "regex",
+      "signature": "regex.split(string) -\u003e list\u003cstring\u003e",
+      "params": [
+        {
+          "name": "s",
+          "type": "string"
+        }
+      ],
+      "return": "list\u003cstring\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "is_err",
+      "qualified": "result.is_err",
+      "kind": "method",
+      "receiver": "result",
+      "signature": "result.is_err() -\u003e bool",
+      "params": [],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "is_ok",
+      "qualified": "result.is_ok",
+      "kind": "method",
+      "receiver": "result",
+      "signature": "result.is_ok() -\u003e bool",
+      "params": [],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "unwrap",
+      "qualified": "result.unwrap",
+      "kind": "method",
+      "receiver": "result",
+      "signature": "result.unwrap() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "set",
+      "qualified": "set",
+      "kind": "global-function",
+      "signature": "set(any...) -\u003e set\u003cany\u003e",
+      "params": [
+        {
+          "name": "values",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "set\u003cany\u003e",
+      "variadic": true,
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "add",
+      "qualified": "set.add",
+      "kind": "method",
+      "receiver": "set",
+      "signature": "set.add(int) -\u003e set\u003cint\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "set\u003cint\u003e",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "clear",
+      "qualified": "set.clear",
+      "kind": "method",
+      "receiver": "set",
+      "signature": "set.clear() -\u003e set\u003cint\u003e",
+      "params": [],
+      "return": "set\u003cint\u003e",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "contains",
+      "qualified": "set.contains",
+      "kind": "method",
+      "receiver": "set",
+      "signature": "set.contains(int) -\u003e bool",
+      "params": [
+        {
+          "name": "xs",
+          "type": "int"
+        }
+      ],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "difference",
+      "qualified": "set.difference",
+      "kind": "method",
+      "receiver": "set",
+      "signature": "set.difference(set\u003cint\u003e) -\u003e set\u003cint\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "set\u003cint\u003e"
+        }
+      ],
+      "return": "set\u003cint\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "has",
+      "qualified": "set.has",
+      "kind": "method",
+      "receiver": "set",
+      "signature": "set.has(int) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "intersect",
+      "qualified": "set.intersect",
+      "kind": "method",
+      "receiver": "set",
+      "signature": "set.intersect(set\u003cint\u003e) -\u003e set\u003cint\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "set\u003cint\u003e"
+        }
+      ],
+      "return": "set\u003cint\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "is_empty",
+      "qualified": "set.is_empty",
+      "kind": "method",
+      "receiver": "set",
+      "signature": "set.is_empty() -\u003e bool",
+      "params": [],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "len",
+      "qualified": "set.len",
+      "kind": "method",
+      "receiver": "set",
+      "signature": "set.len() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "remove",
+      "qualified": "set.remove",
+      "kind": "method",
+      "receiver": "set",
+      "signature": "set.remove(int) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "bool",
+      "mutatesReceiver": true,
+      "effects": [
+        "mutates-receiver"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "to_list",
+      "qualified": "set.to_list",
+      "kind": "method",
+      "receiver": "set",
+      "signature": "set.to_list() -\u003e list\u003cint\u003e",
+      "params": [],
+      "return": "list\u003cint\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "union",
+      "qualified": "set.union",
+      "kind": "method",
+      "receiver": "set",
+      "signature": "set.union(set\u003cint\u003e) -\u003e set\u003cint\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "set\u003cint\u003e"
+        }
+      ],
+      "return": "set\u003cint\u003e",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "add",
+      "qualified": "simd.add",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.add(any, any) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "add_i64",
+      "qualified": "simd.add_i64",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.add_i64(any, any) -\u003e array\u003ci64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "array\u003ci64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "backend",
+      "qualified": "simd.backend",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.backend() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "exampleRef": "simd-kernels",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "Backend-dependent value (go-runtime/native-go/llvm-simd); informational only."
+    },
+    {
+      "name": "div",
+      "qualified": "simd.div",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.div(any, any) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "dot",
+      "qualified": "simd.dot",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.dot(any, any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "exampleRef": "simd-kernels",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "dot_i64",
+      "qualified": "simd.dot_i64",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.dot_i64(any, any) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "exp",
+      "qualified": "simd.exp",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.exp(any) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "f64x4",
+      "qualified": "simd.f64x4",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.f64x4(float, float, float, float) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "float"
+        },
+        {
+          "name": "arg2",
+          "type": "float"
+        },
+        {
+          "name": "arg3",
+          "type": "float"
+        },
+        {
+          "name": "arg4",
+          "type": "float"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "exampleRef": "simd-kernels",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "fma",
+      "qualified": "simd.fma",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.fma(any, any, any) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "gpu_available",
+      "qualified": "simd.gpu_available",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.gpu_available() -\u003e bool",
+      "params": [],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "i64x4",
+      "qualified": "simd.i64x4",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.i64x4(int, int, int, int) -\u003e array\u003ci64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "int"
+        },
+        {
+          "name": "arg4",
+          "type": "int"
+        }
+      ],
+      "return": "array\u003ci64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "matmul",
+      "qualified": "simd.matmul",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.matmul(any, any, int, int, int) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "int"
+        },
+        {
+          "name": "arg4",
+          "type": "int"
+        },
+        {
+          "name": "arg5",
+          "type": "int"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "max",
+      "qualified": "simd.max",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.max(any, any) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "values",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "min",
+      "qualified": "simd.min",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.min(any, any) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "values",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "mul",
+      "qualified": "simd.mul",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.mul(any, any) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "relu",
+      "qualified": "simd.relu",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.relu(any) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "scale",
+      "qualified": "simd.scale",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.scale(any, float) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "float"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sqrt",
+      "qualified": "simd.sqrt",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.sqrt(any) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sub",
+      "qualified": "simd.sub",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.sub(any, any) -\u003e array\u003cf64\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        }
+      ],
+      "return": "array\u003cf64\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sum",
+      "qualified": "simd.sum",
+      "kind": "module-function",
+      "module": "simd",
+      "signature": "simd.sum(any) -\u003e float",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "some",
+      "qualified": "some",
+      "kind": "global-function",
+      "signature": "some(v) -\u003e T?",
+      "params": [
+        {
+          "name": "v",
+          "type": "any"
+        }
+      ],
+      "return": "T?",
+      "effects": [],
+      "exampleRef": "options",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sorted",
+      "qualified": "sorted",
+      "kind": "global-function",
+      "signature": "sorted(any) -\u003e any",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "split",
+      "qualified": "split",
+      "kind": "global-function",
+      "signature": "split(any, any) -\u003e list\u003cstring\u003e",
+      "params": [
+        {
+          "name": "s",
+          "type": "any"
+        },
+        {
+          "name": "sep",
+          "type": "any"
+        }
+      ],
+      "return": "list\u003cstring\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": false,
+        "vm": true
+      },
+      "notes": "Free form missing in --opt; use s.split(sep)."
+    },
+    {
+      "name": "str",
+      "qualified": "str",
+      "kind": "global-function",
+      "signature": "str(any) -\u003e string",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "exampleRef": "global-basics",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "chars",
+      "qualified": "string.chars",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.chars() -\u003e list\u003cstring\u003e",
+      "params": [],
+      "return": "list\u003cstring\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "contains",
+      "qualified": "string.contains",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.contains(string) -\u003e bool",
+      "params": [
+        {
+          "name": "xs",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "ends_with",
+      "qualified": "string.ends_with",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.ends_with(string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "join",
+      "qualified": "string.join",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.join(any) -\u003e string",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "len",
+      "qualified": "string.len",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.len() -\u003e int",
+      "params": [],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "lower",
+      "qualified": "string.lower",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.lower() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "ltrim",
+      "qualified": "string.ltrim",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.ltrim() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "repeat",
+      "qualified": "string.repeat",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.repeat(int) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "replace",
+      "qualified": "string.replace",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.replace(string, string) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "rtrim",
+      "qualified": "string.rtrim",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.rtrim() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "split",
+      "qualified": "string.split",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.split(string) -\u003e list\u003cstring\u003e",
+      "params": [
+        {
+          "name": "s",
+          "type": "string"
+        }
+      ],
+      "return": "list\u003cstring\u003e",
+      "effects": [],
+      "exampleRef": "strings-methods",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "starts_with",
+      "qualified": "string.starts_with",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.starts_with(string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "trim",
+      "qualified": "string.trim",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.trim() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "trim_left",
+      "qualified": "string.trim_left",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.trim_left() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "trim_right",
+      "qualified": "string.trim_right",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.trim_right() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "upper",
+      "qualified": "string.upper",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.upper() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
+      "exampleRef": "strings-methods",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "contains",
+      "qualified": "strings.contains",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.contains(any, any, any...) -\u003e bool",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        },
+        {
+          "name": "v",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "bool",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "ends_with",
+      "qualified": "strings.ends_with",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.ends_with(any, any, any...) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "bool",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "join",
+      "qualified": "strings.join",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.join(any, any, any...) -\u003e string",
+      "params": [
+        {
+          "name": "xs",
+          "type": "any"
+        },
+        {
+          "name": "sep",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "string",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "len",
+      "qualified": "strings.len",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.len(any) -\u003e int",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "lower",
+      "qualified": "strings.lower",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.lower(any, any, any...) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "string",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "repeat",
+      "qualified": "strings.repeat",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.repeat(any, any, any...) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "string",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "replace",
+      "qualified": "strings.replace",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.replace(any, any, any...) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "string",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "reverse",
+      "qualified": "strings.reverse",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.reverse(any, any, any...) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "string",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "split",
+      "qualified": "strings.split",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.split(any, any, any...) -\u003e list\u003cstring\u003e",
+      "params": [
+        {
+          "name": "s",
+          "type": "any"
+        },
+        {
+          "name": "sep",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "list\u003cstring\u003e",
+      "variadic": true,
+      "effects": [],
+      "exampleRef": "math-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "starts_with",
+      "qualified": "strings.starts_with",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.starts_with(any, any, any...) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "bool",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "trim",
+      "qualified": "strings.trim",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.trim(any, any, any...) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "string",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "trim_left",
+      "qualified": "strings.trim_left",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.trim_left(any, any, any...) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "string",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "trim_right",
+      "qualified": "strings.trim_right",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.trim_right(any, any, any...) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "string",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "upper",
+      "qualified": "strings.upper",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.upper(any, any, any...) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "string",
+      "variadic": true,
+      "effects": [],
+      "exampleRef": "math-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sum",
+      "qualified": "sum",
+      "kind": "global-function",
+      "signature": "sum(list\u003cany\u003e) -\u003e any",
+      "params": [
+        {
+          "name": "xs",
+          "type": "list\u003cany\u003e"
+        }
+      ],
+      "return": "any",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "now",
+      "qualified": "time.now",
+      "kind": "module-function",
+      "module": "time",
+      "signature": "time.now() -\u003e float",
+      "params": [],
+      "return": "float",
+      "effects": [
+        "reads-clock"
+      ],
+      "exampleRef": "time-random",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sleep",
+      "qualified": "time.sleep",
+      "kind": "module-function",
+      "module": "time",
+      "signature": "time.sleep(float) -\u003e void",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "float"
+        }
+      ],
+      "return": "void",
+      "effects": [
+        "reads-clock"
+      ],
+      "exampleRef": "time-random",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "time",
+      "qualified": "time.time",
+      "kind": "module-function",
+      "module": "time",
+      "signature": "time.time() -\u003e float",
+      "params": [],
+      "return": "float",
+      "effects": [
+        "reads-clock"
+      ],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "type",
+      "qualified": "type",
+      "kind": "global-function",
+      "signature": "type(any) -\u003e string",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "exampleRef": "global-basics",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "uint16",
+      "qualified": "uint16",
+      "kind": "global-function",
+      "signature": "uint16(any) -\u003e int",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "uint32",
+      "qualified": "uint32",
+      "kind": "global-function",
+      "signature": "uint32(any) -\u003e int",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "uint64",
+      "qualified": "uint64",
+      "kind": "global-function",
+      "signature": "uint64(any) -\u003e int",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "uint8",
+      "qualified": "uint8",
+      "kind": "global-function",
+      "signature": "uint8(any) -\u003e int",
+      "params": [
+        {
+          "name": "x",
+          "type": "any"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "decode_query",
+      "qualified": "url.decode_query",
+      "kind": "module-function",
+      "module": "url",
+      "signature": "url.decode_query(string) -\u003e map\u003cstring, any\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "map\u003cstring, any\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "encode_query",
+      "qualified": "url.encode_query",
+      "kind": "module-function",
+      "module": "url",
+      "signature": "url.encode_query(map\u003cstring, any\u003e) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "map\u003cstring, any\u003e"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "parse",
+      "qualified": "url.parse",
+      "kind": "module-function",
+      "module": "url",
+      "signature": "url.parse(string) -\u003e map\u003cstring, any\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "map\u003cstring, any\u003e",
+      "effects": [],
+      "exampleRef": "crypto-url-proc",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "values",
+      "qualified": "values",
+      "kind": "global-function",
+      "signature": "values(any) -\u003e list\u003cany\u003e",
+      "params": [
+        {
+          "name": "m",
+          "type": "any"
+        }
+      ],
+      "return": "list\u003cany\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": false,
+        "vm": true
+      },
+      "notes": "Free form missing in --opt (undefined variable); use m.keys()/m.values()."
+    },
+    {
+      "name": "wrapping_add",
+      "qualified": "wrapping_add",
+      "kind": "global-function",
+      "signature": "wrapping_add(int, int) -\u003e int",
+      "params": [
+        {
+          "name": "a",
+          "type": "int"
+        },
+        {
+          "name": "b",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "exampleRef": "numeric-checked",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "wrapping_mul",
+      "qualified": "wrapping_mul",
+      "kind": "global-function",
+      "signature": "wrapping_mul(int, int) -\u003e int",
+      "params": [
+        {
+          "name": "a",
+          "type": "int"
+        },
+        {
+          "name": "b",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "wrapping_sub",
+      "qualified": "wrapping_sub",
+      "kind": "global-function",
+      "signature": "wrapping_sub(int, int) -\u003e int",
+      "params": [
+        {
+          "name": "a",
+          "type": "int"
+        },
+        {
+          "name": "b",
+          "type": "int"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "zip",
+      "qualified": "zip",
+      "kind": "global-function",
+      "signature": "zip(any, any) -\u003e list\u003c(any, any)\u003e",
+      "params": [
+        {
+          "name": "a",
+          "type": "any"
+        },
+        {
+          "name": "b",
+          "type": "any"
+        }
+      ],
+      "return": "list\u003c(any, any)\u003e",
+      "effects": [],
+      "exampleRef": "collections",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    }
+  ]
+}

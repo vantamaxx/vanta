@@ -8,6 +8,11 @@
 - [VANTA_SPEC.md](VANTA_SPEC.md): compact language specification — CLI modes and exit codes, types, value/ownership semantics, options, control flow, concurrency, backend differences, and C interop.
 - [docs/capability-matrix.md](docs/capability-matrix.md): backend (interpreter/VM/native/opt/freestanding) × feature support matrix, probe-verified at this commit, marking unsupported, partial, and unverified cells.
 - [docs/api.md](docs/api.md): compact stdlib and official-package API signatures extracted from the type checker and runtime, spot-verified by compiling snippets.
+- [docs/stdlib.json](docs/stdlib.json): machine-readable stdlib API records (name, signature, typed params, return, derivable effects, example ref, per-backend support), generated from the checker registries by `vanta docgen`.
+- [docs/diagnostics.json](docs/diagnostics.json): machine-readable VANTA diagnostic code catalog (code, title, category, fixable) from diag.go.
+- [docs/capabilities.json](docs/capabilities.json): machine-readable backend × feature matrix mirroring docs/capability-matrix.md (cross-checked by test).
+- [docs/examples.jsonl](docs/examples.jsonl): validated code snippets (each compiles; runnable ones are executed by test), one JSON object per line.
+- [docs/grammar.ebnf](docs/grammar.ebnf): EBNF grammar mirroring lexer.go token kinds/operators and parser.go productions (drift-tested).
 
 ## Documentation
 
@@ -32,6 +37,8 @@
 - [examples/todo.vt](examples/todo.vt): CLI program reading `args`.
 - [examples/ffi/](examples/ffi/): extern fn with a Vanta default body plus a native `ffi.go` (Ext_hypot).
 - [examples/project/](examples/project/): init-style project layout (vanta.toml, main.vt, lib/, *_test.vt).
+- [examples/migration/python-vs-vanta/](examples/migration/python-vs-vanta/): Python → Vanta side-by-side (fib, CSV, HTTP-client logic; ownership/let-mut, options, checked arithmetic, collections).
+- [examples/migration/rust-vs-vanta/](examples/migration/rust-vs-vanta/): Rust → Vanta side-by-side (same three programs; checked arithmetic and `T?` options instead of `Option`/`checked_add`).
 
 ## Optional
 

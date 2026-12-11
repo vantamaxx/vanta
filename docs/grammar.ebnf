@@ -1,0 +1,281 @@
+(* Vanta grammar (EBNF), mirroring lexer.go token kinds/operators and
+   parser.go productions. Drift-guarded by TestGrammarMatchesLexer
+   (docgen_test.go): the keyword and operator productions below must
+   match the `keywords` table and the operator literals in lexer.go;
+   every token-kind name must appear. Contextual words that the lexer
+   lexes as identifiers (memo, par, requires, ensures, type after
+   extern) are noted where they occur; they are not keywords. *)
+
+program        = { statement } EOF ;
+
+block          = "{" { statement } "}" ;
+
+(* ---- statements (parser.go parseStatement) ---- *)
+statement      = letStmt
+               | constFnDecl
+               | memoFnDecl
+               | fnDecl
+               | externDecl
+               | attributeStmt
+               | structDecl
+               | enumDecl
+               | interfaceDecl
+               | implDecl
+               | importDecl
+               | unsafeBlock
+               | returnStmt
+               | breakStmt
+               | continueStmt
+               | yieldStmt
+               | deferStmt
+               | throwStmt
+               | whileStmt
+               | forStmt
+               | parForStmt
+               | tryStmt
+               | blockStmt
+               | exprStmt ;
+
+letStmt        = "let" [ "mut" ]
+                 ( "(" ident { "," ident } ")" "=" expression
+                 | ident [ ":" typeExpr ] [ "=" expression ] ) [ ";" ] ;
+
+constDecl      = "const" ident [ ":" typeExpr ] [ "=" expression ] [ ";" ] ;
+
+constFnDecl    = "const" fnDecl ;
+
+memoFnDecl     = "memo" [ "(" memoOption { "," memoOption } ")" ] fnDecl ;
+memoOption     = ( "lru" | "max" | "arena" ) [ ( "=" | ":" ) INT_LIT ] ;
+
+fnDecl         = "fn" ident [ generics ] params [ "->" typeExpr ]
+                 { contractClause } ( "=>" expression | block ) ;
+contractClause = ( "requires" | "ensures" ) expression ;
+
+externDecl     = "extern" ( "type" ident
+                 | fnDeclTail ) ;
+fnDeclTail     = "fn" ident [ generics ] params [ "->" typeExpr ]
+                 { contractClause } [ "=>" expression | block ] ;
+
+generics       = "<" ident { "," ident } ">" ;
+params         = "(" [ param { "," param } ] ")" ;
+param          = ident [ ":" typeExpr ] ;
+
+attributeStmt  = "@memo" [ "(" memoOption { "," memoOption } ")" ] fnDecl
+               | "@gpu" [ "par" ] forCore
+               | ( "@link" | "@header" | "@include" ) "(" STRING_LIT ")"
+               | "@cname" "(" STRING_LIT ")" fnDecl ;
+
+structDecl     = "struct" ident [ generics ]
+                 "{" [ fieldDecl { "," fieldDecl } ] "}" ;
+fieldDecl      = ident ":" typeExpr ;
+
+enumDecl       = "enum" ident [ generics ]
+                 "{" [ variantDecl { "," variantDecl } ] "}" ;
+variantDecl    = ident [ "(" typeExpr { "," typeExpr } ")" ] ;
+
+interfaceDecl  = "interface" ident "{" { interfaceMethod } "}" ;
+interfaceMethod = "fn" ident [ generics ] params [ "->" typeExpr ] [ ";" ] ;
+
+implDecl       = "impl" ident [ generics ] "{" { fnDecl } "}" ;
+
+importDecl     = "import" STRING_LIT [ "as" ident ] [ ";" ] ;
+
+unsafeBlock    = "unsafe" block ;
+
+returnStmt     = "return" [ expression ] ;
+breakStmt      = "break" ;
+continueStmt   = "continue" ;
+yieldStmt      = "yield" expression ;
+deferStmt      = "defer" expression ;
+throwStmt      = "throw" expression ;
+
+whileStmt      = "while" expression block ;
+
+forStmt        = forCore ;
+parForStmt     = "par" forCore ;
+forCore        = "for" ( "(" ident { "," ident } ")" | ident )
+                 "in" expression block ;
+
+tryStmt        = "try" block
+                 [ "catch" [ ident ] block ]
+                 [ "finally" block ] ;
+
+blockStmt      = block ;
+exprStmt       = expression [ ";" ] ;
+
+(* ---- types (parser.go parseType) ---- *)
+typeExpr       = "fn" "(" [ typeExpr { "," typeExpr } ] ")" [ "->" typeExpr ]
+               | "&" [ "mut" ] typeExpr
+               | "chan" ( "<" typeExpr ">" | "[" typeExpr "]" )
+               | "[" typeExpr ( "]" | ";" ( INT_LIT | ident | expression ) "]" )
+               | "(" typeExpr [ "," typeExpr { "," typeExpr } ] ")"
+               | qualifiedName [ "<" typeExpr { "," typeExpr } ">" ]
+               { "?" } ;
+qualifiedName  = ident [ "." ident ] ;
+
+(* ---- expressions: precedence mirrors parser.go
+      parseAssign > parsePipe > parseOr > parseAnd > parseEquality >
+      parseComparison > parseCoalesce (??) > parseBitOr > parseBitXor >
+      parseBitAnd > parseShift > parseRange (.. / ..=) > parseAdd >
+      parseMul > parseUnary (- ! ~ * & &mut <-) > parsePow (**,
+      right-associative) > parsePostfix > parsePrimary ---- *)
+expression     = assignmentExpr ;
+
+assignmentExpr = pipeExpr
+                 ( "<-" assignmentExpr
+                 | assignOp assignmentExpr ) ;
+assignOp       = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**="
+               | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+
+pipeExpr       = orExpr { "|>" orExpr } ;
+
+orExpr         = andExpr { "||" andExpr } ;
+andExpr        = equalityExpr { "&&" equalityExpr } ;
+equalityExpr   = comparisonExpr { ( "==" | "!=" ) comparisonExpr } ;
+comparisonExpr = coalesceExpr
+                 { ( "<" | "<=" | ">" | ">=" | "in" ) coalesceExpr } ;
+coalesceExpr   = bitOrExpr { "??" bitOrExpr } ;
+bitOrExpr      = bitXorExpr { "|" bitXorExpr } ;
+bitXorExpr     = bitAndExpr { "^" bitAndExpr } ;
+bitAndExpr     = shiftExpr { "&" shiftExpr } ;
+shiftExpr      = rangeExpr { ( "<<" | ">>" ) rangeExpr } ;
+rangeExpr      = additiveExpr { rangeOp additiveExpr } ;
+rangeOp        = ".." | "..=" ;
+additiveExpr   = multiplicativeExpr
+                 { ( "+" | "-" ) multiplicativeExpr } ;
+multiplicativeExpr = unaryExpr
+                 { ( "*" | "/" | "%" ) unaryExpr } ;
+
+unaryExpr      = ( "-" | "!" | "~" | "*" ) unaryExpr
+               | "&" [ "mut" ] unaryExpr
+               | "<-" unaryExpr
+               | powExpr ;
+powExpr        = postfixExpr [ "**" unaryExpr ] ;
+
+postfixExpr    = primaryExpr { postfix } ;
+postfix        = "(" [ callArg { "," callArg } ] ")"
+               | "[" expression [ ":" [ expression ] ] "]"
+               | "." ( ident | INT_LIT )
+               | "?." ident
+               | "?" ;
+callArg        = [ ident ":" ] expression ;
+
+primaryExpr    = INT_LIT | FLOAT_LIT | STRING_LIT
+               | "true" | "false" | "none"
+               | ident
+               | ident "=>" expression
+               | "(" params ")" [ "->" typeExpr ] "=>" expression
+               | "(" expression [ "," expression { "," expression } ] ")"
+               | listOrComprehension
+               | dictLiteral
+               | fnExpr
+               | ifExpr
+               | matchExpr
+               | spawnExpr
+               | chanConstructor
+               | "-" unaryExpr ;
+
+listOrComprehension
+               = "[" [ expression
+                     ( { "," expression }
+                     | comprehensionClause { comprehensionClause } ) ]
+                 "]" ;
+comprehensionClause
+               = "for" ident "in" expression { "if" expression } ;
+
+dictLiteral    = "{" [ expression ":" expression
+                     { "," expression ":" expression } ] "}" ;
+
+fnExpr         = "fn" [ ident ] [ generics ] params [ "->" typeExpr ]
+                 ( "=>" expression | block ) ;
+
+ifExpr         = "if" expression block [ "else" ( ifExpr | block ) ] ;
+
+matchExpr      = "match" expression "{" { matchArm } "}" ;
+matchArm       = pattern { "|" pattern }
+                 [ "if" expression ] "=>" ( block | expression ) ;
+
+spawnExpr      = "spawn" block ;
+
+chanConstructor = "chan" [ "<" typeExpr ">" | "[" typeExpr "]" ]
+                  "(" [ expression { "," expression } ] ")" ;
+
+(* ---- patterns (parser.go parsePattern) ---- *)
+pattern        = "-" ( INT_LIT | FLOAT_LIT ) patternTail
+               | INT_LIT | FLOAT_LIT | STRING_LIT | "true" | "false" | "none"
+               | "[" [ pattern { "," pattern } ] "]"
+               | "(" pattern [ "," pattern { "," pattern } ] ")"
+               | ident patternSuffix ;
+patternTail    = (* empty: negative numeric literal pattern *) ;
+patternSuffix  = "(" pattern ")"
+               | "." ident [ "(" [ pattern { "," pattern } ] ")" ]
+               | "{" [ patternField { "," patternField } ] "}"
+               | "(" [ patternArg { "," patternArg } ] ")"
+               | (* empty: variable, wildcard "_" included *) ;
+patternField   = ident [ ":" pattern ] ;
+patternArg     = [ ident ":" ] pattern ;
+
+(* ident is also the wildcard pattern "_" and the some/ok/err
+   constructor patterns Some(p) / Ok(p) / Err(p) (any case). *)
+
+(* ---- lexical level (lexer.go) ---- *)
+
+keyword        = "let" | "const" | "fn" | "return" | "if" | "else"
+               | "while" | "for" | "in" | "break" | "continue"
+               | "struct" | "enum" | "impl" | "interface" | "match"
+               | "spawn" | "try" | "catch" | "finally" | "defer"
+               | "yield" | "extern" | "unsafe" | "throw" | "import"
+               | "as" | "true" | "false" | "none" | "mut" | "chan" ;
+
+operator       = "+" | "+=" | "-" | "->" | "-=" | "*" | "**" | "**="
+               | "*=" | "/" | "/=" | "%" | "%=" | "==" | "=>" | "="
+               | "!=" | "!" | "<=" | "<-" | "<<" | "<<=" | "<"
+               | ">=" | ">>" | ">>=" | ">" | "&&" | "&=" | "&"
+               | "||" | "|>" | "|=" | "|" | "^=" | "^" | "~"
+               | "??" | "?." | "?" | "..=" | ".." | "." | "," | "@"
+               | ";" | ":" | "(" | ")" | "[" | "]" | "{" | "}" ;
+
+(* Token kinds (lexer.go TokenKind constants). The string token also
+   carries interpolation parts ${expr}; raw strings use backticks.
+   Comments: // line and nested /* block */. *)
+tokenKinds     = "T_EOF" | "T_ILLEGAL" | "T_IDENT" | "T_INT" | "T_FLOAT"
+               | "T_STRING" | "T_LET" | "T_CONST" | "T_FN" | "T_RETURN"
+               | "T_IF" | "T_ELSE" | "T_WHILE" | "T_FOR" | "T_IN"
+               | "T_BREAK" | "T_CONTINUE" | "T_STRUCT" | "T_ENUM"
+               | "T_INTERFACE" | "T_DEFER" | "T_YIELD" | "T_EXTERN"
+               | "T_UNSAFE" | "T_IMPL" | "T_MATCH" | "T_SPAWN" | "T_TRY"
+               | "T_CATCH" | "T_FINALLY" | "T_THROW" | "T_IMPORT" | "T_AS"
+               | "T_TRUE" | "T_FALSE" | "T_NONE" | "T_MUT" | "T_CHAN_KW"
+               | "T_PLUS" | "T_MINUS" | "T_STAR" | "T_SLASH" | "T_PERCENT"
+               | "T_STARSTAR" | "T_EQEQ" | "T_NOTEQ" | "T_LT" | "T_GT"
+               | "T_LTE" | "T_GTE" | "T_ANDAND" | "T_OROR" | "T_BANG"
+               | "T_ASSIGN" | "T_PLUSEQ" | "T_MINUSEQ" | "T_STAREQ"
+               | "T_SLASHEQ" | "T_PERCENTEQ" | "T_POWEQ" | "T_DOT"
+               | "T_DOTDOT" | "T_DOTDOTEQ" | "T_COMMA" | "T_SEMI"
+               | "T_COLON" | "T_LPAREN" | "T_RPAREN" | "T_LBRACK"
+               | "T_RBRACK" | "T_LBRACE" | "T_RBRACE" | "T_ARROW"
+               | "T_FATARROW" | "T_PIPE" | "T_QUESTION" | "T_BAR"
+               | "T_BITAND" | "T_BITXOR" | "T_SHL" | "T_SHR" | "T_TILDE"
+               | "T_ANDEQ" | "T_OREQ" | "T_XOREQ" | "T_SHLEQ" | "T_SHREQ"
+               | "T_COALESCE" | "T_OPTCHAIN" | "T_RECEIVE" | "T_AT"
+               | "T_SINGLEQ_STRING_UNUSED" ;
+
+ident          = ( letter | "_" ) { letter | digit | "_" } ;
+INT_LIT        = digit { digit | "_" }
+               | "0x" hexDigit { hexDigit | "_" }
+               | "0b" ( "0" | "1" ) { "0" | "1" | "_" }
+               | "0o" octDigit { octDigit | "_" } ;
+FLOAT_LIT      = digit { digit | "_" } "." digit { digit | "_" }
+                 [ exponent ]
+               | "." digit { digit | "_" }
+               | digit { digit | "_" } exponent ;
+exponent       = ( "e" | "E" ) [ "+" | "-" ] digit { digit | "_" } ;
+STRING_LIT     = '"' { stringChar | "${" expression "}" } '"'
+               | "`" { rawChar } "`" ;
+letter         = "a".."z" | "A".."Z" ;
+digit          = "0".."9" ;
+hexDigit       = digit | "a".."f" | "A".."F" ;
+octDigit       = "0".."7" ;
+stringChar     = ? any character except '"' , '\n' and unescaped "${" ? ;
+rawChar        = ? any character except '`' ? ;
+EOF            = ? end of input ? ;

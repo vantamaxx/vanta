@@ -1,0 +1,169 @@
+{
+  "schema": "vanta-diagnostics-catalog/1",
+  "generatedFrom": "diag.go VANTA code table (vanta-diagnostics/1); fixable derived from fix.go machine-applicable patches (via vanta docgen)",
+  "conventions": "code is stable and never renumbered (append only, diag.go). fixable=true means `vanta fix` can emit a machine-applicable patch for this class in some cases (verified-source edits only); false means review-required.",
+  "records": [
+    {
+      "code": "VANTA001",
+      "title": "type mismatch",
+      "category": "type",
+      "fixable": false
+    },
+    {
+      "code": "VANTA002",
+      "title": "expected/got mismatch",
+      "category": "type",
+      "fixable": false
+    },
+    {
+      "code": "VANTA003",
+      "title": "arity mismatch",
+      "category": "arity",
+      "fixable": false
+    },
+    {
+      "code": "VANTA004",
+      "title": "missing return",
+      "category": "flow",
+      "fixable": false
+    },
+    {
+      "code": "VANTA005",
+      "title": "non-exhaustive match",
+      "category": "patterns",
+      "fixable": false
+    },
+    {
+      "code": "VANTA006",
+      "title": "no field/method/member",
+      "category": "members",
+      "fixable": true
+    },
+    {
+      "code": "VANTA007",
+      "title": "invalid target/op",
+      "category": "target",
+      "fixable": false
+    },
+    {
+      "code": "VANTA010",
+      "title": "undefined variable",
+      "category": "name",
+      "fixable": true
+    },
+    {
+      "code": "VANTA011",
+      "title": "unknown type",
+      "category": "name",
+      "fixable": false
+    },
+    {
+      "code": "VANTA012",
+      "title": "immutable assignment",
+      "category": "ownership",
+      "fixable": true
+    },
+    {
+      "code": "VANTA013",
+      "title": "break/continue/return outside loop/function",
+      "category": "flow",
+      "fixable": false
+    },
+    {
+      "code": "VANTA020",
+      "title": "static bounds violation",
+      "category": "proof",
+      "fixable": false
+    },
+    {
+      "code": "VANTA021",
+      "title": "static contract violation",
+      "category": "proof",
+      "fixable": false
+    },
+    {
+      "code": "VANTA030",
+      "title": "parse error",
+      "category": "parse",
+      "fixable": false
+    },
+    {
+      "code": "VANTA040",
+      "title": "borrow conflict",
+      "category": "borrow",
+      "fixable": false
+    },
+    {
+      "code": "VANTA041",
+      "title": "move/ownership",
+      "category": "ownership",
+      "fixable": false
+    },
+    {
+      "code": "VANTA042",
+      "title": "arena lifetime",
+      "category": "arena",
+      "fixable": false
+    },
+    {
+      "code": "VANTA050",
+      "title": "unsafe-block gating",
+      "category": "unsafe",
+      "fixable": false
+    },
+    {
+      "code": "VANTA060",
+      "title": "import/module error",
+      "category": "module",
+      "fixable": false
+    },
+    {
+      "code": "VANTA070",
+      "title": "runtime error",
+      "category": "runtime",
+      "fixable": false
+    },
+    {
+      "code": "VANTA071",
+      "title": "test failure",
+      "category": "test",
+      "fixable": false
+    },
+    {
+      "code": "VANTA080",
+      "title": "usage error",
+      "category": "usage",
+      "fixable": false
+    },
+    {
+      "code": "VANTA081",
+      "title": "I/O error",
+      "category": "io",
+      "fixable": false
+    },
+    {
+      "code": "VANTA090",
+      "title": "unsupported backend feature",
+      "category": "backend",
+      "fixable": false
+    },
+    {
+      "code": "VANTA091",
+      "title": "toolchain failure",
+      "category": "toolchain",
+      "fixable": false
+    },
+    {
+      "code": "VANTA092",
+      "title": "permission denied (sandbox/manifest)",
+      "category": "permission",
+      "fixable": false
+    },
+    {
+      "code": "VANTA099",
+      "title": "generic compile error",
+      "category": "generic",
+      "fixable": false
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+// Python: http_client.py — urllib request + status handling.
+// Vanta: the same logic with no network (raw response text in,
+// classification out), so it runs identically on every backend.
+// http.get/http.listen (real sockets) live in docs/api.md#net--http.
+import "url"
+
+struct Request { method: string, url: string, body: string }
+
+fn build_request(path: string) -> Request {
+    return Request(method: "GET", url: "http://example.test" + path, body: "")
+}
+
+fn parse_status(line: string) -> int {
+    return int(line.split(" ")[1])
+}
+
+fn classify(status: int) -> string {
+    if status >= 200 && status < 300 { return "ok" }
+    if status == 429 || status >= 500 { return "retry" }
+    return "fatal"
+}
+
+fn handle(raw: string) -> string {
+    let lines = raw.split("\n")
+    let kind = classify(parse_status(lines[0]))
+    if kind == "ok" { return "body: " + lines[2] }
+    return kind
+}
+
+let req = build_request("/items?page=2")
+print(req.method, url.parse(req.url)["path"])
+print(handle("HTTP/1.1 200 OK\ncontent-length: 2\nok"))
+print(handle("HTTP/1.1 503 Unavailable\n\n"))
+print(handle("HTTP/1.1 404 Missing\n\n"))

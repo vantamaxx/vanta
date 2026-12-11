@@ -1,0 +1,17 @@
+// Python: csv.py — csv module + int() conversion.
+// Vanta (core stdlib only, no packages): string methods do the split,
+// `int(...)` is a checked conversion, and the accumulator is `let mut`.
+let text = "name,score\nalice,3\nbob,4\n"
+let mut total = 0
+let mut count = 0
+for line in text.split("\n") {
+    if line == "" { continue }
+    let parts = line.split(",")
+    let name = parts[0]
+    if name == "name" { continue }
+    let score = int(parts[1])
+    total += score
+    count += 1
+    print(name, score)
+}
+print("total", total, "count", count)

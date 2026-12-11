@@ -69,6 +69,8 @@ func runMain(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdTest(argv[1:], stdin, stdout, stderr)
 	case "doc":
 		return cmdDoc(argv[1:], stdout, stderr)
+	case "docgen":
+		return cmdDocGen(argv[1:], stdout, stderr)
 	case "search":
 		return cmdSearch(argv[1:], stdout, stderr)
 	case "registry":
@@ -171,6 +173,8 @@ Usage:
   vanta publish [--registry]  publish current package (vanta.toml) to registry
   vanta registry serve        run a self-hosted HTTP package registry server
   vanta doc [-o out.md] [files...]  generate Markdown docs from /// comments
+  vanta docgen [dir]          regenerate docs/stdlib.json, diagnostics.json,
+                              capabilities.json, examples.jsonl (default dir: docs)
   vanta test [--strict] [--interp|--native|--opt] [--json] [path...]  run *_test.vt test_* functions
   vanta completion <bash|zsh|fish>  generate shell completion scripts
   vanta version [--verbose]

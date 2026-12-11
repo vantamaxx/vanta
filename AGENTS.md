@@ -155,6 +155,11 @@ channel deadlock · `exit(n)`/`os.exit(n)` in a program propagates `n`.
 - [docs/bindgen.md](docs/bindgen.md) — calling C (`extern`, `@header`/`@link`, `vanta bindgen`).
 - [docs/packages.md](docs/packages.md) — official packages (cli, csv, router, linalg, log, testkit, sqlite).
 - [examples/](examples/) — hello, modern, numeric, concurrent, systems, ffi, project layout.
+- [docs/stdlib.json](docs/stdlib.json), [docs/diagnostics.json](docs/diagnostics.json),
+  [docs/capabilities.json](docs/capabilities.json), [docs/examples.jsonl](docs/examples.jsonl) —
+  machine-readable knowledge generated from the checker registries by `vanta docgen [dir]`
+  (rerun it after registry changes; `go test -run TestDocgen .` guards drift). Grammar:
+  [docs/grammar.ebnf](docs/grammar.ebnf).
 - [llms.txt](llms.txt) — machine-readable index of the above.
 - `go test -run TestAgentBundleExamples .` — guards the snippets in docs/api.md
   and the reference examples against rot (fast, <30s).

@@ -1,0 +1,11 @@
+// Rust: fib.rs — owned u64 arithmetic, checked_add at the call site.
+// Vanta: int is a checked i64 on every backend. Overflow is a
+// catchable error, not a panic and not a silent wrap; wrapping is
+// available explicitly via wrapping_add/sub/mul when intended.
+fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+try { print(9223372036854775807 + 1) } catch e { print("overflow:", e) }
+print(fib(15))

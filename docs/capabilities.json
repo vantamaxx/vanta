@@ -1,0 +1,323 @@
+{
+  "schema": "vanta-capabilities/1",
+  "generatedFrom": "docs/capability-matrix.md (via vanta docgen; docgen_test.go cross-checks every cell)",
+  "backends": [
+    "interp",
+    "vm",
+    "native",
+    "opt",
+    "freestanding"
+  ],
+  "conventions": "support[backend] is one of supported|unsupported|partial|unverified|na, transcribed from the leading symbol of each docs/capability-matrix.md cell (✅/❌/◐/?/—). unverified means not probed — do not rely on it.",
+  "records": [
+    {
+      "feature": "Checked int arithmetic (overflow, div/mod by zero, shift range, MinInt64/-1, int(float) range)",
+      "support": {
+        "freestanding": "supported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      }
+    },
+    {
+      "feature": "Contracts (requires/ensures), memo fn, const fn",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      }
+    },
+    {
+      "feature": "Core language (functions, closures incl. mutating captures, enums+exhaustive match, tuples, comprehensions, pipes)",
+      "support": {
+        "freestanding": "partial",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Freestanding: arith/enum/simd build; printing an enum value fails C compile (bug)."
+    },
+    {
+      "feature": "Deadlock detection (all fibers blocked → exit 2)",
+      "support": {
+        "freestanding": "na",
+        "interp": "supported",
+        "native": "unverified",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Interp/VM print a Go goroutine dump; opt prints one line."
+    },
+    {
+      "feature": "Dynamic any containers (heterogeneous lists/maps, json values)",
+      "support": {
+        "freestanding": "unsupported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Opt except free keys/values/split/pop/bool (undefined variable); use methods."
+    },
+    {
+      "feature": "FFI: bodiless extern fn (calls C)",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "unsupported",
+        "native": "partial",
+        "opt": "supported",
+        "vm": "unsupported"
+      },
+      "notes": "Native builds; runtime fails without Ext_\u003cname\u003e in ffi.go. Opt verified (hypot → libm)."
+    },
+    {
+      "feature": "FFI: extern fn with Vanta body",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      }
+    },
+    {
+      "feature": "Fibers + channels (spawn, chan[T], join/await/wait, close semantics)",
+      "support": {
+        "freestanding": "unsupported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Opt: stackful coroutines; VANTA_FIBER_WORKERS."
+    },
+    {
+      "feature": "Fixed arrays [T; N] (incl. const N lengths)",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      }
+    },
+    {
+      "feature": "Generators (yield, .next(), iteration)",
+      "support": {
+        "freestanding": "unsupported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      }
+    },
+    {
+      "feature": "Generics (fn f\u003cT\u003e, generic structs)",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Erased on interp/VM, Go type params on native, monomorphized on opt."
+    },
+    {
+      "feature": "Inclusive range to INT64_MAX (0..=9223372036854775807)",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "unsupported",
+        "native": "unsupported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Hangs on interp/native (verified bug); avoid ..= INT64_MAX there."
+    },
+    {
+      "feature": "Interfaces (static dispatch)",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      }
+    },
+    {
+      "feature": "Native-only restrictions: return/break inside if expr as call arg",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "supported",
+        "native": "unsupported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Native rejects with (use --fast); hoist to a variable."
+    },
+    {
+      "feature": "Ownership: drop, moves, \u0026T/\u0026mut T borrows, arenas (raw buffers)",
+      "support": {
+        "freestanding": "partial",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Freestanding: raw/arena object builds; static rules shared via checker."
+    },
+    {
+      "feature": "Typed arrays array\u003ci64/f64/u8\u003e + simd kernels",
+      "support": {
+        "freestanding": "supported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "simd.backend() is llvm-simd under opt; freestanding verified for simd arithmetic (object builds)."
+    },
+    {
+      "feature": "User file imports (import \"./mod.vt\", packages)",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      }
+    },
+    {
+      "feature": "bigint / decimal (exact numerics)",
+      "support": {
+        "freestanding": "unsupported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "bigint and decimal are not supported in --freestanding mode."
+    },
+    {
+      "feature": "crypto, url, datetime, strings, json data modules",
+      "support": {
+        "freestanding": "unsupported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      }
+    },
+    {
+      "feature": "defer, try/catch/finally",
+      "support": {
+        "freestanding": "unsupported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Freestanding rejects defer; try unverified there."
+    },
+    {
+      "feature": "http client/server (plain HTTP)",
+      "support": {
+        "freestanding": "unsupported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Serialized handlers; 64 MiB body cap."
+    },
+    {
+      "feature": "https client",
+      "support": {
+        "freestanding": "unsupported",
+        "interp": "partial",
+        "native": "partial",
+        "opt": "partial",
+        "vm": "partial"
+      },
+      "notes": "Refused-path probed; successful TLS handshake unverified (opt uses OpenSSL in C runtime)."
+    },
+    {
+      "feature": "net (TCP listen/dial/accept/read/write)",
+      "support": {
+        "freestanding": "unsupported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      }
+    },
+    {
+      "feature": "os/io/time/random",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "partial",
+        "vm": "supported"
+      },
+      "notes": "Opt: random.choice/random.shuffle unsupported (use --native); rand/randint/seed supported."
+    },
+    {
+      "feature": "par for (slot-write rule)",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Opt uses pthreads."
+    },
+    {
+      "feature": "proc (run/run_shell)",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Opt uses posix_spawn."
+    },
+    {
+      "feature": "re (regex module + regex methods)",
+      "support": {
+        "freestanding": "unsupported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      },
+      "notes": "Freestanding rejection by analogy with net/json; re itself unverified."
+    },
+    {
+      "feature": "vanta bindgen (header → .vt)",
+      "support": {
+        "freestanding": "na",
+        "interp": "na",
+        "native": "na",
+        "opt": "na",
+        "vm": "na"
+      },
+      "notes": "CLI tool, backend-independent."
+    },
+    {
+      "feature": "wrapping_add/sub/mul, width constructors (int8…)",
+      "support": {
+        "freestanding": "unverified",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "supported",
+        "vm": "supported"
+      }
+    }
+  ]
+}

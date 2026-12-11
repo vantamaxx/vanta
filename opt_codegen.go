@@ -9780,15 +9780,22 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	} else {
 		args = []string{"-O3", "-std=c11", "-fwrapv", optNativeArchFlag(runtime.GOARCH), "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
 	}
-	if os.Getenv("VANTA_OPT_TSAN") != "" {
-		args = optTSanArgs(outPath, cFile)
+	// Sanitizer test builds (VANTA_OPT_TSAN / VANTA_OPT_ASAN / VANTA_OPT_UBSAN):
+	// see optSanitizerArgs in opt_fiber.go. The retry below reuses the same
+	// sanitizer arguments so a compile failure cannot silently degrade to a
+	// non-sanitized binary.
+	sanArgs := optSanitizerArgs(outPath, cFile)
+	if sanArgs != nil {
+		args = sanArgs
 	}
 	cmd := exec.Command(cc, optCCArgs(args, ccCFlags, ccLDFlags, true)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		// Retry without native arch flag for portable compilers
 		var fallback []string
-		if opts.Debug {
+		if sanArgs != nil {
+			fallback = sanArgs
+		} else if opts.Debug {
 			fallback = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
 		} else {
 			fallback = []string{"-O3", "-std=c11", "-fwrapv", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}

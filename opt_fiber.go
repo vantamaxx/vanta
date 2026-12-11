@@ -5,6 +5,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -237,4 +238,39 @@ func optFiberMain(mainBody string) string {
 // every stack switch through its fiber API.
 func optTSanArgs(outPath, cFile string) []string {
 	return []string{"-g", "-O1", "-std=c11", "-fwrapv", "-ffp-contract=off", "-fsanitize=thread", "-fno-omit-frame-pointer", "-pthread", "-o", outPath, cFile, "-lm"}
+}
+
+// optASanArgs are the clang arguments for a test build under AddressSanitizer
+// plus UndefinedBehaviorSanitizer (VANTA_OPT_ASAN=1). -fno-sanitize-recover=all
+// makes UBSan abort on the first report so a gated test failure is unambiguous.
+// ASan and TSan cannot be combined; compileOptArtifact prefers TSan when both
+// VANTA_OPT_TSAN and VANTA_OPT_ASAN are set.
+func optASanArgs(outPath, cFile string) []string {
+	return []string{"-g", "-O1", "-std=c11", "-fwrapv", "-ffp-contract=off", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", "-pthread", "-o", outPath, cFile, "-lm"}
+}
+
+// optUBSanArgs are the clang arguments for a test build under
+// UndefinedBehaviorSanitizer alone (VANTA_OPT_UBSAN=1). -fwrapv is kept (so
+// the runtime's deliberate wrapping arithmetic is not flagged as signed
+// overflow); the remaining checks (null, alignment, shift, bounds, invalid
+// enum/bool values, ...) still fire and abort via -fno-sanitize-recover=all.
+func optUBSanArgs(outPath, cFile string) []string {
+	return []string{"-g", "-O1", "-std=c11", "-fwrapv", "-ffp-contract=off", "-fsanitize=undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", "-pthread", "-o", outPath, cFile, "-lm"}
+}
+
+// optSanitizerArgs returns the clang arguments for the sanitizer selected by
+// the VANTA_OPT_TSAN / VANTA_OPT_ASAN / VANTA_OPT_UBSAN environment variables
+// (in that priority order), or nil when no sanitizer is selected. The retry
+// in compileOptArtifact must reuse these arguments: silently falling back to
+// a non-sanitized build would make a sanitizer test pass vacuously.
+func optSanitizerArgs(outPath, cFile string) []string {
+	switch {
+	case os.Getenv("VANTA_OPT_TSAN") != "":
+		return optTSanArgs(outPath, cFile)
+	case os.Getenv("VANTA_OPT_ASAN") != "":
+		return optASanArgs(outPath, cFile)
+	case os.Getenv("VANTA_OPT_UBSAN") != "":
+		return optUBSanArgs(outPath, cFile)
+	}
+	return nil
 }

@@ -34,6 +34,11 @@ const optFiberPrologue = `#define VRT_FIBERS 1
 //     with the same message the Go runtime gives other backends.
 //   - Under -fsanitize=thread every switch is announced through the
 //     ThreadSanitizer fiber API.
+//   - Under -fsanitize=address, fiber stacks are unpoisoned when allocated
+//     (see vrt_stack_alloc): a finished fiber's frames are abandoned through
+//     the trampoline, never returning through ASan epilogues, so their
+//     redzones would otherwise stay poisoned in a cached stack and trip the
+//     next tenant's context init.
 const optFiberRuntime = `
 // ---- Fibers, channels and the M:N scheduler ----
 #include <sys/mman.h>
@@ -58,6 +63,17 @@ void* __tsan_get_current_fiber(void);
 void* __tsan_create_fiber(unsigned flags);
 void __tsan_destroy_fiber(void* fiber);
 void __tsan_switch_to_fiber(void* fiber, unsigned flags);
+#endif
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define VRT_ASAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(VRT_ASAN)
+#define VRT_ASAN 1
+#endif
+#ifdef VRT_ASAN
+void __asan_unpoison_memory_region(const volatile void* addr, size_t size);
 #endif
 #ifndef VRT_FIBER_STACK
 #define VRT_FIBER_STACK (8u * 1024u * 1024u)
@@ -258,6 +274,13 @@ static char* vrt_stack_alloc(void) {
     if (vrt_stack_ncache > 0) {
         char* p = vrt_stack_cache[--vrt_stack_ncache];
         pthread_mutex_unlock(&vrt_stack_mu);
+#ifdef VRT_ASAN
+        // The previous tenant finished through the trampoline, so its ASan
+        // frame redzones were never unpoisoned by epilogues; clear them all
+        // before vrt_ctx_init writes this stack's top. Frames entering on
+        // the reused stack re-poison their own redzones as usual.
+        __asan_unpoison_memory_region(p + vrt_pagesz, (size_t)VRT_FIBER_STACK);
+#endif
         return p;
     }
     pthread_mutex_unlock(&vrt_stack_mu);
@@ -265,6 +288,9 @@ static char* vrt_stack_alloc(void) {
     char* p = (char*)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) vrt_die("fatal error: out of memory allocating a fiber stack");
     if (mprotect(p, vrt_pagesz, PROT_NONE) != 0) vrt_die("fatal error: cannot protect a fiber stack guard page");
+#ifdef VRT_ASAN
+    __asan_unpoison_memory_region(p + vrt_pagesz, (size_t)VRT_FIBER_STACK);
+#endif
     return p;
 }
 

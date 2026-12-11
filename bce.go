@@ -141,7 +141,7 @@ func bceOrderSafe(e Expr, info *VerifyInfo) bool {
 // optIndexC returns the C index to use in `oc.data[...]` for ix: the bare
 // index when the check is eliminated, else the checked vrt_idx call.
 func (g *optCodegen) optIndexC(ix *IndexExpr, ot *VType, oc, ic string) string {
-	if ot.Kind == "list" || ot.Kind == "array" {
+	if ot.Kind == "list" || ot.Kind == "array" || ot.Kind == "fixedarray" {
 		// A parameter (or a let alias of one) may share storage with a
 		// caller container mutated during the call, invalidating the
 		// verifier's length facts: keep the check there.

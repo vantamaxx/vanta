@@ -489,6 +489,37 @@ func (g *optCodegen) emitExternWrapper(d *FnDecl) {
 }
 
 // genCPtrMethod lowers the methods of C pointer values.
+// genRawPtrMethod lowers raw-pointer methods (bounds-checked in C).
+func (g *optCodegen) genRawPtrMethod(name, recv string, recvExpr Expr, ex *CallExpr, span Span) string {
+	if !optPure(recvExpr) {
+		recv = g.covTmp(&VType{Kind: "rawptr"}, recv, span)
+	}
+	switch name {
+	case "get_u8":
+		return fmt.Sprintf("v_rawptr_get_u8(%s)", recv)
+	case "set_u8":
+		return fmt.Sprintf("v_rawptr_set_u8(%s, %s)", recv, g.genExprAs(ex.Args[0], tInt, span))
+	case "get_u32":
+		return fmt.Sprintf("v_rawptr_get_u32(%s)", recv)
+	case "set_u32":
+		return fmt.Sprintf("v_rawptr_set_u32(%s, %s)", recv, g.genExprAs(ex.Args[0], tInt, span))
+	case "get_f64":
+		return fmt.Sprintf("v_rawptr_get_f64(%s)", recv)
+	case "set_f64":
+		return fmt.Sprintf("v_rawptr_set_f64(%s, %s)", recv, g.genExprAs(ex.Args[0], tFloat, span))
+	case "add":
+		return fmt.Sprintf("((VRawPtr){%s.buf, %s.off + (%s)})", recv, recv, g.genExprAs(ex.Args[0], tInt, span))
+	case "offset":
+		return "(" + recv + ".off)"
+	case "remaining":
+		return "(" + recv + ".buf.len - " + recv + ".off)"
+	case "base":
+		return "(" + recv + ".buf)"
+	}
+	g.fail(span, "raw pointer has no method '%s'", name)
+	return "0"
+}
+
 func (g *optCodegen) genCPtrMethod(name, recv string, nargs int, span Span) string {
 	if nargs != 0 {
 		g.fail(span, "%s() takes no arguments", name)

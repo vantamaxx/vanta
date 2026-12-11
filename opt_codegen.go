@@ -927,6 +927,22 @@ static inline VRawBuf v_raw_alloc(int64_t n) {
     VRawBuf b = {(uint8_t*)calloc((size_t)(n > 0 ? n : 1), 1), n, NULL};
     return b;
 }
+typedef struct { VRawBuf buf; int64_t off; } VRawPtr;
+static inline void v_rawptr_check(VRawPtr p, int64_t size) {
+    v_check_raw_arena(p.buf);
+    if (p.off < 0 || p.off + size > p.buf.len) { char buf[128]; snprintf(buf, sizeof(buf), "raw pointer out of bounds (offset %lld, len %lld)", (long long)p.off, (long long)p.buf.len); buf[127] = 0; vrt_rt_error(buf); }
+}
+static inline VRawPtr v_raw_ptr(VRawBuf b, int64_t off) {
+    v_check_raw_arena(b);
+    if (off < 0 || off > b.len) { char buf[96]; snprintf(buf, sizeof(buf), "raw.ptr offset out of range (len %lld)", (long long)b.len); buf[95] = 0; vrt_rt_error(buf); }
+    VRawPtr p; p.buf = b; p.off = off; return p;
+}
+static inline int64_t v_rawptr_get_u8(VRawPtr p) { v_rawptr_check(p, 1); return (int64_t)p.buf.data[p.off]; }
+static inline int64_t v_rawptr_set_u8(VRawPtr p, int64_t v) { v_rawptr_check(p, 1); p.buf.data[p.off] = (uint8_t)v; return (int64_t)p.buf.data[p.off]; }
+static inline int64_t v_rawptr_get_u32(VRawPtr p) { v_rawptr_check(p, 4); uint32_t x; memcpy(&x, p.buf.data + p.off, 4); return (int64_t)x; }
+static inline int64_t v_rawptr_set_u32(VRawPtr p, int64_t v) { v_rawptr_check(p, 4); uint32_t x = (uint32_t)v; memcpy(p.buf.data + p.off, &x, 4); return v; }
+static inline double v_rawptr_get_f64(VRawPtr p) { v_rawptr_check(p, 8); double d; memcpy(&d, p.buf.data + p.off, 8); return d; }
+static inline double v_rawptr_set_f64(VRawPtr p, double v) { v_rawptr_check(p, 8); memcpy(p.buf.data + p.off, &v, 8); return v; }
 static inline VRawBuf v_raw_from_str(VStr s) {
     VRawBuf b = {(uint8_t*)malloc((size_t)(s.len > 0 ? s.len : 1)), s.len, NULL};
     if (s.len > 0) memcpy(b.data, s.data, (size_t)s.len);
@@ -2062,8 +2078,12 @@ func (g *optCodegen) cType(t *VType, span Span) string {
 		return "VArena*"
 	case "cptr":
 		return "void*"
+	case "rawptr":
+		return "VRawPtr"
 	case "rawbuf":
 		return "VRawBuf"
+	case "fixedarray":
+		return g.cType(listOf(t.Elem), span)
 	case "array":
 		switch t.Name {
 		case "f64":
@@ -2536,13 +2556,15 @@ func (g *optCodegen) zeroC(t *VType, span Span) string {
 		return "false"
 	case "string":
 		return `v_str_lit("", 0)`
+	case "rawptr":
+		return "((VRawPtr){v_raw_alloc(0), 0})"
 	case "arena", "cptr":
 		return "NULL"
 	case "ref":
 		return "NULL"
 	case "rawbuf":
 		return "v_raw_alloc(0)"
-	case "list", "array", "map":
+	case "list", "array", "map", "fixedarray":
 		return g.cType(t, span) + "_new()"
 	case "generator":
 		return "NULL"
@@ -2559,6 +2581,12 @@ func (g *optCodegen) zeroC(t *VType, span Span) string {
 func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
 	if to == nil || from == nil || to.Kind == "void" {
 		return code
+	}
+	if from.Kind == "fixedarray" && to.Kind == "fixedarray" {
+		// Fixed arrays are value types: copy on assignment/parameter/
+		// return boundaries (the vec backing is copied).
+		ct := g.cType(to, span)
+		return fmt.Sprintf("%s_slice(%s, 0, 0, false, false)", ct, code)
 	}
 	if c, ok := g.optDataConvert(code, from, to, span); ok {
 		return c
@@ -6262,7 +6290,7 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 			ot = ot.Elem
 		}
 		ic := g.genExpr(tgt.Index)
-		if ot.Kind == "list" || ot.Kind == "array" || ot.Kind == "rawbuf" {
+		if ot.Kind == "list" || ot.Kind == "array" || ot.Kind == "rawbuf" || ot.Kind == "fixedarray" {
 			// Bounds-checked element place; evaluated exactly once via a pointer.
 			if !optPure(tgt.Obj) {
 				tmp := g.temp()
@@ -6381,6 +6409,10 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 // optElemType is the element type of an indexable container.
 func optElemType(t *VType) *VType {
 	switch t.Kind {
+	case "fixedarray":
+		if t.Elem != nil {
+			return t.Elem
+		}
 	case "list":
 		if t.Elem != nil {
 			return t.Elem
@@ -6769,7 +6801,7 @@ func (g *optCodegen) genExpr(e Expr) string {
 		if ps := g.covPosSet(ex.GetSpan()); ps != "" {
 			g.emit("    " + ps)
 		}
-		if ot.Kind == "list" || ot.Kind == "array" || ot.Kind == "rawbuf" {
+		if ot.Kind == "list" || ot.Kind == "array" || ot.Kind == "rawbuf" || ot.Kind == "fixedarray" {
 			// The container's C text is used twice (data + len); copy it to a
 			// temporary first unless repeating it is free of side effects.
 			if !optPure(ex.Obj) {
@@ -6788,6 +6820,14 @@ func (g *optCodegen) genExpr(e Expr) string {
 		}
 		if ot.Kind == "string" {
 			return fmt.Sprintf("vrt_str_at(%s, %s)", oc, ic)
+		}
+		if ot.Kind == "rawptr" {
+			if !optPure(ex.Obj) {
+				tmp := g.temp()
+				g.emit(fmt.Sprintf("    VRawPtr %s = %s;", tmp, oc))
+				oc = tmp
+			}
+			return fmt.Sprintf("v_rawptr_get_u8((VRawPtr){%s.buf, %s.off + (%s)})", oc, oc, ic)
 		}
 		if ot.Kind == "map" {
 			mc := g.cType(ot, span)
@@ -7340,6 +7380,9 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			}
 			return "&" + g.genExpr(fe.Obj)
 		}
+		if rt.Kind == "rawptr" {
+			return g.genRawPtrMethod(fe.Name, recvVal(), fe.Obj, ex, span)
+		}
 		if rt.Kind == "cptr" {
 			return g.genCPtrMethod(fe.Name, recvVal(), len(ex.Args), span)
 		}
@@ -7472,7 +7515,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				goto indirectFnCall
 			}
 		}
-		if rt.Kind == "list" || rt.Kind == "array" {
+		if rt.Kind == "list" || rt.Kind == "array" || rt.Kind == "fixedarray" {
 			ct := g.cType(rt, span)
 			switch fe.Name {
 			case "push", "append":
@@ -7892,7 +7935,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			if at.Kind == "string" {
 				return fmt.Sprintf("vrt_str_rune_len(%s)", ac)
 			}
-			if at.Kind == "list" || at.Kind == "array" || at.Kind == "rawbuf" || at.Kind == "map" {
+			if at.Kind == "list" || at.Kind == "array" || at.Kind == "rawbuf" || at.Kind == "map" || at.Kind == "fixedarray" {
 				return fmt.Sprintf("(%s.len)", ac)
 			}
 			if at.Kind == "any" {
@@ -8394,6 +8437,8 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 		switch name {
 		case "alloc":
 			return fmt.Sprintf("v_raw_alloc(%s)", arg(0))
+		case "ptr":
+			return fmt.Sprintf("v_raw_ptr(%s, %s)", arg(0), arg(1))
 		case "from_string":
 			return fmt.Sprintf("v_raw_from_str(%s)", arg(0))
 		}
@@ -8517,7 +8562,7 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 		} else {
 			fmt.Fprintf(w, "    v_print_str(%s);\n", code)
 		}
-	case "list":
+	case "list", "fixedarray":
 		switch t.Elem.Kind {
 		case "int":
 			fmt.Fprintf(w, "    v_print_vec_i64(%s);\n", code)

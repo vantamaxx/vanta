@@ -285,7 +285,7 @@ func (g *optCodegen) covEprint(ex *CallExpr, span Span) string {
 	saved := g.cur
 	var b strings.Builder
 	g.cur = &b
-	g.genCall(&CallExpr{baseExpr: ex.baseExpr, Fn: &VarExpr{baseExpr: ex.baseExpr, Name: "print"}, Args: ex.Args}, span)
+	g.genCall(&CallExpr{BaseExpr: ex.BaseExpr, Fn: &VarExpr{BaseExpr: ex.BaseExpr, Name: "print"}, Args: ex.Args}, span)
 	g.cur = saved
 	text := b.String()
 	text = strings.Replace(text, "    VRT_PRINT_LOCK();\n", "    VRT_PRINT_LOCK(); fflush(stdout); vrt_out_redirect = stderr;\n", 1)

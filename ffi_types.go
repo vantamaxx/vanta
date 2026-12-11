@@ -84,19 +84,6 @@ func (c *Checker) recordExternType(d *LinkDirectiveStmt) {
 	c.externTypes[d.Value] = true
 }
 
-// cptrCompatible: may a pointer of type actual be used where expected is
-// required? Handles are distinct types; any handle converts to `cptr`.
-func cptrCompatible(expected, actual *VType) bool {
-	return expected.Name == "" || expected.Name == actual.Name
-}
-
-func cptrString(t *VType) string {
-	if t.Name != "" {
-		return t.Name
-	}
-	return "cptr"
-}
-
 // cptrMethodType types the methods every C pointer value has.
 func cptrMethodType(name string) *VType {
 	switch name {

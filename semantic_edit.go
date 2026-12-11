@@ -1063,12 +1063,12 @@ func fnSignatureKey(fd *FnDecl) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "const=%v extern=%v memo=%v limit=%d policy=%q cname=%q|%s|",
 		fd.Const, fd.Extern, fd.Memo, fd.MemoLimit, fd.MemoPolicy, fd.CName,
-		p.fnHeader(fd.Name, fd.Generics, fd.Params, fd.RetType))
+		p.FnHeader(fd.Name, fd.Generics, fd.Params, fd.RetType))
 	for _, r := range fd.Requires {
-		b.WriteString("requires " + p.expr(r, 0) + ";")
+		b.WriteString("requires " + p.Expr(r, 0) + ";")
 	}
 	for _, r := range fd.Ensures {
-		b.WriteString("ensures " + p.expr(r, 0) + ";")
+		b.WriteString("ensures " + p.Expr(r, 0) + ";")
 	}
 	return b.String()
 }

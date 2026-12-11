@@ -6325,7 +6325,7 @@ func (g *optCodegen) genStmt(st Stmt) {
 					typ:       capT,
 					expr:      recvCaptureExpr,
 				})
-				synthFn = &FieldExpr{baseExpr: fe.baseExpr, Obj: &VarExpr{baseExpr: fe.baseExpr, Name: "__def_recv"}, Name: fe.Name}
+				synthFn = &FieldExpr{BaseExpr: fe.BaseExpr, Obj: &VarExpr{BaseExpr: fe.BaseExpr, Name: "__def_recv"}, Name: fe.Name}
 			} else {
 				synthFn = call.Fn
 			}
@@ -6340,7 +6340,7 @@ func (g *optCodegen) genStmt(st Stmt) {
 					typ:       ft,
 					expr:      g.genExpr(call.Fn),
 				})
-				synthFn = &VarExpr{baseExpr: ve.baseExpr, Name: "__def_fn"}
+				synthFn = &VarExpr{BaseExpr: ve.BaseExpr, Name: "__def_fn"}
 			} else {
 				synthFn = call.Fn
 			}
@@ -6353,7 +6353,7 @@ func (g *optCodegen) genStmt(st Stmt) {
 				typ:       ft,
 				expr:      g.genExpr(call.Fn),
 			})
-			synthFn = &VarExpr{baseExpr: baseExpr{Pos: call.GetSpan()}, Name: "__def_fn"}
+			synthFn = &VarExpr{BaseExpr: BaseExpr{Pos: call.GetSpan()}, Name: "__def_fn"}
 		}
 		var synthArgs []Expr
 		for i, a := range call.Args {
@@ -6369,9 +6369,9 @@ func (g *optCodegen) genStmt(st Stmt) {
 				typ:       at,
 				expr:      g.genExpr(a),
 			})
-			synthArgs = append(synthArgs, &VarExpr{baseExpr: baseExpr{Pos: a.GetSpan()}, Name: ln})
+			synthArgs = append(synthArgs, &VarExpr{BaseExpr: BaseExpr{Pos: a.GetSpan()}, Name: ln})
 		}
-		synthCall := &CallExpr{baseExpr: call.baseExpr, Fn: synthFn, Args: synthArgs, ArgNames: call.ArgNames}
+		synthCall := &CallExpr{BaseExpr: call.BaseExpr, Fn: synthFn, Args: synthArgs, ArgNames: call.ArgNames}
 
 		envPtr := "NULL"
 		var envType string

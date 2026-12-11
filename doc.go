@@ -117,14 +117,14 @@ func renderDoc(file, src string, out *strings.Builder, stderr io.Writer) int {
 	for _, st := range prog {
 		switch d := st.(type) {
 		case *FnDecl:
-			renderDecl(d.Name, pr.fnHeader(d.Name, d.Generics, d.Params, d.RetType), docLinesAbove(lines, d.GetSpan().Line))
+			renderDecl(d.Name, pr.FnHeader(d.Name, d.Generics, d.Params, d.RetType), docLinesAbove(lines, d.GetSpan().Line))
 		case *StructDecl:
 			renderDecl(d.Name, renderStmtText(pr, st), docLinesAbove(lines, d.GetSpan().Line))
 		case *InterfaceDecl:
 			renderDecl(d.Name, renderStmtText(pr, st), docLinesAbove(lines, d.GetSpan().Line))
 		case *ImplDecl:
 			for _, m := range d.Methods {
-				renderDecl(d.TypeName+"."+m.Name, pr.fnHeader(m.Name, m.Generics, m.Params, m.RetType), docLinesAbove(lines, m.GetSpan().Line))
+				renderDecl(d.TypeName+"."+m.Name, pr.FnHeader(m.Name, m.Generics, m.Params, m.RetType), docLinesAbove(lines, m.GetSpan().Line))
 			}
 		}
 	}
@@ -133,7 +133,7 @@ func renderDoc(file, src string, out *strings.Builder, stderr io.Writer) int {
 }
 
 func renderStmtText(pr *printer, st Stmt) string {
-	pr.sb.Reset()
-	pr.stmt(st)
-	return strings.TrimSpace(pr.sb.String())
+	pr.Sb.Reset()
+	pr.Stmt(st)
+	return strings.TrimSpace(pr.Sb.String())
 }

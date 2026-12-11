@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -17,7 +17,7 @@ const (
 	T_INT
 	T_FLOAT
 	T_STRING
-	// keywords
+	// Keywords
 	T_LET
 	T_CONST
 	T_FN
@@ -107,7 +107,7 @@ const (
 	T_SINGLEQ_STRING_UNUSED
 )
 
-var keywords = map[string]TokenKind{
+var Keywords = map[string]TokenKind{
 	"let": T_LET, "const": T_CONST, "fn": T_FN, "return": T_RETURN,
 	"if": T_IF, "else": T_ELSE, "while": T_WHILE, "for": T_FOR, "in": T_IN,
 	"break": T_BREAK, "continue": T_CONTINUE, "struct": T_STRUCT, "enum": T_ENUM, "impl": T_IMPL, "interface": T_INTERFACE,
@@ -197,11 +197,11 @@ func hexVal(c byte) int {
 	return 0
 }
 
-func isAlpha(c byte) bool {
+func IsAlpha(c byte) bool {
 	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80
 }
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
-func isAlnum(c byte) bool { return isAlpha(c) || isDigit(c) }
+func IsAlnum(c byte) bool { return IsAlpha(c) || isDigit(c) }
 
 func (l *Lexer) skipWhitespaceAndComments() {
 	for !l.eof() {
@@ -280,14 +280,14 @@ func (l *Lexer) nextToken() Token {
 	if isDigit(c) || (c == '.' && isDigit(l.peekAt(1)) && !l.endsValue()) {
 		return l.scanNumber(st)
 	}
-	// Identifiers / keywords
-	if isAlpha(c) {
+	// Identifiers / Keywords
+	if IsAlpha(c) {
 		start := l.pos
-		for !l.eof() && isAlnum(l.peek()) {
+		for !l.eof() && IsAlnum(l.peek()) {
 			l.advance()
 		}
 		lit := l.src[start:l.pos]
-		if kw, ok := keywords[lit]; ok {
+		if kw, ok := Keywords[lit]; ok {
 			return Token{Kind: kw, Lit: lit, Span: st}
 		}
 		return Token{Kind: T_IDENT, Lit: lit, Span: st}

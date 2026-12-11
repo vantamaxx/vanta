@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -184,7 +184,7 @@ func (p *Parser) parseProgram() []Stmt {
 // All validation failures are positioned parse errors prefixed
 // "permissions:" (VANTA092 in --json output; see diag.go). Paths must
 // be plain string literals, relative, forward-slash, and free of ".."
-// elements (validatePermissionPath).
+// elements (ValidatePermissionPath).
 func (p *Parser) parsePermissions() Stmt {
 	kw := p.next() // permissions
 	p.expect(T_LBRACE, "'{' after 'permissions'")
@@ -218,7 +218,7 @@ func (p *Parser) parsePermissions() Stmt {
 				if strTok.HasInterp {
 					p.fail(strTok, "permissions: %s path must be a plain string literal, not an interpolated string", name)
 				}
-				if msg := validatePermissionPath(name, strTok.Lit); msg != "" {
+				if msg := ValidatePermissionPath(name, strTok.Lit); msg != "" {
 					p.fail(strTok, "%s", msg)
 				}
 				paths = append(paths, filepath.Clean(strTok.Lit))

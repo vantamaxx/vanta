@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 // Span is a source position.
 type Span struct {
@@ -14,12 +14,12 @@ type Span struct {
 
 func (s Span) String() string {
 	if s.File != "" {
-		return s.File + ":" + itoa(s.Line) + ":" + itoa(s.Col)
+		return s.File + ":" + Itoa(s.Line) + ":" + Itoa(s.Col)
 	}
-	return itoa(s.Line) + ":" + itoa(s.Col)
+	return Itoa(s.Line) + ":" + Itoa(s.Col)
 }
 
-func itoa(i int) string {
+func Itoa(i int) string {
 	if i == 0 {
 		return "0"
 	}
@@ -47,11 +47,11 @@ type Expr interface {
 	exprNode()
 	GetSpan() Span
 	// DynWant is the static type a dynamically typed value must be checked
-	// against at run time (nil: no check); see baseExpr.dynWant.
+	// against at run time (nil: no check); see BaseExpr.dynWant.
 	DynWant() *VType
 }
 
-type baseExpr struct {
+type BaseExpr struct {
 	Pos Span
 	// dynWant is set by the checker when the expression's static type is
 	// `any` but it flows into a place of a checkable static type (an
@@ -60,55 +60,55 @@ type baseExpr struct {
 	dynWant *VType
 }
 
-func (b *baseExpr) GetSpan() Span { return b.Pos }
+func (b *BaseExpr) GetSpan() Span { return b.Pos }
 
 // DynWant is the static type the value must be checked against at run time
 // (nil: no check).
-func (b *baseExpr) DynWant() *VType { return b.dynWant }
+func (b *BaseExpr) DynWant() *VType { return b.dynWant }
 
-func (b *baseExpr) setDynWant(t *VType) { b.dynWant = t }
+func (b *BaseExpr) setDynWant(t *VType) { b.dynWant = t }
 
-// setDynWant marks e for a run-time type check (see baseExpr.dynWant).
-func setDynWant(e Expr, t *VType) {
+// setDynWant marks e for a run-time type check (see BaseExpr.dynWant).
+func SetDynWant(e Expr, t *VType) {
 	if d, ok := e.(interface{ setDynWant(*VType) }); ok {
 		d.setDynWant(t)
 	}
 }
 
 type IntLit struct {
-	baseExpr
+	BaseExpr
 	Val int64
 }
 
 type FloatLit struct {
-	baseExpr
+	BaseExpr
 	Val float64
 }
 
 type StringLit struct {
-	baseExpr
+	BaseExpr
 	Val string
 }
 
 type BoolLit struct {
-	baseExpr
+	BaseExpr
 	Val bool
 }
 
-type NilLit struct{ baseExpr } // none
+type NilLit struct{ BaseExpr } // none
 
 type ListLit struct {
-	baseExpr
+	BaseExpr
 	Elems []Expr
 }
 
 type TupleLit struct {
-	baseExpr
+	BaseExpr
 	Elems []Expr
 }
 
 type TryPropExpr struct {
-	baseExpr
+	BaseExpr
 	Expr Expr
 	// OnOption is set by the checker when Expr has an option type (so a
 	// present result held by an option is not mistaken for a result).
@@ -116,30 +116,30 @@ type TryPropExpr struct {
 }
 
 type DictLit struct {
-	baseExpr
+	BaseExpr
 	Keys   []Expr
 	Values []Expr
 }
 
 type VarExpr struct {
-	baseExpr
+	BaseExpr
 	Name string
 }
 
 type BinaryExpr struct {
-	baseExpr
+	BaseExpr
 	Op          string
 	Left, Right Expr
 }
 
 type UnaryExpr struct {
-	baseExpr
+	BaseExpr
 	Op   string
 	Expr Expr
 }
 
 type CallExpr struct {
-	baseExpr
+	BaseExpr
 	Fn   Expr
 	Args []Expr
 	// NamedArgs used for struct construction: FieldName[i] set when Name != ""
@@ -149,18 +149,18 @@ type CallExpr struct {
 }
 
 type IndexExpr struct {
-	baseExpr
+	BaseExpr
 	Obj, Index Expr
 }
 
 type SliceExpr struct {
-	baseExpr
+	BaseExpr
 	Obj    Expr
 	Lo, Hi Expr // may be nil
 }
 
 type FieldExpr struct {
-	baseExpr
+	BaseExpr
 	Obj      Expr
 	Name     string
 	Optional bool // ?. — yields none if Obj is none
@@ -172,21 +172,21 @@ type FieldExpr struct {
 }
 
 type AssignExpr struct {
-	baseExpr
+	BaseExpr
 	Target Expr
 	Value  Expr
 	Op     string // "=", "+=", ...
 }
 
 type IfExpr struct {
-	baseExpr
+	BaseExpr
 	Cond Expr
 	Then []Stmt
 	Else []Stmt // nil if no else
 }
 
 type BlockExpr struct {
-	baseExpr
+	BaseExpr
 	Stmts []Stmt
 }
 
@@ -197,7 +197,7 @@ type Param struct {
 }
 
 type FnExpr struct {
-	baseExpr
+	BaseExpr
 	MatchWrapper bool   // compiler-generated match IIFE (VM): returns use sentinel
 	Name         string // "" for anonymous
 	NamePos      Span   // span of the name token when Name != "" (semantic edits)
@@ -220,46 +220,46 @@ type Pattern interface {
 	GetSpan() Span
 }
 
-type basePat struct{ Pos Span }
+type BasePat struct{ Pos Span }
 
-func (b *basePat) GetSpan() Span { return b.Pos }
+func (b *BasePat) GetSpan() Span { return b.Pos }
 
-type PatWildcard struct{ basePat }
+type PatWildcard struct{ BasePat }
 type PatVar struct {
-	basePat
+	BasePat
 	Name string
 }
 type PatLiteral struct {
-	basePat
+	BasePat
 	Value Expr // IntLit/FloatLit/StringLit/BoolLit/NilLit
 }
 type PatSome struct {
-	basePat
+	BasePat
 	Inner Pattern
 }
 type PatOk struct {
-	basePat
+	BasePat
 	Inner Pattern
 }
 type PatErr struct {
-	basePat
+	BasePat
 	Inner Pattern
 }
 type PatList struct {
-	basePat
+	BasePat
 	Elems []Pattern
 }
 type PatTuple struct {
-	basePat
+	BasePat
 	Elems []Pattern
 }
 type PatStruct struct {
-	basePat
+	BasePat
 	Name   string
 	Fields []PatField
 }
 type PatEnum struct {
-	basePat
+	BasePat
 	EnumName string
 	Variant  string
 	Args     []Pattern
@@ -270,7 +270,7 @@ type PatField struct {
 }
 
 type MatchExpr struct {
-	baseExpr
+	BaseExpr
 	Scr  Expr
 	Arms []MatchArm
 	// Desugared marks compiler-generated matches (skip IIFE desugar).
@@ -278,12 +278,12 @@ type MatchExpr struct {
 }
 
 type SpawnExpr struct {
-	baseExpr
+	BaseExpr
 	Body []Stmt
 }
 
 type RecvExpr struct {
-	baseExpr
+	BaseExpr
 	Ch Expr
 }
 
@@ -322,17 +322,17 @@ type Stmt interface {
 	GetSpan() Span
 }
 
-type baseStmt struct{ Pos Span }
+type BaseStmt struct{ Pos Span }
 
-func (b *baseStmt) GetSpan() Span { return b.Pos }
+func (b *BaseStmt) GetSpan() Span { return b.Pos }
 
 type ExprStmt struct {
-	baseStmt
+	BaseStmt
 	Expr Expr
 }
 
 type LetStmt struct {
-	baseStmt
+	BaseStmt
 	Name    string
 	NamePos Span // span of the bound name token (semantic edits)
 	Type    *TypeExpr
@@ -342,7 +342,7 @@ type LetStmt struct {
 }
 
 type LetTupleStmt struct {
-	baseStmt
+	BaseStmt
 	Names   []string
 	NamePos []Span // per-name token spans, parallel to Names (may be nil)
 	Mutable bool
@@ -350,7 +350,7 @@ type LetTupleStmt struct {
 }
 
 type FnDecl struct {
-	baseStmt
+	BaseStmt
 	Const      bool   // declared `const fn`: compile-time evaluable
 	Extern     bool   // declared `extern`: native builds may link ffi.go's Ext_<name>
 	Memo       bool   // declared `memo fn` / `@memo`: automatically memoized pure function
@@ -380,7 +380,7 @@ type StructField struct {
 }
 
 type StructDecl struct {
-	baseStmt
+	BaseStmt
 	Name     string
 	NamePos  Span
 	Generics []string
@@ -394,7 +394,7 @@ type EnumVariant struct {
 }
 
 type EnumDecl struct {
-	baseStmt
+	BaseStmt
 	Name     string
 	NamePos  Span
 	Generics []string
@@ -402,14 +402,14 @@ type EnumDecl struct {
 }
 
 type InterfaceDecl struct {
-	baseStmt
+	BaseStmt
 	Name    string
 	NamePos Span
 	Methods []*FnDecl // signatures only (Body is nil)
 }
 
 type ImplDecl struct {
-	baseStmt
+	BaseStmt
 	TypeName string
 	TypePos  Span // span of the type-name token (semantic edits)
 	Generics []string
@@ -417,7 +417,7 @@ type ImplDecl struct {
 }
 
 type ImportStmt struct {
-	baseStmt
+	BaseStmt
 	Path     string
 	Alias    string
 	AliasPos Span // span of the alias token when written with `as` (zero otherwise)
@@ -426,7 +426,7 @@ type ImportStmt struct {
 // LinkDirectiveStmt records `@link("...")`, `@header("...")`, or `@include("...")`,
 // and `extern type Name` (Kind "type": an opaque C handle type).
 type LinkDirectiveStmt struct {
-	baseStmt
+	BaseStmt
 	Kind  string // "link", "header", "include", "type"
 	Value string
 }
@@ -447,23 +447,23 @@ type PermissionDirective struct {
 // derived from it (see permissions.go). Keeping it in the []Stmt
 // stream preserves the ParseSource API used by every backend.
 type PermissionsStmt struct {
-	baseStmt
+	BaseStmt
 	Directives []PermissionDirective
 }
 
 type ReturnStmt struct {
-	baseStmt
+	BaseStmt
 	Value Expr // may be nil
 }
 
 type WhileStmt struct {
-	baseStmt
+	BaseStmt
 	Cond Expr
 	Body []Stmt
 }
 
 type ForStmt struct {
-	baseStmt
+	BaseStmt
 	Var      string
 	VarPos   Span // span of the loop-variable token (semantic edits)
 	Iter     Expr
@@ -472,31 +472,31 @@ type ForStmt struct {
 	Gpu      bool // `@gpu par for` optional GPU offload
 }
 
-type BreakStmt struct{ baseStmt }
-type ContinueStmt struct{ baseStmt }
+type BreakStmt struct{ BaseStmt }
+type ContinueStmt struct{ BaseStmt }
 
 type UnsafeStmt struct {
-	baseStmt
+	BaseStmt
 	Body []Stmt
 }
 
 type YieldStmt struct {
-	baseStmt
+	BaseStmt
 	Value Expr
 }
 
 type DeferStmt struct {
-	baseStmt
+	BaseStmt
 	Expr Expr // must be a call
 }
 
 type ThrowStmt struct {
-	baseStmt
+	BaseStmt
 	Value Expr
 }
 
 type TryStmt struct {
-	baseStmt
+	BaseStmt
 	Body      []Stmt
 	CatchVar  string
 	CatchPos  Span // span of the catch-variable token (semantic edits)
@@ -505,7 +505,7 @@ type TryStmt struct {
 }
 
 type BlockStmt struct {
-	baseStmt
+	BaseStmt
 	Stmts []Stmt
 }
 

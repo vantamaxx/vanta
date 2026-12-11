@@ -70,6 +70,11 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   shift counts outside `0..63`). Unknown obligations are never
   rejected: they keep their runtime checks, and proven-safe programs
   pass unchanged.
+- **Content-addressed `--opt` artifact cache:** `vanta build --opt` (and
+  `run --opt` / `test --opt`) skip the clang invocation on repeat builds.
+  Keyed on generated C, compiler version, and effective flags; stored in
+  `$VANTA_CACHE_DIR` or `<cache>/vanta/optcache`, capped at 2 GiB
+  oldest-first, disabled by `VANTA_NO_CACHE=1`. See `docs/perf-latency.md`.
 - `copy(x)`: deep copy of any value, on all four backends.
 - `wrapping_add`, `wrapping_sub`, `wrapping_mul` builtins across all four backends (plus fixed-width constructors `int8`..`uint64` in `--opt`) for explicit two's-complement wrapping arithmetic.
 - **Accelerated & parallel bytecode VM (`--fast`):** unboxed `vmVal` scalar stack (zero GC write barriers on scalar pushes/locals), range & local/global-call super-instructions, lock-free reads for immutable globals under concurrency, and multi-core `par for` workers across CPU cores.

@@ -9677,64 +9677,125 @@ func optProbeOpenSSLUncached(cc string) optOpenSSL {
 func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	prog, err := ParseSource(src, file)
 	if err != nil {
-		return wrapBackendError(errKindCompile, err)
+		return err
 	}
 	if prog, err = optFlattenImports(prog, file); err != nil {
-		return wrapBackendError(errKindCompile, err)
+		return err
 	}
 	ffiCFlags, ffiLDFlags := optFFIFlags(prog, file)
 	cSrc, hdrSrc, err := TranspileOptCEx(prog, file, opts)
 	if err != nil {
-		// Code-generator fail()s carry the "--opt backend:" prefix and
-		// are unsupported-feature errors; joined checker errors and
-		// import failures are plain compile errors.
-		kind := errKindCompile
-		if strings.Contains(err.Error(), ": --opt backend:") {
-			kind = errKindUnsupported
-		}
-		return wrapBackendError(kind, err)
+		return err
 	}
 	cc, err := exec.LookPath("clang")
 	if err != nil {
 		cc, err = exec.LookPath("cc")
 		if err != nil {
-			return wrapBackendError(errKindToolchain, fmt.Errorf("vanta --opt: neither `clang` nor `cc` found in PATH"))
+			return fmt.Errorf("vanta --opt: neither `clang` nor `cc` found in PATH")
+		}
+	}
+	// Content-addressed artifact cache (opt_cache.go): keyed on the
+	// generated C, compiler identity/version, and effective flags. On a
+	// hit the clang invocation is skipped entirely; VANTA_NO_CACHE=1 or
+	// any probe failure compiles exactly as before.
+	kind := optArtifactKind(opts, outPath)
+	// Executable builds link OpenSSL when the probe finds it, so https works;
+	// lib/freestanding builds keep the runtime's "TLS unavailable" error.
+	// Resolved before the cache key so the flags are part of the key.
+	ccCFlags, ccLDFlags := ffiCFlags, ffiLDFlags
+	if kind == "exe" && strings.Contains(cSrc, "static VHttpResp* vrt_http_do") {
+		if ssl := optProbeOpenSSL(cc); ssl.have {
+			ccCFlags = append(append([]string{}, ffiCFlags...), ssl.cflags...)
+			ccLDFlags = append(append([]string{}, ffiLDFlags...), ssl.ldflags...)
+		}
+	}
+	cacheDir, cacheKey := "", ""
+	if optCacheEnabled() {
+		if ver, ok := optCCVersion(cc); ok {
+			if d, derr := optCacheDir(); derr == nil {
+				keyC, keyLD := ffiCFlags, ffiLDFlags
+				switch kind {
+				case "freestanding-obj", "lib-static":
+					keyLD = nil
+				case "exe":
+					keyC, keyLD = ccCFlags, ccLDFlags
+				}
+				cacheDir = d
+				cacheKey = optCacheKey(cSrc, hdrSrc, opts, kind, cc, ver, keyC, keyLD)
+			}
+		}
+	}
+	if cacheKey != "" {
+		if data, hit := optCacheLookup(cacheDir, cacheKey); hit {
+			if os.Getenv("VANTA_KEEP_OPT") != "" {
+				os.WriteFile(outPath+".c", []byte(cSrc), 0644)
+			}
+			if err := optCacheInstall(outPath, data, optCachePerm(kind)); err != nil {
+				return err
+			}
+			if kind != "exe" {
+				hdrPath := strings.TrimSuffix(outPath, filepath.Ext(outPath)) + ".h"
+				return os.WriteFile(hdrPath, []byte(hdrSrc), 0644)
+			}
+			return nil
 		}
 	}
 	dir, err := os.MkdirTemp("", "vanta-opt-*")
 	if err != nil {
-		return wrapBackendError(errKindToolchain, err)
+		return err
 	}
 	defer os.RemoveAll(dir)
 	cFile := filepath.Join(dir, "main.c")
 	if err := os.WriteFile(cFile, []byte(cSrc), 0644); err != nil {
-		return wrapBackendError(errKindToolchain, err)
+		return err
 	}
 	if os.Getenv("VANTA_KEEP_OPT") != "" {
 		keep := outPath + ".c"
 		os.WriteFile(keep, []byte(cSrc), 0644)
 	}
+	// On a cache miss with the cache enabled, the compiler builds into a
+	// staging file (extension preserved for lib kind detection); finish
+	// stores it in the cache and installs it to outPath atomically. With
+	// the cache disabled buildOut == outPath and finish only writes the
+	// .h sidecar for lib/freestanding builds, as before.
+	buildOut := outPath
+	if cacheKey != "" {
+		buildOut = filepath.Join(dir, "artifact"+filepath.Ext(outPath))
+	}
+	finish := func() error {
+		if buildOut != outPath {
+			data, rerr := os.ReadFile(buildOut)
+			if rerr != nil {
+				return rerr
+			}
+			optCacheStore(cacheDir, cacheKey, data)
+			if ierr := optCacheInstall(outPath, data, optCachePerm(kind)); ierr != nil {
+				return ierr
+			}
+		}
+		if kind != "exe" {
+			hdrPath := strings.TrimSuffix(outPath, filepath.Ext(outPath)) + ".h"
+			return os.WriteFile(hdrPath, []byte(hdrSrc), 0644)
+		}
+		return nil
+	}
 	if opts.Freestanding {
-		args := []string{"-O3", "-std=c11", "-fwrapv", "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-DNDEBUG", "-c", "-o", outPath, cFile}
+		args := []string{"-O3", "-std=c11", "-fwrapv", "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-DNDEBUG", "-c", "-o", buildOut, cFile}
 		if opts.Debug {
-			args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-c", "-o", outPath, cFile}
+			args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-c", "-o", buildOut, cFile}
 		}
 		out, cerr := exec.Command(cc, optCCArgs(args, ffiCFlags, nil, false)...).CombinedOutput()
 		if cerr != nil {
 			return wrapBackendError(errKindToolchain, fmt.Errorf("freestanding C compilation failed:\n%s", string(out)))
 		}
-		hdrPath := strings.TrimSuffix(outPath, filepath.Ext(outPath)) + ".h"
-		if err := os.WriteFile(hdrPath, []byte(hdrSrc), 0644); err != nil {
-			return wrapBackendError(errKindToolchain, err)
-		}
-		return nil
+		return finish()
 	}
 	if opts.Lib {
 		ext := filepath.Ext(outPath)
 		if ext == ".dylib" || ext == ".so" {
-			args := []string{"-O3", "-std=c11", "-fwrapv", "-shared", "-fPIC", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
+			args := []string{"-O3", "-std=c11", "-fwrapv", "-shared", "-fPIC", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", buildOut, cFile, "-lm"}
 			if opts.Debug {
-				args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-shared", "-fPIC", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
+				args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-shared", "-fPIC", "-ffp-contract=off", "-pthread", "-o", buildOut, cFile, "-lm"}
 			}
 			out, cerr := exec.Command(cc, optCCArgs(args, ffiCFlags, ffiLDFlags, true)...).CombinedOutput()
 			if cerr != nil {
@@ -9754,37 +9815,24 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			if aerr != nil {
 				return wrapBackendError(errKindToolchain, fmt.Errorf("vanta build --opt --lib: `ar` not found in PATH"))
 			}
-			out2, cerr2 := exec.Command(arBin, "rcs", outPath, objFile).CombinedOutput()
+			out2, cerr2 := exec.Command(arBin, "rcs", buildOut, objFile).CombinedOutput()
 			if cerr2 != nil {
 				return wrapBackendError(errKindToolchain, fmt.Errorf("ar archive failed:\n%s", string(out2)))
 			}
 		}
-		hdrPath := strings.TrimSuffix(outPath, filepath.Ext(outPath)) + ".h"
-		if err := os.WriteFile(hdrPath, []byte(hdrSrc), 0644); err != nil {
-			return wrapBackendError(errKindToolchain, err)
-		}
-		return nil
-	}
-	// Executable builds link OpenSSL when the probe finds it, so https works;
-	// lib/freestanding builds keep the runtime's "TLS unavailable" error.
-	ccCFlags, ccLDFlags := ffiCFlags, ffiLDFlags
-	if strings.Contains(cSrc, "static VHttpResp* vrt_http_do") {
-		if ssl := optProbeOpenSSL(cc); ssl.have {
-			ccCFlags = append(append([]string{}, ffiCFlags...), ssl.cflags...)
-			ccLDFlags = append(append([]string{}, ffiLDFlags...), ssl.ldflags...)
-		}
+		return finish()
 	}
 	var args []string
 	if opts.Debug {
-		args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
+		args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffp-contract=off", "-pthread", "-o", buildOut, cFile, "-lm"}
 	} else {
-		args = []string{"-O3", "-std=c11", "-fwrapv", optNativeArchFlag(runtime.GOARCH), "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
+		args = []string{"-O3", "-std=c11", "-fwrapv", optNativeArchFlag(runtime.GOARCH), "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", buildOut, cFile, "-lm"}
 	}
 	// Sanitizer test builds (VANTA_OPT_TSAN / VANTA_OPT_ASAN / VANTA_OPT_UBSAN):
 	// see optSanitizerArgs in opt_fiber.go. The retry below reuses the same
 	// sanitizer arguments so a compile failure cannot silently degrade to a
 	// non-sanitized binary.
-	sanArgs := optSanitizerArgs(outPath, cFile)
+	sanArgs := optSanitizerArgs(buildOut, cFile)
 	if sanArgs != nil {
 		args = sanArgs
 	}
@@ -9796,9 +9844,9 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		if sanArgs != nil {
 			fallback = sanArgs
 		} else if opts.Debug {
-			fallback = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffp-contract=off", "-pthread", "-o", outPath, cFile, "-lm"}
+			fallback = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffp-contract=off", "-pthread", "-o", buildOut, cFile, "-lm"}
 		} else {
-			fallback = []string{"-O3", "-std=c11", "-fwrapv", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", outPath, cFile, "-lm"}
+			fallback = []string{"-O3", "-std=c11", "-fwrapv", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", buildOut, cFile, "-lm"}
 		}
 		cmd2 := exec.Command(cc, optCCArgs(fallback, ccCFlags, ccLDFlags, true)...)
 		out2, err2 := cmd2.CombinedOutput()
@@ -9806,7 +9854,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			return wrapBackendError(errKindToolchain, fmt.Errorf("C compilation failed:\n%s\n%s", string(out), string(out2)))
 		}
 	}
-	return nil
+	return finish()
 }
 
 func optNativeArchFlag(goarch string) string {

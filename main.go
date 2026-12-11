@@ -124,7 +124,9 @@ Usage:
   vanta check [--strict|--verify] [--json] <file.vanta>
                               parse + type/borrow/ownership/arena check
   vanta build [--strict] [--opt|--native|--bytecode|--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--debug|--lib|--freestanding] <file.vanta> -o <out>
-                              (default: tries --opt, then --native, then bytecode)
+                              (default: tries --opt, then --native, then bytecode;
+                               --opt results are cached under $VANTA_CACHE_DIR or
+                               <cache>/vanta/optcache — VANTA_NO_CACHE=1 disables)
   vanta profile [--trace out.json] <file.vanta>   profile function hotspots (+ Chrome Trace)
   vanta debug <file.vanta>    interactive source-level step debugger
   vanta lsp                   start Language Server Protocol (JSON-RPC stdio)

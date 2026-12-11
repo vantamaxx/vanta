@@ -236,8 +236,21 @@ func cmdTestMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode 
 			}
 			continue
 		}
+		// VM mode compiles the file once and reuses the immutable Program
+		// for every test (each test still gets a fresh VM that re-runs the
+		// top-level script, exactly as when compiling per test).
+		var compiled *Program
+		if testMode == "vm" && len(tests) > 0 {
+			c, err := CompileProgram(prog, file, fileDirOf(file))
+			if err != nil {
+				fmt.Fprintf(stderr, "FAIL %s: %v\n", file, err)
+				failed++
+				continue
+			}
+			compiled = c
+		}
 		for _, name := range tests {
-			okRun, msg := runSingleTest(prog, file, name, testMode)
+			okRun, msg := runSingleTest(compiled, prog, file, name, testMode)
 			if okRun {
 				fmt.Fprintf(stdout, "PASS %s::%s\n", file, name)
 				passed++
@@ -323,7 +336,7 @@ func discoverTestFiles(paths []string) ([]string, error) {
 	return files, nil
 }
 
-func runSingleTest(prog []Stmt, file, name, mode string) (bool, string) {
+func runSingleTest(compiled *Program, prog []Stmt, file, name, mode string) (bool, string) {
 	dir := fileDirOf(file)
 	if mode == "interp" {
 		var outBuf, errBuf bytes.Buffer
@@ -341,11 +354,15 @@ func runSingleTest(prog []Stmt, file, name, mode string) (bool, string) {
 		}
 		return true, ""
 	}
-	// VM mode: compile once per test file call is wasteful; compile here is
-	// acceptable for test-runner scale (files are small).
-	compiled, err := CompileProgram(prog, file, dir)
-	if err != nil {
-		return false, err.Error()
+	// VM mode: `compiled` is built once per file by cmdTest and reused
+	// across tests; the VM only reads it (per-VM globals/frames), and each
+	// test re-runs the top-level script below into a fresh VM.
+	if compiled == nil {
+		var err error
+		compiled, err = CompileProgram(prog, file, dir)
+		if err != nil {
+			return false, err.Error()
+		}
 	}
 	var outBuf, errBuf bytes.Buffer
 	ctx := &CallCtx{Out: &outBuf, ErrOut: &errBuf, In: strings.NewReader(""), LineReader: &lineReader{r: strings.NewReader("")}}

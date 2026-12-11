@@ -158,8 +158,6 @@ func (g *optCodegen) optIndexC(ix *IndexExpr, ot *VType, oc, ic string) string {
 	return fmt.Sprintf("vrt_idx(%s, %s.len, %d)", ic, oc, optIdxKind(ot))
 }
 
-
-
 // optElemAssignValue returns the C value of an element assignment
 // `xs[i] op= value`, whose value's C text val has already been generated.
 //

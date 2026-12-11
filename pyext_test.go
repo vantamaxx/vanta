@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -116,7 +117,6 @@ func TestPyExtUnsupportedTypeErrors(t *testing.T) {
 	cases := []struct{ name, src, want string }{
 		{"any map value", "fn bad(m: map<string, any>) -> int { return len(m) }\n", "unsupported type"},
 		{"fn param", "fn bad(f: fn(int) -> int) -> int { return f(1) }\n", "unsupported type"},
-		{"unannotated", "fn bad(x) -> int { return x }\nfn main2() -> int { return bad(1) }\nprint(main2())\n", "cannot be exported"},
 		{"generic", "fn bad<T>(x: T) -> int { return 1 }\n", "generic"},
 	}
 	for _, c := range cases {
@@ -127,6 +127,24 @@ func TestPyExtUnsupportedTypeErrors(t *testing.T) {
 		if rc == 0 || !strings.Contains(stderr.String(), c.want) {
 			t.Errorf("%s: rc=%d stderr=%q, want a generation error containing %q", c.name, rc, stderr.String(), c.want)
 		}
+	}
+}
+
+// An unannotated parameter whose type is inferred from a unique call
+// site exists in the generated C only as a poly variant; pyext exports
+// it through that variant when the C signature matches.
+func TestPyExtUnannotatedInferred(t *testing.T) {
+	py := pyExtPython3(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "inferred.vt")
+	os.WriteFile(src, []byte("fn double(x) -> int { return x * 2 }\nfn use_it() -> int { return double(21) }\n"), 0644)
+	var stdout, stderr bytes.Buffer
+	if rc := cmdBuild([]string{"--opt", "--python", src, "-o", filepath.Join(dir, "infmod")}, &stdout, &stderr); rc != 0 {
+		t.Fatalf("build: rc=%d\n%s\n%s", rc, stdout.String(), stderr.String())
+	}
+	out, err := exec.Command(py, "-c", "import sys; sys.path.insert(0, "+strconv.Quote(dir)+"); import infmod; assert infmod.double(21) == 42; assert infmod.use_it() == 42; print('ok')").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "ok") {
+		t.Fatalf("call inferred exports: %v\n%s", err, out)
 	}
 }
 

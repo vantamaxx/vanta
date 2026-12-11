@@ -33,6 +33,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -49,6 +50,10 @@ type pyExportSig struct {
 	CRet       string
 	CParams    []string
 	Generic    bool
+	// CallTarget is the C symbol the wrapper calls: vanta_<name>, or a
+	// unique poly variant fn_<name>__pN for inferred signatures (set by
+	// compilePyExt after transpilation; empty means vanta_<name>).
+	CallTarget string
 }
 
 func cmdPyExt(args []string, stdout, stderr io.Writer) int {
@@ -146,10 +151,19 @@ func compilePyExt(src, file, out string, debug bool) (string, error) {
 	if err := pyValidateSigs(sigs, structs, enums); err != nil {
 		return "", err
 	}
-	for _, s := range sigs {
-		if !strings.Contains(cSrc, "vanta_"+s.Name+"(") {
-			return "", fmt.Errorf("pyext: function %q cannot be exported: no C-ABI wrapper vanta_%s was generated (its signature was inferred rather than declared, or it is generic); annotate its parameters and return type explicitly", s.Name, s.Name)
+	for i := range sigs {
+		s := &sigs[i]
+		if strings.Contains(cSrc, "vanta_"+s.Name+"(") {
+			continue
 		}
+		// No plain export: the function exists only as inferred
+		// monomorphized variants (fn_<name>__pN). Export it through a
+		// unique variant whose C signature matches the recorded one.
+		if target, ok := pyPolyVariant(cSrc, s); ok {
+			s.CallTarget = target
+			continue
+		}
+		return "", fmt.Errorf("pyext: function %q cannot be exported: no C-ABI wrapper vanta_%s was generated and no unique inferred variant matches its signature; annotate its parameters and return type explicitly (or give generic functions concrete wrappers)", s.Name, s.Name)
 	}
 
 	combined := "#define PY_SSIZE_T_CLEAN\n#define VPY_TRACK_GROW 1\n#include <Python.h>\n\n" +
@@ -194,6 +208,71 @@ func compilePyExt(src, file, out string, debug bool) (string, error) {
 		return "", fmt.Errorf("C compilation of Python extension failed (combined source kept at %s):\n%s", combinedPath, string(outb))
 	}
 	return outPath, nil
+}
+
+// pyPolyVariant finds a unique inferred variant fn_<name>__pN in the
+// generated C whose signature matches the recorded C types exactly.
+func pyPolyVariant(cSrc string, s *pyExportSig) (string, bool) {
+	re := regexp.MustCompile(`fn_` + regexp.QuoteMeta(s.Name) + `__p[0-9]+\(`)
+	distinct := map[string]bool{}
+	for _, m := range re.FindAllString(cSrc, -1) {
+		distinct[strings.TrimSuffix(m, "(")] = true
+	}
+	if len(distinct) != 1 {
+		return "", false
+	}
+	var variant string
+	for v := range distinct {
+		variant = v
+	}
+	idx := strings.Index(cSrc, variant+"(")
+	start := strings.LastIndex(cSrc[:idx], "static ")
+	if start < 0 {
+		return "", false
+	}
+	ret := strings.TrimSpace(cSrc[start+len("static ") : idx])
+	ret = strings.TrimSpace(strings.TrimPrefix(ret, "inline"))
+	norm := func(x string) string { return strings.ReplaceAll(x, " ", "") }
+	if norm(ret) != norm(s.CRet) {
+		return "", false
+	}
+	open := idx + len(variant)
+	depth := 0
+	closeIdx := -1
+	for i := open; i < len(cSrc); i++ {
+		if cSrc[i] == '(' {
+			depth++
+		} else if cSrc[i] == ')' {
+			depth--
+			if depth == 0 {
+				closeIdx = i
+				break
+			}
+		}
+	}
+	if closeIdx < 0 {
+		return "", false
+	}
+	paramsStr := strings.TrimSpace(cSrc[open+1 : closeIdx])
+	var protoParams []string
+	if paramsStr != "" && paramsStr != "void" {
+		for _, p := range strings.Split(paramsStr, ",") {
+			p = strings.TrimSpace(p)
+			if fields := strings.Fields(p); len(fields) >= 2 {
+				p = strings.Join(fields[:len(fields)-1], " ")
+			}
+			protoParams = append(protoParams, norm(p))
+		}
+	}
+	if len(protoParams) != len(s.CParams) {
+		return "", false
+	}
+	for i := range protoParams {
+		if protoParams[i] != norm(s.CParams[i]) {
+			return "", false
+		}
+	}
+	return variant, true
 }
 
 // pyValidateSigs rejects exported signatures whose types cannot cross the
@@ -1072,10 +1151,14 @@ func genPyWrapper(mod, srcBase string, sigs []pyExportSig, structs map[string]*s
 		for i := range s.Params {
 			callArgs[i] = fmt.Sprintf("vpy_c->vpy_a%d", i)
 		}
+		target := s.CallTarget
+		if target == "" {
+			target = "vanta_" + s.Name
+		}
 		if s.Ret.Kind == "void" {
-			fmt.Fprintf(&b, "    vanta_%s(%s);\n", s.Name, strings.Join(callArgs, ", "))
+			fmt.Fprintf(&b, "    %s(%s);\n", target, strings.Join(callArgs, ", "))
 		} else {
-			fmt.Fprintf(&b, "    vpy_c->vpy_r = vanta_%s(%s);\n", s.Name, strings.Join(callArgs, ", "))
+			fmt.Fprintf(&b, "    vpy_c->vpy_r = %s(%s);\n", target, strings.Join(callArgs, ", "))
 		}
 		b.WriteString("    vrt_try_top = vpy_try.prev;\n    return NULL;\n}\n\n")
 

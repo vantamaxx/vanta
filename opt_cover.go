@@ -38,11 +38,15 @@ type optCovState struct {
 	badCall             map[string]bool
 	declCount           map[string]int
 	typeVars            map[*optVar][]string // locals bound to type(x): the names x may have
+
+	ifaces    map[string]*optIfaceBox // interface name -> box type (opt_cover_iface.go)
+	ifaceFrom map[string]string       // box|concrete -> boxing helper
+	ifaceBusy map[string]bool         // interface method return inference in progress
 }
 
 func (g *optCodegen) covInit() *optCovState {
 	if g.cov == nil {
-		g.cov = &optCovState{fnNames: map[string]string{}, eqFns: map[string]string{}, cmpFns: map[string]string{}, sets: map[string]string{}, globals: map[string]bool{}}
+		g.cov = &optCovState{fnNames: map[string]string{}, eqFns: map[string]string{}, cmpFns: map[string]string{}, sets: map[string]string{}, globals: map[string]bool{}, ifaces: map[string]*optIfaceBox{}, ifaceFrom: map[string]string{}, ifaceBusy: map[string]bool{}}
 	}
 	return g.cov
 }
@@ -336,6 +340,14 @@ func (g *optCodegen) covTypeName(e Expr, span Span) string {
 		c := g.genExpr(e)
 		tmp := g.covTmp(t, c, span)
 		return fmt.Sprintf("(%s.some ? %s : %s)", tmp, lit("option"), lit("none"))
+	case "iface":
+		box := g.ifaceBoxOf(t, span)
+		tmp := g.covTmp(t, g.genExpr(e), span)
+		expr := lit(t.Name)
+		for i := len(box.concretes) - 1; i >= 0; i-- {
+			expr = fmt.Sprintf("(%s.tag == %d ? %s : %s)", tmp, i, lit(box.concretes[i]), expr)
+		}
+		return expr
 	}
 	name := g.covTypeNameStatic(t)
 	keep()

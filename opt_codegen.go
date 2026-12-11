@@ -1548,6 +1548,21 @@ func (g *optCodegen) pushScope() {
 func (g *optCodegen) emitScopeDrops(names []string) {
 	for i := len(names) - 1; i >= 0; i-- {
 		v := g.lookupVar(names[i])
+		if v != nil && !v.movedAway && v.typ != nil && v.typ.Kind == "iface" && g.ifaceAnyDrop(v.typ.Name) {
+			box := g.ifaceBoxOf(v.typ, Span{})
+			arg := v.cName
+			if v.boxed {
+				arg = "(*(" + arg + "))"
+			}
+			g.emit(fmt.Sprintf("    { %s __dv = %s; switch (__dv.tag) {", box.cName, arg))
+			for i, conc := range box.concretes {
+				if g.structDrops[conc] {
+					g.emit(fmt.Sprintf("    case %d: S_%s_drop(*__dv.v%d); break;", i, conc, i))
+				}
+			}
+			g.emit("    } }")
+			continue
+		}
 		if v != nil && !v.movedAway && v.typ != nil && v.typ.Kind == "struct" && g.structDrops[v.typ.Name] {
 			arg := v.cName
 			if v.boxed {
@@ -1597,7 +1612,8 @@ func (g *optCodegen) popScope() {
 func (g *optCodegen) defineVar(name string, v *optVar) {
 	v.typ = g.genLower(v.typ)
 	g.scopes[len(g.scopes)-1][name] = v
-	if v.typ != nil && v.typ.Kind == "struct" && g.structDrops[v.typ.Name] {
+	isIface := v.typ != nil && v.typ.Kind == "iface" && g.ifaceAnyDrop(v.typ.Name)
+	if v.typ != nil && ((v.typ.Kind == "struct" && g.structDrops[v.typ.Name]) || isIface) {
 		g.dropScopes[len(g.dropScopes)-1] = append(g.dropScopes[len(g.dropScopes)-1], name)
 		if g.fnHasDrops {
 			// Push a drop node so a throw unwinding through this scope
@@ -1607,15 +1623,21 @@ func (g *optCodegen) defineVar(name string, v *optVar) {
 			if g.dropHelpers == nil {
 				g.dropHelpers = map[string]bool{}
 			}
-			if !g.dropHelpers[v.typ.Name] {
-				g.dropHelpers[v.typ.Name] = true
-				fmt.Fprintf(&g.fnDecls, "static void __drop_S_%s(void* p) { S_%s_drop(*(S_%s*)p); }\n", v.typ.Name, v.typ.Name, v.typ.Name)
+			helper := ""
+			if isIface {
+				helper = g.ifaceDropHelper(v.typ)
+			} else {
+				helper = "__drop_S_" + v.typ.Name
+				if !g.dropHelpers[v.typ.Name] {
+					g.dropHelpers[v.typ.Name] = true
+					fmt.Fprintf(&g.fnDecls, "static void __drop_S_%s(void* p) { S_%s_drop(*(S_%s*)p); }\n", v.typ.Name, v.typ.Name, v.typ.Name)
+				}
 			}
 			arg := "&" + v.cName
 			if v.boxed {
 				arg = v.cName
 			}
-			g.emit(fmt.Sprintf("    vrt_defer_push(&__vdrop_top, __drop_S_%s, %s);", v.typ.Name, arg))
+			g.emit(fmt.Sprintf("    vrt_defer_push(&__vdrop_top, %s, %s);", helper, arg))
 			v.dropPushed = true
 		}
 	}
@@ -1796,6 +1818,17 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 			}
 		}
 		if fe, ok2 := ce.Fn.(*FieldExpr); ok2 {
+			if ot := g.typeOf(fe.Obj); ot != nil {
+				rt := ot
+				if rt.Kind == "ref" && rt.Elem != nil {
+					rt = rt.Elem
+				}
+				if rt.Kind == "iface" {
+					if r := g.ifaceMethodRetOf(rt, fe.Name, ce); r != nil {
+						return r
+					}
+				}
+			}
 			if mr := g.genMethodRetType(ce); mr != nil {
 				return mr
 			}
@@ -2027,6 +2060,17 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 	if t := g.covTypeOf(e); t != nil {
 		return t
 	}
+	if ve, ok := e.(*VarExpr); ok {
+		// A lambda variable whose checker-recorded signature still has an
+		// any (e.g. its body calls a method on an interface-typed
+		// parameter, which the checker types as any): prefer the
+		// signature --opt inferred for the variable.
+		if ct, ok2 := g.types[e]; ok2 && ct != nil && ct.Kind == "fn" && fnSigHasAny(ct) {
+			if v := g.lookupVar(ve.Name); v != nil && v.typ != nil && v.typ.Kind == "fn" && !fnSigHasAny(v.typ) {
+				return v.typ
+			}
+		}
+	}
 	if t, ok := g.types[e]; ok && t != nil && t.Kind != "any" && !(t.Kind == "list" && (t.Elem == nil || t.Elem.Kind == "any")) {
 		return t
 	}
@@ -2075,6 +2119,11 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 		ot := g.typeOf(fe.Obj)
 		if ot.Kind == "ref" && ot.Elem != nil {
 			ot = ot.Elem
+		}
+		if ot.Kind == "iface" {
+			if ft := g.ifaceFieldTypeOf(ot, fe.Name); ft != nil {
+				return ft
+			}
 		}
 		if ot.Kind == "struct" {
 			if info := g.structInfos[ot.Name]; info != nil {
@@ -2578,6 +2627,8 @@ func (g *optCodegen) copyFn(t *VType, span Span) string {
 		fmt.Fprintf(&b, "    %s* o = %s_new();\n", sname, sname)
 		fmt.Fprintf(&b, "    for (int64_t i = 0; i < (v ? v->items.len : 0); i++) %s_add(o, v->items.data[i]);\n", sname)
 		fmt.Fprintf(&b, "    return o;\n")
+	case "iface":
+		g.ifaceCopyBody(&b, t, ct, span)
 	default:
 		fmt.Fprintf(&b, "    return v;\n")
 	}
@@ -2613,7 +2664,7 @@ func (g *optCodegen) zeroC(t *VType, span Span) string {
 		return "NULL"
 	case "fn":
 		return fmt.Sprintf("(%s){NULL, NULL}", g.cType(t, span))
-	case "struct", "enum", "tuple", "option", "result":
+	case "struct", "enum", "tuple", "option", "result", "iface":
 		return fmt.Sprintf("(%s){0}", g.cType(t, span))
 	case "set":
 		return g.covSetZero(t, span)
@@ -2624,6 +2675,11 @@ func (g *optCodegen) zeroC(t *VType, span Span) string {
 func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
 	if to == nil || from == nil || to.Kind == "void" {
 		return code
+	}
+	if to.Kind == "iface" {
+		if c, ok := g.ifaceBoxConvert(code, from, to, span); ok {
+			return c
+		}
 	}
 	if from.Kind == "fixedarray" && to.Kind == "fixedarray" {
 		// Fixed arrays are value types: copy on assignment/parameter/
@@ -4209,7 +4265,7 @@ func (g *optCodegen) optFnHasDrops(params []Param, sig *VType, body []Stmt, isDr
 	}
 	isDropT := func(t *VType) bool {
 		t = g.genLower(t)
-		return t != nil && t.Kind == "struct" && g.structDrops[t.Name]
+		return t != nil && ((t.Kind == "struct" && g.structDrops[t.Name]) || (t.Kind == "iface" && g.ifaceAnyDrop(t.Name)))
 	}
 	for i, p := range params {
 		if i >= len(sig.Params) {
@@ -5135,7 +5191,7 @@ func (g *optCodegen) emitOptEnsures(tmp string, retT *VType) {
 
 func (g *optCodegen) markMoved(e Expr) {
 	if ve, ok := e.(*VarExpr); ok {
-		if v := g.lookupVar(ve.Name); v != nil && v.typ != nil && v.typ.Kind == "struct" && g.structDrops[v.typ.Name] {
+		if v := g.lookupVar(ve.Name); v != nil && v.typ != nil && ((v.typ.Kind == "struct" && g.structDrops[v.typ.Name]) || (v.typ.Kind == "iface" && g.ifaceAnyDrop(v.typ.Name))) {
 			v.movedAway = true
 		}
 	}
@@ -6519,6 +6575,10 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 			}
 		}
 		ot := g.refAwareType(tgt.Obj)
+		if ot.Kind == "iface" {
+			g.ifaceFieldAssign(tgt, ae, ot, span)
+			return
+		}
 		oc := g.genExpr(tgt.Obj)
 		if ot.Kind == "ref" {
 			ot = ot.Elem
@@ -6757,7 +6817,7 @@ func (g *optCodegen) genCond(e Expr) string {
 		return "(" + c + ".len != 0)"
 	case "list", "array", "map", "set":
 		return "(" + c + ".len != 0)"
-	case "struct", "tuple", "enum":
+	case "struct", "tuple", "enum", "iface":
 		return "true"
 	}
 	return c
@@ -7121,6 +7181,15 @@ func (g *optCodegen) genExprAs(e Expr, want *VType, span Span) string {
 			if len(lit.Elems) == 0 && (want.Kind == "list" || want.Kind == "array") {
 				return g.cType(want, span) + "_new()"
 			}
+			if want.Kind == "list" && want.Elem != nil && want.Elem.Kind == "iface" && len(lit.Elems) > 0 {
+				ct := g.cType(want, span)
+				tmp := g.temp()
+				g.emit(fmt.Sprintf("    %s %s = %s_new();", ct, tmp, ct))
+				for _, el := range lit.Elems {
+					g.emit(fmt.Sprintf("    %s_push(&%s, %s);", ct, tmp, g.genExprAs(el, want.Elem, span)))
+				}
+				return tmp
+			}
 			if lt := g.typeOf(lit); want.Kind == "list" && want.Elem != nil && want.Elem.Kind == "option" && lt.Kind == "list" && (lt.Elem == nil || lt.Elem.Kind != "option") {
 				// [1, none, 3] as list<int?>: build the option list directly
 				ct := g.cType(want, span)
@@ -7154,7 +7223,12 @@ func (g *optCodegen) genExprAs(e Expr, want *VType, span Span) string {
 	}
 	code := g.genExpr(e)
 	from := g.typeOf(e)
-	if want != nil && want.Kind == "fn" && from != nil && from.Kind == "fn" && len(want.Params) == len(from.Params) {
+	// A lambda literal was already specialized by genLambda to the wanted
+	// signature (genSetWant above), so its code already has the wanted C
+	// type even when the checker's recorded signature differs (any return).
+	_, isLam := e.(*FnExpr)
+	lamWant := isLam && want != nil && want.Ret != nil && want.Ret.Kind != "any" && want.Ret.Kind != "typevar"
+	if want != nil && !lamWant && want.Kind == "fn" && from != nil && from.Kind == "fn" && len(want.Params) == len(from.Params) {
 		wantC := g.cType(want, span)
 		fromC := g.cType(from, span)
 		if wantC != fromC {
@@ -7357,9 +7431,22 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 		}
 		return code
 	case "==":
+		if lt.Kind == "iface" && rt.Kind == "struct" {
+			return g.eqExpr(lc, g.convertC(rc, rt, lt, span), lt, span)
+		}
+		if rt.Kind == "iface" && lt.Kind == "struct" {
+			return g.eqExpr(g.convertC(lc, lt, rt, span), rc, rt, span)
+		}
 		return g.eqExpr(lc, rc, lt, span)
 	case "!=":
-		return "(!" + g.eqExpr(lc, rc, lt, span) + ")"
+		eqT := lt
+		if lt.Kind == "iface" && rt.Kind == "struct" {
+			rc = g.convertC(rc, rt, lt, span)
+		} else if rt.Kind == "iface" && lt.Kind == "struct" {
+			lc = g.convertC(lc, lt, rt, span)
+			eqT = rt
+		}
+		return "(!" + g.eqExpr(lc, rc, eqT, span) + ")"
 	case "<", "<=", ">", ">=":
 		if lt.Kind == "string" && rt.Kind == "string" {
 			return fmt.Sprintf("(v_str_cmp(%s, %s) %s 0)", lc, rc, ex.Op)
@@ -7453,6 +7540,9 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 			return fmt.Sprintf("(%s.f%s)", oc, ex.Name)
 		}
 		return miss("tuple has no field '" + ex.Name + "'")
+	}
+	if rt.Kind == "iface" {
+		return g.ifaceFieldAccess(ex, rt, oc, span)
 	}
 	if rt.Kind == "struct" {
 		if info := g.structInfos[rt.Name]; info == nil || info.fields[ex.Name] == nil {
@@ -7563,6 +7653,11 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 		}
 		if code, ok := g.genGenericMethodCall(rt, fe, ex, span, recvVal, recvPtr, isRefRecv); ok {
 			return code
+		}
+		if rt.Kind == "iface" {
+			if c, ok := g.ifaceMethodCall(rt, fe, ex, recvVal, isRefRecv, span); ok {
+				return c
+			}
 		}
 		if rt.Kind == "enum" {
 			g.genPrepareMethod(rt, fe.Name, span)

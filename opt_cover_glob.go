@@ -85,6 +85,9 @@ func (g *optCodegen) covHoistGlobals(prog []Stmt) {
 		if vt.Kind == "struct" && g.structDrops[vt.Name] {
 			continue
 		}
+		if vt.Kind == "iface" && g.ifaceAnyDrop(vt.Name) {
+			continue // like struct-drop globals: dropped at main-scope exit
+		}
 		ok, ct := g.covTryCType(vt, d.GetSpan())
 		if !ok {
 			continue

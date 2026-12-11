@@ -486,6 +486,8 @@ func (g *optCodegen) covCType(t *VType, span Span) string {
 	switch t.Kind {
 	case "set":
 		return g.covSetCType(t, span)
+	case "iface":
+		return g.ifaceCType(t, span)
 	}
 	return ""
 }

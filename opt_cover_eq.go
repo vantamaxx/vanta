@@ -20,7 +20,7 @@ func (g *optCodegen) covEq(lc, rc string, t *VType, span Span) (string, bool) {
 	switch t.Kind {
 	case "none", "void":
 		return "true", true
-	case "struct", "list", "array", "map", "option", "result", "set", "fixedarray":
+	case "struct", "list", "array", "map", "option", "result", "set", "fixedarray", "iface":
 	default:
 		return "", false
 	}
@@ -93,6 +93,18 @@ func (g *optCodegen) covEqFn(t *VType, span Span) string {
 			errT = tString
 		}
 		fmt.Fprintf(&w, "    if (a.ok != b.ok) return false;\n    return a.ok ? %s : %s;\n", g.eqExpr("a.ok_val", "b.ok_val", okT, span), g.eqExpr("a.err_val", "b.err_val", errT, span))
+	case "iface":
+		box := g.ifaceBoxOf(t, span)
+		w.WriteString("    if (a.tag != b.tag) return false;\n")
+		if len(box.concretes) == 0 {
+			w.WriteString("    return true;\n")
+		} else {
+			w.WriteString("    switch (a.tag) {\n")
+			for i, conc := range box.concretes {
+				fmt.Fprintf(&w, "    case %d: return %s;\n", i, g.eqExpr(fmt.Sprintf("(*a.v%d)", i), fmt.Sprintf("(*b.v%d)", i), &VType{Kind: "struct", Name: conc}, span))
+			}
+			w.WriteString("    default: return true;\n    }\n")
+		}
 	case "set":
 		w.WriteString("    if (a == b) return true;\n    if (!a || !b) return false;\n    if (a->items.len != b->items.len) return false;\n")
 		fmt.Fprintf(&w, "    for (int64_t i = 0; i < a->items.len; i++) if (!%s_has(b, a->items.data[i])) return false;\n    return true;\n", strings.TrimSuffix(ct, "*"))
@@ -205,6 +217,19 @@ func (g *optCodegen) covPrint(w *strings.Builder, code string, t *VType, span Sp
 		return true
 	case "void":
 		fmt.Fprintf(w, "    fputs(\"none\", stdout);\n")
+		return true
+	case "iface":
+		box := g.ifaceBoxOf(t, span)
+		if len(box.concretes) == 0 {
+			fmt.Fprintf(w, "    fputs(%s, stdout);\n", cQuote(t.Name))
+			return true
+		}
+		tmp := g.temp()
+		fmt.Fprintf(w, "    { %s %s = %s; switch (%s.tag) { ", box.cName, tmp, code, tmp)
+		for i, conc := range box.concretes {
+			fmt.Fprintf(w, "case %d: v_print_S_%s(*%s.v%d); break; ", i, conc, tmp, i)
+		}
+		fmt.Fprintf(w, "default: fputs(\"?\", stdout); } }\n")
 		return true
 	case "array":
 		if t.Name == "u8" {

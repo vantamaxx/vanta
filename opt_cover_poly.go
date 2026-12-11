@@ -271,7 +271,7 @@ func (g *optCodegen) covPolySpec(p *optCovPoly, args []Expr) *optCovPolySpec {
 		pt := p.base.Params[i]
 		ai := i - p.argOff
 		if p.dyn[i] && ai >= 0 && ai < len(args) && len(p.specs) < 32 {
-			if at := g.genLower(g.typeOf(args[ai])); covConcrete(at) && g.optGenConcrete(at) {
+			if at := g.genLower(g.typeOf(args[ai])); covConcrete(at) && (g.optGenConcrete(at) || at.Kind == "iface") {
 				pt = at
 			}
 		}

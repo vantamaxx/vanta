@@ -29,6 +29,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 func cmdTestMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode cliMode) int {
 	testMode := "vm"
 	jsonFlag := mode.json
+	strict := mode.strict
 	var paths []string
 	args, sep := dropArgSeparator(args)
 	for i := 0; i < len(args); i++ {
@@ -70,6 +71,8 @@ func cmdTestMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode 
 			continue
 		}
 		switch a {
+		case "--strict", "--strict-contracts":
+			strict = true
 		case "--interp":
 			testMode = "interp"
 		case "--native":
@@ -145,7 +148,39 @@ func cmdTestMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode 
 			failed++
 			continue
 		}
-		if errs := CheckProgram(prog, file); len(errs) > 0 {
+		if strict {
+			// Strict mode needs the verifier's facts, which
+			// CheckProgram discards; proven violations fail the
+			// file without running any of its tests. Unknown
+			// obligations keep their runtime checks.
+			errs, _, _, _, chk := CheckAndCollect(prog, file)
+			if len(errs) > 0 {
+				if jsonFlag {
+					diags = append(diags, diagsFromCheckerErrs(errs, src, file)...)
+					anyCompile = true
+				} else {
+					for _, e := range errs {
+						fmt.Fprintf(stderr, "FAIL %s: %s\n", file, e)
+					}
+				}
+				failed++
+				continue
+			}
+			if chk != nil && chk.Verify != nil {
+				if lines := chk.Verify.StrictViolations(); len(lines) > 0 {
+					if jsonFlag {
+						diags = append(diags, diagsFromCheckerErrs(lines, src, file)...)
+						anyCompile = true
+					} else {
+						for _, line := range lines {
+							fmt.Fprintf(stderr, "FAIL %s: %s\n", file, line)
+						}
+					}
+					failed++
+					continue
+				}
+			}
+		} else if errs := CheckProgram(prog, file); len(errs) > 0 {
 			if jsonFlag {
 				diags = append(diags, diagsFromCheckerErrs(errs, src, file)...)
 				anyCompile = true

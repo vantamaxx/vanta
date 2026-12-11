@@ -54,6 +54,22 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Checked `int64` arithmetic by default:** `+`, `-`, `*`, `-x`, `abs`, `MinInt64 / -1`, `MinInt64 % -1`, `**`, bit shifts outside `0..63`, `int(float)`/`int(string)` out-of-range, `math.floor`/`ceil`/`round`, and inclusive `..=INT64_MAX` loops now check overflow consistently across all four backends (catching cleanly via `try/catch`).
 
 ### Added
+- **Machine-readable proof status and strict mode (Roadmap Milestone B):**
+  the static verifier now records one proof obligation per evaluated
+  bounds index, `requires`/`ensures` clause, integer arithmetic
+  operation and shift in `VerifyInfo.ProofObligations()` (kinds
+  `bounds`/`contract`/`overflow`/`shift`, statuses
+  `proven`/`violated`/`unknown`, with `ProofSummary()` counts and
+  `ProofSummaryJSON`/`ProofObligationJSON` helpers rendering
+  `{"proven":N,"unknown":M,"violated":K}` and
+  `{"status":...,"kind":...,"detail":...}`). `vanta check|run|build|test
+  --strict` (with `check --verify` and `build --strict-contracts` kept
+  as spellings of the same gate) rejects proven violations at compile
+  time: always-out-of-range indices, provably false contract clauses,
+  and integer operations that always trap (overflow, division by zero,
+  shift counts outside `0..63`). Unknown obligations are never
+  rejected: they keep their runtime checks, and proven-safe programs
+  pass unchanged.
 - `copy(x)`: deep copy of any value, on all four backends.
 - `wrapping_add`, `wrapping_sub`, `wrapping_mul` builtins across all four backends (plus fixed-width constructors `int8`..`uint64` in `--opt`) for explicit two's-complement wrapping arithmetic.
 - **Accelerated & parallel bytecode VM (`--fast`):** unboxed `vmVal` scalar stack (zero GC write barriers on scalar pushes/locals), range & local/global-call super-instructions, lock-free reads for immutable globals under concurrency, and multi-core `par for` workers across CPU cores.

@@ -446,13 +446,14 @@ type jsonFallback struct {
 
 // jsonReport is the single --json document emitted on stderr.
 type jsonReport struct {
-	Schema      string           `json:"schema"`
-	Command     string           `json:"command"`
-	Status      string           `json:"status"`
-	Diagnostics []jsonDiagnostic `json:"diagnostics"`
-	Fallback    *jsonFallback    `json:"fallback,omitempty"`
-	ErrorKind   errorKind        `json:"errorKind,omitempty"`
-	Backend     string           `json:"backend,omitempty"`
+	Schema       string           `json:"schema"`
+	Command      string           `json:"command"`
+	Status       string           `json:"status"`
+	Diagnostics  []jsonDiagnostic `json:"diagnostics"`
+	Fallback     *jsonFallback    `json:"fallback,omitempty"`
+	ErrorKind    errorKind        `json:"errorKind,omitempty"`
+	Backend      string           `json:"backend,omitempty"`
+	ProofSummary map[string]any   `json:"proofSummary,omitempty"`
 }
 
 func newJSONReport(command string, ok bool) jsonReport {
@@ -481,6 +482,7 @@ type cliMode struct {
 	json       bool
 	backend    string // explicit backend, "" = command default
 	noFallback bool
+	strict     bool
 }
 
 // backendFlagValue parses `--backend=<v>` / `--backend <v>` at args[i].

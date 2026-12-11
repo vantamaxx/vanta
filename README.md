@@ -109,6 +109,23 @@ Types are inferred (`let xs = [1, 2, 3]` knows `list<int>`) and annotations
 are optional — the checker is gradual: unannotated code is still checked
 against everything it can prove.
 
+On top of that, a static verifier proves some bounds accesses and
+`requires`/`ensures` clauses and eliminates the corresponding runtime
+checks where it can. `--strict` (on `check`, `run`, `build` and `test`;
+`check --verify` and `build --strict-contracts` are older spellings of
+the same gate) turns proven violations into compile errors: an index
+that is always out of range, a contract clause that is provably false,
+or an integer operation that always traps (overflow, division by zero,
+or a shift count outside `0..63`). Obligations the verifier can neither
+prove nor disprove are *not* rejected — they keep their runtime checks
+and fail at run time exactly as without `--strict` — and programs the
+verifier proves safe pass unchanged. The per-site verdicts are exposed
+structurally as `VerifyInfo.ProofObligations()` (kinds `bounds`,
+`contract`, `overflow`, `shift`; statuses `proven`, `violated`,
+`unknown`) with `ProofSummaryJSON` / `ProofObligationJSON` helpers
+rendering `{"proven":N,"unknown":M,"violated":K}` and
+`{"status":...,"kind":...,"detail":...}`.
+
 ### Concurrency like Go, syntax like a scripting language
 
 Fibers are goroutine-backed and communicate over typed channels

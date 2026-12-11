@@ -85,10 +85,13 @@ func readEmbeddedProgram() *Program {
 	return p
 }
 
-// strictContractFailure is checkStrictContracts' collecting form: it
-// returns ok=false with structured diagnostics and the human text (the
-// FormatDiagnostic blocks joined by newlines) for a --strict-contracts
-// failure.
+// strictContractFailure is the collecting form of the --strict gate
+// for `vanta build` (spelled --strict-contracts before Milestone B;
+// both spellings accepted): it parses and checks the build's input
+// file and rejects it iff the verifier proves a
+// bounds/contract/overflow/shift violation. Unknown obligations
+// never reject. It returns ok=false with structured diagnostics and
+// the human text (FormatDiagnostic blocks joined by newlines).
 func strictContractFailure(args []string) (ok bool, diags []jsonDiagnostic, human string) {
 	file := ""
 	for i := 0; i < len(args); i++ {
@@ -123,12 +126,14 @@ func strictContractFailure(args []string) (ok bool, diags []jsonDiagnostic, huma
 		}
 		return false, diagsFromCheckerErrs(errs, src, file), strings.Join(hs, "\n")
 	}
-	if chk != nil && chk.Verify != nil && len(chk.Verify.StaticViolations) > 0 {
-		var hs []string
-		for _, sv := range chk.Verify.StaticViolations {
-			hs = append(hs, FormatDiagnostic(sv, src))
+	if chk != nil && chk.Verify != nil {
+		if lines := chk.Verify.StrictViolations(); len(lines) > 0 {
+			var hs []string
+			for _, sv := range lines {
+				hs = append(hs, FormatDiagnostic(sv, src))
+			}
+			return false, diagsFromCheckerErrs(lines, src, file), strings.Join(hs, "\n")
 		}
-		return false, diagsFromCheckerErrs(chk.Verify.StaticViolations, src, file), strings.Join(hs, "\n")
 	}
 	return true, nil, ""
 }
@@ -269,7 +274,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 		case "--no-fallback":
 			noFallback = true
 			continue
-		case "--strict-contracts":
+		case "--strict-contracts", "--strict":
 			strictContracts = true
 			continue
 		}

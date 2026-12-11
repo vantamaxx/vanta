@@ -39,9 +39,17 @@ type VerifyInfo struct {
 	// definition). Code generators use it to know that evaluating an index
 	// expression cannot change a container (bce.go).
 	PureCalls map[*CallExpr]bool
-	// StaticViolations: an index or contract that fails whenever it is
-	// reached.
+	// StaticViolations: a bounds, contract or arithmetic (overflow /
+	// division-by-zero / shift-count) obligation that fails whenever
+	// it is reached -- a proven violation, i.e. a "violated"
+	// ProofObligation (see ProofObligations). Each entry
+	// is "<span>: <detail>".
 	StaticViolations []string
+
+	// obligations is the structured form of every proof site (see
+	// ProofObligations); unexported so the maps above stay the
+	// authoritative facts for code generators.
+	obligations []ProofObligation
 
 	BoundsTotal    int
 	BoundsProved   int
@@ -113,6 +121,18 @@ type staticVerifier struct {
 	ensuresFns []*FnDecl
 	ensuresRes map[*FnDecl][]bool
 	violSeen   map[string]bool
+
+	// proof-obligation recording (verifier_proof.go): proven-violation
+	// details per site, plus the per-clause/per-arithmetic-site
+	// recording states.
+	boundsViol  map[*IndexExpr]string
+	reqClauseSt map[reqClauseKey]int8
+	reqInfo     map[reqClauseKey]reqClauseInfo
+	reqViol     map[reqClauseKey]string
+	ensViol     map[ensClauseKey]string
+	arithSt     map[Expr]int8
+	arithKind   map[Expr]string
+	arithViol   map[Expr]string
 }
 
 func runStaticVerifier(prog []Stmt, chk *Checker) *VerifyInfo {
@@ -133,6 +153,10 @@ func runStaticVerifier(prog []Stmt, chk *Checker) *VerifyInfo {
 		boundsSt: map[*IndexExpr]int8{}, reqSt: map[*CallExpr]int8{},
 		neqSt: map[*IndexExpr]map[*IndexExpr]int8{}, eqSt: map[*IndexExpr]map[*IndexExpr]int8{}, pureSt: map[*CallExpr]int8{},
 		ensuresRes: map[*FnDecl][]bool{}, violSeen: map[string]bool{},
+		boundsViol:  map[*IndexExpr]string{},
+		reqClauseSt: map[reqClauseKey]int8{}, reqInfo: map[reqClauseKey]reqClauseInfo{}, reqViol: map[reqClauseKey]string{},
+		ensViol: map[ensClauseKey]string{},
+		arithSt: map[Expr]int8{}, arithKind: map[Expr]string{}, arithViol: map[Expr]string{},
 	}
 	v.scanProgram(prog)
 	func() {
@@ -209,6 +233,7 @@ func runStaticVerifier(prog []Stmt, chk *Checker) *VerifyInfo {
 			}
 		}
 	}
+	v.buildProofObligations()
 	sort.Strings(info.StaticViolations)
 	return info
 }
@@ -480,8 +505,17 @@ func (v *staticVerifier) isBuiltin(name string) bool {
 
 // ---- recording ----
 
-func (v *staticVerifier) violation(msg string) {
-	if !v.rec || v.violSeen[msg] {
+// violationAt records a proven violation at span with the given
+// detail (without the span prefix); the legacy StaticViolations
+// entry is "<span>: <detail>". Callers also record the structured
+// obligation detail (boundsViol/reqViol/ensViol/arithViol) so
+// buildProofObligations can classify the site as violated.
+func (v *staticVerifier) violationAt(span Span, detail string) {
+	if !v.rec {
+		return
+	}
+	msg := fmt.Sprintf("%s: %s", span.String(), detail)
+	if v.violSeen[msg] {
 		return
 	}
 	v.violSeen[msg] = true
@@ -830,8 +864,13 @@ func (v *staticVerifier) returnPath(rv aval, env *vEnv) {
 		for i, ens := range ctx.decl.Ensures {
 			row[i] = v.condStatic(ens, sub)
 			if row[i] == -1 {
-				v.violation(fmt.Sprintf("%s: static contract violation in %s: ensures '%s' is false for this return path",
-					ens.GetSpan().String(), ctx.decl.Name, contractExprText(ens)))
+				detail := fmt.Sprintf("static contract violation in %s: ensures '%s' is false for this return path",
+					ctx.decl.Name, contractExprText(ens))
+				key := ensClauseKey{decl: ctx.decl, idx: i}
+				if _, ok := v.ensViol[key]; !ok {
+					v.ensViol[key] = detail
+				}
+				v.violationAt(ens.GetSpan(), detail)
 			}
 		}
 	}
@@ -1101,6 +1140,7 @@ func (v *staticVerifier) expr(e Expr, env *vEnv) aval {
 			if !v.isInt(ex) {
 				return avTop()
 			}
+			v.recordNeg(ex, x, env)
 			return avRange(itvNeg(x.r))
 		default:
 			v.expr(ex.Expr, env)
@@ -1254,6 +1294,7 @@ func (v *staticVerifier) binary(ex *BinaryExpr, env *vEnv) aval {
 	if v.mutatedBetween(ex.Right) {
 		l = l.plain() // the right operand may have changed what l's symbols name
 	}
+	v.recordArith(ex, ex.Op, l, r, env)
 	return v.arith(ex.Op, l, r)
 }
 
@@ -1953,10 +1994,18 @@ func (v *staticVerifier) index(ix *IndexExpr, env *vEnv, _ bool) {
 		recordAnd(v.boundsSt, ix, proven)
 		if known && !proven {
 			if env.proveLE(lenV, idx, 0) {
-				v.violation(fmt.Sprintf("%s: static index out of bounds: index is always >= the length", ix.GetSpan().String()))
+				detail := "static index out of bounds: index is always >= the length"
+				if _, ok := v.boundsViol[ix]; !ok {
+					v.boundsViol[ix] = detail
+				}
+				v.violationAt(ix.GetSpan(), detail)
 			} else if bi, bl := env.bounds(idx), env.bounds(lenV); bi.hi != vPosInf && bl.hi != vPosInf {
 				if s, ok := checkedAdd64(bi.hi, bl.hi); ok && s < 0 {
-					v.violation(fmt.Sprintf("%s: static negative index out of bounds: index is always < -length", ix.GetSpan().String()))
+					detail := "static negative index out of bounds: index is always < -length"
+					if _, ok := v.boundsViol[ix]; !ok {
+						v.boundsViol[ix] = detail
+					}
+					v.violationAt(ix.GetSpan(), detail)
 				}
 			}
 		}
@@ -2107,6 +2156,8 @@ func (v *staticVerifier) assign(ae *AssignExpr, env *vEnv) {
 				val = v.arith(ae.Op[:len(ae.Op)-1], cur, rhs)
 				if v.mutatedBetween(ae.Value) {
 					val = avTop() // which value of x the operator reads is backend detail
+				} else {
+					v.recordArith(ae, ae.Op[:len(ae.Op)-1], cur, rhs, env)
 				}
 			}
 			if env.dead {
@@ -2344,6 +2395,7 @@ func (v *staticVerifier) builtinCall(ce *CallExpr, name string, env *vEnv) aval 
 	case "abs":
 		if len(ce.Args) == 1 && v.isInt(ce.Args[0]) {
 			a := v.expr(ce.Args[0], env)
+			v.recordAbs(ce, a, env)
 			if a.r.lo >= 0 {
 				return avRange(a.r)
 			}
@@ -2507,14 +2559,29 @@ func (v *staticVerifier) checkRequires(ce *CallExpr, decl *FnDecl, args []aval, 
 		return
 	}
 	all := 1
-	for _, req := range decl.Requires {
+	for i, req := range decl.Requires {
 		st := v.condStaticIn(req, sub, decl)
 		if st != 1 {
 			all = 0
 		}
+		key := reqClauseKey{call: ce, idx: i}
+		if _, ok := v.reqInfo[key]; !ok {
+			v.reqInfo[key] = reqClauseInfo{decl: decl, req: req}
+		}
+		if st == 1 {
+			if v.reqClauseSt[key] == 0 {
+				v.reqClauseSt[key] = 1
+			}
+		} else {
+			v.reqClauseSt[key] = -1
+		}
 		if st == -1 {
-			v.violation(fmt.Sprintf("%s: static contract violation calling %s: requires '%s' fails",
-				ce.GetSpan().String(), decl.Name, contractExprText(req)))
+			detail := fmt.Sprintf("static contract violation calling %s: requires '%s' fails",
+				decl.Name, contractExprText(req))
+			if _, ok := v.reqViol[key]; !ok {
+				v.reqViol[key] = detail
+			}
+			v.violationAt(ce.GetSpan(), detail)
 		}
 	}
 	if all == 1 {

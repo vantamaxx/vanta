@@ -118,11 +118,12 @@ const (
 const usageText = `Vanta — Python-simple. Rust-safe. Go-fast.
 
 Usage:
-  vanta run [--fast|--interp|--opt] [--no-check] [--json] (<file.vanta> | -e <code>) [args...]
+  vanta run [--fast|--interp|--opt] [--no-check] [--strict] [--json] (<file.vanta> | -e <code>) [args...]
   vanta -e <code>             evaluate inline Vanta code
   vanta repl                  interactive interpreter (default with no args)
-  vanta check [--verify] [--json] <file.vanta>    parse + type/borrow/ownership/arena check
-  vanta build [--opt|--native|--bytecode|--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--debug|--lib|--freestanding] <file.vanta> -o <out]
+  vanta check [--strict|--verify] [--json] <file.vanta>
+                              parse + type/borrow/ownership/arena check
+  vanta build [--strict] [--opt|--native|--bytecode|--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--debug|--lib|--freestanding] <file.vanta> -o <out>
                               (default: tries --opt, then --native, then bytecode)
   vanta profile [--trace out.json] <file.vanta>   profile function hotspots (+ Chrome Trace)
   vanta debug <file.vanta>    interactive source-level step debugger
@@ -139,7 +140,7 @@ Usage:
   vanta publish [--registry]  publish current package (vanta.toml) to registry
   vanta registry serve        run a self-hosted HTTP package registry server
   vanta doc [-o out.md] [files...]  generate Markdown docs from /// comments
-  vanta test [--interp|--native|--opt] [--json] [path...]  run *_test.vt test_* functions
+  vanta test [--strict] [--interp|--native|--opt] [--json] [path...]  run *_test.vt test_* functions
   vanta completion <bash|zsh|fish>  generate shell completion scripts
   vanta version [--verbose]
 
@@ -148,6 +149,18 @@ Flags for run:
   --interp     tree-walking interpreter (supports fibers/channels)
   --opt        zero-GC LLVM/Clang -O3 native execution (fastest)
   --no-check   skip static type checking
+
+Strict mode (--strict on run/check/build/test; --verify on check and
+--strict-contracts on build are the older spellings of the same gate):
+  Reject the program at compile time iff the static verifier proves a
+  violation: a bounds access always out of range, a requires/ensures
+  clause provably false, or an int arithmetic/shift operation that
+  always traps (overflow, division by zero, shift count outside
+  0..63 -- see verifier_proof.go). Obligations the verifier cannot
+  prove or disprove ("unknown") are never rejected: they keep their
+  runtime checks and fail at run time exactly as without --strict.
+  Programs whose obligations are all proven pass unchanged. On run,
+  --strict implies checking even when combined with --no-check.
 
 Examples:
   vanta run hello.vt
@@ -302,6 +315,36 @@ func execProgram(prog []Stmt, file string, fast bool, stdin io.Reader, stdout, s
 
 func isVMUnsupported(ve *VantaError) bool { return strings.HasPrefix(ve.Msg, "spawn") }
 
+// strictCheckSource parses and checks src and, for strict mode,
+// rejects proven violations. It reports checker errors as well as
+// strict violations (one FormatDiagnostic per line) and returns
+// false when the program must not be built or run. Unknown proof
+// obligations never reject (see verifier_proof.go).
+func strictCheckSource(src, file string, stderr io.Writer) bool {
+	prog, err := ParseSource(src, file)
+	if err != nil {
+		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), src))
+		return false
+	}
+	errs, _, _, _, chk := CheckAndCollect(prog, file)
+	if len(errs) > 0 {
+		for _, e := range errs {
+			fmt.Fprintln(stderr, FormatDiagnostic(e, src))
+		}
+		return false
+	}
+	if chk != nil && chk.Verify != nil {
+		lines := chk.Verify.StrictViolations()
+		for _, line := range lines {
+			fmt.Fprintln(stderr, FormatDiagnostic(line, src))
+		}
+		if len(lines) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return cmdRunMode(args, stdin, stdout, stderr, cliMode{})
 }
@@ -318,6 +361,7 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 	check := true
 	jsonFlag := mode.json
 	noFallback := mode.noFallback
+	strict := mode.strict
 	var file, evalCode string
 	hasEval := false
 	var progArgs []string
@@ -348,6 +392,10 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 		}
 		if file == "" && !hasEval && a == "--no-fallback" {
 			noFallback = true
+			continue
+		}
+		if file == "" && !hasEval && (a == "--strict" || a == "--strict-contracts") {
+			strict = true
 			continue
 		}
 		if file == "" && !hasEval && strings.HasPrefix(a, "--backend") {
@@ -385,6 +433,10 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 		}
 		if file == "" && !hasEval && a == "--no-check" {
 			check = false
+			continue
+		}
+		if file == "" && !hasEval && (a == "--strict" || a == "--strict-contracts") {
+			strict = true
 			continue
 		}
 		if file == "" && !hasEval && (a == "-e" || a == "--eval") && i+1 < len(args) {
@@ -432,6 +484,9 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 				return optIOFail(err)
 			}
 			src = string(b)
+		}
+		if strict && !strictCheckSource(src, srcName, stderr) {
+			return 1
 		}
 		dir, err := os.MkdirTemp("", "vanta-run-opt-*")
 		if err != nil {
@@ -491,10 +546,16 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 		backend = "interp"
 	}
 	if hasEval {
+		if strict && !strictCheckSource(evalCode, "<eval>", stderr) {
+			return 1
+		}
 		return runSourceMode(evalCode, "<eval>", fast, check, stdin, stdout, stderr, progArgs, runMode, backend)
 	}
 	if file == "-" {
 		data, _ := io.ReadAll(stdin)
+		if strict && !strictCheckSource(string(data), "<stdin>", stderr) {
+			return 1
+		}
 		return runSourceMode(string(data), "<stdin>", fast, check, stdin, stdout, stderr, progArgs, runMode, backend)
 	}
 	data, err := os.ReadFile(file)
@@ -510,6 +571,9 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 		fmt.Fprintln(stderr, "vanta run:", err)
 		return 1
 	}
+	if strict && !strictCheckSource(string(data), file, stderr) {
+		return 1
+	}
 	return runSourceMode(string(data), file, fast, check, stdin, stdout, stderr, progArgs, runMode, backend)
 }
 
@@ -523,6 +587,7 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 func cmdCheckMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 	verify := false
 	jsonFlag := mode.json
+	strict := mode.strict
 	file := ""
 	for _, a := range args {
 		if a == "--verify" {
@@ -533,14 +598,22 @@ func cmdCheckMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			jsonFlag = true
 			continue
 		}
+		if a == "--strict" || a == "--strict-contracts" {
+			strict = true
+			continue
+		}
 		if file == "" {
 			file = a
 		}
 	}
+	var chk *Checker
 	fail := func(diags []jsonDiagnostic, kind errorKind, rc int, human func()) int {
 		if jsonFlag {
 			rep := newJSONReport("check", false)
 			rep.Diagnostics = diags
+			if chk != nil && chk.Verify != nil {
+				rep.ProofSummary = ProofSummaryJSON(chk.Verify)
+			}
 			if kind != "" {
 				rep.ErrorKind = kind
 			}
@@ -568,13 +641,23 @@ func cmdCheckMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), src))
 		})
 	}
-	errs, _, _, _, chk := CheckAndCollect(prog, file)
+	errs, _, _, _, chk2 := CheckAndCollect(prog, file)
+	chk = chk2
 	if len(errs) > 0 {
 		return fail(diagsFromCheckerErrs(errs, src, file), errKindCompile, exitCompile, func() {
 			for _, e := range errs {
 				fmt.Fprintln(stderr, FormatDiagnostic(e, src))
 			}
 		})
+	}
+	if strict && chk != nil && chk.Verify != nil {
+		if lines := chk.Verify.StrictViolations(); len(lines) > 0 {
+			return fail(diagsFromCheckerErrs(lines, src, file), errKindCompile, exitCompile, func() {
+				for _, v := range lines {
+					fmt.Fprintln(stderr, FormatDiagnostic(v, src))
+				}
+			})
+		}
 	}
 	if verify && chk != nil && chk.Verify != nil && len(chk.Verify.StaticViolations) > 0 {
 		return fail(diagsFromCheckerErrs(chk.Verify.StaticViolations, src, file), errKindCompile, exitCompile, func() {
@@ -584,7 +667,11 @@ func cmdCheckMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 		})
 	}
 	if jsonFlag {
-		writeJSONReport(stderr, newJSONReport("check", true))
+		rep := newJSONReport("check", true)
+		if chk != nil && chk.Verify != nil {
+			rep.ProofSummary = ProofSummaryJSON(chk.Verify)
+		}
+		writeJSONReport(stderr, rep)
 		return exitOK
 	}
 	if verify && chk != nil && chk.Verify != nil {

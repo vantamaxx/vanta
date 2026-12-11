@@ -1452,6 +1452,11 @@ func (g *optCodegen) genStructural(e Expr) *VType {
 	case *ListLit:
 		if len(x.Elems) > 0 {
 			if et := g.typeOf(x.Elems[0]); g.optGenConcrete(et) {
+				for _, el := range x.Elems[1:] {
+					if et2 := g.typeOf(el); et2 != nil && !optConvOK(et2, et) {
+						return listOf(tAny)
+					}
+				}
 				return listOf(et)
 			}
 		}

@@ -1851,6 +1851,15 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 			}
 		}
 	}
+	if ll, ok := e.(*ListLit); ok && len(ll.Elems) > 0 {
+		if first := g.typeOf(ll.Elems[0]); first != nil && first.Kind != "any" && first.Kind != "typevar" {
+			for _, el := range ll.Elems[1:] {
+				if et := g.typeOf(el); et != nil && !optConvOK(et, first) {
+					return listOf(tAny)
+				}
+			}
+		}
+	}
 	if fe, ok := e.(*FieldExpr); ok && fe.Optional {
 		if ot := g.typeOf(fe.Obj); ot != nil && ot.Kind == "none" {
 			if rt := g.types[fe]; rt != nil && rt.Kind == "option" && rt.Elem != nil && rt.Elem.Kind != "any" && rt.Elem.Kind != "typevar" {
@@ -2012,8 +2021,22 @@ func (g *optCodegen) cType(t *VType, span Span) string {
 			return "VVec_i64"
 		}
 	case "list":
-		if t.Elem == nil || t.Elem.Kind == "any" {
+		if t.Elem == nil {
 			g.fail(span, "untyped list<any> is not supported in --opt (push a typed element or annotate list<T>, or use --native)")
+		}
+		if t.Elem.Kind == "any" {
+			if g.opts.Freestanding {
+				g.fail(span, "untyped list<any> is not supported in --freestanding mode")
+			}
+			g.dataInit()
+			ec := "VJson"
+			if name, ok := g.emittedVecs[ec]; ok {
+				return name
+			}
+			name := fmt.Sprintf("VVec_T%d", len(g.emittedVecs)+1)
+			g.emittedVecs[ec] = name
+			fmt.Fprintf(&g.typeDecls, "DEFINE_VVEC(%s, %s)\n", name, ec)
+			return name
 		}
 		switch t.Elem.Kind {
 		case "int":
@@ -2468,11 +2491,14 @@ func (g *optCodegen) zeroC(t *VType, span Span) string {
 }
 
 func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
-	if to == nil || from == nil || to.Kind == "void" || to.Kind == "any" {
+	if to == nil || from == nil || to.Kind == "void" {
 		return code
 	}
 	if c, ok := g.optDataConvert(code, from, to, span); ok {
 		return c
+	}
+	if to.Kind == "any" {
+		return code
 	}
 	if c, ok := g.sysConvert(code, from, to, span); ok {
 		return c
@@ -6440,6 +6466,28 @@ func (g *optCodegen) genExpr(e Expr) string {
 		ct := g.cType(lt, span)
 		if len(ex.Elems) == 0 {
 			return ct + "_new()"
+		}
+		if lt.Elem != nil && lt.Elem.Kind != "any" {
+			mixed := false
+			for _, el := range ex.Elems {
+				if et := g.typeOf(el); et != nil && !optConvOK(et, lt.Elem) {
+					mixed = true
+					break
+				}
+			}
+			if mixed {
+				if g.opts.Freestanding {
+					g.fail(span, "mixed-type list literal is not supported in --freestanding mode")
+				}
+				g.dataInit()
+				jct := g.cType(listOf(tAny), span)
+				tmp := g.temp()
+				g.emit(fmt.Sprintf("    %s %s = %s_new();", jct, tmp, jct))
+				for _, el := range ex.Elems {
+					g.emit(fmt.Sprintf("    %s_push(&%s, %s);", jct, tmp, g.genExprAs(el, tJSON, span)))
+				}
+				return tmp
+			}
 		}
 		tmp := g.temp()
 		g.emit(fmt.Sprintf("    %s %s = %s_new();", ct, tmp, ct))

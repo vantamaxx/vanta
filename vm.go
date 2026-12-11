@@ -639,6 +639,37 @@ func (vm *VM) globalsSnapshot() []Value {
 	return out
 }
 
+// maybeDropTemp runs drop() for a temporary struct value (a call
+// receiver or argument) that has just become unreachable, mirroring
+// the interpreter's end-of-expression temporary drops. Reports whether
+// the drop ran (the caller must then refresh its frame pointers).
+func (vm *VM) maybeDropTemp(sv *VStruct, span Span) bool {
+	proto := vm.program.Methods[sv.Type.Name]["drop"]
+	if proto == nil {
+		return false
+	}
+	vm.droppedMu.Lock()
+	if vm.dropped == nil {
+		vm.dropped = map[*VStruct]bool{}
+	}
+	if vm.dropped[sv] {
+		vm.droppedMu.Unlock()
+		return false
+	}
+	vm.droppedMu.Unlock()
+	if vm.vmReachable(sv, nil, len(vm.frames), -1) {
+		return false
+	}
+	vm.droppedMu.Lock()
+	vm.dropped[sv] = true
+	vm.droppedMu.Unlock()
+	bound := &VBoundMethod{Recv: sv, Name: "drop", VMFn: proto}
+	if _, err := vm.CallValue(bound, nil, span); err != nil {
+		panic(err)
+	}
+	return true
+}
+
 func (vm *VM) vmReachable(sv *VStruct, extraRoots []Value, maxFrame int, topLimit int) bool {
 	for _, g := range vm.globalsSnapshot() {
 		if valueReferences(g, sv) {
@@ -1772,12 +1803,29 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				}
 			}
 			f.IP = ip
-			vm.doCall(argc, vm.spanAtIP(f, ip))
+			callSpan := vm.spanAtIP(f, ip)
+			var argVals []Value
+			if argc > 0 {
+				argVals = make([]Value, argc)
+				for i := 0; i < argc; i++ {
+					argVals[i] = vm.stack[calleeIdx+1+i].toValue()
+				}
+			}
+			vm.doCall(argc, callSpan)
 			f = &vm.frames[len(vm.frames)-1]
 			code = f.Closure.Fn.Chunk.Code
 			consts = f.Closure.Fn.Chunk.constVals
 			slots = f.Slots
 			ip = f.IP
+			for _, av := range argVals {
+				if sv, ok := av.(*VStruct); ok && vm.maybeDropTemp(sv, callSpan) {
+					f = &vm.frames[len(vm.frames)-1]
+					code = f.Closure.Fn.Chunk.Code
+					consts = f.Closure.Fn.Chunk.constVals
+					slots = f.Slots
+					ip = f.IP
+				}
+			}
 		case OpCallMethod:
 			name := consts[int(instr.Arg>>16)].obj.(string)
 			argc := int(instr.Arg & 0xffff)

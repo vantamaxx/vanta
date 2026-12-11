@@ -148,7 +148,7 @@ print(xs[99])
 		t.Logf("typed summary %s (map key order may differ from %s)", rawSum, raw)
 	}
 
-	// Per-obligation JSON: exactly {"status","kind","detail"}.
+	// Per-obligation JSON: {"status","kind","detail","explanation","span"}.
 	viol := findObligation(t, info, ProofKindBounds, ProofStatusViolated, "always >= the length")
 	rawO, err := json.Marshal(ProofObligationJSON(viol))
 	if err != nil {
@@ -158,8 +158,11 @@ print(xs[99])
 	if err := json.Unmarshal(rawO, &om); err != nil {
 		t.Fatal(err)
 	}
-	if len(om) != 3 || om["status"] != ProofStatusViolated || om["kind"] != ProofKindBounds || om["detail"] == "" {
+	if len(om) != 5 || om["status"] != ProofStatusViolated || om["kind"] != ProofKindBounds || om["detail"] == "" {
 		t.Fatalf("obligation JSON %s", rawO)
+	}
+	if exp, ok := om["explanation"].(map[string]any); !ok || exp["kind"] != "interval" {
+		t.Fatalf("obligation JSON missing interval explanation: %s", rawO)
 	}
 	// The struct's own JSON form is the same object (span omitted).
 	rawS, err := json.Marshal(viol)
@@ -170,7 +173,7 @@ print(xs[99])
 	if err := json.Unmarshal(rawS, &sm); err != nil {
 		t.Fatal(err)
 	}
-	if len(sm) != 3 || sm["status"] != ProofStatusViolated || sm["kind"] != ProofKindBounds {
+	if len(sm) != 4 || sm["status"] != ProofStatusViolated || sm["kind"] != ProofKindBounds {
 		t.Fatalf("struct JSON %s", rawS)
 	}
 	if _, ok := sm["span"]; ok {

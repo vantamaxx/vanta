@@ -1615,6 +1615,11 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 		}
 	}
 	if ce, ok := e.(*CallExpr); ok {
+		if ve, isVar := ce.Fn.(*VarExpr); isVar {
+			if v := g.lookupVar(ve.Name); v != nil && v.typ != nil && v.typ.Kind == "fn" && v.typ.Ret != nil && v.typ.Ret.Kind != "any" && v.typ.Ret.Kind != "typevar" {
+				return v.typ.Ret
+			}
+		}
 		if _, isVar := ce.Fn.(*VarExpr); !isVar {
 			if ft := g.typeOf(ce.Fn); ft != nil && ft.Kind == "fn" && ft.Ret != nil {
 				return ft.Ret
@@ -4630,6 +4635,60 @@ func (g *optCodegen) collectCaptures(params []Param, body []Stmt, extraExclude s
 	return envStruct, caps, envTmp
 }
 
+// lamSigOf computes a lambda signature without emitting it (for curried
+// lambdas whose result type is another lambda).
+func (g *optCodegen) lamSigOf(ex *FnExpr) *VType {
+	ft := g.typeOf(ex)
+	var params []*VType
+	for i, prm := range ex.Params {
+		var pt *VType
+		if prm.Type != nil {
+			pt = g.genResolveType(prm.Type)
+		} else if ft != nil && ft.Kind == "fn" && i < len(ft.Params) {
+			pt = ft.Params[i]
+		}
+		if pt == nil || pt.Kind == "any" || pt.Kind == "typevar" {
+			pt = tInt
+		}
+		params = append(params, pt)
+	}
+	var retT *VType
+	if ex.RetType != nil {
+		retT = g.genResolveType(ex.RetType)
+	} else {
+		savedScopes := g.scopes
+		g.scopes = append(append([]map[string]*optVar{}, savedScopes...), map[string]*optVar{})
+		for i, prm := range ex.Params {
+			g.scopes[len(g.scopes)-1][prm.Name] = &optVar{cName: cIdent(prm.Name), typ: params[i]}
+		}
+		retT = g.inferRetType(ex.Body)
+		if (retT == nil || retT.Kind == "any" || (retT.Kind == "fn" && fnSigHasAny(retT))) && len(ex.Body) == 1 {
+			var innerE Expr
+			switch st := ex.Body[0].(type) {
+			case *ExprStmt:
+				innerE = st.Expr
+			case *ReturnStmt:
+				innerE = st.Value
+			}
+			if inner, ok := innerE.(*FnExpr); ok {
+				retT = g.lamSigOf(inner)
+			}
+		}
+		g.scopes = savedScopes
+	}
+	if (retT == nil || retT.Kind == "any" || (retT.Kind == "fn" && fnSigHasAny(retT))) && len(ex.Body) == 1 {
+		if es, ok := ex.Body[0].(*ExprStmt); ok {
+			if inner, ok := es.Expr.(*FnExpr); ok {
+				retT = g.lamSigOf(inner)
+			}
+		}
+	}
+	if retT == nil || retT.Kind == "any" {
+		retT = tVoid
+	}
+	return fnType(params, retT)
+}
+
 func (g *optCodegen) genLambda(ex *FnExpr, span Span) string {
 	g.lamSeq++
 	cName := fmt.Sprintf("v_lam_%d", g.lamSeq)
@@ -4677,6 +4736,18 @@ func (g *optCodegen) genLambda(ex *FnExpr, span Span) string {
 		retT = ft.Ret
 	} else {
 		retT = g.inferRetType(ex.Body)
+	}
+	if (retT == nil || retT.Kind == "any" || (retT.Kind == "fn" && fnSigHasAny(retT))) && len(ex.Body) == 1 {
+		var innerE Expr
+		switch st := ex.Body[0].(type) {
+		case *ExprStmt:
+			innerE = st.Expr
+		case *ReturnStmt:
+			innerE = st.Value
+		}
+		if inner, ok := innerE.(*FnExpr); ok {
+			retT = g.lamSigOf(inner)
+		}
 	}
 	if retT == nil || retT.Kind == "any" {
 		retT = tVoid
@@ -5024,6 +5095,9 @@ func (g *optCodegen) genStmt(st Stmt) {
 			vt = g.typeOf(d.Value)
 		} else {
 			vt = tInt
+		}
+		if fe, ok := d.Value.(*FnExpr); ok && (vt == nil || vt.Kind != "fn" || fnSigHasAny(vt)) {
+			vt = g.lamSigOf(fe)
 		}
 		if vt != nil && (vt.Kind == "any" || (vt.Kind == "set" && (vt.Elem == nil || vt.Elem.Kind == "any"))) {
 			isSetCtor := false
@@ -6515,6 +6589,8 @@ func (g *optCodegen) eqExpr(lc, rc string, t *VType, span Span) string {
 		return "(" + lc + " == " + rc + ")"
 	case "string":
 		return "v_str_eq(" + lc + ", " + rc + ")"
+	case "json":
+		return "vj_eq(" + lc + ", " + rc + ")"
 	case "enum":
 		return fmt.Sprintf("v_eq_E_%s(%s, %s)", t.Name, lc, rc)
 	case "tuple":

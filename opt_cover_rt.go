@@ -29,7 +29,7 @@ static VRT_COV_TLS FILE* vrt_out_redirect = NULL;
 static void vrt_conv_fail(const char* s, int64_t n, const char* to);
 // Source position ("file:line:col") of the statement being executed, for
 // the message of an uncaught error.
-static VRT_COV_TLS const char* vrt_pos = NULL;
+static VRT_COV_TLS volatile const char* vrt_pos = NULL;
 static void vrt_report_uncaught(const char* data, int64_t len, const char* kind);
 static void vrt_print_str_q_uni(const char* s, int64_t n);
 `

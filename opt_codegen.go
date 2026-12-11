@@ -47,6 +47,8 @@ const optRuntimeHeader = `#if defined(__APPLE__)
 #include <unistd.h>
 #include <setjmp.h>
 #include <errno.h>
+#include <signal.h>
+#include <sys/mman.h>
 
 // One print statement writes its whole line at once when fibers run in parallel.
 #ifdef VRT_FIBERS
@@ -280,6 +282,7 @@ typedef struct VChunk {
     struct VChunk* next;
     size_t cap;
     size_t used;
+    size_t total;
     char data[];
 } VChunk;
 
@@ -294,16 +297,73 @@ static _Thread_local VArena v_str_arena = {NULL, false}; // one arena per worker
 static VArena v_str_arena = {NULL, false};
 #endif
 
+// Freed arena chunks stay mapped but PROT_NONE: a read of freed arena
+// memory faults, and the SIGSEGV handler below reports it as the
+// interpreter's "use after arena free" error instead of crashing.
+static struct { uintptr_t lo, hi; } vrt_freed_ranges[8192];
+static int vrt_freed_count = 0;
+static void vrt_segv_handler(int sig, siginfo_t* info, void* uctx) {
+    (void)sig; (void)uctx;
+    uintptr_t addr = (uintptr_t)info->si_addr;
+    for (int i = 0; i < vrt_freed_count; i++) {
+        if (addr >= vrt_freed_ranges[i].lo && addr < vrt_freed_ranges[i].hi) {
+            char buf[1024];
+            const char* pos = vrt_pos;
+            int n;
+            if (pos && pos[0]) {
+                n = snprintf(buf, sizeof(buf), "%s: use after arena free\n", pos);
+            } else {
+                n = snprintf(buf, sizeof(buf), "use after arena free\n");
+            }
+            if (n > 0) { ssize_t w = write(2, buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1); (void)w; }
+            _exit(1);
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+    _exit(139);
+}
+static inline void vrt_check_alive(void* p, const char* pos) {
+    if (!vrt_freed_count) return;
+    uintptr_t a = (uintptr_t)p;
+    for (int i = 0; i < vrt_freed_count; i++) {
+        if (a >= vrt_freed_ranges[i].lo && a < vrt_freed_ranges[i].hi) {
+            char buf[1024];
+            int n = snprintf(buf, sizeof(buf), "%s: use after arena free\n", pos);
+            if (n > 0) { ssize_t w = write(2, buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1); (void)w; }
+            _exit(1);
+        }
+    }
+}
+static void vrt_install_segv(void) {
+    static int once = 0;
+    if (once) return;
+    once = 1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = vrt_segv_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL);
+#ifdef SIGBUS
+    sigaction(SIGBUS, &sa, NULL);
+#endif
+}
+
 static inline void* v_arena_alloc_raw(VArena* a, size_t n) {
-    if (a->freed) vrt_rt_error("use of freed arena");
+    if (a->freed) vrt_rt_error("allocation from freed arena");
     size_t align_n = (n + 7u) & ~7u;
     if (!a->cur || a->cur->used + align_n > a->cur->cap) {
         size_t cap = align_n > (4u * 1024u * 1024u) ? align_n : (4u * 1024u * 1024u);
-        VChunk* ch = (VChunk*)malloc(sizeof(VChunk) + cap);
-        if (!ch) vrt_die("out of memory");
+        size_t total = sizeof(VChunk) + cap;
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps <= 0) ps = 4096;
+        total = (total + (size_t)ps - 1) & ~((size_t)ps - 1);
+        VChunk* ch = (VChunk*)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ch == MAP_FAILED) vrt_die("out of memory");
         ch->next = a->cur;
         ch->cap = cap;
         ch->used = 0;
+        ch->total = total;
         a->cur = ch;
     }
     void* p = a->cur->data + a->cur->used;
@@ -312,6 +372,7 @@ static inline void* v_arena_alloc_raw(VArena* a, size_t n) {
 }
 
 static inline VArena* v_arena_new(void) {
+    vrt_install_segv();
     VArena* a = (VArena*)calloc(1, sizeof(VArena));
     return a;
 }
@@ -321,7 +382,12 @@ static inline void v_arena_free(VArena* a) {
     VChunk* c = a->cur;
     while (c) {
         VChunk* nx = c->next;
-        free(c);
+        if (vrt_freed_count < 8192) {
+            vrt_freed_ranges[vrt_freed_count].lo = (uintptr_t)c;
+            vrt_freed_ranges[vrt_freed_count].hi = (uintptr_t)c + c->total;
+            vrt_freed_count++;
+        }
+        mprotect(c, c->total, PROT_NONE);
         c = nx;
     }
     a->cur = NULL;
@@ -854,7 +920,7 @@ typedef struct {
 } VRawBuf;
 
 static inline void v_check_raw_arena(VRawBuf b) {
-    if (b.arena && b.arena->freed) vrt_rt_error("use of arena value after free");
+    if (b.arena && b.arena->freed) vrt_rt_error("use after arena free");
 }
 static inline VRawBuf v_raw_alloc(int64_t n) {
     if (n < 0) n = 0;
@@ -2210,6 +2276,26 @@ func optConvOK(from, to *VType) bool {
 	}
 	num := func(k string) bool { return k == "int" || k == "float" }
 	return num(from.Kind) && num(to.Kind)
+}
+
+// arenaAllocParts recognizes `arena.alloc(x)` (non-rawbuf): the call and
+// its field expression, or nil.
+func (g *optCodegen) arenaAllocParts(e Expr) (*CallExpr, *FieldExpr) {
+	ce, ok := e.(*CallExpr)
+	if !ok || len(ce.Args) != 1 {
+		return nil, nil
+	}
+	fe, ok := ce.Fn.(*FieldExpr)
+	if !ok || fe.Name != "alloc" {
+		return nil, nil
+	}
+	if ot := g.typeOf(fe.Obj); ot == nil || ot.Kind != "arena" {
+		return nil, nil
+	}
+	if at := g.typeOf(ce.Args[0]); at != nil && at.Kind == "rawbuf" {
+		return nil, nil
+	}
+	return ce, fe
 }
 
 // optAddrPlace reports whether e is a variable, field or list-element path
@@ -4842,14 +4928,37 @@ func (g *optCodegen) genStmt(st Stmt) {
 		if optShadows(g.scopes, d.Name) {
 			cn = g.temp() + "_" + d.Name
 		}
-		var initCode string
-		if d.Value != nil {
-			initCode = g.genExprAs(d.Value, vt, span)
-			g.markMoved(d.Value)
-		} else {
-			initCode = g.zeroC(vt, span)
+		// An arena-allocated initialization stays arena-backed (boxed
+		// pointer into the chunk) so reads after free fault like the
+		// interpreter's use-after-free error.
+		var allocCall *CallExpr
+		if !g.opts.Freestanding && d.Value != nil {
+			if ce, _ := g.arenaAllocParts(d.Value); ce != nil {
+				allocCall = ce
+			}
 		}
-		if g.boxLocals[d.Name] {
+		var initCode string
+		if allocCall == nil {
+			if d.Value != nil {
+				initCode = g.genExprAs(d.Value, vt, span)
+				g.markMoved(d.Value)
+			} else {
+				initCode = g.zeroC(vt, span)
+			}
+		}
+		if allocCall != nil {
+			fe := allocCall.Fn.(*FieldExpr)
+			arc := g.genExpr(fe.Obj)
+			if !optPure(fe.Obj) {
+				atmp := g.temp()
+				g.emit(fmt.Sprintf("    VArena* %s = %s;", atmp, arc))
+				arc = atmp
+			}
+			g.emit(fmt.Sprintf("    %s* %s = (%s*)v_arena_alloc_raw(%s, sizeof(%s));", ct, cn, ct, arc, ct))
+			g.emit(fmt.Sprintf("    *%s = %s;", cn, g.genExprAs(allocCall.Args[0], vt, span)))
+			g.markMoved(d.Value)
+			g.defineVar(d.Name, &optVar{cName: cn, typ: vt, boxed: true})
+		} else if g.boxLocals[d.Name] {
 			if g.opts.Freestanding {
 				g.fail(span, "boxed closure captures are not supported in --freestanding mode")
 			}
@@ -6317,6 +6426,9 @@ func (g *optCodegen) genExpr(e Expr) string {
 		}
 		code := v.cName
 		if v.boxed {
+			if !g.opts.Freestanding {
+				g.emit(fmt.Sprintf("    vrt_check_alive(%s, %s);", v.cName, cQuote(ex.GetSpan().String())))
+			}
 			code = fmt.Sprintf("(*(%s))", v.cName)
 		}
 		if nc, ok := g.optNarrowedVar(ex, v, code); ok {
@@ -6388,6 +6500,11 @@ func (g *optCodegen) genExpr(e Expr) string {
 		g.genAssign(ex)
 		return g.genExpr(ex.Target)
 	case *IndexExpr:
+		if ve, ok := ex.Obj.(*VarExpr); ok && !g.opts.Freestanding {
+			if v := g.lookupVar(ve.Name); v != nil && v.boxed {
+				g.emit(fmt.Sprintf("    vrt_check_alive(%s, %s);", v.cName, cQuote(ex.GetSpan().String())))
+			}
+		}
 		ot := g.typeOf(ex.Obj)
 		oc := g.genExpr(ex.Obj)
 		if ot.Kind == "ref" {
@@ -6818,6 +6935,13 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 		vi := enumVariantIndex(info, ex.Name)
 		return fmt.Sprintf("(E_%s){.tag = %d}", rt.Name, vi)
 	}
+	if ve, ok := ex.Obj.(*VarExpr); ok && !g.opts.Freestanding {
+		if v := g.lookupVar(ve.Name); v != nil && v.boxed {
+			// Attribute a possible arena fault to this field access
+			// (the interpreter reports the field's span).
+			g.emit(fmt.Sprintf("    vrt_check_alive(%s, %s);", v.cName, cQuote(ex.GetSpan().String())))
+		}
+	}
 	oc := g.genExpr(ex.Obj)
 	if rt.Kind == "ref" {
 		oc = "(*(" + oc + "))"
@@ -7173,13 +7297,28 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 					g.emit(fmt.Sprintf("    VRawBuf %s = %s; %s.arena = %s;", tmp, ac, tmp, rc))
 					return tmp
 				}
-				return ac
+				if g.opts.Freestanding {
+					return ac
+				}
+				// Copy the value into the arena so later reads fault
+				// (reported as "use after arena free") once freed.
+				ct := g.cType(at, span)
+				tmp := g.temp()
+				g.emit(fmt.Sprintf("    %s* %s = (%s*)v_arena_alloc_raw(%s, sizeof(%s));", ct, tmp, ct, rc, ct))
+				g.emit(fmt.Sprintf("    *%s = %s;", tmp, ac))
+				return "(*" + tmp + ")"
 			}
 		}
 		if rt.Kind == "rawbuf" {
 			rc := g.genExpr(fe.Obj)
 			switch fe.Name {
 			case "len":
+				if !optPure(fe.Obj) {
+					tmp := g.temp()
+					g.emit(fmt.Sprintf("    VRawBuf %s = %s;", tmp, rc))
+					rc = tmp
+				}
+				g.emit(fmt.Sprintf("    v_check_raw_arena(%s);", rc))
 				return fmt.Sprintf("(%s.len)", rc)
 			case "u16_at":
 				return fmt.Sprintf("v_raw_u16_at(%s, %s)", rc, g.genExpr(ex.Args[0]))

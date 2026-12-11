@@ -96,6 +96,13 @@ func (g *optCodegen) covHoistGlobals(prog []Stmt) {
 		cn := "vg_" + d.Name
 		cov.hoisted[d] = true
 		cov.globals[d.Name] = true
+		if ce, _ := g.arenaAllocParts(d.Value); ce != nil {
+			// Arena-backed global: a pointer into an arena chunk, so
+			// reads after free fault like the interpreter's error.
+			fmt.Fprintf(&g.globals, "static %s* %s;\n", ct, cn)
+			g.defineVar(d.Name, &optVar{cName: cn, typ: vt, boxed: true})
+			continue
+		}
 		fmt.Fprintf(&g.globals, "static %s %s;\n", ct, cn)
 		g.defineVar(d.Name, &optVar{cName: cn, typ: vt})
 	}
@@ -124,6 +131,19 @@ func (g *optCodegen) covGlobalLet(d *LetStmt, span Span) bool {
 	v := g.scopes[0][d.Name]
 	if v == nil {
 		return false
+	}
+	if ce, fe := g.arenaAllocParts(d.Value); ce != nil && v.boxed {
+		arc := g.genExpr(fe.Obj)
+		if !optPure(fe.Obj) {
+			atmp := g.temp()
+			g.emit(fmt.Sprintf("    VArena* %s = %s;", atmp, arc))
+			arc = atmp
+		}
+		ct := g.cType(v.typ, span)
+		g.emit(fmt.Sprintf("    %s = (%s*)v_arena_alloc_raw(%s, sizeof(%s));", v.cName, ct, arc, ct))
+		g.emit(fmt.Sprintf("    *%s = %s;", v.cName, g.genExprAs(ce.Args[0], v.typ, span)))
+		g.markMoved(d.Value)
+		return true
 	}
 	var initCode string
 	if d.Value != nil {

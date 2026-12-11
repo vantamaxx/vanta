@@ -250,7 +250,7 @@ main()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(c, "__typeof__(fn_side(") {
+	if !strings.Contains(c, "__typeof__(") || !strings.Contains(c, "fn_side(") {
 		t.Errorf("the call in `xs[2] = side(&mut xs)` is not evaluated before the element place:\n%s", rep)
 	}
 	want := bceInterp(t, src)

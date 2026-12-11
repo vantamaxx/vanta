@@ -2329,7 +2329,11 @@ func (g *optCodegen) cType(t *VType, span Span) string {
 			kt = tString
 		}
 		if vt == nil || vt.Kind == "any" {
-			vt = tInt
+			if g.opts.Freestanding {
+				g.fail(span, "untyped map values are not supported in --freestanding mode")
+			}
+			g.dataInit()
+			vt = tJSON
 		}
 		kc := g.cType(kt, span)
 		vc := g.cType(vt, span)
@@ -2604,6 +2608,18 @@ func (g *optCodegen) optAddrPlace(e Expr) bool {
 	return false
 }
 
+// mapKeyType is the C key type of map type mt: untyped maps are
+// string-keyed in C (keys convert through their printed form).
+func (g *optCodegen) mapKeyType(mt *VType) *VType {
+	if mt != nil && mt.Key != nil && mt.Key.Kind == "any" {
+		return tString
+	}
+	if mt == nil {
+		return tString
+	}
+	return mt.Key
+}
+
 // optMapOf returns the map type of e (looking through a reference), or nil.
 func (g *optCodegen) optMapOf(e Expr) *VType {
 	t := g.typeOf(e)
@@ -2801,6 +2817,16 @@ func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
 	}
 	if from.Kind == "int" && to.Kind == "float" {
 		return "((double)(" + code + "))"
+	}
+	if to.Kind == "string" && (from.Kind == "int" || from.Kind == "float" || from.Kind == "bool") {
+		switch from.Kind {
+		case "int":
+			return "v_i64_str(" + code + ")"
+		case "float":
+			return "v_f64_str(" + code + ")"
+		default:
+			return "v_bool_str(" + code + ")"
+		}
 	}
 	if c, ok := g.optLiftConv(code, from, to, span); ok {
 		return c
@@ -6869,7 +6895,7 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 			if g.typeOf(tgt.Obj).Kind == "ref" {
 				mapPtr = g.genExpr(tgt.Obj)
 			}
-			kc := g.convertC(ic, g.typeOf(tgt.Index), ot.Key, span)
+			kc := g.convertC(ic, g.typeOf(tgt.Index), g.mapKeyType(ot), span)
 			if ae.Op == "=" {
 				vc := g.genExprAs(ae.Value, ot.Val, span)
 				g.emit(fmt.Sprintf("    %s_set(%s, %s, %s);", mc, mapPtr, kc, vc))
@@ -6899,7 +6925,7 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 	case *FieldExpr:
 		if ve, ok := tgt.Obj.(*VarExpr); ok && !g.opts.Freestanding {
 			if v := g.lookupVar(ve.Name); v != nil && v.boxed {
-				g.emit(fmt.Sprintf("    vrt_check_alive(%s, %s);", v.cName, cQuote(tgt.GetSpan().String())))
+				g.emit(fmt.Sprintf("    vrt_check_alive(%s, %s);", v.cName, cQuote(ae.GetSpan().String())))
 			}
 		}
 		if ie, isIdx := tgt.Obj.(*IndexExpr); isIdx {
@@ -6916,7 +6942,7 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 				}
 				kt := g.temp()
 				et := g.temp()
-				g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(mt.Key, span), kt, g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), mt.Key, span)))
+				g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(g.mapKeyType(mt), span), kt, g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), g.mapKeyType(mt), span)))
 				g.emit(fmt.Sprintf("    %s %s = %s_get_checked(%s, %s);", g.cType(mt.Val, span), et, mc, mapVal, kt))
 				place := fmt.Sprintf("%s.%s", et, cIdent(tgt.Name))
 				if ae.Op == "=" {
@@ -7146,9 +7172,9 @@ func (g *optCodegen) genCond(e Expr) string {
 		if g.typeOf(ie.Obj).Kind == "ref" {
 			oc = "(*(" + oc + "))"
 		}
-		kc := g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), mt.Key, span)
+		kc := g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), g.mapKeyType(mt), span)
 		mTmp, kTmp := g.temp(), g.temp()
-		g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s;", mc, mTmp, oc, g.cType(mt.Key, span), kTmp, kc))
+		g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s;", mc, mTmp, oc, g.cType(g.mapKeyType(mt), span), kTmp, kc))
 		hasExpr := fmt.Sprintf("%s_has(%s, %s)", mc, mTmp, kTmp)
 		if mt.Val != nil && mt.Val.Kind == "bool" {
 			return fmt.Sprintf("(%s && %s_get(%s, %s, false))", hasExpr, mc, mTmp, kTmp)
@@ -7323,7 +7349,7 @@ func (g *optCodegen) genExpr(e Expr) string {
 		tmp := g.temp()
 		g.emit(fmt.Sprintf("    %s %s = %s_new();", mc, tmp, mc))
 		for i := range ex.Keys {
-			kc := g.convertC(g.genExpr(ex.Keys[i]), g.typeOf(ex.Keys[i]), mt.Key, span)
+			kc := g.convertC(g.genExpr(ex.Keys[i]), g.typeOf(ex.Keys[i]), g.mapKeyType(mt), span)
 			vc := g.convertC(g.genExpr(ex.Values[i]), g.typeOf(ex.Values[i]), mt.Val, span)
 			g.emit(fmt.Sprintf("    %s_set(&%s, %s, %s);", mc, tmp, kc, vc))
 		}
@@ -7433,7 +7459,7 @@ func (g *optCodegen) genExpr(e Expr) string {
 		}
 		if ot.Kind == "map" {
 			mc := g.cType(ot, span)
-			kc := g.convertC(ic, g.typeOf(ex.Index), ot.Key, span)
+			kc := g.convertC(ic, g.typeOf(ex.Index), g.mapKeyType(ot), span)
 			if ot.Val != nil && ot.Val.Kind == "option" {
 				return fmt.Sprintf("%s_get(%s, %s, %s)", mc, oc, kc, g.zeroC(ot.Val, span))
 			}
@@ -7641,10 +7667,10 @@ func (g *optCodegen) genExprAs(e Expr, want *VType, span Span) string {
 				if g.typeOf(ie.Obj).Kind == "ref" {
 					oc = "(*(" + oc + "))"
 				}
-				kc := g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), mt.Key, span)
+				kc := g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), g.mapKeyType(mt), span)
 				mTmp, kTmp, rTmp := g.temp(), g.temp(), g.temp()
 				optC := g.cType(want, span)
-				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s; %s %s = {.some = false};", mc, mTmp, oc, g.cType(mt.Key, span), kTmp, kc, optC, rTmp))
+				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s; %s %s = {.some = false};", mc, mTmp, oc, g.cType(g.mapKeyType(mt), span), kTmp, kc, optC, rTmp))
 				g.emit(fmt.Sprintf("    if (%s_has(%s, %s)) { %s.some = true; %s.val = %s; }", mc, mTmp, kTmp, rTmp, rTmp, g.convertC(fmt.Sprintf("%s_get(%s, %s, %s)", mc, mTmp, kTmp, g.zeroC(mt.Val, span)), mt.Val, want.Elem, span)))
 				return rTmp
 			}
@@ -7727,9 +7753,9 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 				if g.typeOf(ie.Obj).Kind == "ref" {
 					oc = "(*(" + oc + "))"
 				}
-				kc := g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), mt.Key, span)
+				kc := g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), g.mapKeyType(mt), span)
 				mTmp, kTmp := g.temp(), g.temp()
-				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s;", mc, mTmp, oc, g.cType(mt.Key, span), kTmp, kc))
+				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s;", mc, mTmp, oc, g.cType(g.mapKeyType(mt), span), kTmp, kc))
 				isNone := fmt.Sprintf("(!%s_has(%s, %s))", mc, mTmp, kTmp)
 				if mt.Val != nil && mt.Val.Kind == "option" {
 					isNone = fmt.Sprintf("(!%s_has(%s, %s) || !%s_get(%s, %s, %s).some)", mc, mTmp, kTmp, mc, mTmp, kTmp, g.zeroC(mt.Val, span))
@@ -7793,8 +7819,8 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 			if mt.Kind == "map" {
 				mc := g.cType(mt, span)
 				mTmp, kTmp := g.temp(), g.temp()
-				kc := g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), mt.Key, span)
-				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s;", mc, mTmp, moc, g.cType(mt.Key, span), kTmp, kc))
+				kc := g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), g.mapKeyType(mt), span)
+				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s;", mc, mTmp, moc, g.cType(g.mapKeyType(mt), span), kTmp, kc))
 				if mt.Val != nil && mt.Val.Kind == "option" {
 					// map<K, V?>: the default also applies to a stored none
 					oTmp := g.temp()
@@ -8140,7 +8166,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 							mapPtr = g.genExpr(ie.Obj)
 						}
 						kTmp, tmp := g.temp(), g.temp()
-						g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(mt.Key, span), kTmp, g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), mt.Key, span)))
+						g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(g.mapKeyType(mt), span), kTmp, g.convertC(g.genExpr(ie.Index), g.typeOf(ie.Index), g.mapKeyType(mt), span)))
 						g.emit(fmt.Sprintf("    S_%s %s = %s_get(*(%s), %s, (S_%s){0});", rt.Name, tmp, g.cType(mt, span), mapPtr, kTmp, rt.Name))
 						args[0] = "&" + tmp
 						setBack = fmt.Sprintf("    %s_set(%s, %s, %s);", g.cType(mt, span), mapPtr, kTmp, tmp)
@@ -8290,18 +8316,18 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			case "len":
 				return fmt.Sprintf("(%s.len)", recvVal())
 			case "has", "contains":
-				kc := g.convertC(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]), rt.Key, span)
+				kc := g.convertC(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]), g.mapKeyType(rt), span)
 				return fmt.Sprintf("%s_has(%s, %s)", mc, recvVal(), kc)
 			case "get":
 				// m.get(k) is an Option: some(v) when present, none otherwise.
-				kc := g.convertC(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]), rt.Key, span)
+				kc := g.convertC(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]), g.mapKeyType(rt), span)
 				optC := g.cType(optionOf(rt.Val), span)
 				mTmp, kTmp, rTmp := g.temp(), g.temp(), g.temp()
 				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s; %s %s = {.some = false};", mc, mTmp, recvVal(), g.cType(rt.Key, span), kTmp, kc, optC, rTmp))
 				g.emit(fmt.Sprintf("    if (%s_has(%s, %s)) { %s.some = true; %s.val = %s_get(%s, %s, %s); }", mc, mTmp, kTmp, rTmp, rTmp, mc, mTmp, kTmp, g.zeroC(rt.Val, span)))
 				return rTmp
 			case "delete", "remove":
-				kc := g.convertC(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]), rt.Key, span)
+				kc := g.convertC(g.genExpr(ex.Args[0]), g.typeOf(ex.Args[0]), g.mapKeyType(rt), span)
 				return fmt.Sprintf("%s_del(%s, %s)", mc, recvPtr(), kc)
 			case "keys":
 				outT := listOf(rt.Key)
@@ -9352,7 +9378,10 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 			kt = tString
 		}
 		if vt == nil || vt.Kind == "any" {
-			vt = tInt
+			if !g.opts.Freestanding {
+				g.dataInit()
+			}
+			vt = tJSON
 		}
 		mc := g.cType(t, span)
 		tmp, ord, idx := g.temp(), g.temp(), g.temp()

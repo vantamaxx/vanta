@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -117,11 +118,11 @@ const (
 const usageText = `Vanta — Python-simple. Rust-safe. Go-fast.
 
 Usage:
-  vanta run [--fast|--interp|--opt] [--no-check] (<file.vanta> | -e <code>) [args...]
+  vanta run [--fast|--interp|--opt] [--no-check] [--json] (<file.vanta> | -e <code>) [args...]
   vanta -e <code>             evaluate inline Vanta code
   vanta repl                  interactive interpreter (default with no args)
-  vanta check <file.vanta>    parse + type/borrow/ownership/arena check
-  vanta build [--opt|--native|--bytecode] [--debug|--lib|--freestanding] <file.vanta> -o <out>
+  vanta check [--verify] [--json] <file.vanta>    parse + type/borrow/ownership/arena check
+  vanta build [--opt|--native|--bytecode|--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--debug|--lib|--freestanding] <file.vanta> -o <out]
                               (default: tries --opt, then --native, then bytecode)
   vanta profile [--trace out.json] <file.vanta>   profile function hotspots (+ Chrome Trace)
   vanta debug <file.vanta>    interactive source-level step debugger
@@ -138,7 +139,7 @@ Usage:
   vanta publish [--registry]  publish current package (vanta.toml) to registry
   vanta registry serve        run a self-hosted HTTP package registry server
   vanta doc [-o out.md] [files...]  generate Markdown docs from /// comments
-  vanta test [--interp|--native|--opt] [path...]  run *_test.vt test_* functions
+  vanta test [--interp|--native|--opt] [--json] [path...]  run *_test.vt test_* functions
   vanta completion <bash|zsh|fish>  generate shell completion scripts
   vanta version [--verbose]
 
@@ -198,20 +199,80 @@ func fileDirOf(path string) string {
 
 // runSource parses, (optionally checks), and executes source. Returns exit code.
 func runSource(src, file string, fast bool, check bool, stdin io.Reader, stdout, stderr io.Writer, progArgs []string) int {
+	return runSourceMode(src, file, fast, check, stdin, stdout, stderr, progArgs, cliMode{}, "")
+}
+
+// runSourceMode is runSource with --json support. In JSON mode compile
+// failures emit one diagnostics document on stderr; execution keeps the
+// program's stdout untouched, captures its stderr, and reports a
+// runtime failure as a VANTA070 diagnostic (a program-requested exit
+// code still passes through as the process code).
+func runSourceMode(src, file string, fast bool, check bool, stdin io.Reader, stdout, stderr io.Writer, progArgs []string, mode cliMode, backend string) int {
+	if backend == "" {
+		if fast {
+			backend = "vm"
+		} else {
+			backend = "interp"
+		}
+	}
 	prog, err := ParseSource(src, file)
 	if err != nil {
+		if mode.json {
+			rep := newJSONReport("run", false)
+			rep.Backend = backend
+			rep.ErrorKind = errKindCompile
+			rep.Diagnostics = []jsonDiagnostic{makeJSONDiag(err.Error(), src, file, "VANTA030")}
+			writeJSONReport(stderr, rep)
+			return exitCompile
+		}
 		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), src))
 		return 1
 	}
 	if check {
 		if errs := CheckProgram(prog, file); len(errs) > 0 {
+			if mode.json {
+				rep := newJSONReport("run", false)
+				rep.Backend = backend
+				rep.ErrorKind = errKindCompile
+				rep.Diagnostics = diagsFromCheckerErrs(errs, src, file)
+				writeJSONReport(stderr, rep)
+				return exitCompile
+			}
 			for _, e := range errs {
 				fmt.Fprintln(stderr, FormatDiagnostic(e, src))
 			}
 			return 1
 		}
 	}
-	return execProgram(prog, file, fast, stdin, stdout, stderr, progArgs)
+	if !mode.json {
+		return execProgram(prog, file, fast, stdin, stdout, stderr, progArgs)
+	}
+	var capBuf bytes.Buffer
+	rc := execProgram(prog, file, fast, stdin, stdout, &capBuf, progArgs)
+	captured := capBuf.String()
+	if rc == 0 {
+		io.WriteString(stderr, captured)
+		rep := newJSONReport("run", true)
+		rep.Backend = backend
+		writeJSONReport(stderr, rep)
+		return exitOK
+	}
+	msg := strings.TrimSpace(captured)
+	if msg == "" {
+		msg = fmt.Sprintf("program exited with code %d", rc)
+	}
+	firstLine := msg
+	if idx := strings.IndexByte(firstLine, '\n'); idx >= 0 {
+		firstLine = firstLine[:idx]
+	}
+	d := makeJSONDiag(firstLine, src, file, "VANTA070")
+	d.Message = msg
+	rep := newJSONReport("run", false)
+	rep.Backend = backend
+	rep.ErrorKind = errKindRuntime
+	rep.Diagnostics = []jsonDiagnostic{d}
+	writeJSONReport(stderr, rep)
+	return rc
 }
 
 func execProgram(prog []Stmt, file string, fast bool, stdin io.Reader, stdout, stderr io.Writer, progArgs []string) int {
@@ -242,13 +303,35 @@ func execProgram(prog []Stmt, file string, fast bool, stdin io.Reader, stdout, s
 func isVMUnsupported(ve *VantaError) bool { return strings.HasPrefix(ve.Msg, "spawn") }
 
 func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return cmdRunMode(args, stdin, stdout, stderr, cliMode{})
+}
+
+// cmdRunMode is cmdRun with --json/--backend/--no-fallback support.
+// --backend accepts opt|vm|interp (bytecode is an alias for vm);
+// --no-fallback is accepted for symmetry with build (run never falls
+// back: --opt compiles or fails). Opt compile failures map to exit
+// codes 1/3/4 by error kind; a compiled program's own exit code passes
+// through unchanged.
+func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode cliMode) int {
 	fast := true
 	opt := false
 	check := true
+	jsonFlag := mode.json
+	noFallback := mode.noFallback
 	var file, evalCode string
 	hasEval := false
 	var progArgs []string
 	optsDone := false // a `--` before the file ends option parsing
+	runUsage := func(msg string) int {
+		if jsonFlag {
+			rep := newJSONReport("run", false)
+			rep.Diagnostics = []jsonDiagnostic{usageDiag(msg)}
+			writeJSONReport(stderr, rep)
+			return exitUsage
+		}
+		fmt.Fprintf(stderr, "%s\n\n%s", msg, usageText)
+		return exitUsage
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if file == "" && !hasEval && !optsDone && a == "--" {
@@ -257,6 +340,35 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		if file == "" && !hasEval && optsDone {
 			file = a
+			continue
+		}
+		if file == "" && !hasEval && a == "--json" {
+			jsonFlag = true
+			continue
+		}
+		if file == "" && !hasEval && a == "--no-fallback" {
+			noFallback = true
+			continue
+		}
+		if file == "" && !hasEval && strings.HasPrefix(a, "--backend") {
+			v, next, isBackend := backendFlagValue(args, i)
+			if !isBackend {
+				return runUsage("vanta run: --backend requires a value (opt|vm|interp)")
+			}
+			if !validBackend(v, "opt", "vm", "interp", "bytecode") {
+				return runUsage(fmt.Sprintf("vanta run: invalid --backend %q (want opt|vm|interp)", v))
+			}
+			switch v {
+			case "opt":
+				opt = true
+			case "bytecode", "vm":
+				opt = false
+				fast = true
+			case "interp":
+				opt = false
+				fast = false
+			}
+			i = next - 1
 			continue
 		}
 		if file == "" && !hasEval && a == "--fast" {
@@ -287,14 +399,27 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		progArgs = append(progArgs, a)
 	}
+	_ = noFallback // run has no fallback chain to disable (see doc comment)
 	progArgs = stripLeadingSeparator(progArgs)
 	if file == "" && !hasEval {
-		fmt.Fprint(stderr, "vanta run: missing file\n\n"+usageText)
-		return 2
+		return runUsage("vanta run: missing file")
 	}
+	runMode := cliMode{json: jsonFlag, noFallback: noFallback}
 	if opt {
 		var src string
 		srcName := file
+		optIOFail := func(err error) int {
+			if jsonFlag {
+				rep := newJSONReport("run", false)
+				rep.Backend = "opt"
+				rep.ErrorKind = errKindCompile
+				rep.Diagnostics = []jsonDiagnostic{ioDiag(err.Error())}
+				writeJSONReport(stderr, rep)
+				return exitCompile
+			}
+			fmt.Fprintln(stderr, "vanta run --opt:", err)
+			return 1
+		}
 		if hasEval {
 			src = evalCode
 			srcName = "<eval>"
@@ -304,21 +429,28 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		} else {
 			b, err := os.ReadFile(file)
 			if err != nil {
-				fmt.Fprintln(stderr, "vanta run --opt:", err)
-				return 1
+				return optIOFail(err)
 			}
 			src = string(b)
 		}
 		dir, err := os.MkdirTemp("", "vanta-run-opt-*")
 		if err != nil {
-			fmt.Fprintln(stderr, "vanta run --opt:", err)
-			return 1
+			return optIOFail(err)
 		}
 		defer os.RemoveAll(dir)
 		bin := filepath.Join(dir, "prog")
 		if err := compileOptBinary(src, srcName, bin); err != nil {
-			fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), src))
-			return 1
+			kind := classifyError(err)
+			if jsonFlag {
+				rep := newJSONReport("run", false)
+				rep.Backend = "opt"
+				rep.ErrorKind = kind
+				rep.Diagnostics = diagsFromError(err, src, srcName)
+				writeJSONReport(stderr, rep)
+			} else {
+				fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), src))
+			}
+			return exitCodeForKind(kind)
 		}
 		cmd := exec.Command(bin, progArgs...)
 		cmd.Stdin = stdin
@@ -326,68 +458,136 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		cmd.Stderr = stderr
 		if err := cmd.Run(); err != nil {
 			if ee, ok := err.(*exec.ExitError); ok {
-				return ee.ExitCode()
+				code := ee.ExitCode()
+				if jsonFlag {
+					rep := newJSONReport("run", false)
+					rep.Backend = "opt"
+					rep.ErrorKind = errKindRuntime
+					rep.Diagnostics = []jsonDiagnostic{{Code: "VANTA070", Severity: "error", Message: fmt.Sprintf("program exited with code %d", code)}}
+					writeJSONReport(stderr, rep)
+				}
+				return code
+			}
+			if jsonFlag {
+				rep := newJSONReport("run", false)
+				rep.Backend = "opt"
+				rep.ErrorKind = errKindRuntime
+				rep.Diagnostics = []jsonDiagnostic{{Code: "VANTA070", Severity: "error", Message: err.Error()}}
+				writeJSONReport(stderr, rep)
+				return exitCompile
 			}
 			fmt.Fprintln(stderr, "vanta run --opt:", err)
 			return 1
 		}
+		if jsonFlag {
+			rep := newJSONReport("run", true)
+			rep.Backend = "opt"
+			writeJSONReport(stderr, rep)
+		}
 		return 0
 	}
+	backend := "vm"
+	if !fast {
+		backend = "interp"
+	}
 	if hasEval {
-		return runSource(evalCode, "<eval>", fast, check, stdin, stdout, stderr, progArgs)
+		return runSourceMode(evalCode, "<eval>", fast, check, stdin, stdout, stderr, progArgs, runMode, backend)
 	}
 	if file == "-" {
 		data, _ := io.ReadAll(stdin)
-		return runSource(string(data), "<stdin>", fast, check, stdin, stdout, stderr, progArgs)
+		return runSourceMode(string(data), "<stdin>", fast, check, stdin, stdout, stderr, progArgs, runMode, backend)
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
+		if jsonFlag {
+			rep := newJSONReport("run", false)
+			rep.Backend = backend
+			rep.ErrorKind = errKindCompile
+			rep.Diagnostics = []jsonDiagnostic{ioDiag(err.Error())}
+			writeJSONReport(stderr, rep)
+			return exitCompile
+		}
 		fmt.Fprintln(stderr, "vanta run:", err)
 		return 1
 	}
-	return runSource(string(data), file, fast, check, stdin, stdout, stderr, progArgs)
+	return runSourceMode(string(data), file, fast, check, stdin, stdout, stderr, progArgs, runMode, backend)
 }
 
 func cmdCheck(args []string, stdout, stderr io.Writer) int {
+	return cmdCheckMode(args, stdout, stderr, cliMode{})
+}
+
+// cmdCheckMode is cmdCheck with --json support. In JSON mode the human
+// "ok" line moves to a diagnostics document on stderr (stdout stays
+// empty); verifier static violations (--verify) carry proof fields.
+func cmdCheckMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 	verify := false
+	jsonFlag := mode.json
 	file := ""
 	for _, a := range args {
 		if a == "--verify" {
 			verify = true
 			continue
 		}
+		if a == "--json" {
+			jsonFlag = true
+			continue
+		}
 		if file == "" {
 			file = a
 		}
 	}
+	fail := func(diags []jsonDiagnostic, kind errorKind, rc int, human func()) int {
+		if jsonFlag {
+			rep := newJSONReport("check", false)
+			rep.Diagnostics = diags
+			if kind != "" {
+				rep.ErrorKind = kind
+			}
+			writeJSONReport(stderr, rep)
+			return rc
+		}
+		human()
+		return rc
+	}
 	if file == "" {
-		fmt.Fprintln(stderr, "vanta check: missing file")
-		return 2
+		return fail([]jsonDiagnostic{usageDiag("vanta check: missing file")}, "", exitUsage, func() {
+			fmt.Fprintln(stderr, "vanta check: missing file")
+		})
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
-		fmt.Fprintln(stderr, "vanta check:", err)
-		return 1
+		return fail([]jsonDiagnostic{ioDiag(err.Error())}, errKindCompile, exitCompile, func() {
+			fmt.Fprintln(stderr, "vanta check:", err)
+		})
 	}
-	prog, err := ParseSource(string(data), file)
+	src := string(data)
+	prog, err := ParseSource(src, file)
 	if err != nil {
-		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), string(data)))
-		return 1
+		return fail([]jsonDiagnostic{makeJSONDiag(err.Error(), src, file, "VANTA030")}, errKindCompile, exitCompile, func() {
+			fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), src))
+		})
 	}
 	errs, _, _, _, chk := CheckAndCollect(prog, file)
 	if len(errs) > 0 {
-		for _, e := range errs {
-			fmt.Fprintln(stderr, FormatDiagnostic(e, string(data)))
-		}
-		return 1
+		return fail(diagsFromCheckerErrs(errs, src, file), errKindCompile, exitCompile, func() {
+			for _, e := range errs {
+				fmt.Fprintln(stderr, FormatDiagnostic(e, src))
+			}
+		})
+	}
+	if verify && chk != nil && chk.Verify != nil && len(chk.Verify.StaticViolations) > 0 {
+		return fail(diagsFromCheckerErrs(chk.Verify.StaticViolations, src, file), errKindCompile, exitCompile, func() {
+			for _, v := range chk.Verify.StaticViolations {
+				fmt.Fprintln(stderr, FormatDiagnostic(v, src))
+			}
+		})
+	}
+	if jsonFlag {
+		writeJSONReport(stderr, newJSONReport("check", true))
+		return exitOK
 	}
 	if verify && chk != nil && chk.Verify != nil {
-		if len(chk.Verify.StaticViolations) > 0 {
-			for _, v := range chk.Verify.StaticViolations {
-				fmt.Fprintln(stderr, FormatDiagnostic(v, string(data)))
-			}
-			return 1
-		}
 		fmt.Fprintf(stdout, "%s: ok (%s)\n", file, chk.Verify.Summary())
 		return 0
 	}

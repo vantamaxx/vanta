@@ -6,6 +6,19 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Machine-readable compiler interaction (`--json`).** `vanta check`,
+  `vanta build`, `vanta test`, and `vanta run` accept `--json` and emit one
+  versioned `vanta-diagnostics/1` document on stderr (program stdout is
+  untouched): stable `VANTA0xx` codes per error class, spans with byte
+  offsets, expected/actual types, verifier proof facts for static
+  bounds/contract violations, and build fallback objects. `vanta build`
+  also accepts `--backend=<opt|native|bytecode>` and `--no-fallback`;
+  fallbacks print a stable `vanta: fallback <from>-><to> reason=...` line.
+  Compiler exit codes are now 0 ok, 1 compile, 2 usage, 3 unsupported
+  backend feature, 4 toolchain failure (previously the opt paths returned
+  1 for unsupported-feature and toolchain failures).
+
 ### Changed
 - **`vanta build` defaults to the `--opt` backend**, falling back to
   `--native` and then the self-contained bytecode binary when a program

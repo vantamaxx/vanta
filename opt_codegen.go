@@ -9677,31 +9677,38 @@ func optProbeOpenSSLUncached(cc string) optOpenSSL {
 func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	prog, err := ParseSource(src, file)
 	if err != nil {
-		return err
+		return wrapBackendError(errKindCompile, err)
 	}
 	if prog, err = optFlattenImports(prog, file); err != nil {
-		return err
+		return wrapBackendError(errKindCompile, err)
 	}
 	ffiCFlags, ffiLDFlags := optFFIFlags(prog, file)
 	cSrc, hdrSrc, err := TranspileOptCEx(prog, file, opts)
 	if err != nil {
-		return err
+		// Code-generator fail()s carry the "--opt backend:" prefix and
+		// are unsupported-feature errors; joined checker errors and
+		// import failures are plain compile errors.
+		kind := errKindCompile
+		if strings.Contains(err.Error(), ": --opt backend:") {
+			kind = errKindUnsupported
+		}
+		return wrapBackendError(kind, err)
 	}
 	cc, err := exec.LookPath("clang")
 	if err != nil {
 		cc, err = exec.LookPath("cc")
 		if err != nil {
-			return fmt.Errorf("vanta --opt: neither `clang` nor `cc` found in PATH")
+			return wrapBackendError(errKindToolchain, fmt.Errorf("vanta --opt: neither `clang` nor `cc` found in PATH"))
 		}
 	}
 	dir, err := os.MkdirTemp("", "vanta-opt-*")
 	if err != nil {
-		return err
+		return wrapBackendError(errKindToolchain, err)
 	}
 	defer os.RemoveAll(dir)
 	cFile := filepath.Join(dir, "main.c")
 	if err := os.WriteFile(cFile, []byte(cSrc), 0644); err != nil {
-		return err
+		return wrapBackendError(errKindToolchain, err)
 	}
 	if os.Getenv("VANTA_KEEP_OPT") != "" {
 		keep := outPath + ".c"
@@ -9714,10 +9721,13 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		}
 		out, cerr := exec.Command(cc, optCCArgs(args, ffiCFlags, nil, false)...).CombinedOutput()
 		if cerr != nil {
-			return fmt.Errorf("freestanding C compilation failed:\n%s", string(out))
+			return wrapBackendError(errKindToolchain, fmt.Errorf("freestanding C compilation failed:\n%s", string(out)))
 		}
 		hdrPath := strings.TrimSuffix(outPath, filepath.Ext(outPath)) + ".h"
-		return os.WriteFile(hdrPath, []byte(hdrSrc), 0644)
+		if err := os.WriteFile(hdrPath, []byte(hdrSrc), 0644); err != nil {
+			return wrapBackendError(errKindToolchain, err)
+		}
+		return nil
 	}
 	if opts.Lib {
 		ext := filepath.Ext(outPath)
@@ -9728,7 +9738,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			}
 			out, cerr := exec.Command(cc, optCCArgs(args, ffiCFlags, ffiLDFlags, true)...).CombinedOutput()
 			if cerr != nil {
-				return fmt.Errorf("shared library compilation failed:\n%s", string(out))
+				return wrapBackendError(errKindToolchain, fmt.Errorf("shared library compilation failed:\n%s", string(out)))
 			}
 		} else {
 			objFile := filepath.Join(dir, "vanta_lib.o")
@@ -9738,19 +9748,22 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			}
 			out, cerr := exec.Command(cc, optCCArgs(args, ffiCFlags, nil, false)...).CombinedOutput()
 			if cerr != nil {
-				return fmt.Errorf("static library compilation failed:\n%s", string(out))
+				return wrapBackendError(errKindToolchain, fmt.Errorf("static library compilation failed:\n%s", string(out)))
 			}
 			arBin, aerr := exec.LookPath("ar")
 			if aerr != nil {
-				return fmt.Errorf("vanta build --opt --lib: `ar` not found in PATH")
+				return wrapBackendError(errKindToolchain, fmt.Errorf("vanta build --opt --lib: `ar` not found in PATH"))
 			}
 			out2, cerr2 := exec.Command(arBin, "rcs", outPath, objFile).CombinedOutput()
 			if cerr2 != nil {
-				return fmt.Errorf("ar archive failed:\n%s", string(out2))
+				return wrapBackendError(errKindToolchain, fmt.Errorf("ar archive failed:\n%s", string(out2)))
 			}
 		}
 		hdrPath := strings.TrimSuffix(outPath, filepath.Ext(outPath)) + ".h"
-		return os.WriteFile(hdrPath, []byte(hdrSrc), 0644)
+		if err := os.WriteFile(hdrPath, []byte(hdrSrc), 0644); err != nil {
+			return wrapBackendError(errKindToolchain, err)
+		}
+		return nil
 	}
 	// Executable builds link OpenSSL when the probe finds it, so https works;
 	// lib/freestanding builds keep the runtime's "TLS unavailable" error.
@@ -9783,7 +9796,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		cmd2 := exec.Command(cc, optCCArgs(fallback, ccCFlags, ccLDFlags, true)...)
 		out2, err2 := cmd2.CombinedOutput()
 		if err2 != nil {
-			return fmt.Errorf("C compilation failed:\n%s\n%s", string(out), string(out2))
+			return wrapBackendError(errKindToolchain, fmt.Errorf("C compilation failed:\n%s\n%s", string(out), string(out2)))
 		}
 	}
 	return nil

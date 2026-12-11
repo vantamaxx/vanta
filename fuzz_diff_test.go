@@ -546,6 +546,27 @@ func (g *fuzzGen) secFiber() {
 	g.line("let %s = spawn { let v = <- %s return v * 3 }", f2, ch2)
 	g.line("%s <- %d", ch2, g.posLit(30))
 	g.line("print(%s.await())", f2)
+	// Unbuffered rendezvous (cap 0) + producer-close / range drain
+	// (Roadmap P0 concurrency slice). Termination-guaranteed: the single
+	// send matches the fiber's single receive, and the producer closes
+	// after a bounded loop so the ranging consumer always ends.
+	ch0, f0 := g.fresh("CH"), g.fresh("F")
+	g.line("let %s = chan<int>(0)", ch0)
+	g.line("let %s = spawn { let v = <- %s return v + %d }", f0, ch0, g.posLit(9))
+	g.line("%s <- %d", ch0, g.posLit(30))
+	g.line("print(%s.join())", f0)
+	pd := g.fresh("pd")
+	g.line("fn %s(c: chan<int>, n: int) {", pd)
+	g.line("    for i in 0..n { c <- i * %d }", 2+g.r.Intn(5))
+	g.line("    c.close()")
+	g.line("}")
+	ch3 := g.fresh("CH")
+	g.line("let %s = chan<int>(1)", ch3)
+	g.line("spawn { %s(%s, %d) }", pd, ch3, 3+g.r.Intn(3))
+	tot3 := g.fresh("tot")
+	g.line("let mut %s = 0", tot3)
+	g.line("for v in %s { %s += v }", ch3, tot3)
+	g.line("print(%s)", tot3)
 }
 
 // ---------------------------------------------------------------------------

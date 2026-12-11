@@ -146,7 +146,7 @@ func (g *optCodegen) optIndexC(ix *IndexExpr, ot *VType, oc, ic string) string {
 		// caller container mutated during the call, invalidating the
 		// verifier's length facts: keep the check there.
 		if ve := rootVarOf(ix.Obj); ve != nil {
-			if v := g.lookupVar(ve.Name); v != nil && v.paramRoot {
+			if v := g.lookupVar(ve.Name); v != nil && v.paramRoot && (v.typ == nil || v.typ.Kind != "ref") {
 				bceRecord(g.chk.Verify, ix, "container is a parameter (may alias caller state)")
 				return fmt.Sprintf("vrt_idx(%s, %s.len, %d)", ic, oc, optIdxKind(ot))
 			}

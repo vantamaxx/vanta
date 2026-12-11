@@ -216,6 +216,18 @@ static void vrt_report_uncaught(const char* data, int64_t len, const char* kind)
             size_t n = strlen(positioned[i]);
             if ((size_t)len >= n && memcmp(data, positioned[i], n) == 0) { p = true; break; }
         }
+        if (!p) {
+            // "<type> has no field ..." and "cannot call <type>" carry position too.
+            const char* needle = "has no field";
+            size_t nn = strlen(needle);
+            if ((size_t)len >= nn) {
+                for (int64_t i = 0; i + (int64_t)nn <= len; i++) {
+                    if (memcmp(data + i, needle, nn) == 0) { p = true; break; }
+                }
+            }
+            if (!p && len >= 12 && memcmp(data, "cannot call ", 12) == 0) p = true;
+            if (!p && len >= 5 && memcmp(data, "tuple", 5) == 0) p = true;
+        }
         pos = pos && p;
         k = "";
     } else if (strcmp(kind, "uncaught exception: ") == 0) {

@@ -852,6 +852,12 @@ func (g *optCodegen) genSetWant(e Expr, want *VType) {
 		}
 	case *CallExpr, *FieldExpr:
 		if ce, ok := x.(*CallExpr); ok {
+			if ve, ok2 := ce.Fn.(*VarExpr); ok2 && ve.Name == "set" && g.lookupVar(ve.Name) == nil {
+				if want = g.genLower(want); want.Kind == "set" {
+					g.gen.want[x] = want
+				}
+				return
+			}
 			if ve, ok2 := ce.Fn.(*VarExpr); ok2 && g.genericFns[ve.Name] != nil && g.lookupVar(ve.Name) == nil {
 				// a generic function call: the expected result can bind
 				// type parameters the arguments leave open

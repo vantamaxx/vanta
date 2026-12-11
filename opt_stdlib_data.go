@@ -232,6 +232,12 @@ func (g *optCodegen) optDataConvert(code string, from, to *VType, span Span) (st
 	if from.Kind == "json" {
 		return g.jsonDecode(code, to, span), true
 	}
+	if from.Kind == "any" {
+		switch to.Kind {
+		case "struct", "enum":
+			return g.jsonDecode(code, to, span), true
+		}
+	}
 	if to.Kind == "json" || to.Kind == "any" {
 		if g.opts.Freestanding {
 			return "", false

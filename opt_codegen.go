@@ -1615,6 +1615,11 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 		}
 	}
 	if ce, ok := e.(*CallExpr); ok {
+		if _, isVar := ce.Fn.(*VarExpr); !isVar {
+			if ft := g.typeOf(ce.Fn); ft != nil && ft.Kind == "fn" && ft.Ret != nil {
+				return ft.Ret
+			}
+		}
 		if ve, ok2 := ce.Fn.(*VarExpr); ok2 {
 			if (ve.Name == "ok" || ve.Name == "Ok") && len(ce.Args) == 1 {
 				if at := g.typeOf(ce.Args[0]); at != nil && at.Kind != "any" && at.Kind != "typevar" {
@@ -7002,6 +7007,21 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 	}
 	if (ex.Op == "==" || ex.Op == "!=") && (lt.Kind == "option" || rt.Kind == "option") && lt.Kind != "none" && rt.Kind != "none" {
 		eq := g.optOptEq(ex.Left, ex.Right, lt, rt, span)
+		if ex.Op == "!=" {
+			return "(!" + eq + ")"
+		}
+		return eq
+	}
+	if (ex.Op == "==" || ex.Op == "!=") && ((lt.Kind == "list" && rt.Kind == "json") || (rt.Kind == "list" && lt.Kind == "json")) {
+		// One side is a boxed json list (clone parameter), the other a
+		// concrete list: decode the json side to the concrete type.
+		lt2 := lt
+		if lt.Kind == "json" {
+			lt2 = rt
+		}
+		lc2 := g.genExprAs(ex.Left, lt2, span)
+		rc2 := g.genExprAs(ex.Right, lt2, span)
+		eq := g.eqExpr(lc2, rc2, lt2, span)
 		if ex.Op == "!=" {
 			return "(!" + eq + ")"
 		}

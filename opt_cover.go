@@ -805,13 +805,30 @@ func (g *optCodegen) covAssert(name string, ex *CallExpr, span Span) (string, bo
 	var cond string
 	var a, b string
 	var at, bt *VType
+	var pAt, pBt *VType
 	if name == "assert" {
 		cond = g.genCond(ex.Args[0])
 	} else {
 		at, bt = g.typeOf(ex.Args[0]), g.typeOf(ex.Args[1])
-		a = g.covTmp(at, g.genExpr(ex.Args[0]), span)
-		b = g.covTmp(bt, g.genExpr(ex.Args[1]), span)
+		useT := at
+		if covConcrete(at) {
+			a = g.covTmp(at, g.genExpr(ex.Args[0]), span)
+			b = g.covTmp(at, g.genExprAs(ex.Args[1], at, span), span)
+		} else if covConcrete(bt) {
+			useT = bt
+			a = g.covTmp(bt, g.genExprAs(ex.Args[0], bt, span), span)
+			b = g.covTmp(bt, g.genExpr(ex.Args[1]), span)
+		} else {
+			a = g.covTmp(at, g.genExpr(ex.Args[0]), span)
+			b = g.covTmp(bt, g.genExpr(ex.Args[1]), span)
+		}
 		var eq string
+		pAt, pBt = at, bt
+		if covConcrete(at) {
+			pBt = at
+		} else if covConcrete(bt) {
+			pAt = bt
+		}
 		la, lb := g.genLower(at), g.genLower(bt)
 		switch {
 		case optCovStaticallyDistinct(la, lb):
@@ -819,7 +836,7 @@ func (g *optCodegen) covAssert(name string, ex *CallExpr, span Span) (string, bo
 		case la.Kind == "int" && lb.Kind == "float" || la.Kind == "float" && lb.Kind == "int":
 			eq = fmt.Sprintf("((double)(%s) == (double)(%s))", a, b)
 		default:
-			eq = g.eqExpr(a, b, at, span)
+			eq = g.eqExpr(a, b, useT, span)
 		}
 		cond = eq
 		if name == "assert_ne" {
@@ -836,9 +853,9 @@ func (g *optCodegen) covAssert(name string, ex *CallExpr, span Span) (string, bo
 		case "assert":
 			msg = `v_str_lit("assertion failed", 16)`
 		case "assert_eq":
-			msg = fmt.Sprintf(`v_str_concat(v_str_concat(v_str_concat(v_str_lit("expected ", 9), %s), v_str_lit(", got ", 6)), %s)`, g.covElemStr(b, bt, span), g.covElemStr(a, at, span))
+			msg = fmt.Sprintf(`v_str_concat(v_str_concat(v_str_concat(v_str_lit("expected ", 9), %s), v_str_lit(", got ", 6)), %s)`, g.covElemStr(b, pBt, span), g.covElemStr(a, pAt, span))
 		default:
-			msg = fmt.Sprintf(`v_str_concat(v_str_lit("expected different values, both were ", 37), %s)`, g.covElemStr(a, at, span))
+			msg = fmt.Sprintf(`v_str_concat(v_str_lit("expected different values, both were ", 37), %s)`, g.covElemStr(a, pAt, span))
 		}
 	}
 	g.emit(fmt.Sprintf("    vrt_raise(%s, \"\\x01uncaught exception: \");", msg))

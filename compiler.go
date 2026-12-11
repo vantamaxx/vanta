@@ -163,6 +163,9 @@ type Program struct {
 	HasConcurrency bool
 	HasDrops       bool
 	HasFixedArrays bool
+	// Sandbox is the build-time sandbox config embedded by
+	// `vanta build --bytecode --sandbox ...`; nil means unrestricted.
+	Sandbox        *SandboxConfig
 	MutableGlobals []bool
 	Script         *VMFunction
 	Globals        []string

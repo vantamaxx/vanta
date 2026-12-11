@@ -205,14 +205,32 @@ func cmdBuildBytecode(args []string, stdout, stderr io.Writer) int {
 	return cmdBuildBytecodeMode(args, stdout, stderr).rc
 }
 
+// Int-returning sandbox variants (the pre-Mode API, kept for tests/callers
+// that do not need structured buildOutcome diagnostics).
+func cmdBuildOptSandbox(args []string, stdout, stderr io.Writer, sb *SandboxConfig) int {
+	return cmdBuildOptModeSandbox(args, stdout, stderr, sb).rc
+}
+
+func cmdBuildNativeSandbox(args []string, stdout, stderr io.Writer, sb *SandboxConfig) int {
+	return cmdBuildNativeModeSandbox(args, stdout, stderr, sb).rc
+}
+
+func cmdBuildBytecodeSandbox(args []string, stdout, stderr io.Writer, sb *SandboxConfig) int {
+	return cmdBuildBytecodeModeSandbox(args, stdout, stderr, sb).rc
+}
+
 func buildBackendFunc(name string) func([]string, io.Writer, io.Writer) buildOutcome {
+	return buildBackendFuncSandbox(name, nil)
+}
+
+func buildBackendFuncSandbox(name string, sb *SandboxConfig) func([]string, io.Writer, io.Writer) buildOutcome {
 	switch name {
 	case "opt":
-		return cmdBuildOptMode
+		return func(a []string, o, e io.Writer) buildOutcome { return cmdBuildOptModeSandbox(a, o, e, sb) }
 	case "native":
-		return cmdBuildNativeMode
+		return func(a []string, o, e io.Writer) buildOutcome { return cmdBuildNativeModeSandbox(a, o, e, sb) }
 	default:
-		return cmdBuildBytecodeMode
+		return func(a []string, o, e io.Writer) buildOutcome { return cmdBuildBytecodeModeSandbox(a, o, e, sb) }
 	}
 }
 
@@ -231,6 +249,12 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 	noFallback := mode.noFallback
 	jsonFlag := mode.json
 	var rest []string
+	sb, sbRest, serr := extractSandboxFlags(args)
+	if serr != nil {
+		fmt.Fprintln(stderr, serr)
+		return 2
+	}
+	args = sbRest
 	args, sep := dropArgSeparator(args)
 	// Pre-scan for --json (before `--`) so usage errors emitted while
 	// still parsing flags can use the JSON form.
@@ -333,7 +357,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 	}
 	// Explicit backend: exactly one attempt, no fallback chain.
 	if selected != "" {
-		sub := buildBackendFunc(selected)
+		sub := buildBackendFuncSandbox(selected, sb)
 		if jsonFlag {
 			var ob, oe bytes.Buffer
 			out := sub(rest, &ob, &oe)
@@ -390,7 +414,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 	}
 	var failed []failedAttempt
 	for idx, name := range chain {
-		sub := buildBackendFunc(name)
+		sub := buildBackendFuncSandbox(name, sb)
 		last := idx == len(chain)-1
 		if last {
 			if jsonFlag {
@@ -455,6 +479,10 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdBuildBytecodeMode(rest []string, stdout, stderr io.Writer) buildOutcome {
+	return cmdBuildBytecodeModeSandbox(rest, stdout, stderr, nil)
+}
+
+func cmdBuildBytecodeModeSandbox(rest []string, stdout, stderr io.Writer, sb *SandboxConfig) buildOutcome {
 	var file, out string
 	for i := 0; i < len(rest); i++ {
 		a := rest[i]
@@ -499,6 +527,9 @@ func cmdBuildBytecodeMode(rest []string, stdout, stderr io.Writer) buildOutcome 
 			firstLine = firstLine[:idx]
 		}
 		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{makeJSONDiag(firstLine, src, file, "")}}
+	}
+	if sb.active() {
+		p.Sandbox = sb
 	}
 	payload, err := SerializeProgram(p)
 	if err != nil {
@@ -553,8 +584,12 @@ func cmdBuildBytecodeMode(rest []string, stdout, stderr io.Writer) buildOutcome 
 	return buildOutcome{rc: exitOK}
 }
 
-// cmdBuildNative transpiles Vanta to Go and compiles a native binary.
 func cmdBuildNativeMode(args []string, stdout, stderr io.Writer) buildOutcome {
+	return cmdBuildNativeModeSandbox(args, stdout, stderr, nil)
+}
+
+// cmdBuildNative transpiles Vanta to Go and compiles a native binary.
+func cmdBuildNativeModeSandbox(args []string, stdout, stderr io.Writer, sb *SandboxConfig) buildOutcome {
 	var file, out, target string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -600,7 +635,14 @@ func cmdBuildNativeMode(args []string, stdout, stderr io.Writer) buildOutcome {
 		}
 		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: diagsFromCheckerErrs(errs, srcText, file)}
 	}
-	src, err := TranspileProgram(prog, file)
+	if sb.active() && !sb.AllowFFI {
+		if name := sandboxExternName(prog); name != "" {
+			msg := fmt.Sprintf("%s: extern fn %q (rebuild with --allow-ffi to permit)", sandboxErrFFI, name)
+			fmt.Fprintf(stderr, "vanta build --native: %s\n", msg)
+			return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{{Code: "VANTA092", Severity: "error", Message: msg, Capability: "ffi"}}}
+		}
+	}
+	src, err := TranspileProgramSandbox(prog, file, sb)
 	if err != nil {
 		fmt.Fprintln(stderr, formatErr(err))
 		kind := classifyError(err)
@@ -628,6 +670,11 @@ func cmdBuildNativeMode(args []string, stdout, stderr io.Writer) buildOutcome {
 	}
 	if keepNative {
 		fmt.Fprintf(stdout, "native source: %s\n", goFile)
+	}
+	if sb.active() {
+		os.WriteFile(filepath.Join(dir, "vanta_sandbox_limits_unix.go"), []byte(nativeSandboxLimitsUnix), 0644)
+		os.WriteFile(filepath.Join(dir, "vanta_sandbox_limits_windows.go"), []byte(nativeSandboxLimitsWindows), 0644)
+		os.WriteFile(filepath.Join(dir, "vanta_sandbox_watchdog.go"), []byte(nativeSandboxWatchdog), 0644)
 	}
 	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module vanta_native\n\ngo 1.23\n"), 0644)
 	cmd := exec.Command(goBin, "build", "-o", absOut(out), ".")
@@ -663,10 +710,15 @@ func cmdBuildNativeMode(args []string, stdout, stderr io.Writer) buildOutcome {
 	return buildOutcome{rc: exitOK}
 }
 
-// cmdBuildOpt compiles Vanta directly to zero-GC C11 and optimizes via Clang/LLVM -O3.
 func cmdBuildOptMode(args []string, stdout, stderr io.Writer) buildOutcome {
+	return cmdBuildOptModeSandbox(args, stdout, stderr, nil)
+}
+
+// cmdBuildOpt compiles Vanta directly to zero-GC C11 and optimizes via Clang/LLVM -O3.
+func cmdBuildOptModeSandbox(args []string, stdout, stderr io.Writer, sb *SandboxConfig) buildOutcome {
 	var file, out string
 	var opts optBuildOpts
+	opts.Sandbox = sb
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--debug" || a == "-g" {

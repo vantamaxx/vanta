@@ -199,6 +199,9 @@ func procModule() map[string]Value {
 		return d, nil
 	}
 	members["run"] = bi("proc.run", func(c *CallCtx, args []Value) (Value, error) {
+		if err := c.checkSandboxProc(); err != nil {
+			return nil, err
+		}
 		if err := needArgs("run", args, 1); err != nil {
 			return nil, err
 		}
@@ -218,6 +221,9 @@ func procModule() map[string]Value {
 		return run(argv)
 	})
 	members["run_shell"] = bi("proc.run_shell", func(c *CallCtx, args []Value) (Value, error) {
+		if err := c.checkSandboxProc(); err != nil {
+			return nil, err
+		}
 		if err := needArgs("run_shell", args, 1); err != nil {
 			return nil, err
 		}
@@ -297,6 +303,9 @@ func osPathMembers() map[string]Value {
 		return out, nil
 	})
 	members["mkdir_all"] = bi("os.mkdir_all", func(c *CallCtx, args []Value) (Value, error) {
+		if err := c.checkSandboxWrite(); err != nil {
+			return nil, err
+		}
 		if err := needArgs("mkdir_all", args, 1); err != nil {
 			return nil, err
 		}
@@ -310,6 +319,9 @@ func osPathMembers() map[string]Value {
 		return true, nil
 	})
 	members["remove"] = bi("os.remove", func(c *CallCtx, args []Value) (Value, error) {
+		if err := c.checkSandboxWrite(); err != nil {
+			return nil, err
+		}
 		if err := needArgs("remove", args, 1); err != nil {
 			return nil, err
 		}

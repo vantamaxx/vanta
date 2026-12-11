@@ -200,6 +200,8 @@ func (it *Interpreter) Run(prog []Stmt, fileDir string) (err error) {
 		it.curDir = oldDir
 		if r := recover(); r != nil {
 			switch e := r.(type) {
+			case sandboxLimitError:
+				err = e
 			case *VantaError:
 				if e.Trace == nil {
 					it.attachTrace(e)
@@ -371,7 +373,20 @@ func (it *Interpreter) runEnvDropsExcept(env *Env, exclude string, extraRoots ..
 	return firstPanic
 }
 
+// SetSandbox enables sandbox permission checks and resource limits.
+func (it *Interpreter) SetSandbox(cfg *SandboxConfig) {
+	it.ctx.Sandbox = cfg
+	it.ctx.initSandbox()
+}
+
+func (it *Interpreter) sandboxStep() {
+	if err := it.ctx.sandboxStep(); err != nil {
+		panic(err)
+	}
+}
+
 func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
+	it.sandboxStep()
 	if it.stepHook != nil {
 		it.stepHook(st, env)
 	}
@@ -556,6 +571,7 @@ const (
 )
 
 func (it *Interpreter) execLoopBody(body []Stmt, env *Env) (out loopOutcome) {
+	it.sandboxStep() // catches empty-body loops that never reach execStmt
 	out = loopNormal
 	func() {
 		defer func() {
@@ -2042,7 +2058,7 @@ func memoArgsKey(args []Value) string {
 
 func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSelf bool, span Span, genCh *VChan, gen *VGenerator) Value {
 	if f.Body == nil {
-		panic(rtErr(span, "%s", externNeedsCompiledBackend(fnDisplayName(f))))
+		panic(rtErr(span, "%s", it.ctx.externError(fnDisplayName(f))))
 	}
 	if it.depth.Add(1) > maxCallDepth {
 		it.depth.Add(-1)

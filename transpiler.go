@@ -89,6 +89,7 @@ type enumGoInfo struct {
 type transpiler struct {
 	litWant   map[Expr]*VType // annotated type of a generic struct literal
 	hasFFI    bool
+	sandbox   *SandboxConfig
 	usesArena bool
 	mods      []*nativeModule
 	modByPath map[string]int
@@ -123,16 +124,23 @@ type transpiler struct {
 }
 
 func TranspileProgram(prog []Stmt, file string) (string, error) {
-	return transpileProgram(prog, file, nil)
+	return transpileProgram(prog, file, nil, nil)
+}
+
+// TranspileProgramSandbox is TranspileProgram with a build-time sandbox
+// config: generated main() applies RLIMIT_CPU/RLIMIT_AS via
+// vrtApplySandboxLimits (written beside main.go by the build command).
+func TranspileProgramSandbox(prog []Stmt, file string, sb *SandboxConfig) (string, error) {
+	return transpileProgram(prog, file, nil, sb)
 }
 
 // TranspileTestProgram transpiles with a test-driver main that runs the
 // named test functions and exits nonzero if any fail.
 func TranspileTestProgram(prog []Stmt, file string, tests []string) (string, error) {
-	return transpileProgram(prog, file, tests)
+	return transpileProgram(prog, file, tests, nil)
 }
 
-func transpileProgram(prog []Stmt, file string, testNames []string) (src string, err error) {
+func transpileProgram(prog []Stmt, file string, testNames []string, sb *SandboxConfig) (src string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(transpileError); ok {
@@ -143,7 +151,7 @@ func transpileProgram(prog []Stmt, file string, testNames []string) (src string,
 			panic(r)
 		}
 	}()
-	t := &transpiler{modByPath: map[string]int{}, structs: map[string]*structGoInfo{}, enums: map[string]*enumGoInfo{}}
+	t := &transpiler{modByPath: map[string]int{}, structs: map[string]*structGoInfo{}, enums: map[string]*enumGoInfo{}, sandbox: sb}
 	if _, err := os.Stat(filepath.Join(fileDirOf(file), "ffi.go")); err == nil {
 		t.hasFFI = true
 	}
@@ -169,6 +177,19 @@ func transpileProgram(prog []Stmt, file string, testNames []string) (src string,
 	}
 	gen.WriteString("var vArgs *VList\n")
 	gen.WriteString(t.wrapInitFuncs())
+	sbCall := ""
+	if sb.active() {
+		sbCall = fmt.Sprintf("\tvrtApplySandboxLimits(%d, %d)\n", sb.MemLimitMB, int64(sb.TimeLimitSec+0.999))
+		if !sb.AllowNet {
+			sbCall += "\tpSandboxNoNet = true\n"
+		}
+		if !sb.AllowProc {
+			sbCall += "\tpSandboxNoProc = true\n"
+		}
+		if !sb.AllowWrite {
+			sbCall += "\tpSandboxNoWrite = true\n"
+		}
+	}
 	// main()
 	if testNames == nil {
 		gen.WriteString(`
@@ -178,7 +199,7 @@ func main() {
 	for _, a := range os.Args[1:] {
 		vArgs.Elems = append(vArgs.Elems, a)
 	}
-	pModInitBody0()
+` + sbCall + `	pModInitBody0()
 }
 `)
 	} else {

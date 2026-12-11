@@ -984,6 +984,9 @@ type CallCtx struct {
 	MemoCacheOf func(fn Value) *VMemoCache
 	// for input/readline buffering
 	LineReader *lineReader
+	// Sandbox is nil (or disabled) when no sandbox applies; see sandbox.go.
+	Sandbox   *SandboxConfig
+	sandboxSt *sandboxState
 }
 
 type lineReader struct {

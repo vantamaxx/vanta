@@ -441,20 +441,37 @@ func (vm *VM) closeUpvalues(lastIndex int) {
 
 // RunVMProgram compiles and runs a program on the bytecode VM.
 func RunVMProgram(prog []Stmt, file, dir string, stdin io.Reader, stdout, stderr io.Writer, progArgs []string) (code int, err error) {
+	return RunVMProgramSandbox(prog, file, dir, stdin, stdout, stderr, progArgs, nil)
+}
+
+// RunVMProgramSandbox is RunVMProgram with an explicit sandbox config.
+func RunVMProgramSandbox(prog []Stmt, file, dir string, stdin io.Reader, stdout, stderr io.Writer, progArgs []string, sb *SandboxConfig) (code int, err error) {
 	p, err := CompileProgram(prog, file, dir)
 	if err != nil {
 		return 1, err
 	}
 	if os.Getenv("VANTA_DIS") != "" {
-		var sb strings.Builder
-		DumpChunk(p.Script.Chunk, "", &sb)
-		fmt.Fprint(stdout, sb.String())
+		var db strings.Builder
+		DumpChunk(p.Script.Chunk, "", &db)
+		fmt.Fprint(stdout, db.String())
 	}
-	return RunCompiledProgram(p, stdin, stdout, stderr, progArgs)
+	return RunCompiledProgramSandbox(p, stdin, stdout, stderr, progArgs, sb)
 }
 
 func RunCompiledProgram(p *Program, stdin io.Reader, stdout, stderr io.Writer, progArgs []string) (code int, err error) {
+	return RunCompiledProgramSandbox(p, stdin, stdout, stderr, progArgs, nil)
+}
+
+// RunCompiledProgramSandbox runs a compiled program; an explicit sb wins
+// over the build-time sandbox embedded in the program (Program.Sandbox).
+func RunCompiledProgramSandbox(p *Program, stdin io.Reader, stdout, stderr io.Writer, progArgs []string, sb *SandboxConfig) (code int, err error) {
 	ctx := &CallCtx{Out: stdout, ErrOut: stderr, In: stdin, Args: progArgs, LineReader: &lineReader{r: stdin}}
+	if sb.active() {
+		ctx.Sandbox = sb
+	} else if p.Sandbox.active() {
+		ctx.Sandbox = p.Sandbox
+	}
+	ctx.initSandbox()
 	vm := NewVM(p, ctx)
 	defer func() {
 		if r := recover(); r != nil {
@@ -465,6 +482,9 @@ func RunCompiledProgram(p *Program, stdin io.Reader, stdout, stderr io.Writer, p
 			case *exitError: // exit() inside a value called through CallValue (e.g. a module function)
 				code = e.code
 				err = nil
+			case sandboxLimitError:
+				code = 1
+				err = e
 			case *VantaError:
 				code = 1
 				err = e
@@ -588,7 +608,7 @@ func (vm *VM) callFrame(cl *VMClosure, argc int, self Value, hasSelf bool) {
 		if len(vm.frames) > 0 {
 			span = vm.spanAt(vm.frame())
 		}
-		panic(rtErr(span, "%s", externNeedsCompiledBackend(cl.Fn.Name)))
+		panic(rtErr(span, "%s", vm.ctx.externError(cl.Fn.Name)))
 	}
 	slots := len(vm.stack) - argc - 1
 	vm.frames = append(vm.frames, callFrame{Closure: cl, IP: 0, Slots: slots, HasSelf: hasSelf})
@@ -1029,9 +1049,16 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 	consts := f.Closure.Fn.Chunk.constVals
 	slots := f.Slots
 	ip := f.IP
+	sbInstr := 0 // sandbox limit checks every 8192 instructions (no-op without a sandbox)
 	for {
 		instr := code[ip]
 		ip++
+		sbInstr++
+		if sbInstr%8192 == 0 {
+			if err := vm.ctx.checkLimitsNow(); err != nil {
+				panic(err)
+			}
+		}
 		switch instr.Op {
 		case OpConstant:
 			vm.pushVal(consts[int(instr.Arg)])
@@ -2817,7 +2844,7 @@ func (vm *VM) doCall(argc int, span Span) {
 	switch c := callee.(type) {
 	case *VMClosure:
 		if c.Fn.ExternNoBody {
-			panic(rtErr(span, "%s", externNeedsCompiledBackend(c.Fn.Name)))
+			panic(rtErr(span, "%s", vm.ctx.externError(c.Fn.Name)))
 		}
 		if argc != c.Fn.NumParams {
 			panic(rtErr(span, "function %s expects %d argument(s), got %d", c.Fn.Name, c.Fn.NumParams, argc))

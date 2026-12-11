@@ -28,6 +28,9 @@ var secHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
 // netListenMod / netDialMod implement the "net" module members.
 func netListenMod(c *CallCtx, args []Value) (Value, error) {
+	if err := c.checkSandboxNet(); err != nil {
+		return nil, err
+	}
 	if err := needArgs("listen", args, 1); err != nil {
 		return nil, err
 	}
@@ -43,6 +46,9 @@ func netListenMod(c *CallCtx, args []Value) (Value, error) {
 }
 
 func netDialMod(c *CallCtx, args []Value) (Value, error) {
+	if err := c.checkSandboxNet(); err != nil {
+		return nil, err
+	}
 	if err := needArgs("dial", args, 1); err != nil {
 		return nil, err
 	}
@@ -126,6 +132,9 @@ func httpDoRequest(method, url, body string, headers *VDict) (Value, error) {
 }
 
 func httpListenMod(c *CallCtx, args []Value) (Value, error) {
+	if err := c.checkSandboxNet(); err != nil {
+		return nil, err
+	}
 	if err := needArgs("listen", args, 2); err != nil {
 		return nil, err
 	}
@@ -184,6 +193,9 @@ func httpListenMod(c *CallCtx, args []Value) (Value, error) {
 }
 
 func httpGetMod(c *CallCtx, args []Value) (Value, error) {
+	if err := c.checkSandboxNet(); err != nil {
+		return nil, err
+	}
 	if err := needArgs("get", args, 1); err != nil {
 		return nil, err
 	}
@@ -195,6 +207,9 @@ func httpGetMod(c *CallCtx, args []Value) (Value, error) {
 }
 
 func httpPostMod(c *CallCtx, args []Value) (Value, error) {
+	if err := c.checkSandboxNet(); err != nil {
+		return nil, err
+	}
 	if len(args) < 2 || len(args) > 3 {
 		return nil, rtErr(Span{}, "http.post expects 2-3 arguments, got %d", len(args))
 	}

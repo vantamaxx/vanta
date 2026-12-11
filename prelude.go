@@ -2864,6 +2864,27 @@ func vJSONFromValue(v any) (any, error) {
 	return nil, fmt.Errorf("json.stringify cannot encode %s", vTypeName(v))
 }
 
+// Sandbox permission globals for --native --sandbox builds: generated
+// main() sets them from the build flags. Zero values (the default) mean
+// unrestricted, matching builds without the sandbox flags.
+var pSandboxNoNet, pSandboxNoProc, pSandboxNoWrite bool
+
+func pSandboxNetCheck() {
+	if pSandboxNoNet {
+		vThrowf("sandbox: network access denied")
+	}
+}
+func pSandboxProcCheck() {
+	if pSandboxNoProc {
+		vThrowf("sandbox: process execution denied")
+	}
+}
+func pSandboxWriteCheck() {
+	if pSandboxNoWrite {
+		vThrowf("sandbox: filesystem write denied")
+	}
+}
+
 func pIOReadFile(p any) any {
 	b, err := os.ReadFile(vAsString(p))
 	if err != nil {
@@ -2872,6 +2893,7 @@ func pIOReadFile(p any) any {
 	return string(b)
 }
 func pIOWriteFile(p, data any) any {
+	pSandboxWriteCheck()
 	if err := os.WriteFile(vAsString(p), []byte(vAsString(data)), 0644); err != nil {
 		vThrowf("io.write_file: %v", err)
 	}
@@ -3283,6 +3305,7 @@ type VHTTPResponse struct {
 }
 
 func pNetListen(addr any) any {
+	pSandboxNetCheck()
 	l, err := net.Listen("tcp", vAsString(addr))
 	if err != nil {
 		vThrowf("net.listen: %v", err)
@@ -3290,6 +3313,7 @@ func pNetListen(addr any) any {
 	return &VListener{L: l}
 }
 func pNetDial(addr any) any {
+	pSandboxNetCheck()
 	c, err := net.Dial("tcp", vAsString(addr))
 	if err != nil {
 		vThrowf("net.dial: %v", err)
@@ -3297,6 +3321,7 @@ func pNetDial(addr any) any {
 	return &VConn{C: c, R: bufio.NewReader(c)}
 }
 func pHTTPListen(addr any, handler func(any) any) any {
+	pSandboxNetCheck()
 	var handlerMu sync.Mutex
 	var wg sync.WaitGroup
 	mux := http.NewServeMux()
@@ -3409,6 +3434,7 @@ func pWriteHTTPResponse(w http.ResponseWriter, respVal any) {
 	}
 }
 func pHTTPDo(method, url, body string, headers *VDict) any {
+	pSandboxNetCheck()
 	var br io.Reader
 	if method == "POST" {
 		br = strings.NewReader(body)
@@ -3997,6 +4023,7 @@ func pProcRun(v any) any {
 }
 func pProcRunShell(v any) any { return pProcExec([]string{"sh", "-c", vAsString(v)}) }
 func pProcExec(argv []string) any {
+	pSandboxProcCheck()
 	cmd := exec.Command(argv[0], argv[1:]...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -4049,12 +4076,14 @@ func pOSListDir(v any) any {
 	return out
 }
 func pOSMkdirAll(v any) any {
+	pSandboxWriteCheck()
 	if err := os.MkdirAll(vAsString(v), 0755); err != nil {
 		vThrowf("os.mkdir_all: %v", err)
 	}
 	return true
 }
 func pOSRemove(v any) any {
+	pSandboxWriteCheck()
 	if err := os.RemoveAll(vAsString(v)); err != nil {
 		vThrowf("os.remove: %v", err)
 	}

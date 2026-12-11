@@ -377,9 +377,20 @@ static void vrt_install_segv(void) {
 #endif
 }
 
+#ifdef VRT_SANDBOX_MEM_BYTES
+// Cumulative arena allocation accounting for --sandbox --mem-limit: a
+// backstop for platforms whose kernel ignores RLIMIT_AS (macOS). Counts
+// logical arena bytes handed out; direct malloc() vec buffers are covered
+// by RLIMIT_AS where the kernel enforces it.
+static int64_t vrt_sandbox_mem_used = 0;
+#endif
 static inline void* v_arena_alloc_raw(VArena* a, size_t n) {
     if (a->freed) vrt_rt_error("allocation from freed arena");
     size_t align_n = (n + 7u) & ~7u;
+#ifdef VRT_SANDBOX_MEM_BYTES
+    vrt_sandbox_mem_used += (int64_t)align_n;
+    if (vrt_sandbox_mem_used > (int64_t)VRT_SANDBOX_MEM_BYTES) vrt_die("sandbox: memory limit exceeded");
+#endif
     if (!a->cur || a->cur->used + align_n > a->cur->cap) {
         size_t cap = align_n > (4u * 1024u * 1024u) ? align_n : (4u * 1024u * 1024u);
         size_t total = sizeof(VChunk) + cap;
@@ -1157,6 +1168,9 @@ static inline int64_t v_rand_int(int64_t lo, int64_t hi) {
 
 // ---- File I/O ----
 static inline void v_io_write_file(VStr path, VStr content) {
+#ifdef VRT_SANDBOX_NO_WRITE
+    vrt_rt_error("sandbox: filesystem write denied");
+#endif
     char* p = (char*)malloc((size_t)path.len + 1);
     memcpy(p, path.data, (size_t)path.len); p[path.len] = '\0';
     FILE* f = fopen(p, "wb");
@@ -2875,6 +2889,7 @@ type optBuildOpts struct {
 	// name generated typedefs (VOpt_N, VTup_N, VVec_TN, VMap_N, ...) that
 	// it cannot recompute deterministically.
 	ExportCTypes map[string]string
+	Sandbox      *SandboxConfig
 }
 
 const optFreestandingHeader = `#include <stdint.h>
@@ -3373,6 +3388,11 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 	} else {
 		prog = flat
 	}
+	if opts.Sandbox.active() && !opts.Sandbox.AllowFFI {
+		if name := sandboxExternName(prog); name != "" {
+			return "", "", optError{fmt.Sprintf("%s: extern fn %q (rebuild with --allow-ffi to permit)", sandboxErrFFI, name)}
+		}
+	}
 	errs, types, patTypes, _, chk := CheckAndCollect(prog, file)
 	if len(errs) > 0 {
 		return "", "", optError{strings.Join(errs, "\n")}
@@ -3853,17 +3873,21 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		hdr.WriteString(hdrProtos.String())
 		hdr.WriteString("\n#ifdef __cplusplus\n}\n#endif\n#endif\n")
 	} else if g.usesFibers {
-		out.WriteString(optFiberMain(mainBody.String()))
+		out.WriteString(optFiberMain(mainBody.String(), sandboxRlimitsC(opts.Sandbox)))
 	} else {
 		// Run the program body on a thread with a deep stack so plain
 		// recursion depth matches the interpreter/VM (whose frames are
 		// heap-allocated); fall back to running inline if the thread
 		// cannot be created.
+		out.WriteString(sandboxRlimitsC(opts.Sandbox))
 		out.WriteString("\nstatic void vrt_main_body(void) {\n")
 		out.WriteString(mainBody.String())
 		out.WriteString("}\n")
 		out.WriteString("static void* vrt_main_thread(void* __u) { (void)__u; vrt_deep_ok = 1; vrt_main_body(); return NULL; }\n")
 		out.WriteString("int main(int argc, char** argv) {\n    vrt_argc = argc; vrt_argv = argv;\n")
+		if opts.Sandbox.active() {
+			out.WriteString("    vrt_sandbox_rlimits();\n")
+		}
 		out.WriteString("    pthread_attr_t __a; pthread_t __th;\n")
 		out.WriteString("    if (pthread_attr_init(&__a) == 0) {\n")
 		out.WriteString("        pthread_attr_setstacksize(&__a, 512u * 1024u * 1024u);\n")
@@ -10044,6 +10068,13 @@ func compileOptBinary(src, file, binPath string) error {
 	return compileOptBinaryWithOpts(src, file, binPath, false)
 }
 
+// compileOptBinarySandbox is compileOptBinary with a sandbox config: the
+// generated main installs rlimits, permission-denied entry points raise the
+// sandbox errors, and extern decls are rejected unless FFI is allowed.
+func compileOptBinarySandbox(src, file, binPath string, sb *SandboxConfig) error {
+	return compileOptArtifact(src, file, binPath, optBuildOpts{Sandbox: sb})
+}
+
 // compileOptBinaryWithOpts compiles Vanta source through C11 + clang/cc into binPath.
 // When debugInfo is true, emits `#line` mappings and compiles with `-g -O0` for LLDB/GDB DWARF debugging.
 func compileOptBinaryWithOpts(src, file, binPath string, debugInfo bool) error {
@@ -10283,6 +10314,21 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			}
 		}
 		return finish()
+	}
+	// Sandbox -D guards last: the OpenSSL probe above rebuilds ccCFlags.
+	if opts.Sandbox.active() {
+		if opts.Sandbox.MemLimitMB > 0 {
+			ccCFlags = append(ccCFlags, fmt.Sprintf("-DVRT_SANDBOX_MEM_BYTES=%dLL", opts.Sandbox.MemLimitMB<<20))
+		}
+		if !opts.Sandbox.AllowNet {
+			ccCFlags = append(ccCFlags, "-DVRT_SANDBOX_NO_NET=1")
+		}
+		if !opts.Sandbox.AllowProc {
+			ccCFlags = append(ccCFlags, "-DVRT_SANDBOX_NO_PROC=1")
+		}
+		if !opts.Sandbox.AllowWrite {
+			ccCFlags = append(ccCFlags, "-DVRT_SANDBOX_NO_WRITE=1")
+		}
 	}
 	var args []string
 	if opts.Debug {

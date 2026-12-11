@@ -466,6 +466,9 @@ typedef struct VConn {
 } VConn;
 
 static VListener* v_net_listen(VStr addr) {
+#ifdef VRT_SANDBOX_NO_NET
+    vrt_rt_error("sandbox: network access denied");
+#endif
     char* a = vrt_cstr(addr);
     VRtBuf err = {0};
     VListener* l = (VListener*)calloc(1, sizeof(VListener));
@@ -496,6 +499,9 @@ static VConn* vrt_conn_new(int fd) {
 }
 
 static VConn* v_net_dial(VStr addr) {
+#ifdef VRT_SANDBOX_NO_NET
+    vrt_rt_error("sandbox: network access denied");
+#endif
     char* a = vrt_cstr(addr);
     VRtBuf err = {0};
     bool had = vrt_gil_release();
@@ -1870,6 +1876,9 @@ static void* vrt_srv_accept_main(void* argp) {
 }
 
 static VHttpServer* v_http_listen(VStr addr, VHttpHandler handler) {
+#ifdef VRT_SANDBOX_NO_NET
+    vrt_rt_error("sandbox: network access denied");
+#endif
     char* a = vrt_cstr(addr);
     VRtBuf err = {0};
     VHttpServer* s = (VHttpServer*)calloc(1, sizeof(VHttpServer));
@@ -2340,6 +2349,9 @@ static int vrt_http_exchange(const VRtURL* u, const char* method, const char* bo
 }
 
 static VHttpResp* vrt_http_do(const char* method0, VStr url, VStr body, int64_t nh, const VStr* hk, const VStr* hv) {
+#ifdef VRT_SANDBOX_NO_NET
+    vrt_rt_error("sandbox: network access denied");
+#endif
     char* cur = vrt_cstr(url);
     char method[16];
     snprintf(method, sizeof method, "%s", method0);
@@ -2607,6 +2619,9 @@ static VProcRes* vrt_proc_run(int argc, char** argv) {
 }
 
 static VProcRes* v_proc_run(VVec_str argv) {
+#ifdef VRT_SANDBOX_NO_PROC
+    vrt_rt_error("sandbox: process execution denied");
+#endif
     if (argv.len == 0) vrt_rt_error("proc: empty command");
     char** av = (char**)malloc(sizeof(char*) * (size_t)argv.len);
     if (!av) vrt_die("out of memory");

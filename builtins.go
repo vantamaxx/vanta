@@ -2192,6 +2192,9 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			return string(b), nil
 		})
 		members["write_file"] = bi("io.write_file", func(c *CallCtx, args []Value) (Value, error) {
+			if err := c.checkSandboxWrite(); err != nil {
+				return nil, err
+			}
 			if err := needArgs("write_file", args, 2); err != nil {
 				return nil, err
 			}

@@ -170,6 +170,15 @@ Strict mode (--strict on run/check/build/test; --verify on check and
   Programs whose obligations are all proven pass unchanged. On run,
   --strict implies checking even when combined with --no-check.
 
+Sandbox flags (run and build; any one enables the sandbox):
+  --sandbox            deny network, process execution, FS writes, FFI
+  --allow-net          permit network access (net/http)
+  --allow-proc         permit process execution (proc.run)
+  --allow-write        permit filesystem writes (io.write_file, os.mkdir_all/remove)
+  --allow-ffi          permit extern FFI in compiled builds
+  --mem-limit <MB>     memory limit (MiB)
+  --time-limit <sec>   time limit in seconds (--cpu-limit alias)
+
 Examples:
   vanta run hello.vt
   vanta repl
@@ -218,7 +227,6 @@ func fileDirOf(path string) string {
 	return filepath.Dir(abs)
 }
 
-// runSource parses, (optionally checks), and executes source. Returns exit code.
 func runSource(src, file string, fast bool, check bool, stdin io.Reader, stdout, stderr io.Writer, progArgs []string) int {
 	return runSourceMode(src, file, fast, check, stdin, stdout, stderr, progArgs, cliMode{}, "")
 }
@@ -229,6 +237,16 @@ func runSource(src, file string, fast bool, check bool, stdin io.Reader, stdout,
 // runtime failure as a VANTA070 diagnostic (a program-requested exit
 // code still passes through as the process code).
 func runSourceMode(src, file string, fast bool, check bool, stdin io.Reader, stdout, stderr io.Writer, progArgs []string, mode cliMode, backend string) int {
+	return runSourceModeSandbox(src, file, fast, check, stdin, stdout, stderr, progArgs, mode, backend, nil)
+}
+
+func runSourceSandbox(src, file string, fast bool, check bool, stdin io.Reader, stdout, stderr io.Writer, progArgs []string, sb *SandboxConfig) int {
+	return runSourceModeSandbox(src, file, fast, check, stdin, stdout, stderr, progArgs, cliMode{}, "", sb)
+}
+
+// runSourceModeSandbox is runSourceMode with an explicit sandbox config
+// (intersected with any in-language permissions manifest in the program).
+func runSourceModeSandbox(src, file string, fast bool, check bool, stdin io.Reader, stdout, stderr io.Writer, progArgs []string, mode cliMode, backend string, sb *SandboxConfig) int {
 	if backend == "" {
 		if fast {
 			backend = "vm"
@@ -266,10 +284,10 @@ func runSourceMode(src, file string, fast bool, check bool, stdin io.Reader, std
 		}
 	}
 	if !mode.json {
-		return execProgram(prog, file, fast, stdin, stdout, stderr, progArgs)
+		return execProgramSandbox(prog, file, fast, stdin, stdout, stderr, progArgs, sb)
 	}
 	var capBuf bytes.Buffer
-	rc := execProgram(prog, file, fast, stdin, stdout, &capBuf, progArgs)
+	rc := execProgramSandbox(prog, file, fast, stdin, stdout, stderr, progArgs, sb)
 	captured := capBuf.String()
 	if rc == 0 {
 		io.WriteString(stderr, captured)
@@ -297,9 +315,13 @@ func runSourceMode(src, file string, fast bool, check bool, stdin io.Reader, std
 }
 
 func execProgram(prog []Stmt, file string, fast bool, stdin io.Reader, stdout, stderr io.Writer, progArgs []string) int {
+	return execProgramSandbox(prog, file, fast, stdin, stdout, stderr, progArgs, nil)
+}
+
+func execProgramSandbox(prog []Stmt, file string, fast bool, stdin io.Reader, stdout, stderr io.Writer, progArgs []string, sb *SandboxConfig) int {
 	dir := fileDirOf(file)
 	if fast {
-		code, err := RunVMProgram(prog, file, dir, stdin, stdout, stderr, progArgs)
+		code, err := RunVMProgramSandbox(prog, file, dir, stdin, stdout, stderr, progArgs, sb)
 		if err != nil {
 			fmt.Fprintln(stderr, formatErr(err))
 			return 1
@@ -307,6 +329,7 @@ func execProgram(prog []Stmt, file string, fast bool, stdin io.Reader, stdout, s
 		return code
 	}
 	it := NewInterpreter(stdout, stderr, stdin, progArgs)
+	it.SetSandbox(sb)
 	if err := it.Run(prog, dir); err != nil {
 		if ee, ok := err.(*exitError); ok {
 			return ee.ExitCode()
@@ -370,6 +393,7 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 	jsonFlag := mode.json
 	noFallback := mode.noFallback
 	strict := mode.strict
+	var sb *SandboxConfig
 	var file, evalCode string
 	hasEval := false
 	var progArgs []string
@@ -426,6 +450,15 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 			}
 			i = next - 1
 			continue
+		}
+		if file == "" && !hasEval && !optsDone {
+			if n, serr := parseSandboxArg(&sb, args, i); serr != nil {
+				fmt.Fprintln(stderr, serr)
+				return 2
+			} else if n > 0 {
+				i += n - 1
+				continue
+			}
 		}
 		if file == "" && !hasEval && a == "--fast" {
 			fast = true
@@ -502,7 +535,7 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 		}
 		defer os.RemoveAll(dir)
 		bin := filepath.Join(dir, "prog")
-		if err := compileOptBinary(src, srcName, bin); err != nil {
+		if err := compileOptBinarySandbox(src, srcName, bin, sb); err != nil {
 			kind := classifyError(err)
 			if jsonFlag {
 				rep := newJSONReport("run", false)
@@ -557,14 +590,14 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 		if strict && !strictCheckSource(evalCode, "<eval>", stderr) {
 			return 1
 		}
-		return runSourceMode(evalCode, "<eval>", fast, check, stdin, stdout, stderr, progArgs, runMode, backend)
+		return runSourceModeSandbox(evalCode, "<eval>", fast, check, stdin, stdout, stderr, progArgs, runMode, backend, sb)
 	}
 	if file == "-" {
 		data, _ := io.ReadAll(stdin)
 		if strict && !strictCheckSource(string(data), "<stdin>", stderr) {
 			return 1
 		}
-		return runSourceMode(string(data), "<stdin>", fast, check, stdin, stdout, stderr, progArgs, runMode, backend)
+		return runSourceModeSandbox(string(data), "<stdin>", fast, check, stdin, stdout, stderr, progArgs, runMode, backend, sb)
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
@@ -582,7 +615,7 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 	if strict && !strictCheckSource(string(data), file, stderr) {
 		return 1
 	}
-	return runSourceMode(string(data), file, fast, check, stdin, stdout, stderr, progArgs, runMode, backend)
+	return runSourceModeSandbox(string(data), file, fast, check, stdin, stdout, stderr, progArgs, runMode, backend, sb)
 }
 
 func cmdCheck(args []string, stdout, stderr io.Writer) int {

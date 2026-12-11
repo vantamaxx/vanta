@@ -228,9 +228,14 @@ func (g *optCodegen) genFiberMethod(rt *VType, recv string, name string, ex *Cal
 }
 
 // optFiberMain wraps the program body so it runs as the scheduler's first fiber.
-func optFiberMain(mainBody string) string {
-	return "\nstatic void vrt_main_body(void) {\n" + mainBody + "}\n" +
-		"\nint main(int argc, char** argv) {\n    vrt_argc = argc; vrt_argv = argv;\n    vrt_sched_main(vrt_main_body);\n}\n"
+// rlimitsC is the sandbox rlimit helper ("" when no sandbox limits apply).
+func optFiberMain(mainBody, rlimitsC string) string {
+	call := ""
+	if rlimitsC != "" {
+		call = "    vrt_sandbox_rlimits();\n"
+	}
+	return rlimitsC + "\nstatic void vrt_main_body(void) {\n" + mainBody + "}\n" +
+		"\nint main(int argc, char** argv) {\n    vrt_argc = argc; vrt_argv = argv;\n" + call + "    vrt_sched_main(vrt_main_body);\n}\n"
 }
 
 // optTSanArgs are the clang arguments for a test build under ThreadSanitizer

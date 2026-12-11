@@ -7431,6 +7431,20 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			if at.Kind == "list" || at.Kind == "array" || at.Kind == "rawbuf" || at.Kind == "map" {
 				return fmt.Sprintf("(%s.len)", ac)
 			}
+			if at.Kind == "any" {
+				if g.opts.Freestanding {
+					g.fail(span, "len of a dynamically typed value is not supported in --freestanding mode")
+				}
+				g.dataInit()
+				return fmt.Sprintf("vj_len(%s)", ac)
+			}
+			if at.Kind == "set" {
+				return fmt.Sprintf("(%s_len(%s))", g.covSetType(at.Elem, span), ac)
+			}
+			// Any other static type: a runtime error like the interpreter
+			// (reachable only through clone/type-mismatch paths).
+			g.emit(fmt.Sprintf("    vrt_rt_error(\"len expects string, list, map, or array, got %s\");", at.Kind))
+			return "0"
 		case "int":
 			at := g.typeOf(ex.Args[0])
 			ac := g.genExpr(ex.Args[0])

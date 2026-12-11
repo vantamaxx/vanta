@@ -4,14 +4,15 @@ A compact, self-contained specification enabling any LLM or developer to write
 idiomatic, type-safe, LLVM-optimized Vanta (`.vt` or `.vanta`) in one pass.
 
 ## 1. CLI & Execution Modes
-- `vanta run [--fast|--interp|--opt] file.vanta` — run on VM (default), interpreter, or zero-GC Clang/LLVM `-O3` (`--opt`)
-- `vanta build [--opt|--native|--bytecode] [--debug] file.vanta -o out` — zero-GC LLVM binary by default (falling back to Go native, then standalone bytecode); `--debug` emits `#line` + DWARF for LLDB/GDB
-- `vanta check file.vanta` — static type, exhaustiveness, borrow-checker (`&T`/`&mut T`), move-ownership, and arena lifetime check
+- `vanta run [--fast|--interp|--opt] [--no-check] file.vanta [args...]` — run on VM (default), interpreter, or zero-GC Clang/LLVM `-O3` (`--opt`). `--no-check` skips the checker on the VM/interpreter only; `--opt` ignores it and always checks (native/`--opt` builds likewise require a clean check). Program arguments after the file (with or without a `--` separator, which is stripped) are available as the global `args` list and `os.args`. `vanta -e 'code'`, `vanta run -` (stdin) also work. A bare `file.vt`/`file.vanta` path is shorthand for `vanta run`.
+- `vanta build [--opt|--native|--bytecode] [--debug] file.vanta -o out` — zero-GC LLVM binary by default (falling back to Go native, then standalone bytecode); `--debug` emits `#line` + DWARF for LLDB/GDB. Explicit `--opt`/`--native`/`--bytecode` never fall back: they fail with exit 1 and a backend error.
+- `vanta check [--verify] file.vanta` — static type, exhaustiveness, borrow-checker (`&T`/`&mut T`), move-ownership, and arena lifetime check. Exactly one file is checked: extra file arguments are silently ignored. `--verify` additionally prints the static-verifier summary.
 - `vanta profile [--trace out.json] file.vanta` — built-in function hotspot profiler + Chrome Trace / Perfetto JSON export
 - `vanta debug file.vanta` — interactive source-level step debugger (`b`, `c`, `s`, `n`, `l`, `locals`, `p`, `bt`, `q`)
-- `vanta test [path]` — runs `test_*` functions in `*_test.vt`
-- `vanta fmt -w file.vanta` / `vanta doc file.vanta` / `vanta lsp` / `vanta bench`
+- `vanta test [--interp|--native|--opt] [path]` — runs `test_*` functions in `*_test.vt` (VM by default)
+- `vanta fmt [-w] file.vanta` / `vanta doc file.vanta` / `vanta lsp` / `vanta bench`
 - `vanta registry serve [--dir ./reg --port 8787]` / `vanta publish` / `vanta search` / `vanta get pkg@ver`
+- Exit codes: `0` success (and `vanta test` all-pass); `1` parse errors, checker errors, uncaught runtime errors/`throw`, missing input files, failed `vanta test` cases, and explicit-backend build failures; `2` usage errors (unknown command, missing required argument) and deadlock (below); a program's `exit(n)`/`os.exit(n)` propagates `n`. `vanta repl` (and bare `vanta`) always exits `0` on EOF/`:quit`, showing checker errors but still running.
 
 ## 2. Syntax & Core Types
 - Bindings: `let x = 1` (immutable), `let mut y = 2` (mutable), `const N = 10`. Immutability is deep for the binding's own value: a `let` list, map, set, array or struct cannot be reassigned *or* modified in place (`xs[0] = 9`, `xs.push(4)`, `p.x = 2`, `p.inner.y = 3`, `&mut p.x`, and methods that modify `self` all need `let mut`). A `let r = &mut x` binding may still be written through (the reference is the capability), and by-value function parameters are mutable.
@@ -20,6 +21,7 @@ idiomatic, type-safe, LLVM-optimized Vanta (`.vt` or `.vanta`) in one pass.
 - Exact numerics: `bigint("12345...")`, `decimal("19.99")`
 - Interpolation: `"x=${x}, sum=${a + b}"`
 - Collections: `list<T>` (`[1, 2]`, unannotated `let mut xs = []` infers `T` from `.push(v)`), `map<K, V>` (`{"a": 1}`), `set<T>`, `array<i64|f64|u8>` (`array.f64([])`), `[T; N]` fixed value arrays, `(T1, T2)` tuples (`(1, "a")`, access `.0`, `.1`)
+- Indexing & slicing: string indexes are **runes**, not bytes (`"héllo"[1]` is `"é"`, `len("héllo")` is `5`); negative indexes count from the end on strings and lists (`xs[-1]` is the last element); indexing past either end throws (`list index out of range (len N)` / `string index out of range`). Slices use colon syntax and are end-exclusive, clamping out-of-range bounds: `xs[1:3]`, `s[1:3]`, `xs[-2:]`. There is no `xs[1..3]` slice syntax (`..` as an index is a type error) and no string `slice`/`index` method; lists also have `.slice(lo, hi)` (end-exclusive). Indexing a map with a missing key yields `none` (any key type), never throws: `m["missing"]` and `m.get("missing")` are both `none`.
 - Option & Result: `T?`, `some(v)`, `none`, `x ?? default`, `obj?.field`, `ok(v)`, `err(e)`, `expr?` (early-return propagation on `Result` AND `Option`); options are specified below
 - Comprehensions & pipes: `[x * x for x in 0..10 if x % 2 == 0] |> map(x => x + 1) |> sum()`
 
@@ -94,15 +96,23 @@ let ys = [1, 2, 3].filter(fn(x: int) -> bool => x > 1).map(fn(x: int) -> int => 
   - `chan<T>(cap)` is a typed channel (`cap` 0 = unbuffered rendezvous; a negative capacity throws `chan capacity must be >= 0`). `ch.close()` closes it; `for v in ch { ... }` receives until the channel is closed and drained. Sending on a closed channel, receiving from a closed and empty one and closing twice throw catchable errors (`send on closed channel`, `receive from closed channel`, `close of closed channel`). Receivers blocked on a channel wake when it closes.
   - Sending moves the value: a struct with `drop` is dropped by whoever ends up holding it (the receiver), never by the sender.
   - `spawn { ... }` returns `fiber<T>`, where `T` is the type of the body's `return`s / trailing expression (with neither, `join()` returns `none`). `f.join()` (aliases `await`, `wait`) waits and returns the result; an error thrown and not caught inside the fiber is rethrown at `join`. `f.done()` tests completion without waiting. A `spawn` used as a statement is detached.
-  - When every fiber (main included) is blocked, the program prints `fatal error: all goroutines are asleep - deadlock!` to stderr and exits with status 2 on every backend.
+  - When every fiber (main included) is blocked, the program prints `fatal error: all goroutines are asleep - deadlock!` to stderr and exits with status 2 on every backend. On the interpreter and VM a Go goroutine/stack dump follows that line on stderr; under `--opt` it does not.
   - Under `--opt`, fibers are stackful coroutines (8 MB guarded stacks, own recursion budget) run M:N on one worker thread per core (`VANTA_FIBER_WORKERS=n` overrides); a fiber blocked on a channel parks without blocking its thread. Scheduling is cooperative: a fiber yields only when it blocks on a channel or join. `VANTA_OPT_TSAN=1` builds with ThreadSanitizer (testing only).
 - Debugging: `dbg(expr)` prints `[dbg] <val>` to stderr and returns `expr` with its exact type
 - Cleanup & errors: `defer close()`, `try { throw "e" } catch e { ... } finally { ... }`; `.unwrap()` on `none` or `err` and runaway recursion (`"stack overflow"`) fail with catchable errors across all four backends including `--opt`
 
 ## 6. Standard Library Modules
-`math`, `strings`, `json`, `os`, `io`, `time`, `random`, `re`, `datetime`, `net`, `http`, `crypto`, `url`, `proc`, `array`, `raw`, `arena`, `simd` (`f64x4`, `i64x4`, `dot`, `sum`, `add`, `sub`, `mul`, `scale`, `fma`, `dot_i64`, `add_i64`).
+`math`, `strings`, `json`, `os`, `io`, `time`, `random`, `re`, `datetime`, `net`, `http`, `crypto`, `url`, `proc`, `array`, `raw`, `arena`, `simd` (`f64x4`, `i64x4`, `dot`, `sum`, `add`, `sub`, `mul`, `scale`, `fma`, `dot_i64`, `add_i64`). Full signatures: `docs/api.md`. Backend × feature support (verified): `docs/capability-matrix.md`.
 
-## 7. C Interop (`--opt`)
+## 7. Backend differences agents hit first (verified)
+- `--opt` has no free-function forms for `keys`, `values`, `split`, `pop`, or `bool` (`--opt backend: undefined variable "keys"`); use the methods `m.keys()`, `m.values()`, `s.split(sep)`, `xs.pop()`. `random.choice` and `random.shuffle` are unsupported in `--opt` (`stdlib call random.choice not yet supported in --opt (use --native)`); plain `vanta build` falls back to `--native` for such programs, explicit `--opt` fails.
+- `math.pow(x, y)` is rejected by the checker on every backend (`expected 1 argument(s), got 2`): the checker's `math` table declares `pow` with one parameter while the runtime takes two. Use the `**` operator instead (`2.0 ** 10.0`); `vanta run --no-check` on the VM/interpreter also reaches the working two-argument runtime.
+- Free `len(set)` works under `--opt`/`--native` but throws `len expects string, list, map, or array, got set` on the interpreter/VM; use `s.len()` everywhere.
+- `simd.backend()` returns `"go-runtime"` (interpreter/VM), `"native-go"` (`--native`), or `"llvm-simd"` (`--opt`); never compare it for equality across backends.
+- Freestanding objects (`vanta build --opt --freestanding`) reject cleanly, at compile time: generators, fibers/channels, `defer`, `net`/`http`/`json` modules, `string.upper`/`lower`-style case conversion, and `bigint`/`decimal`. Plain arithmetic, `simd`, and `raw`/`arena` build (used as objects/libraries, not runnable programs); printing an enum value currently fails C compilation (`fputs` undeclared) — a codegen bug, not a clean rejection.
+- An inclusive range ending at the largest `int` (`for i in lo..=9223372036854775807`) completes on the VM and `--opt` but does not terminate on the interpreter and `--native` (verified hang); avoid `..=` with the `int64` maximum as the bound on those backends.
+
+## 8. C Interop (`--opt`)
 ```vanta
 @header("sqlite3.h")                  // #include; @include("dir") adds -I
 @link("sqlite3")                      // -lsqlite3 (or a .a/.o path, or raw flags)
@@ -111,7 +121,7 @@ extern fn sqlite3_open(path: cstr, out: &mut sqlite3) -> i32
 @cname("sqlite3_errmsg") extern fn errmsg(db: sqlite3) -> cstr
 extern fn strdup(s: cstr) -> owned_cstr   // copied, then free()d
 ```
-- Bodiless `extern fn` calls C directly under `--opt`. The VM and `--interp` raise `extern function 'f' is implemented in C and needs a compiled backend`. `--native` links only `Ext_<name>` Go functions from a project `ffi.go`.
+- Bodiless `extern fn` calls C directly under `--opt`. The VM and `--interp` raise `extern function 'f' is implemented in C and needs a compiled backend`. `--native` links only `Ext_<name>` Go functions from a project `ffi.go`; without one, a `--native` binary builds but calling the bodiless `extern fn` fails at run time with the same "needs a compiled backend" error.
 - Boundary types:
   - `i8`..`i64`, `u8`..`u64`, `isize`, `usize`: range-checked `int`. An out-of-range value is a catchable runtime error.
   - `f32`/`f64` are `float`.

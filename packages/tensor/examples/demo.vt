@@ -1,0 +1,10 @@
+// Run: vanta run examples/demo.vt   (from packages/tensor)
+import "tensor"
+fn main() {
+    let m = tensor.from_rows([[1.0, 2.0], [3.0, 4.0]])
+    let x = tensor.vec([1.0, 1.0])
+    print("m * x =", tensor.format(tensor.matvec(m, x)))
+    print("m[1,0] =", tensor.get(m, [1, 0]))
+    print("m * m =", tensor.format(tensor.matmul(m, m)))
+}
+main()

@@ -1,0 +1,295 @@
+// sandbox: permission manifests and a subprocess runner for running
+// Vanta programs under a declared policy.
+//
+//   import "sandbox"
+//
+//   let p0 = sandbox.new_policy("etl")
+//   let p = sandbox.allow_env(
+//       sandbox.writable(sandbox.read_only(
+//           sandbox.allow_network(p0, ["api.example.com"]), ["/tmp/in"]), ["/tmp/out"]),
+//       ["INPUT_PATH"])
+//   let text = sandbox.manifest(p)
+//   let r = sandbox.run_sandboxed(["vanta", "run", "etl.vt"], p)
+//
+// Manifest format (v1, line based, deterministic):
+//
+//   # vanta sandbox manifest v1
+//   name: etl
+//   network: allow|deny
+//   net_allow: host1, host2
+//   fs_read: /path, /other
+//   fs_write: /path
+//   env_allow: NAME1, NAME2
+//   exec: allow|deny
+//   timeout_seconds: 30
+//
+// CLI contract: `vanta run --sandbox <manifest-file> <program> [args]`.
+// As of the tree this package was written against (b2e2370), the
+// `vanta` CLI does NOT yet accept `--sandbox` — the flag is treated as
+// a program path and the run fails. `run_sandboxed` therefore reports
+// that honestly: when the child rejects the flag, the result has
+// `unsupported: true` and `denied: false`, instead of pretending the
+// policy was enforced. When a future CLI enforces the manifest, the
+// same call returns the program's real output, with `denied: true`
+// when the child reports a sandbox denial on stderr. Until then,
+// treat this package as a manifest generator/runner with a documented
+// handoff, not as enforcement.
+import "crypto"
+import "io"
+import "json"
+import "os"
+import "proc"
+/// A sandbox policy. `network`/`exec` are "allow" or "deny"; the
+/// list fields name what is permitted when the corresponding gate
+/// allows it (empty list = nothing extra permitted).
+struct Policy {
+    name: string,
+    network: string,
+    net_allow: list<string>,
+    fs_read: list<string>,
+    fs_write: list<string>,
+    env_allow: list<string>,
+    exec: string,
+    timeout_seconds: float,
+}
+/// Outcome of a sandboxed subprocess run.
+struct SandboxResult {
+    status: int,
+    stdout: string,
+    stderr: string,
+    denied: bool,
+    unsupported: bool,
+    manifest: string,
+}
+const MANIFEST_HEADER = "# vanta sandbox manifest v1"
+/// A deny-everything policy named `name`, timeout 30s.
+fn new_policy(name: string) -> Policy {
+    return Policy(name: name, network: "deny", net_allow: [], fs_read: [], fs_write: [], env_allow: [], exec: "deny", timeout_seconds: 30.0)
+}
+fn with_lists(p: Policy, name: string, network: string, net_allow: list<string>, fs_read: list<string>, fs_write: list<string>, env_allow: list<string>, exec: string, timeout: float) -> Policy {
+    return Policy(name: name, network: network, net_allow: net_allow, fs_read: fs_read, fs_write: fs_write, env_allow: env_allow, exec: exec, timeout_seconds: timeout)
+}
+/// A copy of p allowing network access to the given hosts
+/// (network is set to "allow"; an empty list allows any host).
+fn allow_network(p: Policy, hosts: list<string>) -> Policy {
+    return with_lists(p, p.name, "allow", copy(hosts), copy(p.fs_read), copy(p.fs_write), copy(p.env_allow), p.exec, p.timeout_seconds)
+}
+/// A copy of p with network denied.
+fn deny_network(p: Policy) -> Policy {
+    return with_lists(p, p.name, "deny", [], copy(p.fs_read), copy(p.fs_write), copy(p.env_allow), p.exec, p.timeout_seconds)
+}
+/// A copy of p with the given files/directories readable.
+fn read_only(p: Policy, paths: list<string>) -> Policy {
+    return with_lists(p, p.name, p.network, copy(p.net_allow), copy(paths), copy(p.fs_write), copy(p.env_allow), p.exec, p.timeout_seconds)
+}
+/// A copy of p with the given directories writable.
+fn writable(p: Policy, paths: list<string>) -> Policy {
+    return with_lists(p, p.name, p.network, copy(p.net_allow), copy(p.fs_read), copy(paths), copy(p.env_allow), p.exec, p.timeout_seconds)
+}
+/// A copy of p exposing only the given environment variables.
+fn allow_env(p: Policy, names: list<string>) -> Policy {
+    return with_lists(p, p.name, p.network, copy(p.net_allow), copy(p.fs_read), copy(p.fs_write), copy(names), p.exec, p.timeout_seconds)
+}
+/// A copy of p allowing subprocess execution.
+fn allow_exec(p: Policy) -> Policy {
+    return with_lists(p, p.name, p.network, copy(p.net_allow), copy(p.fs_read), copy(p.fs_write), copy(p.env_allow), "allow", p.timeout_seconds)
+}
+/// A copy of p with a different timeout in seconds.
+fn with_timeout(p: Policy, seconds: float) -> Policy
+    requires seconds > 0.0
+{
+    return with_lists(p, p.name, p.network, copy(p.net_allow), copy(p.fs_read), copy(p.fs_write), copy(p.env_allow), p.exec, seconds)
+}
+fn join_list(xs: list<string>) -> string {
+    return xs.join(", ")
+}
+/// Renders p as manifest text (deterministic: field order fixed,
+/// list order preserved, trailing newline).
+fn manifest(p: Policy) -> string {
+    let mut lines: list<string> = [MANIFEST_HEADER]
+    lines.push("name: " + p.name)
+    lines.push("network: " + p.network)
+    lines.push("net_allow:" + (if len(p.net_allow) > 0 {
+        " " + join_list(p.net_allow)
+    } else {
+        ""
+    }))
+    lines.push("fs_read:" + (if len(p.fs_read) > 0 {
+        " " + join_list(p.fs_read)
+    } else {
+        ""
+    }))
+    lines.push("fs_write:" + (if len(p.fs_write) > 0 {
+        " " + join_list(p.fs_write)
+    } else {
+        ""
+    }))
+    lines.push("env_allow:" + (if len(p.env_allow) > 0 {
+        " " + join_list(p.env_allow)
+    } else {
+        ""
+    }))
+    lines.push("exec: " + p.exec)
+    lines.push("timeout_seconds: " + str(p.timeout_seconds))
+    return lines.join("\n") + "\n"
+}
+fn split_list(value: string) -> list<string> {
+    let mut out: list<string> = []
+    if value.trim() == "" {
+        return out
+    }
+    for part in value.split(",") {
+        let t = part.trim()
+        if t != "" {
+            out.push(t)
+        }
+    }
+    return out
+}
+/// Parses manifest text back into a Policy (the inverse of
+/// `manifest`). Blank lines and #-comments are skipped; unknown keys
+/// and malformed values throw naming the line.
+fn parse_manifest(text: string) -> Policy {
+    let mut p = new_policy("")
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line == "" || line.starts_with("#") {
+            continue
+        }
+        let mut colon = -1
+        for __for_tup_161_9 in enumerate(line.chars()) {
+            let (i, ch) = __for_tup_161_9
+            if ch == ":" && colon < 0 {
+                colon = i
+            }
+        }
+        if colon < 0 {
+            throw "sandbox.parse_manifest: malformed line '${line}' (expected key: value)"
+        }
+        let key = line[:colon].trim()
+        let value = line[colon + 1:].trim()
+        if key == "name" {
+            p.name = value
+        } else if key == "network" {
+            if value != "allow" && value != "deny" {
+                throw "sandbox.parse_manifest: network must be allow or deny, got '${value}'"
+            }
+            p.network = value
+        } else if key == "exec" {
+            if value != "allow" && value != "deny" {
+                throw "sandbox.parse_manifest: exec must be allow or deny, got '${value}'"
+            }
+            p.exec = value
+        } else if key == "net_allow" {
+            p.net_allow = split_list(value)
+        } else if key == "fs_read" {
+            p.fs_read = split_list(value)
+        } else if key == "fs_write" {
+            p.fs_write = split_list(value)
+        } else if key == "env_allow" {
+            p.env_allow = split_list(value)
+        } else if key == "timeout_seconds" {
+            let mut secs = 0.0
+            try {
+                secs = float(value)
+            }
+            catch e {
+                throw "sandbox.parse_manifest: timeout_seconds is not a number: '${value}'"
+            }
+            if secs <= 0.0 {
+                throw "sandbox.parse_manifest: timeout_seconds must be > 0, got '${value}'"
+            }
+            p.timeout_seconds = secs
+        } else {
+            throw "sandbox.parse_manifest: unknown key '${key}'"
+        }
+    }
+    return p
+}
+/// The CLI flags for a manifest file: `vanta run --sandbox <path> ...`.
+fn sandbox_flags(manifest_path: string) -> list<string> {
+    return ["--sandbox", manifest_path]
+}
+/// Inserts the sandbox flags into a vanta argv after the subcommand:
+/// ["vanta", "run", "prog.vt"] -> ["vanta", "run", "--sandbox", path, "prog.vt"].
+/// Throws when argv has no subcommand slot.
+fn sandboxed_argv(argv: list<string>, manifest_path: string) -> list<string>
+    requires len(argv) >= 2
+{
+    let mut out: list<string> = [argv[0], argv[1], "--sandbox", manifest_path]
+    for i in 2..len(argv) {
+        out.push(argv[i])
+    }
+    return out
+}
+fn try_remove(path: string) -> bool {
+    let mut removed = false
+    try {
+        removed = os.remove(path)
+    }
+    catch e {
+        removed = false
+    }
+    return removed
+}
+fn unique_suffix() -> string {
+    return crypto.sha256_hex(crypto.random_bytes(8))[:12]
+}
+/// Writes p's manifest to a fresh temp file and returns its path.
+/// The caller owns cleanup (os.remove).
+fn write_manifest(p: Policy) -> string {
+    let path = "/tmp/vanta-sandbox-" + unique_suffix() + ".manifest"
+    io.write_file(path, manifest(p))
+    return path
+}
+fn classify(status: int, stdout: string, stderr: string, policy: Policy) -> SandboxResult {
+    let lower = stderr.lower()
+    let mut unsupported = false
+    let mut denied = false
+    if status != 0 && lower.contains("--sandbox") {
+        // current CLI: the flag is parsed as a program path
+        unsupported = true
+    }
+    if lower.contains("sandbox") && (lower.contains("denied") || lower.contains("permission") || lower.contains("not allowed")) {
+        denied = true
+        unsupported = false
+    }
+    return SandboxResult(status: status, stdout: stdout, stderr: stderr, denied: denied, unsupported: unsupported, manifest: manifest(policy))
+}
+/// Runs argv (["vanta", "run", ...]) under policy p: writes the
+/// manifest to a temp file, inserts `--sandbox <file>` after the
+/// subcommand, runs it via proc, and classifies the outcome. See the
+/// file header for what `unsupported` means on today's CLI.
+/// The temp manifest file is removed before returning.
+fn run_sandboxed(argv: list<string>, p: Policy) -> SandboxResult
+    requires len(argv) >= 2
+{
+    let path = write_manifest(p)
+    let full = sandboxed_argv(argv, path)
+    // NOTE: no free-function calls inside the catch block: the native
+    // transpiler mis-emits control-flow checks there (see
+    // docs/packages-friction.md). Record, clean up, then throw.
+    let mut result: any = none
+    let mut spawn_error = ""
+    try {
+        result = proc.run(full)
+    }
+    catch e {
+        spawn_error = str(e)
+    }
+    try_remove(path)
+    if spawn_error != "" {
+        throw "sandbox: failed to run ${argv[0]}: " + spawn_error
+    }
+    let st = result["status"] ?? -1
+    let status = if type(st) == "int" {
+        int(st)
+    } else {
+        -1
+    }
+    return classify(status, str(result["stdout"] ?? ""), str(result["stderr"] ?? ""), p)
+}
+/// JSON rendering of a result, for logs and agent reports.
+fn result_json(r: SandboxResult) -> string {
+    return json.stringify({"status": r.status, "stdout": r.stdout, "stderr": r.stderr, "denied": r.denied, "unsupported": r.unsupported, "manifest": r.manifest})
+}

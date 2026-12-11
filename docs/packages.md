@@ -12,9 +12,10 @@ vanta get path/to/vanta/packages/cli                             # or copies fro
 
 `vanta get` copies the package to `vendor/<name>/`, records it under
 `[requires]` in `vanta.toml` and pins its checksum in `vanta.lock`; after
-that `import "cli"` works from anywhere in the project. Every package's
-tests run on the interpreter, the VM and the native backend as part of
-`go test` (see `packages_test.go`), and linalg's also run under `--opt`.
+that `import "cli"` works from anywhere in the project. Every registered
+package's tests run on the interpreter, the VM and the native backend
+as part of `go test` (see `packages_test.go`); linalg's also run under
+`--opt` in the suite, and tensor's pass under `--opt` as a spot check.
 
 ## cli
 
@@ -81,6 +82,94 @@ header row into `map<string, string>` records and rejects duplicate
 headers and ragged rows. `write` and `write_maps` quote only the fields
 that need it and use CRLF line endings by default. `with_delimiter`
 switches to tabs, semicolons and so on.
+
+## schema
+
+Typed JSON validation against schema values: maps (or bare type names)
+describing `type`, object `required`/`fields`/`additional`, array
+`items` and length bounds, string lengths and numeric bounds.
+`schema.validate` returns every failure as `{path, message}` with paths
+like `$.user.name`; `validate_json` parses first, `assert_valid` throws
+listing all errors, and `infer` derives a schema from an example value.
+
+## eval
+
+A deterministic case runner for functions under test. Cases are
+`(name, input, expected)`; `eval.run` compares exactly and
+`eval.run_tol` compares numbers within a tolerance, recursively inside
+lists and maps. A throwing case is a recorded failure, not a fatal one.
+`Summary` reports `passed/total`, `pass_rate`, per-failure detail with
+the first differing path, and `first_failure()`.
+
+## llm
+
+An OpenAI-compatible chat-completions client over stdlib `http`. The
+API key is read only from the environment variable named at client
+construction (`llm.new_client(base, model, "OPENAI_API_KEY")`), is
+never stored or logged, and a missing variable throws before any
+network call. Timeouts are bounded by the stdlib client's fixed 30s
+(`with_timeout` enforces `0 < s <= 30`); retries cover 408/429/5xx and
+transport errors up to a bounded count. Request building and response
+parsing are pure functions, and `chat_via` takes an injectable
+transport so tests run with fakes and no network; the package has no
+live-API test.
+
+## mcp
+
+A Model Context Protocol client and minimal server helper over
+newline-delimited JSON-RPC on stdio. The client runs batch sessions
+(requests spooled to a file fed as the server's stdin, since stdlib
+`proc` has no interactive pipe) and exposes `list_tools`/`call_tool`;
+the server helper registers Vanta functions as tools
+(`mcp.tool` + `mcp.serve_stdio`, with pure `mcp.serve` for tests).
+The package tests drive the real `vanta mcp` server and the
+`examples/echo_server.vt` fixture over subprocesses when a `vanta`
+binary is reachable (`$VANTA_BIN`, `./vanta`, or PATH).
+
+## agent
+
+A pure task-graph runner: tasks with named dependencies, deterministic
+topological execution (registration order breaks ties), per-task
+retries, cooperative cancellation tokens checked between tasks, and
+aggregated `TaskResult`s. A task whose dependency did not succeed is
+skipped without running its handler. No I/O beyond caller handlers.
+
+## sandbox
+
+Permission manifests and a subprocess runner. `sandbox.manifest`
+renders a deterministic v1 policy, `parse_manifest` is its inverse,
+and `run_sandboxed` writes the manifest, inserts
+`vanta run --sandbox <file>` flags, runs via `proc`, and returns
+structured `{status, stdout, stderr, denied, unsupported}` results.
+Honest status: the `vanta` CLI does not yet accept `--sandbox`, so
+today the runner reports `unsupported: true` when the child rejects
+the flag rather than claiming enforcement; the manifest/flag format
+is the contract for when it does.
+
+## tensor
+
+Small dense tensors over native `array<f64>` buffers: shape plus one
+flat row-major buffer, with `from_list`/`vec`/`from_rows`/`zeros`
+construction, `get`/`with`/`reshape`, elementwise `add`/`sub`/`scale`,
+and `dot`, `matvec`, `matmul`, `transpose`. For large dense linear
+algebra (LU, solve) use `linalg`.
+
+## vector
+
+`array<f64>` vectors with `dot`, norms, `euclidean`, `cosine`
+(0.0 for zero vectors, never NaN) and deterministic top-k search over
+a corpus (`topk`/`topk_indices`, ties broken by lower index).
+
+## inference (documentation only, not registered)
+
+There is no `import "inference"` module. `packages/inference/README.md`
+documents the supported extension point instead: build Vanta
+libraries as CPython extensions with
+`vanta build --opt --lib --python` and run model inference in Python
+(NumPy buffers cross the boundary without copies), keeping hosted
+APIs on the `llm` package. It is deliberately absent from
+`packages/index.json` — there is no `inference.vt` to vendor, and a
+fake inference API would be worse than none.
 
 ## Language friction
 

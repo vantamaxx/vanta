@@ -1,0 +1,168 @@
+import "llm"
+import "json"
+import "os"
+fn cli() -> Client {
+    return llm.new_client("https://api.example.test/v1/", "test-model", "VANTA_LLM_TEST_KEY_UNSET_9f3")
+}
+fn have_key() -> bool {
+    return os.getenv("VANTA_LLM_TEST_KEY_UNSET_9f3") != ""
+}
+fn ok_body(text: string) -> string {
+    return "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":" + json.stringify(text) + "}}],\"usage\":{\"total_tokens\":7}}"
+}
+fn test_endpoint_and_body() {
+    let c = cli()
+    assert_eq(llm.endpoint(c), "https://api.example.test/v1/chat/completions")
+    let body = json.parse(llm.build_body(c, [llm.system("Be brief."), llm.user("Hi")]))
+    assert_eq(body["model"], "test-model")
+    assert_eq(body["messages"][0], {"role": "system", "content": "Be brief."})
+    assert_eq(body["messages"][1], {"role": "user", "content": "Hi"})
+    assert_eq(llm.message("user", "x"), {"role": "user", "content": "x"})
+    assert_eq(llm.assistant("prev"), {"role": "assistant", "content": "prev"})
+}
+fn test_client_config() {
+    let c = llm.with_timeout(llm.with_retries(cli(), 5), 10.0)
+    assert_eq(c.timeout_seconds, 10.0)
+    assert_eq(c.max_retries, 5)
+    assert_eq(c.api_key_env, "VANTA_LLM_TEST_KEY_UNSET_9f3")
+    let mut caught = ""
+    try {
+        llm.with_timeout(cli(), 60.0)
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("seconds <= 30.0"))
+}
+fn test_auth_headers() {
+    let h = llm.auth_headers("sekret")
+    assert_eq(h["Authorization"], "Bearer sekret")
+    assert_eq(h["Content-Type"], "application/json")
+}
+fn test_parse_response() {
+    assert_eq(llm.parse_response(ok_body("hello")), "hello")
+    let usage = llm.parse_usage(ok_body("hello"))
+    assert_eq(usage["total_tokens"], 7)
+    assert_eq(llm.parse_usage("not json"), {})
+    let mut caught = ""
+    try {
+        llm.parse_response("{\"error\":{\"message\":\"bad key\"}}")
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("bad key"))
+    let mut caught2 = ""
+    try {
+        llm.parse_response("{\"choices\":[]}")
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("no choices"))
+    let mut caught3 = ""
+    try {
+        llm.parse_response("nope")
+    }
+    catch e {
+        caught3 = str(e)
+    }
+    assert(caught3.contains("not valid JSON"))
+}
+fn test_retryable_statuses() {
+    assert(llm.is_retryable_status(429))
+    assert(llm.is_retryable_status(503))
+    assert(llm.is_retryable_status(408))
+    assert(!llm.is_retryable_status(400))
+    assert(!llm.is_retryable_status(401))
+    assert(!llm.is_retryable_status(200))
+}
+fn test_missing_key_throws_before_transport() {
+    if have_key() {
+        return // run without the env var set to exercise this path
+    }
+    // no network, no transport call: the named env var is unset
+    let mut calls = [0]
+    let transport = fn(_url: string, _body: string, _headers: any) -> any {
+        calls[0] = calls[0] + 1
+        return {"status": 200, "body": ok_body("x")}
+    }
+    let mut caught = ""
+    try {
+        llm.chat_via(cli(), [llm.user("hi")], transport)
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("VANTA_LLM_TEST_KEY_UNSET_9f3"))
+    assert(caught.contains("is not set"))
+    assert_eq(calls[0], 0)
+}
+fn test_chat_via_success() {
+    if !have_key() {
+        return // set VANTA_LLM_TEST_KEY_UNSET_9f3=fake ./vanta test . to run
+    }
+    let mut seen_url = [""]
+    let transport = fn(url: string, body: string, headers: any) -> any {
+        seen_url[0] = url
+        assert(headers["Authorization"].starts_with("Bearer "))
+        assert(json.parse(body)["model"] == "test-model")
+        return {"status": 200, "body": ok_body("from fake")}
+    }
+    assert_eq(llm.chat_via(cli(), [llm.user("hi")], transport), "from fake")
+    assert_eq(seen_url[0], "https://api.example.test/v1/chat/completions")
+}
+fn test_chat_via_retries_then_succeeds() {
+    if !have_key() {
+        return
+    }
+    let mut calls = [0]
+    let transport = fn(_url: string, _body: string, _headers: any) -> any {
+        calls[0] = calls[0] + 1
+        if calls[0] < 3 {
+            return {"status": 503, "body": "busy"}
+        }
+        return {"status": 200, "body": ok_body("late")}
+    }
+    let c = llm.with_retries(cli(), 2)
+    assert_eq(llm.chat_via(c, [llm.user("hi")], transport), "late")
+    assert_eq(calls[0], 3)
+}
+fn test_chat_via_no_retry_on_401() {
+    if !have_key() {
+        return
+    }
+    let mut calls = [0]
+    let transport = fn(_url: string, _body: string, _headers: any) -> any {
+        calls[0] = calls[0] + 1
+        return {"status": 401, "body": "unauthorized"}
+    }
+    let mut caught = ""
+    try {
+        llm.chat_via(cli(), [llm.user("hi")], transport)
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("401"))
+    assert_eq(calls[0], 1)
+}
+fn test_chat_via_retries_exhausted() {
+    if !have_key() {
+        return
+    }
+    let transport = fn(_url: string, _body: string, _headers: any) -> any {
+        throw "connection refused"
+    }
+    let c = llm.with_retries(cli(), 1)
+    let mut caught = ""
+    try {
+        llm.chat_via(c, [llm.user("hi")], transport)
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("transport error"))
+    assert(caught.contains("connection refused"))
+    assert(caught.contains("2 attempt"))
+}

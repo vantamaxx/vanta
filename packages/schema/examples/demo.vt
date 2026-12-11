@@ -1,0 +1,14 @@
+// Run: vanta run examples/demo.vt   (from packages/schema)
+import "schema"
+import "json"
+fn main() {
+    let s = {"type": "object", "required": ["name", "age"], "fields": {"name": {"type": "string"}, "age": {"type": "int", "minimum": 0}}}
+    let good = json.parse("{\"name\":\"ada\",\"age\":36}")
+    print("good valid:", schema.is_valid(s, good))
+    let bad = json.parse("{\"age\":\"old\"}")
+    for e in schema.validate(s, bad) {
+        print("${e.path}: ${e.message}")
+    }
+    print("inferred:", json.stringify(schema.infer(good)))
+}
+main()

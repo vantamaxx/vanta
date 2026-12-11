@@ -1,0 +1,277 @@
+// schema: typed JSON validation against schema values.
+//
+//   import "schema"
+//   import "json"
+//
+//   let s = {"type": "object", "required": ["name", "age"], "fields": {
+//       "name": {"type": "string"},
+//       "age":  {"type": "int", "minimum": 0},
+//       "tags": {"type": "array", "items": {"type": "string"}},
+//   }}
+//   let errs = schema.validate(s, json.parse("{\"name\":\"ada\",\"age\":36}"))
+//   // errs == []  (valid)
+//   schema.assert_valid(s, value)              // throws listing every error
+//   let inferred = schema.infer({"a": 1})      // schema from an example value
+//
+// A schema is a map (or, as a shorthand, a bare type-name string):
+//
+//   {"type": "string" | "int" | "float" | "number" | "bool" |
+//             "array" | "object" | "null" | "any"}
+//   object: "required"  list of field names that must be present
+//           "fields"    map of field name -> schema
+//           "additional" false rejects fields not listed in "fields"
+//                        (default true: extra fields are allowed)
+//   array:  "items"     schema for every element (default: any)
+//           "min_items" / "max_items"  length bounds (inclusive)
+//   string: "min_length" / "max_length"  length bounds in runes
+//   number: "minimum" / "maximum"        inclusive bounds
+//
+// `number` accepts ints and floats; `int` accepts only ints (JSON numbers
+// that are integral parse to int, so this matches json.parse output);
+// `float` accepts floats and ints. An empty map {} means "any".
+// Unknown "type" values are treated as "any" only in the sense that they
+// produce one error at that path, never a crash.
+import "json"
+/// One validation failure: where it happened and what was wrong.
+struct SchemaError { path: string, message: string }
+fn err_at(path: string, message: string) -> SchemaError {
+    return SchemaError(path: path, message: message)
+}
+fn type_name(v: any) -> string {
+    let t = type(v)
+    if t == "none" {
+        return "null"
+    }
+    return t
+}
+fn describe(v: any) -> string {
+    if type(v) == "string" {
+        return json.stringify(v)
+    }
+    if type(v) == "list" || type(v) == "map" {
+        return "a ${type_name(v)}"
+    }
+    return "${type_name(v)} ${str(v)}"
+}
+fn field_path(path: string, key: string) -> string {
+    return "${path}.${key}"
+}
+fn index_path(path: string, i: int) -> string {
+    return "${path}[${i}]"
+}
+fn schema_type(schema: any) -> string {
+    if type(schema) == "string" {
+        return str(schema)
+    }
+    if type(schema) == "map" {
+        let t = schema["type"] ?? "any"
+        if type(t) == "string" {
+            return str(t)
+        }
+        return "any"
+    }
+    return "any"
+}
+fn is_number(v: any) -> bool {
+    return type(v) == "int" || type(v) == "float"
+}
+fn to_float(v: any) -> float {
+    if type(v) == "float" {
+        return float(v)
+    }
+    return float(int(v))
+}
+/// true when value has the schema's type. `number`/`float` accept ints.
+fn type_matches(want: string, value: any) -> bool {
+    if want == "any" || want == "" {
+        return true
+    }
+    if want == "null" {
+        return type(value) == "none"
+    }
+    if want == "number" {
+        return is_number(value)
+    }
+    if want == "float" {
+        return is_number(value)
+    }
+    if want == "int" {
+        return type(value) == "int"
+    }
+    if want == "string" {
+        return type(value) == "string"
+    }
+    if want == "bool" {
+        return type(value) == "bool"
+    }
+    if want == "array" || want == "list" {
+        return type(value) == "list" || type(value) == "array"
+    }
+    if want == "object" || want == "map" {
+        return type(value) == "map"
+    }
+    return false
+}
+fn validate_into(schema: any, value: any, path: string, out: &mut list<SchemaError>) -> void {
+    let want = schema_type(schema)
+    if !type_matches(want, value) {
+        out.push(err_at(path, "expected ${want}, got ${describe(value)}"))
+        return
+    }
+    let mut smap: any = {}
+    if type(schema) == "map" {
+        smap = schema
+    }
+    if want == "string" {
+        let s = str(value)
+        let lo = smap["min_length"]
+        if type(lo) == "int" && len(s) < int(lo) {
+            out.push(err_at(path, "string of length ${len(s)} is shorter than min_length ${lo}"))
+        }
+        let hi = smap["max_length"]
+        if type(hi) == "int" && len(s) > int(hi) {
+            out.push(err_at(path, "string of length ${len(s)} exceeds max_length ${hi}"))
+        }
+        return
+    }
+    if want == "int" || want == "float" || want == "number" {
+        let x = to_float(value)
+        let lo = smap["minimum"]
+        if is_number(lo) && x < to_float(lo) {
+            out.push(err_at(path, "${value} is below minimum ${lo}"))
+        }
+        let hi = smap["maximum"]
+        if is_number(hi) && x > to_float(hi) {
+            out.push(err_at(path, "${value} exceeds maximum ${hi}"))
+        }
+        return
+    }
+    if want == "array" || want == "list" {
+        let n = len(value)
+        let lo = smap["min_items"]
+        if type(lo) == "int" && n < int(lo) {
+            out.push(err_at(path, "array of length ${n} has fewer than min_items ${lo} elements"))
+        }
+        let hi = smap["max_items"]
+        if type(hi) == "int" && n > int(hi) {
+            out.push(err_at(path, "array of length ${n} exceeds max_items ${hi}"))
+        }
+        let items = smap["items"] ?? {"type": "any"}
+        for i in 0..n {
+            validate_into(items, value[i], index_path(path, i), out)
+        }
+        return
+    }
+    if want == "object" || want == "map" {
+        let fields: any = smap["fields"] ?? {}
+        let required: any = smap["required"] ?? []
+        if type(required) == "list" {
+            for name in required {
+                if type(name) == "string" && !value.has(str(name)) {
+                    out.push(err_at(field_path(path, str(name)), "missing required field"))
+                }
+            }
+        }
+        if type(fields) == "map" {
+            for k in fields.keys() {
+                if value.has(k) {
+                    validate_into(fields[k], value[k], field_path(path, k), out)
+                }
+            }
+            let addl = smap["additional"] ?? true
+            if addl == false {
+                for k in value.keys() {
+                    if !fields.has(k) {
+                        out.push(err_at(field_path(path, k), "unexpected field"))
+                    }
+                }
+            }
+        }
+        return
+    }
+    // any / null / bool with no further constraints: nothing more to check
+    return
+}
+/// Validates value against schema, returning every failure found
+/// (empty when valid). Paths start at "$": "$.user.name", "$[2]".
+fn validate(schema: any, value: any) -> list<SchemaError> {
+    let mut out: list<SchemaError> = []
+    validate_into(schema, value, "\$", &mut out)
+    return out
+}
+/// Parses text as JSON and validates the result. A parse failure is
+/// reported as a single error at "$".
+fn validate_json(schema: any, text: string) -> list<SchemaError> {
+    let mut out: list<SchemaError> = []
+    let mut value: any = none
+    try {
+        value = json.parse(text)
+    }
+    catch e {
+        out.push(err_at("\$", "invalid JSON: " + str(e)))
+        return out
+    }
+    validate_into(schema, value, "\$", &mut out)
+    return out
+}
+/// true when validate(schema, value) finds no errors.
+fn is_valid(schema: any, value: any) -> bool {
+    return len(validate(schema, value)) == 0
+}
+/// Returns value unchanged when valid; throws listing every error otherwise.
+fn assert_valid(schema: any, value: any) -> any {
+    let errs = validate(schema, value)
+    if len(errs) > 0 {
+        let mut lines: list<string> = []
+        for e in errs {
+            lines.push("${e.path}: ${e.message}")
+        }
+        throw "schema: validation failed\n  " + lines.join("\n  ")
+    }
+    return value
+}
+/// Renders an error list for messages/logs, one "path: message" per line.
+fn format_errors(errs: list<SchemaError>) -> string {
+    let mut lines: list<string> = []
+    for e in errs {
+        lines.push("${e.path}: ${e.message}")
+    }
+    return lines.join("\n")
+}
+/// Infers a schema from an example value: every key of a map is required
+/// (sorted), an array's items schema comes from its first element (an
+/// empty array infers items "any"), scalars map to their type names.
+fn infer(value: any) -> any {
+    let t = type(value)
+    if t == "map" {
+        let mut fields: any = {}
+        let mut required: list<string> = []
+        for k in value.keys() {
+            fields[k] = infer(value[k])
+            required.push(k)
+        }
+        return {"type": "object", "required": required, "fields": fields}
+    }
+    if t == "list" {
+        if len(value) == 0 {
+            return {"type": "array", "items": {"type": "any"}}
+        }
+        return {"type": "array", "items": infer(value[0])}
+    }
+    if t == "string" {
+        return {"type": "string"}
+    }
+    if t == "int" {
+        return {"type": "int"}
+    }
+    if t == "float" {
+        return {"type": "float"}
+    }
+    if t == "bool" {
+        return {"type": "bool"}
+    }
+    if t == "none" {
+        return {"type": "null"}
+    }
+    return {"type": "any"}
+}

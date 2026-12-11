@@ -1,0 +1,263 @@
+// agent: a pure task-graph runner with dependencies, retries and
+// cooperative cancellation.
+//
+//   import "agent"
+//
+//   let tasks = [
+//       agent.task("fetch", [], fn(_deps: any) -> any { return "data" }),
+//       agent.task("upper", ["fetch"], fn(deps: any) -> any {
+//           return str(deps["fetch"]).upper()
+//       }),
+//   ]
+//   let r = agent.run(tasks, agent.new_token())
+//   print(r.ok())                       // true
+//   print(r.get("upper"))               // DATA
+//
+// Execution is a deterministic topological order (registration order
+// breaks ties between ready tasks). A task whose dependency failed,
+// was skipped or was cancelled is itself "skipped" and its handler
+// never runs. A throwing handler is retried up to the task's retry
+// budget (attempts = retries + 1) and then recorded "failed". The
+// cancellation token is checked before every task (and between
+// retries); handlers that need finer-grained cancellation can check
+// a token they captured themselves. No I/O happens here beyond what
+// the caller's handlers do.
+/// A unit of work. `run` receives a map of dependency name -> value
+/// for the task's declared dependencies ({} when it has none).
+struct Task {
+    name: string,
+    deps: list<string>,
+    retries: int,
+    run: fn(any) -> any,
+}
+/// Cooperative cancellation flag. Tokens are values: `cancel` returns
+/// a cancelled copy; pass the copy to `run`.
+struct Token { cancelled: bool }
+/// Outcome of one task: "ok", "failed", "skipped" or "cancelled".
+struct TaskResult {
+    name: string,
+    status: string,
+    value: any,
+    error: string,
+    attempts: int,
+}
+/// Aggregated outcome of a run, in execution order.
+struct RunResult { order: list<string>, results: list<TaskResult> }
+/// A task with no retries.
+fn task(name: string, deps: list<string>, run: fn(any) -> any) -> Task
+    requires name != ""
+{
+    return Task(name: name, deps: copy(deps), retries: 0, run: run)
+}
+/// A task with an explicit retry budget (extra attempts after the first).
+fn task_with_retries(name: string, deps: list<string>, retries: int, run: fn(any) -> any) -> Task
+    requires name != "" && retries >= 0
+{
+    return Task(name: name, deps: copy(deps), retries: retries, run: run)
+}
+/// A copy of t with a different retry budget.
+fn with_retries(t: Task, retries: int) -> Task
+    requires retries >= 0
+{
+    return Task(name: t.name, deps: copy(t.deps), retries: retries, run: t.run)
+}
+/// A fresh, un-cancelled token.
+fn new_token() -> Token {
+    return Token(cancelled: false)
+}
+/// true when the token has been cancelled.
+fn is_cancelled(t: Token) -> bool {
+    return t.cancelled
+}
+/// A cancelled copy of t (the original is unchanged).
+fn cancel(t: Token) -> Token {
+    return Token(cancelled: true)
+}
+fn find_task(tasks: list<Task>, name: string) -> Task? {
+    for t in tasks {
+        if t.name == name {
+            return some(t)
+        }
+    }
+    return none
+}
+fn contains(xs: list<string>, x: string) -> bool {
+    for v in xs {
+        if v == x {
+            return true
+        }
+    }
+    return false
+}
+/// Validates the graph and returns a deterministic topological order:
+/// dependencies first, registration order breaking ties. Throws on a
+/// duplicate name, an unknown dependency, or a dependency cycle.
+fn topo_order(tasks: list<Task>) -> list<string> {
+    for t in tasks {
+        let mut seen: list<string> = []
+        for u in tasks {
+            if u.name == t.name && !contains(seen, u.name) {
+                seen.push(u.name)
+            } else if u.name == t.name {
+                throw "agent: duplicate task name '${t.name}'"
+            }
+        }
+    }
+    for t in tasks {
+        for d in t.deps {
+            if find_task(tasks, d).is_none() {
+                throw "agent: task '${t.name}' depends on unknown task '${d}'"
+            }
+        }
+    }
+    let mut done: list<string> = []
+    let mut order: list<string> = []
+    let mut progress = true
+    while len(order) < len(tasks) && progress {
+        progress = false
+        for t in tasks {
+            if contains(order, t.name) {
+                continue
+            }
+            let mut ready = true
+            for d in t.deps {
+                if !contains(done, d) {
+                    ready = false
+                }
+            }
+            if ready {
+                order.push(t.name)
+                done.push(t.name)
+                progress = true
+            }
+        }
+    }
+    if len(order) < len(tasks) {
+        let mut stuck: list<string> = []
+        for t in tasks {
+            if !contains(order, t.name) {
+                stuck.push(t.name)
+            }
+        }
+        throw "agent: dependency cycle involving: " + stuck.join(", ")
+    }
+    return order
+}
+fn result_of(results: list<TaskResult>, name: string) -> TaskResult? {
+    for r in results {
+        if r.name == name {
+            return some(r)
+        }
+    }
+    return none
+}
+/// Runs the graph in topo_order. Each handler gets a map of its
+/// dependencies' values. The token is checked before every task and
+/// between retries; once cancelled, remaining tasks are "cancelled".
+fn run(tasks: list<Task>, token: Token) -> RunResult {
+    let order = topo_order(tasks)
+    let mut results: list<TaskResult> = []
+    let mut values: any = {}
+    for name in order {
+        let t = find_task(tasks, name).unwrap()
+        if token.cancelled {
+            results.push(TaskResult(name: name, status: "cancelled", value: none, error: "cancelled", attempts: 0))
+            continue
+        }
+        let mut bad_dep = ""
+        for d in t.deps {
+            let dr = result_of(results, d)
+            if dr.is_some() {
+                let r: TaskResult = dr.unwrap()
+                if r.status != "ok" {
+                    bad_dep = d
+                }
+            }
+        }
+        if bad_dep != "" {
+            results.push(TaskResult(name: name, status: "skipped", value: none, error: "dependency '${bad_dep}' did not succeed", attempts: 0))
+            continue
+        }
+        let mut dep_values: any = {}
+        for d in t.deps {
+            dep_values[d] = values[d]
+        }
+        let max_attempts = t.retries + 1
+        let mut attempts = 0
+        let mut last_error = ""
+        let mut value: any = none
+        let mut succeeded = false
+        while attempts < max_attempts && !succeeded {
+            if token.cancelled && attempts > 0 {
+                break
+            }
+            attempts += 1
+            try {
+                value = t.run(copy(dep_values))
+                succeeded = true
+            }
+            catch e {
+                last_error = str(e)
+            }
+        }
+        if succeeded {
+            values[name] = value
+            results.push(TaskResult(name: name, status: "ok", value: value, error: "", attempts: attempts))
+        } else if token.cancelled && attempts <= t.retries {
+            results.push(TaskResult(name: name, status: "cancelled", value: none, error: "cancelled", attempts: attempts))
+        } else {
+            results.push(TaskResult(name: name, status: "failed", value: none, error: last_error, attempts: attempts))
+        }
+    }
+    return RunResult(order: order, results: results)
+}
+impl RunResult {
+    /// true when every task ran ok.
+    fn ok(self) -> bool {
+        let me: RunResult = self
+        for r in me.results {
+            if r.status != "ok" {
+                return false
+            }
+        }
+        return true
+    }
+    /// Names of tasks with the given status, in execution order.
+    fn names_with_status(self, status: string) -> list<string> {
+        let me: RunResult = self
+        let mut out: list<string> = []
+        for r in me.results {
+            if r.status == status {
+                out.push(r.name)
+            }
+        }
+        return out
+    }
+    /// The value of a succeeded task. Throws when the task is unknown
+    /// or did not succeed, naming its status and error.
+    fn get(self, name: string) -> any {
+        let me: RunResult = self
+        let r = result_of(me.results, name)
+        if r.is_none() {
+            throw "agent: unknown task '${name}'"
+        }
+        let res: TaskResult = r.unwrap()
+        if res.status != "ok" {
+            throw "agent: task '${name}' is ${res.status}: ${res.error}"
+        }
+        return res.value
+    }
+    /// One line per task: "ok name" / "failed name (attempts): error".
+    fn report(self) -> string {
+        let me: RunResult = self
+        let mut lines: list<string> = []
+        for r in me.results {
+            if r.status == "ok" {
+                lines.push("ok ${r.name} (${r.attempts} attempts)")
+            } else {
+                lines.push("${r.status} ${r.name} (${r.attempts} attempts): ${r.error}")
+            }
+        }
+        return lines.join("\n")
+    }
+}

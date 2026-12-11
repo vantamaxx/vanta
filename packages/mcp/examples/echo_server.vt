@@ -1,0 +1,18 @@
+// A minimal MCP server exposing two tools, built with the mcp package.
+// Run: vanta run examples/echo_server.vt < requests.jsonl
+// Try it (from packages/mcp, with a vanta binary on PATH or ./vanta):
+//   printf '%s\n' \
+//     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+//     '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+//     '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add","arguments":{"a":2,"b":3}}}' \
+//     | vanta run examples/echo_server.vt
+import "mcp"
+fn main() {
+    let tools = [mcp.tool("echo", "Echo the text argument back", {"type": "object", "properties": {"text": {"type": "string"}}}, fn(args: any) -> any {
+        return str(args["text"] ?? "")
+    }), mcp.tool("add", "Add two integer arguments", {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}}, fn(args: any) -> any {
+        return {"sum": int(args["a"] ?? 0) + int(args["b"] ?? 0)}
+    })]
+    mcp.serve_stdio(tools)
+}
+main()

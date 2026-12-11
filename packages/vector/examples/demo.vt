@@ -1,0 +1,10 @@
+// Run: vanta run examples/demo.vt   (from packages/vector)
+import "vector"
+fn main() {
+    let docs = [vector.from_list([1.0, 0.0, 0.0]), vector.from_list([0.9, 0.1, 0.0]), vector.from_list([0.0, 0.0, 1.0])]
+    let q = vector.from_list([1.0, 0.0, 0.0])
+    for h in vector.topk(q, docs, 2) {
+        print("doc ${h.index}: cosine ${h.score}")
+    }
+}
+main()

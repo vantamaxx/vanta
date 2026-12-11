@@ -1,0 +1,121 @@
+import "mcp"
+import "json"
+import "os"
+fn fixture_tools() -> list<Tool> {
+    return [mcp.tool("add", "Add two integers", {"type": "object"}, fn(args: any) -> any {
+        return {"sum": int(args["a"] ?? 0) + int(args["b"] ?? 0)}
+    }), mcp.tool("boom", "Always throws", {"type": "object"}, fn(_args: any) -> any {
+        throw "kaboom"
+    })]
+}
+fn test_builders_round_trip() {
+    let init = mcp.parse_message(mcp.build_initialize(1))
+    assert_eq(init["method"], "initialize")
+    assert_eq(init["id"], 1)
+    assert_eq(init["params"]["protocolVersion"], mcp.PROTOCOL_VERSION)
+    assert_eq(init["params"]["clientInfo"]["name"], "vanta-mcp-client")
+    let call = mcp.parse_message(mcp.build_tools_call(7, "add", {"a": 1}))
+    assert_eq(call["params"]["name"], "add")
+    assert_eq(call["params"]["arguments"]["a"], 1)
+    let notif = mcp.parse_message(mcp.build_initialized())
+    assert_eq(notif["method"], "notifications/initialized")
+    assert(notif.has("id") == false || notif["id"] == none)
+    assert_eq(mcp.parse_message(mcp.build_tools_list(2))["method"], "tools/list")
+}
+fn test_parse_and_result_of() {
+    let ok = mcp.parse_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"x\":2}}")
+    assert_eq(mcp.result_of(ok), {"x": 2})
+    let mut caught = ""
+    try {
+        mcp.result_of(mcp.parse_message("{\"id\":1,\"error\":{\"code\":-32602,\"message\":\"unknown tool\"}}"))
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("-32602"))
+    assert(caught.contains("unknown tool"))
+    let mut bad = ""
+    try {
+        mcp.parse_message("not json")
+    }
+    catch e {
+        bad = str(e)
+    }
+    assert(bad.contains("invalid JSON"))
+}
+fn test_tool_names_and_text() {
+    let res = {"tools": [{"name": "a"}, {"name": "b"}, {"nodep": 1}]}
+    assert_eq(mcp.tool_names(res), ["a", "b"])
+    assert_eq(mcp.tool_names({}), [])
+    assert_eq(mcp.result_text({"content": [{"type": "text", "text": "hi"}]}), "hi")
+    assert_eq(mcp.result_text({"content": []}), "")
+}
+fn test_serve_dispatch_pure() {
+    let lines = [mcp.build_initialize(1), mcp.build_initialized(), mcp.build_tools_list(2), mcp.build_tools_call(3, "add", {"a": 2, "b": 3}), mcp.build_tools_call(4, "boom", {}), mcp.build_tools_call(5, "ghost", {}), mcp.build_request(6, "bogus/method", {}), mcp.build_request(7, "ping", {})]
+    let out = mcp.serve(fixture_tools(), lines)
+    // the notification produces no response
+    assert_eq(len(out), 7)
+    let mut msgs: list<any> = []
+    for line in out {
+        msgs.push(mcp.parse_message(line))
+    }
+    assert_eq(mcp.find_response(msgs, 1)["result"]["serverInfo"]["name"], "vanta-mcp-server")
+    let listed = mcp.result_of(mcp.find_response(msgs, 2))
+    assert_eq(mcp.tool_names(listed), ["add", "boom"])
+    let added = mcp.result_of(mcp.find_response(msgs, 3))
+    assert_eq(added["structuredContent"], {"sum": 5})
+    assert_eq(mcp.result_text(added), "{\"sum\":5}")
+    assert_eq(added["isError"], false)
+    let boom = mcp.result_of(mcp.find_response(msgs, 4))
+    assert_eq(boom["isError"], true)
+    assert(mcp.result_text(boom).contains("kaboom"))
+    let ghost = mcp.find_response(msgs, 5)
+    assert_eq(ghost["error"]["code"], -32602)
+    let method = mcp.find_response(msgs, 6)
+    assert_eq(method["error"]["code"], -32601)
+    assert_eq(mcp.result_of(mcp.find_response(msgs, 7)), {})
+}
+fn test_shell_quote() {
+    assert_eq(mcp.shell_quote("plain"), "'plain'")
+    assert_eq(mcp.shell_quote("a b"), "'a b'")
+    assert_eq(mcp.shell_quote("it's"), "'it'\\''s'")
+}
+fn test_integration_vanta_mcp() {
+    let bin = mcp.find_vanta_bin()
+    if bin == "" {
+        return // no vanta binary reachable (./vanta, PATH, $VANTA_BIN): pure tests above still ran
+    }
+    let argv = [bin, "mcp"]
+    let names = mcp.list_tools(argv)
+    assert(names.contains("vanta_check"))
+    assert(names.contains("vanta_format"))
+    let formatted = mcp.call_tool(argv, "vanta_format", {"source": "let x=1"})
+    assert(mcp.result_text(formatted).contains("let x = 1"))
+    let checked = mcp.call_tool(argv, "vanta_check", {"source": "print(1)"})
+    let structured = checked["structuredContent"] ?? none
+    assert(type(structured) == "map")
+    assert_eq(len(structured["diagnostics"]), 0)
+}
+fn test_integration_echo_server_example() {
+    let bin = mcp.find_vanta_bin()
+    if bin == "" {
+        return
+    }
+    let mut path = ""
+    // cwd may be the repo root or the package directory
+    if os_exists("packages/mcp/examples/echo_server.vt") {
+        path = "packages/mcp/examples/echo_server.vt"
+    } else if os_exists("examples/echo_server.vt") {
+        path = "examples/echo_server.vt"
+    }
+    if path == "" {
+        return
+    }
+    let argv = [bin, "run", path]
+    assert_eq(mcp.list_tools(argv), ["echo", "add"])
+    let r = mcp.call_tool(argv, "add", {"a": 20, "b": 22})
+    assert_eq(r["structuredContent"], {"sum": 42})
+}
+fn os_exists(p: string) -> bool {
+    return os.exists(p)
+}

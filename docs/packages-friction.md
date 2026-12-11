@@ -2,7 +2,8 @@
 
 Every awkward idiom, checker false positive or false negative, crash and
 backend disagreement hit while writing `packages/` (cli, router, linalg,
-log, testkit, csv), most severe first. Each has a minimal repro. Items
+log, testkit, csv, and later schema, eval, agent, llm, mcp, sandbox,
+tensor, vector), most severe first. Each has a minimal repro. Items
 marked **fixed** were small, local fixes made in the same change; they are
 covered by `TestPackageCompilerFixes` and `TestPackagesIndex` in
 `packages_test.go`. Everything else is open, and the packages work around
@@ -328,3 +329,40 @@ Backends: interp = `--interp`, VM = default, native = `--native`/`build
     i64), so linalg builds vectors with `push`. Builder methods must start
     with `let mut c: T = copy(self)`. `copy()` returns `any`, so every copy
     needs a type annotation.
+
+38. **open — native: a free-function call statement inside a `catch` block
+    of a non-void function** makes the generated Go fail with "too many
+    return values … want ()": the transpiler emits the function's
+    control-flow return inside the deferred recover closure. Found in
+    `packages/mcp` (batch-session spawn) and `packages/sandbox`
+    (manifest-run spawn); both work around it by recording the error in
+    the catch, cleaning up after the try, and throwing afterwards.
+    ```
+    fn f() -> int {
+        let mut r = 0
+        try { r = 1 } catch e { cleanup() }   // statement call in catch
+        return r
+    }
+    // native build: main.go: too many return values, have (int64), want ()
+    ```
+
+39. **open — native: `array<f64>.to_list()` does not exist** ("array has no
+    method 'to_list'") although interp and VM accept it. `packages/tensor`
+    builds its list result with an explicit loop instead.
+
+40. **open — an empty `catch` block neither catches nor survives `vanta
+    fmt`.** On the VM the error still propagates, and the formatter drops
+    the empty clause entirely, leaving a bare `try`. Workaround: give the
+    catch a body that records the error in a variable.
+    ```
+    try { throw "x" } catch e {
+    }
+    // VM: thrown: x propagates; after fmt the catch is gone
+    ```
+
+41. **open — stdlib `proc` has no stdin and no interactive subprocess
+    handle** (`proc.run`/`run_shell` capture output after exit only), so
+    `packages/mcp`'s client sends a whole batch session at once:
+    requests go to a spool file and the server runs as
+    `server < spool`. Fine for in-order JSON-RPC servers, but there is
+    no true request/response interactivity.

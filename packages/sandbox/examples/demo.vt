@@ -1,0 +1,34 @@
+// Run: vanta run examples/demo.vt   (from packages/sandbox)
+// Prints a manifest and a deny-everything policy rendered as JSON.
+// The sandboxed run at the end needs a vanta binary; on a CLI
+// without --sandbox support it reports unsupported (see README).
+import "sandbox"
+import "proc"
+fn main() {
+    let p0 = sandbox.new_policy("etl")
+    let p1 = sandbox.allow_network(p0, ["api.example.com"])
+    let p = sandbox.writable(sandbox.read_only(p1, ["/tmp/in"]), ["/tmp/out"])
+    print(sandbox.manifest(p))
+    let mut bin = "./vanta"
+    let mut found = false
+    try {
+        let r = proc.run([bin, "version"])
+        found = r["status"] ?? -1 == 0
+    }
+    catch e {
+        found = false
+    }
+    if found {
+        let res = sandbox.run_sandboxed([bin, "run", "-e", "print(42)"], p)
+        if res.unsupported {
+            print("sandbox CLI flags not enforced by this vanta binary yet (unsupported)")
+        } else if res.denied {
+            print("denied by sandbox, status", res.status)
+        } else {
+            print("ran under policy, status", res.status, res.stdout.trim())
+        }
+    } else {
+        print("(no ./vanta binary here; manifest only)")
+    }
+}
+main()

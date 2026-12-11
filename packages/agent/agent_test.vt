@@ -1,0 +1,139 @@
+import "agent"
+fn test_chain_and_values() {
+    let tasks = [agent.task("fetch", [], fn(_deps: any) -> any {
+        return "data"
+    }), agent.task("upper", ["fetch"], fn(deps: any) -> any {
+        return str(deps["fetch"]).upper()
+    }), agent.task("wrap", ["upper"], fn(deps: any) -> any {
+        return "[" + str(deps["upper"]) + "]"
+    })]
+    let r = agent.run(tasks, agent.new_token())
+    assert(r.ok())
+    assert_eq(r.order, ["fetch", "upper", "wrap"])
+    assert_eq(r.get("wrap"), "[DATA]")
+    assert_eq(r.names_with_status("ok"), ["fetch", "upper", "wrap"])
+}
+fn test_topo_order_is_stable() {
+    let id = fn(_deps: any) -> any {
+        return 1
+    }
+    let tasks = [agent.task("c", ["a", "b"], id), agent.task("b", [], id), agent.task("a", [], id), agent.task("d", ["c"], id)]
+    assert_eq(agent.topo_order(tasks), ["b", "a", "c", "d"])
+}
+fn test_cycle_unknown_and_duplicate() {
+    let id = fn(_deps: any) -> any {
+        return 1
+    }
+    let mut caught = ""
+    try {
+        agent.topo_order([agent.task("a", ["b"], id), agent.task("b", ["a"], id)])
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("cycle"))
+    assert(caught.contains("a"))
+    let mut caught2 = ""
+    try {
+        agent.topo_order([agent.task("a", ["ghost"], id)])
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("unknown task 'ghost'"))
+    let mut caught3 = ""
+    try {
+        agent.topo_order([agent.task("a", [], id), agent.task("a", [], id)])
+    }
+    catch e {
+        caught3 = str(e)
+    }
+    assert(caught3.contains("duplicate"))
+}
+fn test_failure_skips_dependents() {
+    let tasks = [agent.task("boom", [], fn(_deps: any) -> any {
+        throw "kaboom"
+    }), agent.task("after", ["boom"], fn(deps: any) -> any {
+        return "never"
+    }), agent.task("free", [], fn(_deps: any) -> any {
+        return 7
+    })]
+    let r = agent.run(tasks, agent.new_token())
+    assert(!r.ok())
+    assert_eq(r.names_with_status("failed"), ["boom"])
+    assert_eq(r.names_with_status("skipped"), ["after"])
+    assert_eq(r.get("free"), 7)
+    assert(r.report().contains("failed boom (1 attempts): kaboom"))
+    let mut caught = ""
+    try {
+        r.get("boom")
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("failed"))
+}
+fn test_retries_eventually_succeed() {
+    // count attempts through a list captured by the lambda
+    let mut counter = [0]
+    let flaky = fn(_deps: any) -> any {
+        counter[0] = counter[0] + 1
+        if counter[0] < 3 {
+            throw "not yet"
+        }
+        return "third time"
+    }
+    let t = agent.with_retries(agent.task("flaky", [], flaky), 2)
+    let r = agent.run([t], agent.new_token())
+    assert(r.ok())
+    assert_eq(r.get("flaky"), "third time")
+    assert_eq(r.results[0].attempts, 3)
+}
+fn test_retries_exhausted() {
+    let t = agent.task_with_retries("bad", [], 2, fn(_deps: any) -> any {
+        throw "always"
+    })
+    let r = agent.run([t], agent.new_token())
+    assert_eq(r.results[0].status, "failed")
+    assert_eq(r.results[0].attempts, 3)
+    assert_eq(r.results[0].error, "always")
+}
+fn test_cancellation_before_start() {
+    let mut ran = [false]
+    let tasks = [agent.task("a", [], fn(_deps: any) -> any {
+        ran[0] = true
+        return 1
+    }), agent.task("b", ["a"], fn(_deps: any) -> any {
+        return 2
+    })]
+    let tok = agent.cancel(agent.new_token())
+    assert(agent.is_cancelled(tok))
+    let r = agent.run(tasks, tok)
+    assert_eq(r.names_with_status("cancelled"), ["a", "b"])
+    assert(!ran[0])
+    // the original token is unchanged (tokens are values)
+    assert(!agent.is_cancelled(agent.new_token()))
+}
+fn test_deps_map_only_declared() {
+    let tasks = [agent.task("a", [], fn(_deps: any) -> any {
+        return 10
+    }), agent.task("b", [], fn(_deps: any) -> any {
+        return 20
+    }), agent.task("sum", ["a"], fn(deps: any) -> any {
+        let mut keys = deps.keys()
+        keys.sort()
+        return [int(deps["a"]), len(keys)]
+    })]
+    let r = agent.run(tasks, agent.new_token())
+    assert_eq(r.get("sum"), [10, 1])
+}
+fn test_readme_example() {
+    let tasks = [agent.task("fetch", [], fn(_deps: any) -> any {
+        return "data"
+    }), agent.task("upper", ["fetch"], fn(deps: any) -> any {
+        return str(deps["fetch"]).upper()
+    })]
+    let r = agent.run(tasks, agent.new_token())
+    assert(r.ok())
+    assert_eq(r.get("upper"), "DATA")
+}

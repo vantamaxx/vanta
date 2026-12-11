@@ -1,0 +1,214 @@
+// eval: a deterministic case runner for functions under test.
+//
+//   import "eval"
+//
+//   let cases = [
+//       eval.case("square", 3, 9),
+//       eval.case("square-neg", -4, 16),
+//   ]
+//   let s = eval.run(cases, fn(x: any) -> any { return int(x) * int(x) })
+//   print(s.report())                    // "3/3 passed" style summary
+//   eval.assert_all_pass(s)              // throws with first-failure detail
+//
+// `run` compares exactly; `run_tol(cases, f, tol)` compares numbers
+// (recursively, inside lists and maps) within an absolute tolerance.
+// A case whose function throws is recorded as a failure, not fatal.
+// Results are deterministic: cases run in list order, failures are
+// reported in case order, and reports carry no timestamps.
+import "json"
+/// One named input/expected pair.
+struct Case {
+    name: string,
+    input: any,
+    expected: any,
+}
+/// One failing case, with the first difference found.
+struct Failure {
+    name: string,
+    expected: any,
+    got: any,
+    detail: string,
+}
+/// Outcome of a run: counts plus every failure in case order.
+struct Summary {
+    total: int,
+    passed: int,
+    failures: list<Failure>,
+}
+/// A case named `name` with the given input and expected output.
+fn case(name: string, input: any, expected: any) -> Case
+    requires name != ""
+{
+    return Case(name: name, input: input, expected: expected)
+}
+fn quote(v: any) -> string {
+    if type(v) == "string" {
+        return json.stringify(v)
+    }
+    return str(v)
+}
+fn is_number(v: any) -> bool {
+    return type(v) == "int" || type(v) == "float"
+}
+fn to_float(v: any) -> float {
+    if type(v) == "float" {
+        return float(v)
+    }
+    return float(int(v))
+}
+fn close(a: float, b: float, tol: float) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 {
+        -d
+    } else {
+        d
+    }
+    return ad <= tol
+}
+fn shown(path: string) -> string {
+    if path == "" {
+        return "value"
+    }
+    return path
+}
+fn sub_path(path: string, key: string) -> string {
+    if path == "" {
+        return key
+    }
+    if key.starts_with("[") {
+        return path + key
+    }
+    return path + "." + key
+}
+/// "" when got matches want within tol (deep), else the first difference.
+fn first_diff(path: string, got: any, want: any, tol: float) -> string {
+    if is_number(got) && is_number(want) {
+        if close(to_float(got), to_float(want), tol) {
+            return ""
+        }
+        return "${shown(path)}: got ${quote(got)}, want ${quote(want)}"
+    }
+    if got == want {
+        return ""
+    }
+    let tg = type(got)
+    let tw = type(want)
+    if tg == "list" && tw == "list" {
+        if len(got) != len(want) {
+            return "${shown(path)}: got ${len(got)} elements, want ${len(want)}"
+        }
+        for i in 0..len(got) {
+            let d = first_diff(sub_path(path, "[${i}]"), got[i], want[i], tol)
+            if d != "" {
+                return d
+            }
+        }
+        return ""
+    }
+    if tg == "map" && tw == "map" {
+        for k in want.keys() {
+            if !got.has(k) {
+                return "${sub_path(path, "[${quote(k)}]")}: missing key, want ${quote(want[k])}"
+            }
+            let d = first_diff(sub_path(path, "[${quote(k)}]"), got[k], want[k], tol)
+            if d != "" {
+                return d
+            }
+        }
+        for k in got.keys() {
+            if !want.has(k) {
+                return "${sub_path(path, "[${quote(k)}]")}: unexpected key ${quote(got[k])}"
+            }
+        }
+        return ""
+    }
+    return "${shown(path)}: got ${quote(got)} (${tg}), want ${quote(want)} (${tw})"
+}
+/// true when got matches want within tol (deep: lists and maps recurse).
+fn matches(got: any, want: any, tol: float) -> bool
+    requires tol >= 0.0
+{
+    return first_diff("", got, want, tol) == ""
+}
+fn run_with_tol(cases: list<Case>, f: fn(any) -> any, tol: float) -> Summary
+    requires tol >= 0.0
+{
+    let mut failures: list<Failure> = []
+    let mut passed = 0
+    for c in cases {
+        let mut got: any = none
+        let mut threw = ""
+        try {
+            got = f(c.input)
+        }
+        catch e {
+            threw = str(e)
+        }
+        if threw != "" {
+            failures.push(Failure(name: c.name, expected: c.expected, got: "<threw>", detail: "threw: ${threw}"))
+        } else {
+            let d = first_diff("", got, c.expected, tol)
+            if d == "" {
+                passed += 1
+            } else {
+                failures.push(Failure(name: c.name, expected: c.expected, got: got, detail: d))
+            }
+        }
+    }
+    return Summary(total: len(cases), passed: passed, failures: failures)
+}
+/// Runs f on every case with exact comparison.
+fn run(cases: list<Case>, f: fn(any) -> any) -> Summary {
+    return run_with_tol(cases, f, 0.0)
+}
+/// Runs f on every case, comparing numbers within absolute tolerance tol.
+fn run_tol(cases: list<Case>, f: fn(any) -> any, tol: float) -> Summary
+    requires tol >= 0.0
+{
+    return run_with_tol(cases, f, tol)
+}
+impl Summary {
+    /// true when every case passed.
+    fn ok(self) -> bool {
+        let me: Summary = self
+        return len(me.failures) == 0
+    }
+    /// failed = total - passed.
+    fn failed(self) -> int {
+        let me: Summary = self
+        return me.total - me.passed
+    }
+    /// passed/total as a float in [0, 1]; 1.0 for an empty run.
+    fn pass_rate(self) -> float {
+        let me: Summary = self
+        if me.total == 0 {
+            return 1.0
+        }
+        return float(me.passed) / float(me.total)
+    }
+    /// "name: detail" for the first failure, or "" when all passed.
+    fn first_failure(self) -> string {
+        let me: Summary = self
+        if len(me.failures) == 0 {
+            return ""
+        }
+        let f = me.failures[0]
+        return "${f.name}: ${f.detail}"
+    }
+    /// A deterministic multi-line report: headline counts, then one
+    /// "FAIL name: detail" line per failure in case order.
+    fn report(self) -> string {
+        let me: Summary = self
+        let mut lines: list<string> = ["${me.passed}/${me.total} passed (${me.total - me.passed} failed)"]
+        for f in me.failures {
+            lines.push("FAIL ${f.name}: ${f.detail}")
+        }
+        return lines.join("\n")
+    }
+}
+/// Throws unless s is all-pass, with the first failure as the headline.
+fn assert_all_pass(s: Summary) -> void {
+    if !s.ok() {
+        throw "eval: ${s.failed()} of ${s.total} cases failed; first failure: ${s.first_failure()}"
+    }
+}

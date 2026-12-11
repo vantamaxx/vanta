@@ -1,0 +1,94 @@
+import "schema"
+import "json"
+fn user_schema() -> any {
+    return {"type": "object", "required": ["name", "age"], "fields": {"name": {"type": "string", "min_length": 1}, "age": {"type": "int", "minimum": 0, "maximum": 150}, "tags": {"type": "array", "items": {"type": "string"}}}}
+}
+fn paths(errs: list<SchemaError>) -> list<string> {
+    let mut out: list<string> = []
+    for e in errs {
+        out.push(e.path)
+    }
+    return out
+}
+fn test_valid_value() {
+    let v = json.parse("{\"name\":\"ada\",\"age\":36,\"extra\":true}")
+    assert_eq(schema.validate(user_schema(), v), [])
+    assert(schema.is_valid(user_schema(), v))
+    assert_eq(schema.assert_valid(user_schema(), v), v)
+}
+fn test_missing_and_wrong_type() {
+    let errs = schema.validate(user_schema(), {"age": "old"})
+    assert_eq(paths(errs), ["\$.name", "\$.age"])
+    assert(errs[0].message.contains("missing required"))
+    assert(errs[1].message.contains("expected int"))
+}
+fn test_bounds_and_lengths() {
+    let errs = schema.validate(user_schema(), {"name": "", "age": -3, "tags": ["ok", 7]})
+    assert_eq(paths(errs), ["\$.age", "\$.name", "\$.tags[1]"])
+    let errs2 = schema.validate(user_schema(), {"name": "x", "age": 200})
+    assert_eq(paths(errs2), ["\$.age"])
+}
+fn test_additional_false() {
+    let s = {"type": "object", "fields": {"a": {"type": "int"}}, "additional": false}
+    assert(schema.is_valid(s, {"a": 1}))
+    let errs = schema.validate(s, {"a": 1, "b": 2})
+    assert_eq(paths(errs), ["\$.b"])
+    assert(errs[0].message.contains("unexpected"))
+}
+fn test_scalars_and_shorthand() {
+    assert(schema.is_valid("string", "hi"))
+    assert(!schema.is_valid("string", 3))
+    assert(schema.is_valid({"type": "number"}, 2))
+    assert(schema.is_valid({"type": "number"}, 2.5))
+    assert(!schema.is_valid({"type": "int"}, 2.5))
+    assert(schema.is_valid({"type": "float"}, 2))
+    assert(schema.is_valid({"type": "null"}, none))
+    assert(schema.is_valid({}, {"anything": [1, 2]}))
+    assert(schema.is_valid({"type": "any"}, none))
+}
+fn test_array_bounds() {
+    let s = {"type": "array", "items": {"type": "int"}, "min_items": 2, "max_items": 3}
+    assert(schema.is_valid(s, [1, 2]))
+    assert_eq(paths(schema.validate(s, [1])), ["\$"])
+    assert_eq(paths(schema.validate(s, [1, 2, 3, 4])), ["\$"])
+    assert_eq(paths(schema.validate(s, [1, "x"])), ["\$[1]"])
+}
+fn test_root_type_error_path() {
+    let errs = schema.validate(user_schema(), [1, 2])
+    assert_eq(paths(errs), ["\$"])
+    assert(errs[0].message.contains("expected object"))
+}
+fn test_validate_json() {
+    assert_eq(schema.validate_json(user_schema(), "{\"name\":\"ada\",\"age\":36}"), [])
+    let bad = schema.validate_json(user_schema(), "not json")
+    assert_eq(len(bad), 1)
+    assert_eq(bad[0].path, "\$")
+    assert(bad[0].message.contains("invalid JSON"))
+}
+fn test_assert_valid_throws_with_all_errors() {
+    let mut caught = ""
+    try {
+        schema.assert_valid(user_schema(), {"age": "old"})
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("\$.name"))
+    assert(caught.contains("\$.age"))
+    assert_eq(schema.format_errors(schema.validate(user_schema(), {"age": 1})), "\$.name: missing required field")
+}
+fn test_infer_roundtrip() {
+    let example = {"name": "ada", "age": 36, "tags": ["a"], "score": 1.5, "active": true, "nick": none}
+    let s = schema.infer(example)
+    assert_eq(s["type"], "object")
+    assert_eq(s["required"], ["active", "age", "name", "nick", "score", "tags"])
+    assert_eq(s["fields"]["age"], {"type": "int"})
+    assert_eq(s["fields"]["tags"], {"type": "array", "items": {"type": "string"}})
+    assert(schema.is_valid(s, example))
+    let bad = schema.validate(s, {"name": "ada"})
+    assert(len(bad) == 5)
+    assert_eq(schema.infer([1, 2]), {"type": "array", "items": {"type": "int"}})
+    assert_eq(schema.infer([]), {"type": "array", "items": {"type": "any"}})
+    assert_eq(schema.infer("x"), {"type": "string"})
+    assert_eq(schema.infer(none), {"type": "null"})
+}

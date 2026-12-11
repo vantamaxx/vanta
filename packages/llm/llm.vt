@@ -1,0 +1,235 @@
+// llm: an OpenAI-compatible chat-completions client over stdlib http.
+//
+//   import "llm"
+//
+//   let cli = llm.new_client("https://api.openai.com/v1", "gpt-4o-mini", "OPENAI_API_KEY")
+//   let reply = llm.chat(cli, [llm.user("Say hello")])
+//
+// Credential handling: the API key is read ONLY from the environment
+// variable the caller names (the client's `api_key_env`, e.g.
+// "OPENAI_API_KEY"). It is never a literal in this package, never read
+// from any other variable, and never logged: error messages name the
+// variable, not the value. When the variable is unset, `chat` throws
+// before any network call.
+//
+// Timeout: the stdlib http client enforces a fixed 30s timeout per
+// request. The client's `timeout_seconds` (default 30) is therefore
+// capped at 30 by `with_timeout`, so the effective timeout is explicit
+// and bounded by construction rather than silently ignored. Retries: transport errors and retryable statuses (408, 429,
+// 500, 502, 503, 504) are retried up to `max_retries` extra attempts
+// with a short bounded backoff (via stdlib `time.sleep`).
+//
+// Request building and response parsing are pure functions
+// (`build_body`, `endpoint`, `auth_headers`, `parse_response`), and the
+// retry loop is factored into `chat_via`, which takes an injectable
+// transport — tests drive it with a fake transport, no network.
+import "http"
+import "json"
+import "os"
+import "time"
+/// Client configuration. `api_key_env` names the environment variable
+/// the key is read from at call time; the key itself is never stored.
+struct Client {
+    base_url: string,
+    model: string,
+    api_key_env: string,
+    timeout_seconds: float,
+    max_retries: int,
+}
+/// A client with the stdlib http timeout (30s) and 2 retries.
+fn new_client(base_url: string, model: string, api_key_env: string) -> Client
+    requires base_url != "" && model != "" && api_key_env != ""
+{
+    return Client(base_url: base_url, model: model, api_key_env: api_key_env, timeout_seconds: 30.0, max_retries: 2)
+}
+/// A copy of c with another timeout in seconds (0 < t <= 30; the
+/// stdlib http client cannot wait longer than 30s per request).
+fn with_timeout(c: Client, seconds: float) -> Client
+    requires seconds > 0.0 && seconds <= 30.0
+{
+    return Client(base_url: c.base_url, model: c.model, api_key_env: c.api_key_env, timeout_seconds: seconds, max_retries: c.max_retries)
+}
+/// A copy of c allowing n extra attempts after the first failure
+/// (429/5xx responses and transport errors only).
+fn with_retries(c: Client, n: int) -> Client
+    requires n >= 0 && n <= 10
+{
+    return Client(base_url: c.base_url, model: c.model, api_key_env: c.api_key_env, timeout_seconds: c.timeout_seconds, max_retries: n)
+}
+/// One chat message as a wire map.
+fn message(role: string, content: string) -> any {
+    return {"role": role, "content": content}
+}
+/// A system message.
+fn system(content: string) -> any {
+    return message("system", content)
+}
+/// A user message.
+fn user(content: string) -> any {
+    return message("user", content)
+}
+/// An assistant message (e.g. for few-shot histories).
+fn assistant(content: string) -> any {
+    return message("assistant", content)
+}
+fn trim_slashes(s: string) -> string {
+    let mut out = s
+    while out.ends_with("/") && len(out) > 0 {
+        out = out[:len(out) - 1]
+    }
+    return out
+}
+/// The chat-completions endpoint URL for a client.
+fn endpoint(c: Client) -> string {
+    return trim_slashes(c.base_url) + "/chat/completions"
+}
+/// The JSON request body for model + messages. Pure.
+fn build_body(c: Client, messages: list<any>) -> string {
+    return json.stringify({"model": c.model, "messages": messages})
+}
+/// Authorization/content headers for a resolved API key. Pure.
+/// The key appears only in this transient header map.
+fn auth_headers(api_key: string) -> any {
+    return {"Authorization": "Bearer " + api_key, "Content-Type": "application/json"}
+}
+/// Reads the client's API key from its named environment variable.
+/// Throws a clear error naming the variable (never any value) when unset.
+fn resolve_key(c: Client) -> string {
+    let key = os.getenv(c.api_key_env)
+    if key == "" {
+        throw "llm: API key environment variable ${c.api_key_env} is not set (set ${c.api_key_env} in your environment; llm reads only that variable)"
+    }
+    return key
+}
+/// true for statuses worth retrying: 408, 429 and 5xx server errors.
+fn is_retryable_status(status: int) -> bool {
+    return status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+/// Extracts choices[0].message.content from a chat-completions
+/// response body. Throws naming the missing piece on a malformed body.
+fn parse_response(body: string) -> string {
+    let mut doc: any = none
+    try {
+        doc = json.parse(body)
+    }
+    catch e {
+        throw "llm: response is not valid JSON: " + str(e)
+    }
+    if type(doc) != "map" {
+        throw "llm: response is not a JSON object"
+    }
+    let err = doc["error"] ?? none
+    if type(err) == "map" {
+        throw "llm: API error: " + str(err["message"] ?? "unknown error")
+    }
+    let choices = doc["choices"] ?? none
+    if type(choices) != "list" || len(choices) == 0 {
+        throw "llm: response has no choices"
+    }
+    let first = choices[0]
+    if type(first) != "map" {
+        throw "llm: response choice is not an object"
+    }
+    let msg = first["message"] ?? none
+    if type(msg) != "map" {
+        throw "llm: response choice has no message"
+    }
+    let content = msg["content"] ?? none
+    if type(content) != "string" {
+        throw "llm: response message has no string content"
+    }
+    return str(content)
+}
+/// Token-usage map from a response body ({} when absent). Pure.
+fn parse_usage(body: string) -> any {
+    let mut doc: any = none
+    try {
+        doc = json.parse(body)
+    }
+    catch e {
+        return {}
+    }
+    if type(doc) == "map" {
+        let u = doc["usage"] ?? none
+        if type(u) == "map" {
+            return u
+        }
+    }
+    return {}
+}
+fn truncate(s: string, n: int) -> string {
+    if len(s) <= n {
+        return s
+    }
+    return s[:n] + "..."
+}
+fn backoff(attempt: int) -> void {
+    // 0.2s doubling, capped at 2s; attempt is 1-based for the first retry
+    let mut secs = 0.2
+    let mut i = 1
+    while i < attempt {
+        secs *= 2.0
+        if secs > 2.0 {
+            secs = 2.0
+        }
+        i += 1
+    }
+    time.sleep(secs)
+}
+/// Runs the request/retry loop against an injected transport.
+/// transport(url, body, headers) must return a map
+/// {"status": int, "body": string} (or throw for a transport error).
+/// This is the testable core of `chat`; production uses http.post.
+fn chat_via(c: Client, messages: list<any>, transport: fn(string, string, any) -> any) -> string {
+    let key = resolve_key(c)
+    let url = endpoint(c)
+    let body = build_body(c, messages)
+    let headers = auth_headers(key)
+    let max_attempts = c.max_retries + 1
+    let mut attempt = 0
+    let mut last_error = "llm: no attempt made"
+    while attempt < max_attempts {
+        attempt += 1
+        let mut resp: any = none
+        let mut transport_error = ""
+        try {
+            resp = transport(url, body, headers)
+        }
+        catch e {
+            transport_error = str(e)
+        }
+        if transport_error != "" {
+            last_error = "llm: transport error: " + transport_error
+            if attempt < max_attempts {
+                backoff(attempt)
+                continue
+            }
+            break
+        }
+        if type(resp) != "map" {
+            throw "llm: transport returned a non-map response"
+        }
+        let status = resp["status"] ?? 0
+        let rbody = str(resp["body"] ?? "")
+        if type(status) == "int" && int(status) == 200 {
+            return parse_response(rbody)
+        }
+        last_error = "llm: HTTP ${status}: " + truncate(rbody, 300)
+        if type(status) == "int" && is_retryable_status(int(status)) && attempt < max_attempts {
+            backoff(attempt)
+            continue
+        }
+        break
+    }
+    throw "${last_error} (after ${attempt} attempt(s))"
+}
+/// Sends messages to the client's endpoint over stdlib http and returns
+/// the assistant's reply text. Throws with HTTP status/body on failure
+/// (after bounded retries), or when the API-key variable is unset.
+fn chat(c: Client, messages: list<any>) -> string {
+    let http_transport = fn(url: string, body: string, headers: any) -> any {
+        let resp = http.post(url, body, headers)
+        return {"status": resp.status, "body": resp.body}
+    }
+    return chat_via(c, messages, http_transport)
+}

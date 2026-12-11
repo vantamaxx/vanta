@@ -1,0 +1,265 @@
+// tensor: small dense tensors over native `array<f64>` buffers.
+//
+//   import "tensor"
+//
+//   let m = tensor.from_rows([[1.0, 2.0], [3.0, 4.0]])
+//   let x = tensor.vec([1.0, 1.0])
+//   print(tensor.to_list(tensor.matvec(m, x)))    // [3.0, 7.0]
+//   print(tensor.get(m, [1, 0]))                  // 3.0
+//
+// A Tensor is a shape (list of dimension sizes, row-major) plus one
+// flat `array<f64>` buffer. Every op returns a fresh tensor; inputs
+// never alias outputs. Shape mismatches throw with both shapes named.
+// For large dense linear algebra use the `linalg` package; this one
+// stays dependency-free and small.
+import "array"
+/// A dense row-major tensor: `data` holds numel(shape) floats.
+struct Tensor { shape: list<int>, data: array<f64> }
+fn numel_of(shape: list<int>) -> int {
+    let mut n = 1
+    for d in shape {
+        n *= d
+    }
+    return n
+}
+fn check_shape(shape: list<int>) -> void {
+    for d in shape {
+        if d < 0 {
+            throw "tensor: negative dimension ${d} in shape ${shape}"
+        }
+    }
+}
+/// A tensor of the given shape from a row-major list of floats.
+/// Throws unless len(xs) == product(shape).
+fn from_list(shape: list<int>, xs: list<float>) -> Tensor {
+    check_shape(shape)
+    let n = numel_of(shape)
+    if len(xs) != n {
+        throw "tensor.from_list: shape ${shape} needs ${n} values, got ${len(xs)}"
+    }
+    return Tensor(shape: copy(shape), data: array.f64(xs))
+}
+/// A 1-D tensor from a list of floats.
+fn vec(xs: list<float>) -> Tensor {
+    return Tensor(shape: [len(xs)], data: array.f64(xs))
+}
+/// A 2-D tensor from a list of equally long rows.
+fn from_rows(rows: list<list<float>>) -> Tensor {
+    if len(rows) == 0 {
+        return Tensor(shape: [0, 0], data: array.f64([]))
+    }
+    let c = len(rows[0])
+    let mut xs: list<float> = []
+    for r in rows {
+        if len(r) != c {
+            throw "tensor.from_rows: ragged rows (expected ${c} columns, got ${len(r)})"
+        }
+        for v in r {
+            xs.push(v)
+        }
+    }
+    return Tensor(shape: [len(rows), c], data: array.f64(xs))
+}
+/// A tensor of the given shape filled with x.
+fn fill(shape: list<int>, x: float) -> Tensor {
+    check_shape(shape)
+    let mut d = array.f64([])
+    for _ in 0..numel_of(shape) {
+        d.push(x)
+    }
+    return Tensor(shape: copy(shape), data: d)
+}
+/// A tensor of zeros with the given shape.
+fn zeros(shape: list<int>) -> Tensor {
+    return fill(shape, 0.0)
+}
+/// A tensor of ones with the given shape.
+fn ones(shape: list<int>) -> Tensor {
+    return fill(shape, 1.0)
+}
+/// Total element count (product of the shape; 1 for a scalar shape []).
+fn size(t: Tensor) -> int {
+    return len(t.data)
+}
+/// Number of dimensions.
+fn rank(t: Tensor) -> int {
+    return len(t.shape)
+}
+/// The flat buffer as a plain list of floats.
+fn to_list(t: Tensor) -> list<float> {
+    // manual loop: the native backend has no array.to_list method
+    let mut out: list<float> = []
+    for v in t.data {
+        out.push(v)
+    }
+    return out
+}
+fn strides(t: Tensor) -> list<int> {
+    let n = len(t.shape)
+    let mut s: list<int> = []
+    for _ in 0..n {
+        s.push(0)
+    }
+    let mut acc = 1
+    let mut i = n - 1
+    while i >= 0 {
+        s[i] = acc
+        acc *= t.shape[i]
+        i -= 1
+    }
+    return s
+}
+/// Flat row-major offset of idxs, throwing on rank/range errors.
+fn flat_index(t: Tensor, idxs: list<int>) -> int {
+    if len(idxs) != len(t.shape) {
+        throw "tensor: index ${idxs} has rank ${len(idxs)}, shape is ${t.shape}"
+    }
+    let s = strides(t)
+    let mut off = 0
+    for i in 0..len(idxs) {
+        let ix = idxs[i]
+        if ix < 0 || ix >= t.shape[i] {
+            throw "tensor: index ${ix} out of range for dimension ${i} of shape ${t.shape}"
+        }
+        off += ix * s[i]
+    }
+    return off
+}
+/// Element at the given multi-dimensional index.
+/// `tensor.get(t, [1, 0])` is row 1, column 0 of a matrix.
+fn get(t: Tensor, idxs: list<int>) -> float {
+    return t.data[flat_index(t, idxs)]
+}
+/// A copy of t with element idxs set to v.
+fn with(t: Tensor, idxs: list<int>, v: float) -> Tensor {
+    let mut d = copy(t.data)
+    d[flat_index(t, idxs)] = v
+    return Tensor(shape: copy(t.shape), data: d)
+}
+fn require_same_shape(op: string, a: Tensor, b: Tensor) -> void {
+    if a.shape != b.shape {
+        throw "tensor.${op}: shape mismatch ${a.shape} vs ${b.shape}"
+    }
+}
+/// Element-wise a + b.
+fn add(a: Tensor, b: Tensor) -> Tensor {
+    require_same_shape("add", a, b)
+    let mut d = array.f64([])
+    for i in 0..len(a.data) {
+        d.push(a.data[i] + b.data[i])
+    }
+    return Tensor(shape: copy(a.shape), data: d)
+}
+/// Element-wise a - b.
+fn sub(a: Tensor, b: Tensor) -> Tensor {
+    require_same_shape("sub", a, b)
+    let mut d = array.f64([])
+    for i in 0..len(a.data) {
+        d.push(a.data[i] - b.data[i])
+    }
+    return Tensor(shape: copy(a.shape), data: d)
+}
+/// k * a.
+fn scale(a: Tensor, k: float) -> Tensor {
+    let mut d = array.f64([])
+    for i in 0..len(a.data) {
+        d.push(a.data[i] * k)
+    }
+    return Tensor(shape: copy(a.shape), data: d)
+}
+/// Same buffer, new shape. Throws unless the element count is unchanged.
+fn reshape(t: Tensor, shape: list<int>) -> Tensor {
+    check_shape(shape)
+    if numel_of(shape) != len(t.data) {
+        throw "tensor.reshape: shape ${shape} changes element count ${len(t.data)} -> ${numel_of(shape)}"
+    }
+    return Tensor(shape: copy(shape), data: copy(t.data))
+}
+/// Dot product of two 1-D tensors.
+fn dot(a: Tensor, b: Tensor) -> float {
+    if rank(a) != 1 || rank(b) != 1 {
+        throw "tensor.dot: needs 1-D tensors, got shapes ${a.shape} and ${b.shape}"
+    }
+    if size(a) != size(b) {
+        throw "tensor.dot: length mismatch ${a.shape} vs ${b.shape}"
+    }
+    let mut s = 0.0
+    for i in 0..len(a.data) {
+        s += a.data[i] * b.data[i]
+    }
+    return s
+}
+/// Matrix-vector product: m is [rows, cols], x has shape [cols].
+fn matvec(m: Tensor, x: Tensor) -> Tensor {
+    if rank(m) != 2 || rank(x) != 1 {
+        throw "tensor.matvec: needs a 2-D matrix and 1-D vector, got ${m.shape} and ${x.shape}"
+    }
+    let rows = m.shape[0]
+    let cols = m.shape[1]
+    if cols != size(x) {
+        throw "tensor.matvec: matrix ${m.shape} needs a vector of length ${cols}, got ${x.shape}"
+    }
+    let mut d = array.f64([])
+    for i in 0..rows {
+        let mut s = 0.0
+        for j in 0..cols {
+            s += m.data[i * cols + j] * x.data[j]
+        }
+        d.push(s)
+    }
+    return Tensor(shape: [rows], data: d)
+}
+/// Matrix product of two 2-D tensors: [r, k] x [k, c] -> [r, c].
+fn matmul(a: Tensor, b: Tensor) -> Tensor {
+    if rank(a) != 2 || rank(b) != 2 {
+        throw "tensor.matmul: needs 2-D tensors, got ${a.shape} and ${b.shape}"
+    }
+    let r = a.shape[0]
+    let k = a.shape[1]
+    let c = b.shape[1]
+    if b.shape[0] != k {
+        throw "tensor.matmul: inner dimensions differ ${a.shape} vs ${b.shape}"
+    }
+    let mut d = array.f64([])
+    for i in 0..r {
+        for j in 0..c {
+            let mut s = 0.0
+            for t in 0..k {
+                s += a.data[i * k + t] * b.data[t * c + j]
+            }
+            d.push(s)
+        }
+    }
+    return Tensor(shape: [r, c], data: d)
+}
+/// Transpose of a 2-D tensor.
+fn transpose(t: Tensor) -> Tensor {
+    if rank(t) != 2 {
+        throw "tensor.transpose: needs a 2-D tensor, got ${t.shape}"
+    }
+    let r = t.shape[0]
+    let c = t.shape[1]
+    let mut d = array.f64([])
+    for j in 0..c {
+        for i in 0..r {
+            d.push(t.data[i * c + j])
+        }
+    }
+    return Tensor(shape: [c, r], data: d)
+}
+/// Sum of all elements.
+fn sum_all(t: Tensor) -> float {
+    let mut s = 0.0
+    for v in t.data {
+        s += v
+    }
+    return s
+}
+/// "[1.0, 2.0]" style rendering of the flat buffer.
+fn format(t: Tensor) -> string {
+    let mut parts: list<string> = []
+    for v in t.data {
+        parts.push(str(v))
+    }
+    return "[" + parts.join(", ") + "]"
+}

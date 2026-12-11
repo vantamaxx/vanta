@@ -1,0 +1,23 @@
+// Run: vanta run examples/demo.vt   (from packages/agent)
+import "agent"
+fn main() {
+    let tasks = [agent.task("words", [], fn(_deps: any) -> any {
+        return ["hello", "agent"]
+    }), agent.task("shout", ["words"], fn(deps: any) -> any {
+        let mut out: list<string> = []
+        for w in deps["words"] {
+            out.push(str(w).upper())
+        }
+        return out
+    }), agent.task("join", ["shout"], fn(deps: any) -> any {
+        let mut parts: list<string> = []
+        for w in deps["shout"] {
+            parts.push(str(w))
+        }
+        return parts.join(" ")
+    })]
+    let r = agent.run(tasks, agent.new_token())
+    print(r.report())
+    print("->", r.get("join"))
+}
+main()

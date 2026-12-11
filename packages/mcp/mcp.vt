@@ -1,0 +1,404 @@
+// mcp: a Model Context Protocol client and a minimal server helper
+// for exposing Vanta functions as tools, over newline-delimited
+// JSON-RPC on stdio.
+//
+// Client (batch session):
+//   import "mcp"
+//   let names = mcp.list_tools(["vanta", "mcp"])
+//   let r = mcp.call_tool(["vanta", "mcp"], "vanta_format", {"source": "let x=1"})
+//
+// The stdlib `proc` module has no interactive stdin pipe, so a client
+// session writes all of its requests to a spool file up front and runs
+// the server with that file redirected to its stdin
+// (`server < spool`), then parses the response lines. MCP servers
+// answer requests in order, so a pipelined initialize ->
+// notifications/initialized -> tools/list batch needs no round trips
+// in between. Servers that insist on reading a reply before handling
+// the next request are out of scope for this transport.
+//
+// Server helper:
+//   struct-free registration with `mcp.tool(name, desc, schema, fn)`
+//   then `mcp.serve_stdio(tools)` (or `mcp.serve(tools, lines)` in
+//   tests). See examples/echo_server.vt.
+import "crypto"
+import "io"
+import "json"
+import "os"
+import "proc"
+/// The protocol version this client announces in initialize.
+const PROTOCOL_VERSION = "2025-03-26"
+/// Client info sent in initialize.
+const CLIENT_NAME = "vanta-mcp-client"
+const CLIENT_VERSION = "0.1.0"
+// ------------------------------------------------------------ messages
+/// One JSON-RPC request line (no trailing newline).
+fn build_request(id: int, method: string, params: any) -> string {
+    return json.stringify({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+/// One JSON-RPC notification line (no id, no response expected).
+fn build_notification(method: string, params: any) -> string {
+    return json.stringify({"jsonrpc": "2.0", "method": method, "params": params})
+}
+/// The initialize request for this client.
+fn build_initialize(id: int) -> string {
+    return build_request(id, "initialize", {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION}})
+}
+/// The tools/list request.
+fn build_tools_list(id: int) -> string {
+    return build_request(id, "tools/list", {})
+}
+/// The tools/call request for tool `name` with argument map `args`.
+fn build_tools_call(id: int, name: string, args: any) -> string {
+    return build_request(id, "tools/call", {"name": name, "arguments": args})
+}
+/// The initialized notification sent right after initialize.
+fn build_initialized() -> string {
+    return build_notification("notifications/initialized", {})
+}
+/// Parses one response/request line. Throws on invalid JSON or a
+/// non-object message.
+fn parse_message(line: string) -> any {
+    let mut doc: any = none
+    try {
+        doc = json.parse(line)
+    }
+    catch e {
+        throw "mcp: invalid JSON line: " + str(e)
+    }
+    if type(doc) != "map" {
+        throw "mcp: message is not a JSON object"
+    }
+    return doc
+}
+/// The "result" of a parsed message. Throws with the server's error
+/// message when the message carries a JSON-RPC "error".
+fn result_of(msg: any) -> any {
+    if type(msg) != "map" {
+        throw "mcp: message is not a JSON object"
+    }
+    let err = msg["error"] ?? none
+    if type(err) == "map" {
+        throw "mcp: server error " + str(err["code"] ?? "?") + ": " + str(err["message"] ?? "unknown error")
+    }
+    if err != none {
+        throw "mcp: server error: " + str(err)
+    }
+    return msg["result"] ?? none
+}
+/// The response with the given id from a batch, or throws.
+fn find_response(responses: list<any>, id: int) -> any {
+    for r in responses {
+        if type(r) == "map" {
+            let rid = r["id"] ?? none
+            if type(rid) == "int" && int(rid) == id {
+                return r
+            }
+        }
+    }
+    throw "mcp: no response with id ${id} (got ${len(responses)} message(s))"
+}
+/// Tool names from a tools/list result.
+fn tool_names(list_result: any) -> list<string> {
+    let mut out: list<string> = []
+    if type(list_result) != "map" {
+        return out
+    }
+    let tools = list_result["tools"] ?? []
+    if type(tools) == "list" {
+        for t in tools {
+            if type(t) == "map" {
+                let n = t["name"] ?? none
+                if type(n) == "string" {
+                    out.push(str(n))
+                }
+            }
+        }
+    }
+    return out
+}
+/// Text content of a tools/call result: the first text block, or ""
+/// when the result carries no text content.
+fn result_text(call_result: any) -> string {
+    if type(call_result) != "map" {
+        return ""
+    }
+    let content = call_result["content"] ?? []
+    if type(content) == "list" {
+        for part in content {
+            if type(part) == "map" && str(part["type"] ?? "") == "text" {
+                return str(part["text"] ?? "")
+            }
+        }
+    }
+    return ""
+}
+// ------------------------------------------------------------ transport
+/// Single-quotes a string for POSIX sh.
+fn shell_quote(s: string) -> string {
+    let mut out = "'"
+    for c in s.chars() {
+        let ch = str(c)
+        if ch == "'" {
+            out += "'\\''"
+        } else {
+            out += ch
+        }
+    }
+    return out + "'"
+}
+fn unique_suffix() -> string {
+    let hex = crypto.sha256_hex(crypto.random_bytes(8))
+    return hex[:12]
+}
+/// Runs argv as an MCP server in one batch session: writes every
+/// request line to a spool file, runs `argv < spool` via proc, and
+/// returns the parsed response messages in order. The spool file is
+/// removed afterwards. Throws when the server exits non-zero.
+fn run_batch(argv: list<string>, request_lines: list<string>) -> list<any>
+    requires len(argv) > 0
+{
+    let spool = "/tmp/vanta-mcp-" + unique_suffix() + ".jsonl"
+    let mut text = ""
+    for line in request_lines {
+        text += line + "\n"
+    }
+    io.write_file(spool, text)
+    let mut cmd = ""
+    for i in 0..len(argv) {
+        if i > 0 {
+            cmd += " "
+        }
+        cmd += shell_quote(argv[i])
+    }
+    cmd += " < " + shell_quote(spool)
+    // NOTE: no free-function calls inside the catch block: the native
+    // transpiler mis-emits control-flow checks there (see
+    // docs/packages-friction.md). Record, clean up, then throw.
+    let mut result: any = none
+    let mut spawn_error = ""
+    try {
+        result = proc.run_shell(cmd)
+    }
+    catch e {
+        spawn_error = str(e)
+    }
+    try_remove(spool)
+    if spawn_error != "" {
+        throw "mcp: failed to run server ${argv[0]}: " + spawn_error
+    }
+    let status = result["status"] ?? -1
+    let stdout = str(result["stdout"] ?? "")
+    let stderr = str(result["stderr"] ?? "")
+    if type(status) == "int" && int(status) != 0 {
+        throw "mcp: server ${argv[0]} exited ${status}: " + truncate(stderr, 300)
+    }
+    let mut out: list<any> = []
+    for line in stdout.split("\n") {
+        let t = line.trim()
+        if t != "" {
+            out.push(parse_message(t))
+        }
+    }
+    return out
+}
+fn try_remove(path: string) -> bool {
+    let mut removed = false
+    try {
+        removed = os.remove(path)
+    }
+    catch e {
+        removed = false
+    }
+    return removed
+}
+fn truncate(s: string, n: int) -> string {
+    if len(s) <= n {
+        return s
+    }
+    return s[:n] + "..."
+}
+/// Full handshake plus call, in one batch session: initialize (id 1),
+/// notifications/initialized, then the given request builder's line
+/// (id 2). Returns the parsed id-2 response message.
+fn session_call(argv: list<string>, second_line: string) -> any {
+    let lines = [build_initialize(1), build_initialized(), second_line]
+    let responses = run_batch(argv, lines)
+    return find_response(responses, 2)
+}
+/// Lists the tools of the server at argv (e.g. ["vanta", "mcp"]).
+fn list_tools(argv: list<string>) -> list<string> {
+    let msg = session_call(argv, build_tools_list(2))
+    return tool_names(result_of(msg))
+}
+/// Calls one tool on the server at argv and returns its result map
+/// ({"content": [...], "structuredContent": ..., "isError": bool}).
+/// Throws on a JSON-RPC error; tool-level failures come back with
+/// isError true inside the result.
+fn call_tool(argv: list<string>, name: string, args: any) -> any {
+    let msg = session_call(argv, build_tools_call(2, name, args))
+    return result_of(msg)
+}
+/// Locates a vanta binary for tests and demos: $VANTA_BIN first, then
+/// ./vanta in the working directory, then "vanta" from PATH. Returns
+/// "" when none answers `version`.
+fn find_vanta_bin() -> string {
+    let mut candidates: list<string> = []
+    let env = os.getenv("VANTA_BIN")
+    if env != "" {
+        candidates.push(env)
+    }
+    candidates.push("./vanta")
+    candidates.push("vanta")
+    for c in candidates {
+        let mut ok = false
+        try {
+            let r = proc.run([c, "version"])
+            let st = r["status"] ?? -1
+            ok = type(st) == "int" && int(st) == 0
+        }
+        catch e {
+            ok = false
+        }
+        if ok {
+            return c
+        }
+    }
+    return ""
+}
+// ------------------------------------------------------------ server
+/// One exposed tool: name, description, input schema (a JSON-schema
+/// map) and a handler fn(arguments-map) -> any result value.
+struct Tool {
+    name: string,
+    description: string,
+    input_schema: any,
+    handler: fn(any) -> any,
+}
+/// Registers a tool. The handler receives the call's "arguments" map
+/// and returns any JSON-able value; see `serve` for wrapping rules.
+fn tool(name: string, description: string, input_schema: any, handler: fn(any) -> any) -> Tool
+    requires name != ""
+{
+    return Tool(name: name, description: description, input_schema: input_schema, handler: handler)
+}
+fn find_tool(tools: list<Tool>, name: string) -> Tool? {
+    for t in tools {
+        if t.name == name {
+            return some(t)
+        }
+    }
+    return none
+}
+fn reply_line(id: any, result: any) -> string {
+    return json.stringify({"jsonrpc": "2.0", "id": id, "result": result})
+}
+fn error_line(id: any, code: int, message: string) -> string {
+    return json.stringify({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+fn tool_entry(t: Tool) -> any {
+    return {"name": t.name, "description": t.description, "inputSchema": t.input_schema}
+}
+/// Handles one request line against the tool table. Returns the
+/// response line, or "" for notifications (which get no response).
+/// Unknown methods/tools become JSON-RPC errors; a throwing handler
+/// becomes a normal result with isError true.
+fn handle_line(tools: list<Tool>, line: string) -> string {
+    let mut req: any = none
+    try {
+        req = parse_message(line)
+    }
+    catch e {
+        return error_line(none, -32700, "parse error: " + str(e))
+    }
+    let id = req["id"] ?? none
+    let method = str(req["method"] ?? "")
+    let params: any = req["params"] ?? {}
+    if method == "initialize" {
+        let ver = if type(params) == "map" && type(params["protocolVersion"] ?? none) == "string" {
+            str(params["protocolVersion"])
+        } else {
+            PROTOCOL_VERSION
+        }
+        return reply_line(id, {"protocolVersion": ver, "capabilities": {"tools": {}}, "serverInfo": {"name": "vanta-mcp-server", "version": CLIENT_VERSION}})
+    }
+    if method.starts_with("notifications/") {
+        return ""
+    }
+    if method == "ping" {
+        return reply_line(id, {})
+    }
+    if method == "tools/list" {
+        let mut entries: list<any> = []
+        for t in tools {
+            entries.push(tool_entry(t))
+        }
+        return reply_line(id, {"tools": entries})
+    }
+    if method == "tools/call" {
+        if type(params) != "map" {
+            return error_line(id, -32602, "tools/call params must be an object")
+        }
+        let name = str(params["name"] ?? "")
+        let found = find_tool(tools, name)
+        if found.is_none() {
+            return error_line(id, -32602, "unknown tool " + name)
+        }
+        let t: Tool = found.unwrap()
+        let args: any = params["arguments"] ?? {}
+        let mut value: any = none
+        let mut failed = ""
+        try {
+            value = t.handler(copy(args))
+        }
+        catch e {
+            failed = str(e)
+        }
+        if failed != "" {
+            return reply_line(id, {"content": [{"type": "text", "text": failed}], "isError": true})
+        }
+        let text = if type(value) == "string" {
+            str(value)
+        } else {
+            json.stringify(value)
+        }
+        let mut result: any = {"content": [{"type": "text", "text": text}], "isError": false}
+        if type(value) == "map" || type(value) == "list" {
+            result["structuredContent"] = value
+        }
+        return reply_line(id, result)
+    }
+    if id == none {
+        return ""
+    }
+    return error_line(id, -32601, "method not found: " + method)
+}
+/// Pure batch dispatch: maps every input line through handle_line and
+/// collects the non-empty responses. This is what tests drive.
+fn serve(tools: list<Tool>, lines: list<string>) -> list<string> {
+    let mut out: list<string> = []
+    for line in lines {
+        if line.trim() == "" {
+            continue
+        }
+        let resp = handle_line(tools, line)
+        if resp != "" {
+            out.push(resp)
+        }
+    }
+    return out
+}
+/// Serves tools on stdio until EOF: reads request lines from stdin
+/// and writes one response line per non-notification request.
+/// (VM/interpreter/native; --opt has no io.readline yet.)
+fn serve_stdio(tools: list<Tool>) -> void {
+    while true {
+        let line = io.readline()
+        if line == "" {
+            break
+        }
+        let resp = handle_line(tools, line)
+        if resp != "" {
+            print(resp)
+        }
+    }
+}

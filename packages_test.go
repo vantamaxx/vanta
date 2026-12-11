@@ -21,7 +21,9 @@ import (
 
 // officialPackages lists every package in packages/ and packages/index.json.
 // All of them pass on interp, VM and native; linalg also runs under --opt.
-var officialPackages = []string{"cli", "csv", "linalg", "log", "router", "testkit"}
+// (packages/inference is documentation-only and intentionally unlisted;
+// packages/blas and packages/sqlite are not registered.)
+var officialPackages = []string{"agent", "cli", "csv", "eval", "linalg", "llm", "log", "mcp", "router", "sandbox", "schema", "tensor", "testkit", "vector"}
 
 var vantaTestSummary = regexp.MustCompile(`ok: (\d+) passed, (\d+) failed`)
 

@@ -1,0 +1,127 @@
+// vector: f64 vectors, cosine similarity and top-k search.
+//
+//   import "vector"
+//
+//   let q = vector.from_list([1.0, 0.0])
+//   let corpus = [vector.from_list([1.0, 0.0]), vector.from_list([0.0, 1.0])]
+//   for h in vector.topk(q, corpus, 1) {
+//       print(h.index, h.score)          // 0 1
+//   }
+//
+// Vectors are native `array<f64>` buffers. Cosine similarity of a
+// zero vector with anything (including itself) is defined as 0.0.
+// Top-k ordering is deterministic: higher score first, ties broken
+// by lower corpus index.
+import "array"
+import "math"
+/// One search hit: corpus index and its cosine score.
+struct Hit { index: int, score: float }
+/// A vector buffer from a list of floats.
+fn from_list(xs: list<float>) -> array<f64> {
+    return array.f64(xs)
+}
+/// A vector of n zeros.
+fn zeros(n: int) -> array<f64>
+    requires n >= 0
+{
+    let mut d = array.f64([])
+    for _ in 0..n {
+        d.push(0.0)
+    }
+    return d
+}
+fn require_same_len(op: string, a: array<f64>, b: array<f64>) -> void {
+    if len(a) != len(b) {
+        throw "vector.${op}: length mismatch ${len(a)} vs ${len(b)}"
+    }
+}
+/// Dot product.
+fn dot(a: array<f64>, b: array<f64>) -> float {
+    require_same_len("dot", a, b)
+    let mut s = 0.0
+    for i in 0..len(a) {
+        s += a[i] * b[i]
+    }
+    return s
+}
+/// Euclidean (L2) norm.
+fn norm(a: array<f64>) -> float {
+    return math.sqrt(dot(a, a))
+}
+/// Euclidean distance between a and b.
+fn euclidean(a: array<f64>, b: array<f64>) -> float {
+    require_same_len("euclidean", a, b)
+    let mut s = 0.0
+    for i in 0..len(a) {
+        let d = a[i] - b[i]
+        s += d * d
+    }
+    return math.sqrt(s)
+}
+/// Cosine similarity in [-1, 1]; 0.0 when either vector is zero.
+fn cosine(a: array<f64>, b: array<f64>) -> float {
+    require_same_len("cosine", a, b)
+    let na = norm(a)
+    let nb = norm(b)
+    if na == 0.0 || nb == 0.0 {
+        return 0.0
+    }
+    return dot(a, b) / (na * nb)
+}
+/// a scaled to unit L2 norm; a zero vector stays zero.
+fn normalize(a: array<f64>) -> array<f64> {
+    let n = norm(a)
+    let mut d = array.f64([])
+    if n == 0.0 {
+        for v in a {
+            d.push(v)
+        }
+        return d
+    }
+    for v in a {
+        d.push(v / n)
+    }
+    return d
+}
+fn better(a: Hit, b: Hit) -> bool {
+    // strictly better: higher score, or equal score with lower index
+    return a.score > b.score || a.score == b.score && a.index < b.index
+}
+/// The k corpus entries most similar (cosine) to query, best first.
+/// k is clamped to the corpus size; k == 0 gives an empty list.
+fn topk(query: array<f64>, corpus: list<array<f64>>, k: int) -> list<Hit>
+    requires k >= 0
+{
+    let want = min(k, len(corpus))
+    let mut hits: list<Hit> = []
+    for i in 0..len(corpus) {
+        hits.push(Hit(index: i, score: cosine(query, corpus[i])))
+    }
+    // selection into the top `want`: repeatedly take the best remaining
+    let mut taken: list<bool> = []
+    for _ in 0..len(corpus) {
+        taken.push(false)
+    }
+    let mut out: list<Hit> = []
+    for _ in 0..want {
+        let mut best = -1
+        for i in 0..len(hits) {
+            if !taken[i] && (best < 0 || better(hits[i], hits[best])) {
+                best = i
+            }
+        }
+        taken[best] = true
+        out.push(hits[best])
+    }
+    return out
+}
+/// Just the indices of topk(query, corpus, k), best first.
+fn topk_indices(query: array<f64>, corpus: list<array<f64>>, k: int) -> list<int>
+    requires k >= 0
+{
+    let mut out: list<int> = []
+    for h in topk(query, corpus, k) {
+        out.push(h.index)
+    }
+    return out
+}

@@ -1,0 +1,131 @@
+import "sandbox"
+import "io"
+import "os"
+import "proc"
+import "json"
+fn etl_policy() -> Policy {
+    let p0 = sandbox.new_policy("etl")
+    let p1 = sandbox.allow_network(p0, ["api.example.com", "db.internal"])
+    let p2 = sandbox.read_only(p1, ["/tmp/in"])
+    let p3 = sandbox.writable(p2, ["/tmp/out"])
+    return sandbox.with_timeout(sandbox.allow_env(p3, ["INPUT_PATH", "REGION"]), 60.0)
+}
+fn test_manifest_text() {
+    let text = sandbox.manifest(etl_policy())
+    let expected = "# vanta sandbox manifest v1\nname: etl\nnetwork: allow\nnet_allow: api.example.com, db.internal\nfs_read: /tmp/in\nfs_write: /tmp/out\nenv_allow: INPUT_PATH, REGION\nexec: deny\ntimeout_seconds: 60\n"
+    assert_eq(text, expected)
+}
+fn test_defaults_manifest() {
+    let text = sandbox.manifest(sandbox.new_policy("locked"))
+    assert(text.contains("network: deny\n"))
+    assert(text.contains("net_allow:\n"))
+    assert(text.contains("exec: deny\n"))
+    assert(text.contains("timeout_seconds: 30\n"))
+}
+fn test_manifest_round_trip() {
+    let p = etl_policy()
+    let q = sandbox.parse_manifest(sandbox.manifest(p))
+    assert_eq(q.name, "etl")
+    assert_eq(q.network, "allow")
+    assert_eq(q.net_allow, ["api.example.com", "db.internal"])
+    assert_eq(q.fs_read, ["/tmp/in"])
+    assert_eq(q.fs_write, ["/tmp/out"])
+    assert_eq(q.env_allow, ["INPUT_PATH", "REGION"])
+    assert_eq(q.exec, "deny")
+    assert_eq(q.timeout_seconds, 60.0)
+    assert_eq(sandbox.manifest(q), sandbox.manifest(p))
+}
+fn test_parse_errors() {
+    let mut caught = ""
+    try {
+        sandbox.parse_manifest("bogus line\n")
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("malformed"))
+    let mut caught2 = ""
+    try {
+        sandbox.parse_manifest("frobnicate: yes\n")
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("unknown key"))
+    let mut caught3 = ""
+    try {
+        sandbox.parse_manifest("network: maybe\n")
+    }
+    catch e {
+        caught3 = str(e)
+    }
+    assert(caught3.contains("allow or deny"))
+    let mut caught4 = ""
+    try {
+        sandbox.parse_manifest("timeout_seconds: soon\n")
+    }
+    catch e {
+        caught4 = str(e)
+    }
+    assert(caught4.contains("not a number"))
+}
+fn test_flags_and_argv() {
+    assert_eq(sandbox.sandbox_flags("/tmp/m.manifest"), ["--sandbox", "/tmp/m.manifest"])
+    assert_eq(sandbox.sandboxed_argv(["vanta", "run", "prog.vt", "-x"], "/tmp/m.manifest"), ["vanta", "run", "--sandbox", "/tmp/m.manifest", "prog.vt", "-x"])
+}
+fn test_write_manifest_file() {
+    let p = etl_policy()
+    let path = sandbox.write_manifest(p)
+    assert(os.exists(path))
+    assert_eq(sandbox.manifest(sandbox.parse_manifest(io.read_file(path))), sandbox.manifest(p))
+    assert(os.remove(path))
+}
+fn find_bin() -> string {
+    let mut candidates: list<string> = []
+    let env = os.getenv("VANTA_BIN")
+    if env != "" {
+        candidates.push(env)
+    }
+    candidates.push("./vanta")
+    candidates.push("vanta")
+    for c in candidates {
+        let mut ok = false
+        try {
+            let r = proc.run([c, "version"])
+            let st = r["status"] ?? -1
+            ok = type(st) == "int" && int(st) == 0
+        }
+        catch e {
+            ok = false
+        }
+        if ok {
+            return c
+        }
+    }
+    return ""
+}
+fn test_result_json() {
+    let r = sandbox.SandboxResult(status: 2, stdout: "out", stderr: "err --sandbox", denied: false, unsupported: true, manifest: "m")
+    let doc = json.parse(sandbox.result_json(r))
+    assert_eq(doc["status"], 2)
+    assert_eq(doc["unsupported"], true)
+    assert_eq(doc["denied"], false)
+}
+fn test_run_sandboxed_honest_on_current_cli() {
+    let bin = find_bin()
+    if bin == "" {
+        return // no vanta binary reachable; pure tests above still ran
+    }
+    let r = sandbox.run_sandboxed([bin, "run", "-e", "print(42)"], etl_policy())
+    if r.unsupported {
+        // today's CLI has no --sandbox flag: the run fails naming it,
+        // and we must not claim enforcement (denied) or success
+        assert(!r.denied)
+        assert(r.status != 0)
+        assert(r.stderr.contains("--sandbox"))
+    } else {
+        // a future enforcing CLI: either the program ran or was denied
+        assert(r.denied || r.status == 0)
+    }
+    assert(r.manifest.contains("name: etl"))
+}

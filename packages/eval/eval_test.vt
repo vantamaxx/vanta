@@ -1,0 +1,96 @@
+import "eval"
+fn square(x: any) -> any {
+    let n = int(x)
+    return n * n
+}
+fn cases() -> list<Case> {
+    return [eval.case("zero", 0, 0), eval.case("three", 3, 9), eval.case("neg", -4, 16)]
+}
+fn test_all_pass() {
+    let s = eval.run(cases(), square)
+    assert(s.ok())
+    assert_eq(s.total, 3)
+    assert_eq(s.passed, 3)
+    assert_eq(s.failed(), 0)
+    assert_eq(s.pass_rate(), 1.0)
+    assert_eq(s.first_failure(), "")
+    assert_eq(s.report(), "3/3 passed (0 failed)")
+    eval.assert_all_pass(s)
+}
+fn test_failures_recorded_in_order() {
+    let cs = [eval.case("good", 2, 4), eval.case("bad", 5, 99), eval.case("also-bad", 1, 0)]
+    let s = eval.run(cs, square)
+    assert(!s.ok())
+    assert_eq(s.passed, 1)
+    assert_eq(s.failed(), 2)
+    assert_eq(s.failures[0].name, "bad")
+    assert_eq(s.failures[0].got, 25)
+    assert_eq(s.failures[0].expected, 99)
+    assert(s.first_failure().starts_with("bad:"))
+    assert(s.report().contains("FAIL also-bad:"))
+    assert_eq(s.pass_rate(), 1.0 / 3.0)
+}
+fn test_throwing_case_is_failure_not_fatal() {
+    let f = fn(x: any) -> any {
+        if int(x) == 13 {
+            throw "unlucky"
+        }
+        return int(x) * 2
+    }
+    let s = eval.run([eval.case("a", 2, 4), eval.case("b", 13, 26)], f)
+    assert_eq(s.passed, 1)
+    assert_eq(s.failures[0].got, "<threw>")
+    assert(s.failures[0].detail.contains("unlucky"))
+}
+fn test_float_tolerance() {
+    let f = fn(_x: any) -> any {
+        return {"score": 0.30000000000000004, "items": [1.0, 2.0000001]}
+    }
+    let cs = [eval.case("approx", none, {"score": 0.3, "items": [1.0, 2.0]})]
+    let exact = eval.run(cs, f)
+    assert_eq(exact.failed(), 1)
+    let tol = eval.run_tol(cs, f, 1e-06)
+    assert(tol.ok())
+    // tolerance far too small still fails, naming the nested path
+    let tight = eval.run_tol(cs, f, 1e-12)
+    assert_eq(tight.failed(), 1)
+    assert(tight.failures[0].detail.contains("items"))
+}
+fn test_exact_compare_is_deep() {
+    assert(eval.matches({"a": [1, 2, {"b": "x"}]}, {"a": [1, 2, {"b": "x"}]}, 0.0))
+    assert(!eval.matches({"a": [1, 2]}, {"a": [1, 3]}, 0.0))
+    assert(!eval.matches([1, 2], [1, 2, 3], 1.0))
+    assert(!eval.matches({"a": 1}, {"a": 1, "b": 2}, 0.0))
+    assert(eval.matches(2, 2.0, 0.0))
+}
+fn test_first_diff_detail() {
+    let d = eval.first_diff("", {"user": {"age": 36}}, {"user": {"age": 37}}, 0.0)
+    assert(d.contains("age"))
+    assert(d.contains("36"))
+    assert(d.contains("37"))
+}
+fn test_empty_run() {
+    let s = eval.run([], square)
+    assert(s.ok())
+    assert_eq(s.pass_rate(), 1.0)
+    assert_eq(s.report(), "0/0 passed (0 failed)")
+}
+fn test_assert_all_pass_throws_first_failure() {
+    let s = eval.run([eval.case("nope", 3, 1)], square)
+    let mut caught = ""
+    try {
+        eval.assert_all_pass(s)
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("nope"))
+}
+fn test_example_from_readme() {
+    // the README example, exercised end to end
+    let cs = [eval.case("square", 3, 9), eval.case("square-neg", -4, 16)]
+    let s = eval.run(cs, fn(x: any) -> any {
+        return int(x) * int(x)
+    })
+    assert_eq(s.report(), "2/2 passed (0 failed)")
+}

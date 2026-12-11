@@ -1,0 +1,11 @@
+// Run: vanta run examples/demo.vt   (from packages/eval)
+import "eval"
+fn main() {
+    let cs = [eval.case("square", 3, 9), eval.case("square-neg", -4, 16), eval.case("oops", 5, 99)]
+    let s = eval.run(cs, fn(x: any) -> any {
+        return int(x) * int(x)
+    })
+    print(s.report())
+    print("first failure:", s.first_failure())
+}
+main()

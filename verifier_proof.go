@@ -40,6 +40,22 @@ import (
 // at least one "violated" obligation. "unknown" obligations never
 // reject, and "proven" programs pass unchanged. See
 // VerifyInfo.StrictViolations.
+//
+// Every obligation also carries a source span (Go API) and a
+// machine-readable Explanation: the derivation kind, the interval the
+// verdict was computed from, and the assumptions (for example the
+// callee a contract obligation belongs to). Detail remains as human
+// prose, but it is never the only payload.
+//
+// What remains unknown, honestly: an "unknown" status is the norm
+// wherever the verifier cannot follow a value -- opaque calls and
+// closures, aliasing it cannot rule out, heap/list contents, floats,
+// non-recognized loop shapes, and loops whose fixpoint widens past
+// usefulness. Unknown obligations keep their runtime checks on every
+// backend. A successful check (or a clean strict run) is therefore
+// NOT a whole-program proof: it says only that no obligation was
+// proved violated, and that the proven ones hold. Termination,
+// liveness, and every unrecorded property remain unproved.
 
 const (
 	ProofKindBounds   = "bounds"
@@ -54,22 +70,80 @@ const (
 	ProofStatusUnknown  = "unknown"
 )
 
+// Derivation kinds for ProofExplanation.Kind: how the verdict was
+// computed. "unknown" means the interval domain could not decide the
+// obligation (see the file header); the runtime check is retained.
+const (
+	ProofDerivInterval        = "interval"
+	ProofDerivContractRequires = "contract-requires"
+	ProofDerivContractEnsures  = "contract-ensures"
+	ProofDerivLoopCounter     = "loop-counter"
+	ProofDerivUnknown         = "unknown"
+)
+
+// ProofInterval is a machine-readable interval bound. A nil Lo/Hi
+// means unbounded on that side (the verifier's -inf/+inf sentinel);
+// a constant MinInt64/MaxInt64 interval still reports its value.
+type ProofInterval struct {
+	Lo *int64 `json:"lo,omitempty"`
+	Hi *int64 `json:"hi,omitempty"`
+}
+
+// ProofExplanation is the structured payload of a ProofObligation:
+// how the verdict was derived, from which interval, and under which
+// assumptions. Callee names the function a contract obligation (or a
+// value justified by an ensures clause) belongs to.
+type ProofExplanation struct {
+	Kind        string         `json:"kind"`
+	Interval    *ProofInterval `json:"interval,omitempty"`
+	Assumptions []string       `json:"assumptions,omitempty"`
+	Callee      string         `json:"callee,omitempty"`
+}
+
+// proofIntervalOf renders a domain interval, mapping the -inf/+inf
+// sentinels to nil (unbounded) unless the interval is that constant.
+func proofIntervalOf(r itv) *ProofInterval {
+	p := &ProofInterval{}
+	if r.lo != vNegInf || r.lo == r.hi {
+		v := r.lo
+		p.Lo = &v
+	}
+	if r.hi != vPosInf || r.lo == r.hi {
+		v := r.hi
+		p.Hi = &v
+	}
+	return p
+}
+
+// proofIntervalString formats r for assumption strings ("[0, 3]",
+// "[1, +inf)", "(-inf, 3]" style bounds use -inf/+inf words).
+func proofIntervalString(r itv) string {
+	lo, hi := "-inf", "+inf"
+	if r.lo != vNegInf || r.lo == r.hi {
+		lo = fmt.Sprintf("%d", r.lo)
+	}
+	if r.hi != vPosInf || r.lo == r.hi {
+		hi = fmt.Sprintf("%d", r.hi)
+	}
+	return "[" + lo + ", " + hi + "]"
+}
+
 // ProofObligation is one proof site with its verifier verdict.
 //
-// The JSON form is exactly
+// The struct's JSON form is
 //
-//	{"kind":"bounds|contract|overflow|shift","status":"proven|violated|unknown","detail":"..."}
+//	{"kind":"bounds|contract|overflow|shift","status":"proven|violated|unknown","detail":"...","explanation":{...}}
 //
-// (Span is omitted from JSON on purpose: a diagnostics emitter
-// already carries the span in its own fields and can format this
-// span with Span.String() if it wants it inside the proof object.)
-// ProofObligationJSON returns that exact object as a map for callers
-// that build their JSON by hand.
+// Span is omitted from the struct's own JSON (Span has no JSON field
+// names of its own; diagnostics emitters carry spans separately),
+// but ProofObligationJSON renders it under "span" with the same
+// lower-case keys as diag.go's jsonSpan. In Go, Span is always set.
 type ProofObligation struct {
-	Kind   string `json:"kind"`
-	Status string `json:"status"`
-	Span   Span   `json:"-"`
-	Detail string `json:"detail"`
+	Kind        string           `json:"kind"`
+	Status      string           `json:"status"`
+	Span        Span             `json:"-"`
+	Detail      string           `json:"detail"`
+	Explanation ProofExplanation `json:"explanation"`
 }
 
 // ProofSummary counts obligations by status. Its JSON form is
@@ -155,16 +229,28 @@ func ProofSummaryJSON(info *VerifyInfo) map[string]any {
 	}
 }
 
-// ProofObligationJSON renders one obligation in the exact shape
-// {"status":"proven|violated|unknown","kind":"bounds|contract|overflow|shift","detail":"..."},
+// ProofObligationJSON renders one obligation as
+// {"status":...,"kind":...,"detail":...,"span":{...},"explanation":{...}},
 // for a diagnostics emitter to embed verbatim as a diagnostic's
-// "proof" object.
+// "proof" object. The span uses the lower-case keys of diag.go's
+// jsonSpan (without byte offsets, which the verifier does not know).
 func ProofObligationJSON(o ProofObligation) map[string]any {
-	return map[string]any{
-		"status": o.Status,
-		"kind":   o.Kind,
-		"detail": o.Detail,
+	m := map[string]any{
+		"status":      o.Status,
+		"kind":        o.Kind,
+		"detail":      o.Detail,
+		"explanation": o.Explanation,
 	}
+	if o.Span.Line >= 1 {
+		m["span"] = map[string]any{
+			"file":    o.Span.File,
+			"line":    o.Span.Line,
+			"col":     o.Span.Col,
+			"endLine": o.Span.EndLine,
+			"endCol":  o.Span.EndCol,
+		}
+	}
+	return m
 }
 
 // ProofObligationsJSON renders every obligation of info with
@@ -194,8 +280,9 @@ type ensClauseKey struct {
 }
 
 type reqClauseInfo struct {
-	decl *FnDecl
-	req  Expr
+	decl    *FnDecl
+	req     Expr
+	explain *proofExplainInfo
 }
 
 func statusOf(proven bool, violated bool) string {
@@ -225,6 +312,46 @@ func spanLess(a, b Span) bool {
 	return a.EndCol < b.EndCol
 }
 
+// proofExplainInfo is the per-site snapshot buildProofObligations
+// turns into a ProofExplanation. It is captured at the first recording
+// evaluation of a site (like the violation maps): for a site evaluated
+// in a loop that is the recording pass's single visit from the loop
+// head invariant.
+type proofExplainInfo struct {
+	interval    itv // primary subject interval
+	hasInterval bool
+	lenInterval itv // bounds sites: the container length interval
+	hasLen      bool
+	lenKnown    bool
+	obj         string // bounds sites: container name/text
+	assumptions []string
+	callee      string
+	derivation  string // "" = the obligation kind's default
+}
+
+// explanationFor builds the ProofExplanation for one obligation.
+// defDeriv is the derivation kind for a decided (proven/violated)
+// site of this obligation family; an unknown site always reports
+// ProofDerivUnknown and says the runtime check is retained.
+func explanationFor(status, defDeriv string, info *proofExplainInfo, retained string) ProofExplanation {
+	e := ProofExplanation{Kind: defDeriv}
+	if info != nil {
+		if info.hasInterval {
+			e.Interval = proofIntervalOf(info.interval)
+		}
+		e.Assumptions = append(e.Assumptions, info.assumptions...)
+		e.Callee = info.callee
+		if info.derivation != "" {
+			e.Kind = info.derivation
+		}
+	}
+	if status == ProofStatusUnknown {
+		e.Kind = ProofDerivUnknown
+		e.Assumptions = append(e.Assumptions, retained)
+	}
+	return e
+}
+
 // buildProofObligations synthesises the per-site obligations from the
 // verifier's recording maps. Status precedence is violated > proven >
 // unknown, mirroring recordAnd: a site is proven only if every
@@ -242,7 +369,25 @@ func (v *staticVerifier) buildProofObligations() {
 		case ProofStatusUnknown:
 			detail = fmt.Sprintf("index not proved in range; runtime bounds check retained: %s", text)
 		}
-		out = append(out, ProofObligation{Kind: ProofKindBounds, Status: status, Span: ix.GetSpan(), Detail: detail})
+		info := v.boundsExplain[ix]
+		defDeriv := ProofDerivInterval
+		if info != nil && info.callee != "" {
+			defDeriv = ProofDerivContractEnsures
+		}
+		expl := explanationFor(status, defDeriv, info, "runtime bounds check retained")
+		if info != nil {
+			// Length assumption first, ahead of loop/callee notes.
+			var la string
+			if info.hasLen && info.lenKnown {
+				la = fmt.Sprintf("len(%s) in %s", info.obj, proofIntervalString(info.lenInterval))
+			} else if info.hasLen {
+				la = fmt.Sprintf("length of %s not tracked", info.obj)
+			}
+			if la != "" {
+				expl.Assumptions = append([]string{la}, expl.Assumptions...)
+			}
+		}
+		out = append(out, ProofObligation{Kind: ProofKindBounds, Status: status, Span: ix.GetSpan(), Detail: detail, Explanation: expl})
 	}
 
 	for key, st := range v.reqClauseSt {
@@ -263,7 +408,9 @@ func (v *staticVerifier) buildProofObligations() {
 		case ProofStatusUnknown:
 			detail = fmt.Sprintf("requires not proved; runtime contract check retained calling %s: requires '%s'", fnName, reqText)
 		}
-		out = append(out, ProofObligation{Kind: ProofKindContract, Status: status, Span: key.call.GetSpan(), Detail: detail})
+		expl := explanationFor(status, ProofDerivContractRequires, info.explain, "runtime contract check retained")
+		expl.Callee = fnName
+		out = append(out, ProofObligation{Kind: ProofKindContract, Status: status, Span: key.call.GetSpan(), Detail: detail, Explanation: expl})
 	}
 
 	for _, d := range v.ensuresFns {
@@ -279,7 +426,9 @@ func (v *staticVerifier) buildProofObligations() {
 			case ProofStatusUnknown:
 				detail = fmt.Sprintf("ensures not proved; runtime contract check retained in %s: ensures '%s'", d.Name, contractExprText(ens))
 			}
-			out = append(out, ProofObligation{Kind: ProofKindContract, Status: status, Span: ens.GetSpan(), Detail: detail})
+			expl := explanationFor(status, ProofDerivContractEnsures, v.ensExplain[key], "runtime contract check retained")
+			expl.Callee = d.Name
+			out = append(out, ProofObligation{Kind: ProofKindContract, Status: status, Span: ens.GetSpan(), Detail: detail, Explanation: expl})
 		}
 	}
 
@@ -303,7 +452,12 @@ func (v *staticVerifier) buildProofObligations() {
 				detail = fmt.Sprintf("arithmetic not proved free of int64 overflow/division traps; runtime checks retained: %s", text)
 			}
 		}
-		out = append(out, ProofObligation{Kind: kind, Status: status, Span: node.GetSpan(), Detail: detail})
+		retained := "runtime arithmetic checks retained"
+		if kind == ProofKindShift {
+			retained = "runtime shift check retained"
+		}
+		expl := explanationFor(status, ProofDerivInterval, v.arithExplain[node], retained)
+		out = append(out, ProofObligation{Kind: kind, Status: status, Span: node.GetSpan(), Detail: detail, Explanation: expl})
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {
@@ -333,7 +487,79 @@ func (v *staticVerifier) recordArith(node Expr, op string, l, r aval, env *vEnv)
 		return
 	}
 	kind, proven, violated := arithSafety(op, env.bounds(l), env.bounds(r))
-	v.recordArithResult(node, kind, proven, violated)
+	info := &proofExplainInfo{
+		interval:    env.bounds(v.arith(op, l, r)),
+		hasInterval: true,
+		assumptions: []string{
+			fmt.Sprintf("left operand in %s", proofIntervalString(env.bounds(l))),
+			fmt.Sprintf("right operand in %s", proofIntervalString(env.bounds(r))),
+		},
+	}
+	if !proven && violated == "" {
+		// Interval corners alone cannot see a guard edge such as
+		// i + 1 <= len(xs) (the length's own upper bound is the
+		// +inf sentinel). The monotonic-counter pattern -- a loop
+		// guard i < len(xs) with step i += 1 -- is exactly this
+		// shape; arithEdgeProven checks it in the interval+zone
+		// domain, never by pattern faith.
+		if extra, ok := v.arithEdgeProven(op, l, r, env); ok {
+			proven = true
+			info.assumptions = append(info.assumptions, extra)
+			if v.counterFor(l) != nil || v.counterFor(r) != nil {
+				info.derivation = ProofDerivLoopCounter
+			}
+		}
+	}
+	v.recordArithResult(node, kind, proven, violated, info)
+}
+
+// arithEdgeProven proves l+c (c a non-negative constant) trap-free
+// from a zone edge x + c <= len(container), and x-c (c a non-negative
+// constant) from a finite lower bound on x. A container length is a
+// concrete int64 in [0, MaxInt64], so x + c <= len implies
+// x + c <= MaxInt64; on the other side x >= MinInt64 concretely and
+// c >= 0 can only move away from MinInt64. The second return value
+// is the assumption string recorded in the explanation.
+func (v *staticVerifier) arithEdgeProven(op string, l, r aval, env *vEnv) (string, bool) {
+	switch op {
+	case "+":
+		for _, pair := range [][2]aval{{l, r}, {r, l}} {
+			x, c := pair[0], pair[1]
+			if !c.r.isConst() || c.r.lo < 0 {
+				continue
+			}
+			for _, name := range v.lenNames(env) {
+				lt := lenTerm(name)
+				if env.proveLE(x, aval{r: env.get(lt), sym: lt}, c.r.lo) {
+					return fmt.Sprintf("operand + %d <= len(%s) <= MaxInt64", c.r.lo, name), true
+				}
+			}
+		}
+	case "-":
+		if r.r.isConst() && r.r.lo >= 0 {
+			bx := env.bounds(l)
+			if bx.lo != vNegInf {
+				if _, ok := checkedSub64(bx.lo, r.r.lo); ok {
+					return fmt.Sprintf("operand >= %s and step %d keep the result >= MinInt64", proofIntervalString(bx), r.r.lo), true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// counterFor returns the innermost recognized monotonic-counter loop
+// (verifier.go) whose counter lo's symbolic term is av's, if any.
+func (v *staticVerifier) counterFor(av aval) *counterPat {
+	if av.sym == "" {
+		return nil
+	}
+	for i := len(v.counterPats) - 1; i >= 0; i-- {
+		if v.counterPats[i].Var == av.sym {
+			return v.counterPats[i]
+		}
+	}
+	return nil
 }
 
 // recordNeg judges -(x): overflow iff x is always MinInt64.
@@ -346,7 +572,12 @@ func (v *staticVerifier) recordNeg(node Expr, x aval, env *vEnv) {
 	if bx.isConst() && bx.lo == vNegInf {
 		violated = "static arithmetic violation: unary '-' of MinInt64 always overflows int64"
 	}
-	v.recordArithResult(node, ProofKindOverflow, bx.lo != vNegInf, violated)
+	info := &proofExplainInfo{
+		interval:    env.bounds(avRange(itvNeg(bx))),
+		hasInterval: true,
+		assumptions: []string{fmt.Sprintf("operand in %s", proofIntervalString(bx))},
+	}
+	v.recordArithResult(node, ProofKindOverflow, bx.lo != vNegInf, violated, info)
 }
 
 // recordAbs judges abs(x): overflow iff x is always MinInt64.
@@ -359,13 +590,26 @@ func (v *staticVerifier) recordAbs(node Expr, x aval, env *vEnv) {
 	if bx.isConst() && bx.lo == vNegInf {
 		violated = "static arithmetic violation: abs(MinInt64) always overflows int64"
 	}
-	v.recordArithResult(node, ProofKindOverflow, bx.lo != vNegInf, violated)
+	res := bx
+	if bx.lo < 0 {
+		res = bx.hull(itvNeg(bx))
+		if res.lo < 0 {
+			res.lo = 0
+		}
+	}
+	info := &proofExplainInfo{
+		interval:    env.bounds(avRange(res)),
+		hasInterval: true,
+		assumptions: []string{fmt.Sprintf("operand in %s", proofIntervalString(bx))},
+	}
+	v.recordArithResult(node, ProofKindOverflow, bx.lo != vNegInf, violated, info)
 }
 
 // recordArithResult folds one evaluated arithmetic site into the
 // recording maps (AND semantics, like recordAnd) and, for a proven
-// violation, into StaticViolations.
-func (v *staticVerifier) recordArithResult(node Expr, kind string, proven bool, violated string) {
+// violation, into StaticViolations. info (may be nil) is the first
+// evaluation's explanation snapshot.
+func (v *staticVerifier) recordArithResult(node Expr, kind string, proven bool, violated string, info *proofExplainInfo) {
 	if !v.rec || kind == "" {
 		return
 	}
@@ -373,6 +617,12 @@ func (v *staticVerifier) recordArithResult(node Expr, kind string, proven bool, 
 		v.arithSt = map[Expr]int8{}
 		v.arithKind = map[Expr]string{}
 		v.arithViol = map[Expr]string{}
+	}
+	if info != nil && v.arithExplain[node] == nil {
+		if v.arithExplain == nil {
+			v.arithExplain = map[Expr]*proofExplainInfo{}
+		}
+		v.arithExplain[node] = info
 	}
 	if _, ok := v.arithKind[node]; !ok {
 		v.arithKind[node] = kind

@@ -144,13 +144,18 @@ type tbound struct {
 }
 
 // aval is the abstract value of an int expression: an interval, optionally
-// the exact symbolic form sym + off, and further symbolic bounds.
+// the exact symbolic form sym + off, and further symbolic bounds. src, when
+// set, names the callee whose ensures clause justified this value's interval
+// (see ensuresResult in verifier.go); it is provenance for explanations
+// only -- plain() and every operator drop it, so it never survives a
+// variable binding or an operation and can never widen a proof.
 type aval struct {
 	r   itv
 	sym string
 	off int64
 	ub  []tbound
 	lb  []tbound
+	src string
 }
 
 func avTop() aval             { return aval{r: itvFull} }

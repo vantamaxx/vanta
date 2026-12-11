@@ -78,6 +78,38 @@ type svLoop struct {
 	scopeDepth   int
 }
 
+// counterPat is a recognized monotonic-counter loop (see
+// recognizeCounter and rangeLoop): a counter variable compared
+// against a stable bound in the guard and advanced by a constant
+// step in the body. It never changes a verdict by itself -- status
+// still comes from the interval/zone domain -- it identifies the
+// derivation for explanations and for the step-overflow edge rule.
+type counterPat struct {
+	Var   string
+	Step  int64 // signed: +2 increasing, -1 decreasing
+	Guard string
+}
+
+func (p *counterPat) desc() string {
+	return fmt.Sprintf("monotonic counter %s (guard %s, step %+d)", p.Var, p.Guard, p.Step)
+}
+
+// counterForIndex returns the innermost recognized counter loop
+// whose counter variable occurs in ix's index expression.
+func (v *staticVerifier) counterForIndex(ix *IndexExpr) *counterPat {
+	if len(v.counterPats) == 0 {
+		return nil
+	}
+	names := map[string]bool{}
+	walkExprNames(ix.Index, func(n string) { names[n] = true })
+	for i := len(v.counterPats) - 1; i >= 0; i-- {
+		if names[v.counterPats[i].Var] {
+			return v.counterPats[i]
+		}
+	}
+	return nil
+}
+
 type svFn struct {
 	decl     *FnDecl
 	ensureOK bool
@@ -133,6 +165,14 @@ type staticVerifier struct {
 	arithSt     map[Expr]int8
 	arithKind   map[Expr]string
 	arithViol   map[Expr]string
+
+	// explanation snapshots (ProofExplanation), first recording
+	// evaluation per site; counterPats is the stack of recognized
+	// monotonic-counter loops enclosing the current analysis point.
+	boundsExplain map[*IndexExpr]*proofExplainInfo
+	ensExplain    map[ensClauseKey]*proofExplainInfo
+	arithExplain  map[Expr]*proofExplainInfo
+	counterPats   []*counterPat
 }
 
 func runStaticVerifier(prog []Stmt, chk *Checker) *VerifyInfo {
@@ -157,6 +197,9 @@ func runStaticVerifier(prog []Stmt, chk *Checker) *VerifyInfo {
 		reqClauseSt: map[reqClauseKey]int8{}, reqInfo: map[reqClauseKey]reqClauseInfo{}, reqViol: map[reqClauseKey]string{},
 		ensViol: map[ensClauseKey]string{},
 		arithSt: map[Expr]int8{}, arithKind: map[Expr]string{}, arithViol: map[Expr]string{},
+		boundsExplain: map[*IndexExpr]*proofExplainInfo{},
+		ensExplain:    map[ensClauseKey]*proofExplainInfo{},
+		arithExplain:  map[Expr]*proofExplainInfo{},
 	}
 	v.scanProgram(prog)
 	func() {
@@ -863,6 +906,16 @@ func (v *staticVerifier) returnPath(rv aval, env *vEnv) {
 		sub.bindTerm("result", rv, v.tmp())
 		for i, ens := range ctx.decl.Ensures {
 			row[i] = v.condStatic(ens, sub)
+			key0 := ensClauseKey{decl: ctx.decl, idx: i}
+			if v.ensExplain[key0] == nil {
+				iv, has, as := v.clauseExplain(ctx.decl, ens, sub, true)
+				if !has {
+					iv, has = sub.bounds(aval{r: sub.get("result"), sym: "result"}), true
+				}
+				v.ensExplain[key0] = &proofExplainInfo{
+					interval: iv, hasInterval: has, assumptions: as, callee: ctx.decl.Name,
+				}
+			}
 			if row[i] == -1 {
 				detail := fmt.Sprintf("static contract violation in %s: ensures '%s' is false for this return path",
 					ctx.decl.Name, contractExprText(ens))
@@ -880,16 +933,251 @@ func (v *staticVerifier) returnPath(rv aval, env *vEnv) {
 // ---- loops ----
 
 func (v *staticVerifier) whileLoop(d *WhileStmt, env *vEnv) {
+	pat := v.recognizeCounter(d)
 	entry := env.clone()
 	iterate := func(head *vEnv) (back, exit *vEnv) {
 		s := head.clone()
 		t, f := v.cond(d.Cond, s)
 		lf := v.enterLoop()
+		if pat != nil {
+			v.counterPats = append(v.counterPats, pat)
+		}
 		v.block(d.Body, t)
+		if pat != nil {
+			v.counterPats = v.counterPats[:len(v.counterPats)-1]
+		}
 		v.loops = v.loops[:len(v.loops)-1]
 		return vJoin(t, lf.cont), vJoin(f, lf.brk)
 	}
 	*env = *v.loopFix(entry, iterate)
+}
+
+// recognizeCounter reports whether d is a simple monotonic-counter
+// loop `while c < B { ...; c += STEP; ... }` (or the mirrored /
+// decreasing forms): the guard compares one variable against a pure
+// bound expression that does not mention the counter, the body
+// advances the counter by the same non-zero constant step exactly
+// once, never writes the counter or anything the bound reads in any
+// other way, and the counter is not captured by a nested body or
+// fiber. Anything else returns nil: the general fixpoint in loopFix
+// still applies, just without the counter derivation.
+func (v *staticVerifier) recognizeCounter(d *WhileStmt) *counterPat {
+	cond, ok := d.Cond.(*BinaryExpr)
+	if !ok {
+		return nil
+	}
+	var counter *VarExpr
+	var bound Expr
+	increasing := false
+	switch cond.Op {
+	case "<", "<=":
+		if ve, ok := cond.Left.(*VarExpr); ok {
+			counter, bound, increasing = ve, cond.Right, true
+		}
+	case ">", ">=":
+		if ve, ok := cond.Left.(*VarExpr); ok {
+			counter, bound = ve, cond.Right
+		}
+	}
+	if counter == nil {
+		// Mirrored: B > c means increasing, B < c decreasing.
+		switch cond.Op {
+		case "<", "<=":
+			if ve, ok := cond.Right.(*VarExpr); ok {
+				counter, bound = ve, cond.Left
+			}
+		case ">", ">=":
+			if ve, ok := cond.Right.(*VarExpr); ok {
+				counter, bound, increasing = ve, cond.Left, true
+			}
+		}
+	}
+	if counter == nil || counter.Name == "" || counter.Name == "_" {
+		return nil
+	}
+	if !v.pureBoundExpr(bound) {
+		return nil
+	}
+	boundVars := map[string]bool{}
+	walkExprNames(bound, func(n string) { boundVars[n] = true })
+	if boundVars[counter.Name] {
+		return nil
+	}
+	if v.escaped[counter.Name] || v.neverTrack[counter.Name] {
+		return nil
+	}
+	steps := 0
+	var stepVal int64
+	bad := false
+	w := &astWalker{}
+	w.visitS = func(s Stmt) bool {
+		switch st := s.(type) {
+		case *LetStmt:
+			if st.Name == counter.Name || boundVars[st.Name] {
+				bad = true
+			}
+		case *LetTupleStmt:
+			for _, n := range st.Names {
+				if n == counter.Name || boundVars[n] {
+					bad = true
+				}
+			}
+		case *ForStmt:
+			if st.Var == counter.Name || boundVars[st.Var] {
+				bad = true
+			}
+		case *FnDecl:
+			if st.Name == counter.Name || boundVars[st.Name] {
+				bad = true
+			}
+		case *TryStmt:
+			if st.CatchVar == counter.Name || boundVars[st.CatchVar] {
+				bad = true
+			}
+		}
+		return !bad
+	}
+	w.visitE = func(e Expr) bool {
+		switch ex := e.(type) {
+		case *AssignExpr:
+			root := placeRootName(ex.Target)
+			if root == counter.Name {
+				if st, ok := v.counterStep(ex, counter.Name, increasing); ok {
+					steps++
+					stepVal = st
+				} else {
+					bad = true
+				}
+			} else if boundVars[root] {
+				bad = true
+			}
+		case *UnaryExpr:
+			if ex.Op == "&mut" {
+				root := placeRootName(ex.Expr)
+				if root == counter.Name || boundVars[root] {
+					bad = true
+				}
+			}
+		case *CallExpr:
+			if !v.pureBuiltinCall(ex) {
+				// An opaque call may mutate a bound variable it
+				// can reach: passing it, or calling a method on
+				// it, disqualifies the pattern.
+				if fe, ok := ex.Fn.(*FieldExpr); ok && boundVars[placeRootName(fe.Obj)] {
+					bad = true
+				}
+				for _, a := range ex.Args {
+					mentions := false
+					walkExprNames(a, func(n string) {
+						if boundVars[n] {
+							mentions = true
+						}
+					})
+					if mentions {
+						bad = true
+					}
+				}
+			}
+		case *SpawnExpr:
+			bad = true
+		case *MatchExpr:
+			for _, arm := range ex.Arms {
+				for _, p := range arm.Patterns {
+					for _, n := range patternNames(p) {
+						if n == counter.Name || boundVars[n] {
+							bad = true
+						}
+					}
+				}
+			}
+		}
+		return !bad
+	}
+	w.stmts(d.Body)
+	if bad || steps != 1 {
+		return nil
+	}
+	return &counterPat{Var: counter.Name, Step: stepVal, Guard: contractExprText(d.Cond)}
+}
+
+// counterStep reports whether assignment ae advances counter name by
+// a fixed step in the guard's direction, returning the signed step.
+func (v *staticVerifier) counterStep(ae *AssignExpr, name string, increasing bool) (int64, bool) {
+	lit := func(e Expr) (int64, bool) {
+		if il, ok := e.(*IntLit); ok {
+			return il.Val, true
+		}
+		return 0, false
+	}
+	isCounter := func(e Expr) bool {
+		ve, ok := e.(*VarExpr)
+		return ok && ve.Name == name
+	}
+	if increasing {
+		if ae.Op == "+=" {
+			if n, ok := lit(ae.Value); ok && n > 0 {
+				return n, true
+			}
+			return 0, false
+		}
+		if ae.Op == "=" {
+			if be, ok := ae.Value.(*BinaryExpr); ok && be.Op == "+" {
+				if isCounter(be.Left) {
+					if n, ok2 := lit(be.Right); ok2 && n > 0 {
+						return n, true
+					}
+				}
+				if isCounter(be.Right) {
+					if n, ok2 := lit(be.Left); ok2 && n > 0 {
+						return n, true
+					}
+				}
+			}
+		}
+		return 0, false
+	}
+	if ae.Op == "-=" {
+		if n, ok := lit(ae.Value); ok && n > 0 {
+			return -n, true
+		}
+		return 0, false
+	}
+	if ae.Op == "=" {
+		if be, ok := ae.Value.(*BinaryExpr); ok && be.Op == "-" && isCounter(be.Left) {
+			if n, ok2 := lit(be.Right); ok2 && n > 0 {
+				return -n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// pureBoundExpr reports whether e is a side-effect-free bound
+// expression over literals, variables, arithmetic and len/min/max/
+// abs calls -- the shapes whose value the body scan can keep stable.
+func (v *staticVerifier) pureBoundExpr(e Expr) bool {
+	switch ex := e.(type) {
+	case *IntLit, *VarExpr:
+		return true
+	case *UnaryExpr:
+		return ex.Op == "-" && v.pureBoundExpr(ex.Expr)
+	case *BinaryExpr:
+		return v.pureBoundExpr(ex.Left) && v.pureBoundExpr(ex.Right)
+	case *CallExpr:
+		if !v.pureBuiltinCall(ex) {
+			return false
+		}
+		if fe, ok := ex.Fn.(*FieldExpr); ok && !v.pureBoundExpr(fe.Obj) {
+			return false
+		}
+		for _, a := range ex.Args {
+			if !v.pureBoundExpr(a) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // loopFix computes a loop head invariant by iterating the body (without
@@ -1991,6 +2279,22 @@ func (v *staticVerifier) index(ix *IndexExpr, env *vEnv, _ bool) {
 	}
 	proven := known && env.bounds(idx).lo >= 0 && env.proveLE(idx, lenV, 1)
 	if v.rec {
+		if v.boundsExplain[ix] == nil {
+			objText := objName
+			if objText == "" {
+				objText = contractExprText(ix.Obj)
+			}
+			info := &proofExplainInfo{
+				interval: env.bounds(idx), hasInterval: true,
+				lenInterval: env.bounds(lenV), hasLen: true, lenKnown: known,
+				obj: objText, callee: idx.src,
+			}
+			if pat := v.counterForIndex(ix); pat != nil {
+				info.derivation = ProofDerivLoopCounter
+				info.assumptions = append(info.assumptions, pat.desc())
+			}
+			v.boundsExplain[ix] = info
+		}
 		recordAnd(v.boundsSt, ix, proven)
 		if known && !proven {
 			if env.proveLE(lenV, idx, 0) {
@@ -2258,12 +2562,16 @@ func (v *staticVerifier) call(ce *CallExpr, env *vEnv) aval {
 			return v.builtinCall(ce, name, env)
 		}
 		args, mutRefs, callbacks := v.args(ce.Args, env, true)
+		res := avTop()
 		if decl := v.resolveTopFn(name); decl != nil {
 			v.checkRequires(ce, decl, args, env)
+			// The result interval follows from the callee's ensures
+			// over the caller arguments (before the call havocs).
+			res = v.ensuresResult(ce, decl, args, env)
 		}
 		_ = callbacks
 		v.havocCall(env, mutRefs)
-		return avTop()
+		return res
 	case *FieldExpr:
 		rt := v.typeOf(fn.Obj)
 		dt := derefT(rt)
@@ -2512,50 +2820,8 @@ func (v *staticVerifier) checkRequires(ce *CallExpr, decl *FnDecl, args []aval, 
 	if len(decl.Requires) == 0 || len(ce.Args) != len(decl.Params) || env.dead || !v.rec {
 		return
 	}
-	// The callee's precondition, over its parameters, in terms of what the
-	// caller knows about the arguments: each mapped caller value (a term
-	// plus offset) becomes a callee term.
-	type mapped struct {
-		caller aval
-		callee string
-	}
-	sub := newVEnv()
-	var ms []mapped
-	for i, p := range decl.Params {
-		a := ce.Args[i]
-		pt := v.paramType(decl, i)
-		if pt != nil && pt.Kind == "int" && v.isInt(a) {
-			sub.meetItv(p.Name, env.bounds(args[i]))
-			if args[i].sym != "" {
-				ms = append(ms, mapped{args[i], p.Name})
-			}
-		}
-		if ve, ok := a.(*VarExpr); ok {
-			if k := contKind(v.typeOf(ve)); (k == 'l' || k == 'a') && contKind(pt) == k && v.trackLen(env, ve.Name) {
-				lt := lenTerm(ve.Name)
-				la := aval{r: env.get(lt), sym: lt}
-				sub.meetItv(lenTerm(p.Name), env.bounds(la))
-				ms = append(ms, mapped{la, lenTerm(p.Name)})
-			}
-		}
-	}
-	for i := range ms {
-		for j := range ms {
-			if i == j || ms[i].callee == ms[j].callee {
-				continue
-			}
-			for _, k := range []int64{1, 0} {
-				if env.proveLE(ms[i].caller, ms[j].caller, k) {
-					sub.addEdge(ms[i].callee, ms[j].callee, k)
-					break
-				}
-			}
-			if env.proveNE(ms[i].caller, ms[j].caller) {
-				sub.addNe(ms[i].callee, ms[j].callee)
-			}
-		}
-	}
-	if sub.dead {
+	sub := v.contractSubEnv(ce, decl, args, env)
+	if sub == nil || sub.dead {
 		return
 	}
 	all := 1
@@ -2566,7 +2832,13 @@ func (v *staticVerifier) checkRequires(ce *CallExpr, decl *FnDecl, args []aval, 
 		}
 		key := reqClauseKey{call: ce, idx: i}
 		if _, ok := v.reqInfo[key]; !ok {
-			v.reqInfo[key] = reqClauseInfo{decl: decl, req: req}
+			iv, has, as := v.clauseExplain(decl, req, sub, false)
+			v.reqInfo[key] = reqClauseInfo{
+				decl: decl, req: req,
+				explain: &proofExplainInfo{
+					interval: iv, hasInterval: has, assumptions: as, callee: decl.Name,
+				},
+			}
 		}
 		if st == 1 {
 			if v.reqClauseSt[key] == 0 {
@@ -2591,6 +2863,244 @@ func (v *staticVerifier) checkRequires(ce *CallExpr, decl *FnDecl, args []aval, 
 	} else {
 		v.reqSt[ce] = -1
 	}
+}
+
+// contractSubEnv builds the callee-parameter state for a call site
+// (requires at entry, ensuresResult for the return value): each int
+// parameter gets the caller's interval for the argument, each
+// container parameter the caller's length facts (for a variable
+// argument, or a list literal's syntactic length), and pairwise
+// relations the caller proves are transferred as zone edges. Params
+// the caller knows nothing about stay unconstrained. Returns nil
+// when the shapes do not line up.
+func (v *staticVerifier) contractSubEnv(ce *CallExpr, decl *FnDecl, args []aval, env *vEnv) *vEnv {
+	if len(ce.Args) != len(decl.Params) || len(args) != len(decl.Params) {
+		return nil
+	}
+	type mapped struct {
+		caller aval
+		callee string
+	}
+	sub := newVEnv()
+	var ms []mapped
+	for i, p := range decl.Params {
+		a := ce.Args[i]
+		pt := v.paramType(decl, i)
+		if pt != nil && pt.Kind == "int" && v.isInt(a) {
+			sub.meetItv(p.Name, env.bounds(args[i]))
+			if args[i].sym != "" {
+				ms = append(ms, mapped{args[i], p.Name})
+			}
+		}
+		if ve, ok := a.(*VarExpr); ok {
+			if k := contKind(v.typeOf(ve)); (k == 'l' || k == 'a') && contKind(pt) == k && v.trackLen(env, ve.Name) {
+				lt := lenTerm(ve.Name)
+				la := aval{r: env.get(lt), sym: lt}
+				sub.meetItv(lenTerm(p.Name), env.bounds(la))
+				ms = append(ms, mapped{la, lenTerm(p.Name)})
+			}
+		}
+		if ll, ok := a.(*ListLit); ok && contKind(pt) != 0 {
+			// The elements were evaluated as arguments already;
+			// a call that is reached has this length.
+			n := int64(len(ll.Elems))
+			sub.meetItv(lenTerm(p.Name), itvConst(n))
+			ms = append(ms, mapped{avConst(n), lenTerm(p.Name)})
+		}
+	}
+	for i := range ms {
+		for j := range ms {
+			if i == j || ms[i].callee == ms[j].callee {
+				continue
+			}
+			for _, k := range []int64{1, 0} {
+				if env.proveLE(ms[i].caller, ms[j].caller, k) {
+					sub.addEdge(ms[i].callee, ms[j].callee, k)
+					break
+				}
+			}
+			if env.proveNE(ms[i].caller, ms[j].caller) {
+				sub.addNe(ms[i].callee, ms[j].callee)
+			}
+		}
+	}
+	return sub
+}
+
+// ensuresResult derives the call's result interval from the callee's
+// ensures clauses: a call that returns normally has satisfied them
+// (a violated ensures throws, so caller continuation implies them),
+// narrowed over the caller intervals from contractSubEnv. Only pure
+// clauses over int parameters and result propagate (see
+// clausePropagable); clauses mentioning len(...) or a parameter the
+// callee body assigns are skipped, because the callee may have
+// changed what they denote between entry and return. The returned
+// value is a plain interval (no symbolic term leaks into the caller
+//env), tagged with src = the callee for explanations. avTop when
+// nothing sound can be derived.
+func (v *staticVerifier) ensuresResult(ce *CallExpr, decl *FnDecl, args []aval, env *vEnv) aval {
+	if decl == nil || decl.Body == nil || decl.Extern || decl.Memo ||
+		len(decl.Ensures) == 0 || len(ce.Args) != len(decl.Params) || env.dead {
+		return avTop()
+	}
+	if rt := v.typeOf(ce); rt == nil || rt.Kind != "int" {
+		return avTop()
+	}
+	for i := range decl.Ensures {
+		if _, bad := v.ensViol[ensClauseKey{decl: decl, idx: i}]; bad {
+			return avTop() // the call never returns normally on this path
+		}
+	}
+	sub := v.contractSubEnv(ce, decl, args, env)
+	if sub == nil || sub.dead {
+		return avTop()
+	}
+	mutated := v.mutatedParams(decl)
+	applied := false
+	for _, ens := range decl.Ensures {
+		if !v.clausePropagable(decl, ens, mutated) {
+			continue
+		}
+		v.narrowPureIn(ens, sub, decl)
+		applied = true
+		if sub.dead {
+			return avTop()
+		}
+	}
+	if !applied {
+		return avTop()
+	}
+	res := sub.bounds(aval{r: sub.get("result"), sym: "result"})
+	if res == itvFull {
+		return avTop()
+	}
+	return aval{r: res, src: decl.Name}
+}
+
+// narrowPureIn narrows sub by e holding, with e's names read as the
+// callee's parameters (see condStaticIn).
+func (v *staticVerifier) narrowPureIn(e Expr, sub *vEnv, decl *FnDecl) {
+	saved := v.scopes
+	v.scopes = []map[string]bool{{}}
+	for _, p := range decl.Params {
+		v.scopes[0][p.Name] = true
+	}
+	v.narrowPure(e, true, sub)
+	v.scopes = saved
+}
+
+// clausePropagable reports whether assuming clause e (an ensures of
+// decl) in the caller is sound: every name is a parameter or result,
+// calls are min/max/abs only (len() is excluded -- the callee may
+// have grown or shrunk a container before returning), and no name is
+// a parameter the callee body assigns (ensures sees the value at
+// return, not at entry).
+func (v *staticVerifier) clausePropagable(decl *FnDecl, e Expr, mutated map[string]bool) bool {
+	allowed := map[string]bool{"result": true}
+	for _, p := range decl.Params {
+		if !mutated[p.Name] {
+			allowed[p.Name] = true
+		}
+	}
+	var rec func(Expr) bool
+	rec = func(x Expr) bool {
+		switch y := x.(type) {
+		case *VarExpr:
+			return allowed[y.Name]
+		case *IntLit, *BoolLit:
+			return true
+		case *UnaryExpr:
+			return (y.Op == "-" || y.Op == "!") && rec(y.Expr)
+		case *BinaryExpr:
+			return rec(y.Left) && rec(y.Right)
+		case *CallExpr:
+			if v.isLenCall(y) || !v.pureBuiltinCall(y) {
+				return false
+			}
+			if fe, ok := y.Fn.(*FieldExpr); ok && !rec(fe.Obj) {
+				return false
+			}
+			for _, a := range y.Args {
+				if !rec(a) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	return rec(e)
+}
+
+func (v *staticVerifier) isLenCall(ce *CallExpr) bool {
+	switch fn := ce.Fn.(type) {
+	case *VarExpr:
+		return fn.Name == "len"
+	case *FieldExpr:
+		return fn.Name == "len"
+	}
+	return false
+}
+
+// mutatedParams returns the parameters decl's body may assign or
+// pass by &mut (including from nested bodies, which capture them).
+func (v *staticVerifier) mutatedParams(decl *FnDecl) map[string]bool {
+	out := map[string]bool{}
+	if decl == nil {
+		return out
+	}
+	(&astWalker{intoFns: true, visitE: func(e Expr) bool {
+		switch y := e.(type) {
+		case *AssignExpr:
+			if ve, ok := y.Target.(*VarExpr); ok {
+				out[ve.Name] = true
+			}
+		case *UnaryExpr:
+			if y.Op == "&mut" {
+				if ve, ok := y.Expr.(*VarExpr); ok {
+					out[ve.Name] = true
+				}
+			}
+		}
+		return true
+	}}).stmts(decl.Body)
+	return out
+}
+
+// clauseExplain snapshots, for a contract clause, the interval of
+// the first mentioned parameter (or result) with facts in env, plus
+// one assumption string per mentioned name that has facts.
+func (v *staticVerifier) clauseExplain(decl *FnDecl, clause Expr, env *vEnv, includeResult bool) (itv, bool, []string) {
+	mentioned := map[string]bool{}
+	walkExprNames(clause, func(n string) { mentioned[n] = true })
+	var first itv
+	has := false
+	var as []string
+	add := func(label string, iv itv) {
+		if iv == itvFull {
+			return
+		}
+		as = append(as, fmt.Sprintf("%s in %s", label, proofIntervalString(iv)))
+		if !has {
+			first, has = iv, true
+		}
+	}
+	for i, p := range decl.Params {
+		if !mentioned[p.Name] {
+			continue
+		}
+		pt := v.paramType(decl, i)
+		switch {
+		case pt != nil && pt.Kind == "int":
+			add(p.Name, env.bounds(aval{r: env.get(p.Name), sym: p.Name}))
+		case contKind(pt) == 'l' || contKind(pt) == 'a' || contKind(pt) == 'f':
+			add("len("+p.Name+")", env.bounds(aval{r: env.get(lenTerm(p.Name)), sym: lenTerm(p.Name)}))
+		}
+	}
+	if includeResult && mentioned["result"] {
+		add("result", env.bounds(aval{r: env.get("result"), sym: "result"}))
+	}
+	return first, has, as
 }
 
 // condStaticIn evaluates a callee's contract in a state over its params;

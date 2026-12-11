@@ -52,6 +52,8 @@ func runMain(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdFmt(argv[1:], stdout, stderr)
 	case "bindgen":
 		return cmdBindgen(argv[1:], stdout, stderr)
+	case "pyext":
+		return cmdPyExt(argv[1:], stdout, stderr)
 	case "init":
 		return cmdInit(argv[1:], stdout, stderr)
 	case "get":
@@ -121,6 +123,8 @@ Usage:
   vanta check <file.vanta>    parse + type/borrow/ownership/arena check
   vanta build [--opt|--native|--bytecode] [--debug|--lib|--freestanding] <file.vanta> -o <out>
                               (default: tries --opt, then --native, then bytecode)
+  vanta build --opt --lib --python <file.vt> -o <module>
+                              build a CPython extension module (see docs/python-interop.md)
   vanta profile [--trace out.json] <file.vanta>   profile function hotspots (+ Chrome Trace)
   vanta debug <file.vanta>    interactive source-level step debugger
   vanta lsp                   start Language Server Protocol (JSON-RPC stdio)
@@ -128,6 +132,8 @@ Usage:
   vanta fmt [-w] <file.vanta> format source (stdout, or -w to rewrite)
   vanta bindgen <header.h> [-o out.vt] [--prefix p] [-I dir]...  generate extern
                               declarations for a C library
+  vanta pyext <file.vt> [-o <module>] [--debug]
+                              build a CPython extension (alias for build --opt --lib --python)
   vanta init [dir]            scaffold a new project (vanta.toml + main.vt)
   vanta get <pkg>...          fetch a package (git URL, local path, or bare
                               name via $VANTA_REGISTRY index) into vendor/

@@ -729,3 +729,69 @@ func TestSqlitePackageVendoredWithGet(t *testing.T) {
 		t.Fatalf("code=%d out=%q err=%s", code, got, stderr)
 	}
 }
+
+// ---- packages/blas (bindgen against a system CBLAS) ----
+
+var (
+	blasOnce sync.Once
+	blasOK   bool
+)
+
+// blasAvailable probes for a usable system CBLAS: macOS Accelerate
+// (vecLib/cblas.h) first, then a standalone cblas.h with -lblas.
+func blasAvailable(t *testing.T) bool {
+	t.Helper()
+	blasOnce.Do(func() {
+		cc, err := exec.LookPath("clang")
+		if err != nil {
+			if cc, err = exec.LookPath("cc"); err != nil {
+				return
+			}
+		}
+		dir, err := os.MkdirTemp("", "vanta-blas-probe-*")
+		if err != nil {
+			return
+		}
+		defer os.RemoveAll(dir)
+		probes := []struct {
+			include string
+			flags   []string
+		}{
+			{"vecLib/cblas.h", []string{"-framework", "Accelerate"}},
+			{"cblas.h", []string{"-lblas"}},
+		}
+		for _, p := range probes {
+			c := filepath.Join(dir, "probe.c")
+			src := "#include <" + p.include + ">\nint main(void) { double x[2] = {1, 2}, y[2] = {3, 4}; return cblas_ddot(2, x, 1, y, 1) == 11.0 ? 0 : 1; }\n"
+			os.WriteFile(c, []byte(src), 0644)
+			out := filepath.Join(dir, "probe")
+			args := append([]string{"-o", out, c}, p.flags...)
+			if err := exec.Command(cc, args...).Run(); err != nil {
+				continue
+			}
+			if exec.Command(out).Run() == nil {
+				blasOK = true
+				return
+			}
+		}
+	})
+	return blasOK
+}
+
+func TestBLASPackage(t *testing.T) {
+	ffiNeedCC(t)
+	if !blasAvailable(t) {
+		t.Skip("no system CBLAS (Accelerate vecLib/cblas.h or cblas.h/-lblas) available")
+	}
+	var out, errb bytes.Buffer
+	rc := runMain([]string{"test", "--opt", filepath.Join("packages", "blas", "tests")}, strings.NewReader(""), &out, &errb)
+	if rc != 0 || !strings.Contains(out.String(), "ok: 3 passed, 0 failed") {
+		t.Fatalf("vanta test --opt packages/blas/tests: rc=%d\n%s\n%s", rc, out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	rc = runMain([]string{"run", "--opt", filepath.Join("packages", "blas", "examples", "dot.vt")}, strings.NewReader(""), &out, &errb)
+	if rc != 0 || !strings.HasPrefix(out.String(), "32\n") || !strings.HasSuffix(out.String(), "6\n") {
+		t.Fatalf("example: rc=%d\n%s\nstderr: %s", rc, out.String(), errb.String())
+	}
+}

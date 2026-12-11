@@ -160,7 +160,19 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	if strictContracts && !checkStrictContracts(rest, stderr) {
 		return 1
 	}
-	if opt {
+	python := false
+	for _, a := range rest {
+		if a == "--python" {
+			python = true
+		}
+		if a == "--python" && (native || bytecode) {
+			fmt.Fprint(stderr, "vanta build: --python is an --opt mode (cannot be combined with --native/--bytecode)\n\nUsage: vanta build --opt --lib --python <file.vt> [-o <module>]\n")
+			return 2
+		}
+	}
+	if opt || python {
+		// --python implies --opt --lib; its failures are final (no
+		// fallback to the native/bytecode backends).
 		return cmdBuildOpt(rest, stdout, stderr)
 	}
 	// --target=<goos/goarch> is handled inside cmdBuildNative via args scan
@@ -426,6 +438,11 @@ func cmdBuildOpt(args []string, stdout, stderr io.Writer) int {
 			opts.Lib = true
 			continue
 		}
+		if a == "--python" {
+			opts.Python = true
+			opts.Lib = true
+			continue
+		}
 		if a == "--freestanding" || a == "--no-libc" {
 			opts.Freestanding = true
 			continue
@@ -440,13 +457,26 @@ func cmdBuildOpt(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if file == "" {
-		fmt.Fprint(stderr, "vanta build --opt: missing file\n\nUsage: vanta build --opt [--debug|--lib|--freestanding] <file.vanta> [-o <out>]\n")
+		fmt.Fprint(stderr, "vanta build --opt: missing file\n\nUsage: vanta build --opt [--debug|--lib|--python|--freestanding] <file.vanta> [-o <out>]\n")
 		return 2
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
 		fmt.Fprintln(stderr, "vanta build --opt:", err)
 		return 1
+	}
+	if opts.Python {
+		if opts.Freestanding {
+			fmt.Fprint(stderr, "vanta build --python: --freestanding is not supported: Python extension builds are dynamic (hosted libc + libpython ABI)\n\nUsage: vanta build --opt --lib --python <file.vt> [-o <module>]\n")
+			return 2
+		}
+		outPath, perr := compilePyExt(string(data), file, out, opts.Debug)
+		if perr != nil {
+			fmt.Fprintln(stderr, "vanta build --python:", perr)
+			return 1
+		}
+		fmt.Fprintf(stdout, "built %s (%s, CPython extension)\n", outPath, file)
+		return 0
 	}
 	if out == "" {
 		base := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))

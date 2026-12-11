@@ -1,0 +1,11 @@
+// BLAS dot/norm example. Run it with:
+//   vanta run --opt packages/blas/examples/dot.vt
+
+import "../blas.vt" as blas
+import "array"
+
+let x = array.f64([1.0, 2.0, 3.0])
+let y = array.f64([4.0, 5.0, 6.0])
+print(blas.dot(x, y))
+print(blas.norm(x))
+print(blas.sum_abs(x))

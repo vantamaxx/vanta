@@ -2849,8 +2849,14 @@ func (g *optCodegen) convertC(code string, from, to *VType, span Span) string {
 type optBuildOpts struct {
 	Debug        bool
 	Lib          bool
+	Python       bool // build a CPython extension (implies Lib; see pyext.go)
 	Freestanding bool
 	MonoReport   *[]string // when set, receives the generic instantiations (opt_generics.go)
+	// ExportSigs, when non-nil, receives every top-level function that is a
+	// C-ABI / Python-extension export candidate (non-extern, non-generic),
+	// with its inferred signature, whether or not its types are supported.
+	// pyext.go uses it to validate types and generate CPython wrappers.
+	ExportSigs *[]pyExportSig
 }
 
 const optFreestandingHeader = `#include <stdint.h>
@@ -2944,6 +2950,147 @@ func isCABIType(t *VType) bool {
 		return true
 	}
 	return false
+}
+
+// cabiSupportedType reports whether t can cross the extended C-ABI library
+// boundary (and therefore the Python extension boundary in pyext.go):
+// scalars, string, list<int|float|bool|string>, array<i64|f64|u8>, and
+// structs whose fields are all (recursively) supported. Recursive structs
+// are rejected: C cannot lay out a struct containing itself by value.
+func cabiSupportedType(t *VType, structs map[string]*structInfo, seen map[string]bool) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case "int", "float", "bool", "void", "string":
+		return true
+	case "list":
+		if t.Elem == nil {
+			return false
+		}
+		switch t.Elem.Kind {
+		case "int", "float", "bool", "string":
+			return true
+		}
+		return false
+	case "array":
+		switch t.Name {
+		case "f64", "i64", "int", "u8", "":
+			return true
+		}
+		return false
+	case "struct":
+		info := structs[t.Name]
+		if info == nil || seen[t.Name] {
+			return false
+		}
+		seen[t.Name] = true
+		defer delete(seen, t.Name)
+		for _, fname := range info.fieldOrder {
+			if !cabiSupportedType(info.fields[fname], structs, seen) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// cabiHeaderCollect gathers the type definitions an extended C-ABI header
+// needs for a set of exported signatures: VStr, the VVec_* views, and the
+// struct definitions in dependency (post-order) order.
+type cabiHeaderCollect struct {
+	vstr    bool
+	vecs    map[string]bool
+	structs []string // post-order: fields before the structs containing them
+	seen    map[string]bool
+}
+
+func (c *cabiHeaderCollect) add(t *VType, structs map[string]*structInfo) {
+	if t == nil {
+		return
+	}
+	if c.vecs == nil {
+		c.vecs = map[string]bool{}
+	}
+	if c.seen == nil {
+		c.seen = map[string]bool{}
+	}
+	switch t.Kind {
+	case "string":
+		c.vstr = true
+	case "list":
+		switch t.Elem.Kind {
+		case "int":
+			c.vecs["VVec_i64"] = true
+		case "float":
+			c.vecs["VVec_f64"] = true
+		case "bool":
+			c.vecs["VVec_bool"] = true
+		case "string":
+			c.vecs["VVec_str"] = true
+			c.vstr = true
+		}
+	case "array":
+		switch t.Name {
+		case "f64":
+			c.vecs["VVec_f64"] = true
+		case "u8":
+			c.vecs["VVec_u8"] = true
+		default:
+			c.vecs["VVec_i64"] = true
+		}
+	case "struct":
+		if c.seen[t.Name] {
+			return
+		}
+		c.seen[t.Name] = true
+		info := structs[t.Name]
+		if info == nil {
+			return
+		}
+		for _, fname := range info.fieldOrder {
+			c.add(info.fields[fname], structs)
+		}
+		c.structs = append(c.structs, t.Name)
+	}
+}
+
+func (c *cabiHeaderCollect) empty() bool {
+	return !c.vstr && len(c.vecs) == 0 && len(c.structs) == 0
+}
+
+// defs renders the collected definitions for a C-ABI header. Field and
+// vector layouts mirror the generated C exactly (see covHeader/DEFINE_VVEC).
+func (c *cabiHeaderCollect) defs(g *optCodegen) string {
+	if c.empty() {
+		return ""
+	}
+	var b strings.Builder
+	if c.vstr {
+		b.WriteString("typedef struct { const char* data; int64_t len; } VStr;\n")
+	}
+	vecElem := map[string]string{
+		"VVec_i64":  "int64_t",
+		"VVec_f64":  "double",
+		"VVec_bool": "uint8_t",
+		"VVec_u8":   "uint8_t",
+		"VVec_str":  "VStr",
+	}
+	for _, name := range []string{"VVec_i64", "VVec_f64", "VVec_bool", "VVec_u8", "VVec_str"} {
+		if c.vecs[name] {
+			fmt.Fprintf(&b, "typedef struct { %s* data; int64_t len; int64_t cap; } %s;\n", vecElem[name], name)
+		}
+	}
+	for _, sname := range c.structs {
+		info := g.structInfos[sname]
+		fmt.Fprintf(&b, "typedef struct S_%s S_%s;\nstruct S_%s {\n", sname, sname, sname)
+		for _, fname := range info.fieldOrder {
+			fmt.Fprintf(&b, "    %s %s;\n", g.cType(info.fields[fname], Span{}), cIdent(fname))
+		}
+		b.WriteString("};\n")
+	}
+	return b.String()
 }
 
 // TranspileOptC compiles a Vanta AST to standalone zero-GC C11 source.
@@ -3352,24 +3499,61 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		guard := "VANTA_EXPORTED_H"
 		fmt.Fprintf(&hdr, "#ifndef %s\n#define %s\n#include <stdint.h>\n#include <stdbool.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n", guard, guard)
 		out.WriteString("\n// ---- C-ABI Exported Symbols ----\n")
+		var hdrProtos strings.Builder
+		var hdrCollect cabiHeaderCollect
 		for _, st := range prog {
 			fn, ok := st.(*FnDecl)
 			if !ok || len(fn.Generics) > 0 || fn.Extern {
 				continue
 			}
 			sig := g.fnSigs[fn.Name]
-			if sig == nil || !isCABIType(sig.Ret) {
+			if sig != nil && opts.ExportSigs != nil {
+				names := make([]string, len(fn.Params))
+				for i, p := range fn.Params {
+					names[i] = p.Name
+				}
+				*opts.ExportSigs = append(*opts.ExportSigs, pyExportSig{
+					Name:       fn.Name,
+					ParamNames: names,
+					Params:     append([]*VType(nil), sig.Params...),
+					Ret:        sig.Ret,
+				})
+			}
+			if sig == nil {
+				continue
+			}
+			// A polymorphic/inferred function may exist only as
+			// fn_<name>__pN variants with no plain fn_<name> definition;
+			// exporting it would emit a wrapper calling a missing symbol.
+			if !strings.Contains(g.fnDefs.String(), "fn_"+fn.Name+"(") {
+				continue
+			}
+			// Freestanding exports stay scalar-only (zero-libc); the
+			// hosted --lib boundary also carries string/list/array/struct.
+			supported := func(t *VType) bool {
+				if opts.Freestanding {
+					return isCABIType(t)
+				}
+				return cabiSupportedType(t, g.structInfos, map[string]bool{})
+			}
+			if !supported(sig.Ret) {
 				continue
 			}
 			allOk := true
 			for _, p := range sig.Params {
-				if !isCABIType(p) {
+				if !supported(p) {
 					allOk = false
 					break
 				}
 			}
 			if !allOk {
 				continue
+			}
+			if !opts.Freestanding {
+				hdrCollect.add(sig.Ret, g.structInfos)
+				for _, p := range sig.Params {
+					hdrCollect.add(p, g.structInfos)
+				}
 			}
 			retC := g.cType(sig.Ret, fn.GetSpan())
 			var ps, as []string
@@ -3382,13 +3566,19 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				plist = strings.Join(ps, ", ")
 			}
 			proto := fmt.Sprintf("%s vanta_%s(%s)", retC, fn.Name, plist)
-			fmt.Fprintf(&hdr, "%s;\n", proto)
+			fmt.Fprintf(&hdrProtos, "%s;\n", proto)
 			if sig.Ret.Kind == "void" {
 				fmt.Fprintf(&out, "%s { fn_%s(%s); }\n", proto, fn.Name, strings.Join(as, ", "))
 			} else {
 				fmt.Fprintf(&out, "%s { return fn_%s(%s); }\n", proto, fn.Name, strings.Join(as, ", "))
 			}
 		}
+		if defs := hdrCollect.defs(g); defs != "" {
+			hdr.WriteString("// Value types carried across the C-ABI boundary (borrowed views;\n// see docs/python-interop.md for the ownership rules).\n")
+			hdr.WriteString(defs)
+			hdr.WriteString("\n")
+		}
+		hdr.WriteString(hdrProtos.String())
 		hdr.WriteString("\n#ifdef __cplusplus\n}\n#endif\n#endif\n")
 	} else if g.usesFibers {
 		out.WriteString(optFiberMain(mainBody.String()))

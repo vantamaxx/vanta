@@ -138,8 +138,29 @@ func (g *optCodegen) covInferSetElemFor(ex *CallExpr) *VType {
 }
 
 // covInferSetElem infers a set element type from push/add/has-style calls
-// on the named variable anywhere in the program.
+// on the named variable (or a let/copy alias of it) anywhere in the program.
 func (g *optCodegen) covInferSetElem(name string) *VType {
+	names := map[string]bool{name: true}
+	optWalkAllStmts(g.prog, func(st Stmt) {
+		d, ok := st.(*LetStmt)
+		if !ok || d.Value == nil {
+			return
+		}
+		src := ""
+		if ve, ok := d.Value.(*VarExpr); ok {
+			src = ve.Name
+		}
+		if ce, ok := d.Value.(*CallExpr); ok && len(ce.Args) == 1 {
+			if ve, ok := ce.Fn.(*VarExpr); ok && ve.Name == "copy" {
+				if av, ok := ce.Args[0].(*VarExpr); ok {
+					src = av.Name
+				}
+			}
+		}
+		if src != "" && names[src] {
+			names[d.Name] = true
+		}
+	})
 	var found *VType
 	conflict := false
 	optWalkExprs(g.prog, func(e Expr) {
@@ -155,7 +176,7 @@ func (g *optCodegen) covInferSetElem(name string) *VType {
 			return
 		}
 		ve, ok := fe.Obj.(*VarExpr)
-		if !ok || ve.Name != name {
+		if !ok || !names[ve.Name] {
 			return
 		}
 		switch fe.Name {

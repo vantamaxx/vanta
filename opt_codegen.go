@@ -1429,6 +1429,7 @@ type optCodegen struct {
 	tcoParamTypes   []*VType          // active parameter types for self-TCO
 	tcoParamScope   int               // dropScopes index at parameter scope
 	tcoUsed         bool              // whether __v_tco label was referenced in body
+	lamSigOverride  *VType            // expected fn signature for the next lambda
 	lamSeq          int
 	defSeq          int
 	envSeq          int
@@ -2131,6 +2132,14 @@ func (g *optCodegen) cType(t *VType, span Span) string {
 		retC := g.cType(retT, span)
 		var pCs []string
 		for _, p := range t.Params {
+			if p.Kind == "any" {
+				if g.opts.Freestanding {
+					g.fail(span, "fn with any parameter is not supported in --freestanding mode")
+				}
+				g.dataInit()
+				pCs = append(pCs, "VJson")
+				continue
+			}
 			pCs = append(pCs, g.cType(p, span))
 		}
 		sigKey := retC + "(" + strings.Join(pCs, ",") + ")"
@@ -2466,6 +2475,11 @@ func (g *optCodegen) copyFn(t *VType, span Span) string {
 		if !plain(t.Val) {
 			fmt.Fprintf(&b, "    if (!v.ok) o.err_val = %s(v.err_val);\n", g.copyFn(t.Val, span))
 		}
+		fmt.Fprintf(&b, "    return o;\n")
+	case "set":
+		sname := g.covSetType(t.Elem, span)
+		fmt.Fprintf(&b, "    %s* o = %s_new();\n", sname, sname)
+		fmt.Fprintf(&b, "    for (int64_t i = 0; i < (v ? v->items.len : 0); i++) %s_add(o, v->items.data[i]);\n", sname)
 		fmt.Fprintf(&b, "    return o;\n")
 	default:
 		fmt.Fprintf(&b, "    return v;\n")
@@ -4586,10 +4600,17 @@ func (g *optCodegen) genLambda(ex *FnExpr, span Span) string {
 	var params []*VType
 	for i, prm := range ex.Params {
 		var pt *VType
+		fromOverride := false
 		if prm.Type != nil {
 			pt = g.genResolveType(prm.Type)
+		} else if g.lamSigOverride != nil && i < len(g.lamSigOverride.Params) {
+			pt = g.lamSigOverride.Params[i]
+			fromOverride = true
 		} else if ft != nil && ft.Kind == "fn" && i < len(ft.Params) {
 			pt = ft.Params[i]
+		}
+		if pt != nil && pt.Kind == "any" && fromOverride && !g.opts.Freestanding {
+			pt = tJSON
 		}
 		if pt == nil || pt.Kind == "any" {
 			pt = tInt
@@ -4599,6 +4620,8 @@ func (g *optCodegen) genLambda(ex *FnExpr, span Span) string {
 	var retT *VType
 	if ex.RetType != nil {
 		retT = g.genResolveType(ex.RetType)
+	} else if g.lamSigOverride != nil && g.lamSigOverride.Ret != nil {
+		retT = g.lamSigOverride.Ret
 	} else if ft != nil && ft.Kind == "fn" && ft.Ret != nil && ft.Ret.Kind != "any" {
 		retT = ft.Ret
 	} else {
@@ -6533,7 +6556,7 @@ func (g *optCodegen) genExpr(e Expr) string {
 		tmp := g.temp()
 		g.emit(fmt.Sprintf("    %s %s = %s_new();", ct, tmp, ct))
 		for _, el := range ex.Elems {
-			ec := g.genExprAs(el, lt.Elem, span)
+			ec := g.genFnArgFor(el, lt.Elem, span)
 			if lt.Elem != nil && lt.Elem.Kind == "bool" {
 				ec = "(uint8_t)(" + ec + ")"
 			}
@@ -7073,6 +7096,9 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 	}
 	if rt.Kind == "tuple" {
 		miss := func(msg string) string {
+			if ps := g.covPosSet(ex.GetSpan()); ps != "" {
+				g.emit("    " + ps)
+			}
 			g.emit(fmt.Sprintf("    vrt_rt_error(%s);", cQuote(msg)))
 			if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
 				return g.zeroC(zt, span)
@@ -7090,6 +7116,9 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 	}
 	if rt.Kind == "struct" {
 		if info := g.structInfos[rt.Name]; info == nil || info.fields[ex.Name] == nil {
+			if ps := g.covPosSet(ex.GetSpan()); ps != "" {
+				g.emit("    " + ps)
+			}
 			g.emit(fmt.Sprintf("    vrt_rt_error(\"struct %s has no field or method '%s'\");", rt.Name, ex.Name))
 			if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
 				return g.zeroC(zt, span)
@@ -7106,6 +7135,9 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 	case "int", "float", "bool", "string", "list", "array", "map", "rawbuf":
 		// Dynamic field access on a scalar clone: runtime error like
 		// the interpreter instead of invalid C.
+		if ps := g.covPosSet(ex.GetSpan()); ps != "" {
+			g.emit("    " + ps)
+		}
 		g.emit(fmt.Sprintf("    vrt_rt_error(\"%s has no field or method '%s'\");", optTypeName(rt), ex.Name))
 		if zt := g.typeOf(ex); zt != nil && zt.Kind != "any" && zt.Kind != "void" {
 			return g.zeroC(zt, span)
@@ -7952,6 +7984,34 @@ indirectFnCall:
 	return "0"
 }
 
+// genFnArgFor generates a callback argument with the expected signature:
+// lambdas are specialized to it, other values convert/re-sign to it.
+func (g *optCodegen) genFnArgFor(fnArg Expr, fnSig *VType, span Span) string {
+	if _, isLam := fnArg.(*FnExpr); isLam && fnSig != nil {
+		saved := g.lamSigOverride
+		g.lamSigOverride = fnSig
+		c := g.genExpr(fnArg)
+		g.lamSigOverride = saved
+		return c
+	}
+	return g.genExprAs(fnArg, fnSig, span)
+}
+
+func fnSigHasAny(ft *VType) bool {
+	if ft == nil || ft.Kind != "fn" {
+		return true
+	}
+	if ft.Ret != nil && ft.Ret.Kind == "any" {
+		return true
+	}
+	for _, p := range ft.Params {
+		if p != nil && p.Kind == "any" {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *optCodegen) emitListMap(rt *VType, ct, srcExpr string, fnArg Expr, span Span) string {
 	ft := g.typeOf(fnArg)
 	outElem := optElemType(rt)
@@ -7959,10 +8019,10 @@ func (g *optCodegen) emitListMap(rt *VType, ct, srcExpr string, fnArg Expr, span
 		outElem = ft.Ret
 	}
 	fnSig := ft
-	if fnSig == nil || fnSig.Kind != "fn" {
+	if fnSigHasAny(fnSig) {
 		fnSig = fnType([]*VType{optElemType(rt)}, outElem)
 	}
-	fc := g.genExpr(fnArg)
+	fc := g.genFnArgFor(fnArg, fnSig, span)
 	outT := listOf(outElem)
 	outC := g.cType(outT, span)
 	srcT, fnT, dstT, idxT := g.temp(), g.temp(), g.temp(), g.temp()
@@ -7987,10 +8047,10 @@ func (g *optCodegen) emitListFilter(rt *VType, ct, srcExpr string, fnArg Expr, s
 	ft := g.typeOf(fnArg)
 	elemT := optElemType(rt)
 	fnSig := ft
-	if fnSig == nil || fnSig.Kind != "fn" {
+	if fnSigHasAny(fnSig) {
 		fnSig = fnType([]*VType{elemT}, tBool)
 	}
-	fc := g.genExpr(fnArg)
+	fc := g.genFnArgFor(fnArg, fnSig, span)
 	srcT, fnT, dstT, idxT := g.temp(), g.temp(), g.temp(), g.temp()
 	g.emit(fmt.Sprintf("    %s %s = %s;", ct, srcT, srcExpr))
 	g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(fnSig, span), fnT, fc))
@@ -8017,12 +8077,12 @@ func (g *optCodegen) emitListReduce(rt *VType, ct, srcExpr string, fnArg, initAr
 		accT = elemT
 	}
 	fnSig := ft
-	if fnSig == nil || fnSig.Kind != "fn" {
+	if fnSigHasAny(fnSig) {
 		fnSig = fnType([]*VType{accT, elemT}, accT)
 	}
 	srcT, fnT, accV, idxT := g.temp(), g.temp(), g.temp(), g.temp()
 	g.emit(fmt.Sprintf("    %s %s = %s;", ct, srcT, srcExpr))
-	g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(fnSig, span), fnT, g.genExpr(fnArg)))
+	g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(fnSig, span), fnT, g.genFnArgFor(fnArg, fnSig, span)))
 	g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(accT, span), accV, g.genExprAs(initArg, accT, span)))
 	g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.len; %s++) {", idxT, idxT, srcT, idxT))
 	argEl := fmt.Sprintf("%s.data[%s]", srcT, idxT)

@@ -347,7 +347,7 @@ func (g *optCodegen) jsonEncode(code string, t *VType, span Span) string {
 // jsonDecode converts a VJson to static type t (checked).
 func (g *optCodegen) jsonDecode(code string, t *VType, span Span) string {
 	switch t.Kind {
-	case "json":
+	case "json", "any":
 		return code
 	case "int":
 		return "vj_as_int(" + code + ")"

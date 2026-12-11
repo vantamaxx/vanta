@@ -1,0 +1,31 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut q: list<int> = []
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    if parts[0] == "ENQ" {
+        q.push(int(parts[1]))
+    } else if parts[0] == "DEQ" {
+        if q.len() == 0 {
+            print("empty")
+        } else {
+            print(q[0])
+            q = q.slice(1, q.len())
+        }
+    } else if parts[0] == "FRONT" {
+        if q.len() == 0 { print("empty") } else { print(q[0]) }
+    } else if parts[0] == "SIZE" {
+        print(q.len())
+    }
+}

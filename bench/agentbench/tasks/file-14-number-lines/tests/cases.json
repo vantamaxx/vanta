@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-14-number-lines",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "first\nsecond\n"
+      },
+      "stdout": "1: first\n2: second\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    },
+    {
+      "name": "blank-line",
+      "args": [],
+      "inputs": {
+        "input.txt": "a\n\nb\n"
+      },
+      "stdout": "1: a\n2: \n3: b\n",
+      "exit_code": 0
+    }
+  ]
+}

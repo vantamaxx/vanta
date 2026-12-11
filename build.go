@@ -85,7 +85,14 @@ func readEmbeddedProgram() *Program {
 	return p
 }
 
-func checkStrictContracts(args []string, stderr io.Writer) bool {
+// strictContractFailure is the collecting form of the --strict gate
+// for `vanta build` (spelled --strict-contracts before Milestone B;
+// both spellings accepted): it parses and checks the build's input
+// file and rejects it iff the verifier proves a
+// bounds/contract/overflow/shift violation. Unknown obligations
+// never reject. It returns ok=false with structured diagnostics and
+// the human text (FormatDiagnostic blocks joined by newlines).
+func strictContractFailure(args []string) (ok bool, diags []jsonDiagnostic, human string) {
 	file := ""
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -100,87 +107,250 @@ func checkStrictContracts(args []string, stderr io.Writer) bool {
 		break
 	}
 	if file == "" {
-		return true
+		return true, nil, ""
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return true
+		return true, nil, ""
 	}
-	prog, err := ParseSource(string(data), file)
+	src := string(data)
+	prog, err := ParseSource(src, file)
 	if err != nil {
-		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), string(data)))
-		return false
+		return false, []jsonDiagnostic{makeJSONDiag(err.Error(), src, file, "VANTA030")}, FormatDiagnostic(err.Error(), src)
 	}
 	errs, _, _, _, chk := CheckAndCollect(prog, file)
 	if len(errs) > 0 {
+		var hs []string
 		for _, e := range errs {
-			fmt.Fprintln(stderr, FormatDiagnostic(e, string(data)))
+			hs = append(hs, FormatDiagnostic(e, src))
 		}
-		return false
+		return false, diagsFromCheckerErrs(errs, src, file), strings.Join(hs, "\n")
 	}
-	if chk != nil && chk.Verify != nil && len(chk.Verify.StaticViolations) > 0 {
-		for _, sv := range chk.Verify.StaticViolations {
-			fmt.Fprintln(stderr, FormatDiagnostic(sv, string(data)))
+	if chk != nil && chk.Verify != nil {
+		if lines := chk.Verify.StrictViolations(); len(lines) > 0 {
+			var hs []string
+			for _, sv := range lines {
+				hs = append(hs, FormatDiagnostic(sv, src))
+			}
+			return false, diagsFromCheckerErrs(lines, src, file), strings.Join(hs, "\n")
 		}
-		return false
 	}
-	return true
+	return true, nil, ""
 }
 
-func cmdBuild(args []string, stdout, stderr io.Writer) int {
-	native := false
-	opt := false
-	bytecode := false
+func checkStrictContracts(args []string, stderr io.Writer) bool {
+	ok, _, human := strictContractFailure(args)
+	if !ok {
+		fmt.Fprintln(stderr, human)
+	}
+	return ok
+}
+
+// checkStrict is the --strict gate under its Milestone B name.
+func checkStrict(args []string, stderr io.Writer) bool {
+	return checkStrictContracts(args, stderr)
+}
+
+// buildOutcome is a build subcommand's result: exit code (already
+// mapped through exitCodeForKind), failure classification, and
+// structured diagnostics. Human output still goes to the writers the
+// subcommand was given.
+type buildOutcome struct {
+	rc    int
+	kind  errorKind
+	diags []jsonDiagnostic
+}
+
+type failedAttempt struct {
+	backend string
+	outcome buildOutcome
+}
+
+func makeFallback(failed []failedAttempt, used string) *jsonFallback {
+	fb := &jsonFallback{Used: used, Reason: "compile-error"}
+	var details []string
+	for i, f := range failed {
+		fb.Attempted = append(fb.Attempted, f.backend)
+		if i == 0 {
+			fb.Reason = fallbackReasonForKind(f.outcome.kind)
+		}
+		if m := firstDiagMessage(f.outcome.diags); m != "" {
+			details = append(details, m)
+		}
+	}
+	fb.Detail = strings.Join(details, "; ")
+	return fb
+}
+
+func warningDiags(failed []failedAttempt) []jsonDiagnostic {
+	var out []jsonDiagnostic
+	for _, f := range failed {
+		for _, d := range f.outcome.diags {
+			d.Severity = "warning"
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func cmdBuildOpt(args []string, stdout, stderr io.Writer) int {
+	return cmdBuildOptMode(args, stdout, stderr).rc
+}
+
+func cmdBuildNative(args []string, stdout, stderr io.Writer) int {
+	return cmdBuildNativeMode(args, stdout, stderr).rc
+}
+
+func cmdBuildBytecode(args []string, stdout, stderr io.Writer) int {
+	return cmdBuildBytecodeMode(args, stdout, stderr).rc
+}
+
+func buildBackendFunc(name string) func([]string, io.Writer, io.Writer) buildOutcome {
+	switch name {
+	case "opt":
+		return cmdBuildOptMode
+	case "native":
+		return cmdBuildNativeMode
+	default:
+		return cmdBuildBytecodeMode
+	}
+}
+
+// cmdBuildMode is cmdBuild with --json/--backend/--no-fallback support.
+//
+// --backend=<opt|native|bytecode> (or --opt/--native/--bytecode) selects
+// exactly one backend. With no selection the chain is opt -> native ->
+// bytecode (native -> bytecode with --target=), unless --no-fallback is
+// given, in which case only the first chain backend is tried. A fallback
+// emits the existing human notice plus the stable line
+// `vanta: fallback <from>-><to> reason=<unsupported-feature|toolchain-missing|compile-error>`,
+// or the JSON fallback object under --json.
+func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 	strictContracts := false
+	selected := mode.backend
+	noFallback := mode.noFallback
+	jsonFlag := mode.json
 	var rest []string
 	args, sep := dropArgSeparator(args)
-	for i, a := range args {
+	// Pre-scan for --json (before `--`) so usage errors emitted while
+	// still parsing flags can use the JSON form.
+	scanEnd := len(args)
+	if sep >= 0 {
+		scanEnd = sep
+	}
+	for _, a := range args[:scanEnd] {
+		if a == "--json" {
+			jsonFlag = true
+		}
+	}
+	usageErr := func(msg string) int {
+		if jsonFlag {
+			rep := newJSONReport("build", false)
+			rep.Diagnostics = []jsonDiagnostic{usageDiag(msg)}
+			writeJSONReport(stderr, rep)
+			return exitUsage
+		}
+		fmt.Fprintf(stderr, "%s\n\nUsage: vanta build [--backend=<opt|native|bytecode>] [--no-fallback] [--json] <file.vt> [-o <prog>]\n", msg)
+		return exitUsage
+	}
+	setSelected := func(v string) bool {
+		if selected != "" && selected != v {
+			return false
+		}
+		selected = v
+		return true
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if sep >= 0 && i >= sep {
 			rest = append(rest, a) // after `--`: positional
 			continue
 		}
-		if a == "--native" {
-			native = true
+		switch a {
+		case "--native", "--opt", "--bytecode":
+			v := strings.TrimPrefix(a, "--")
+			if !setSelected(v) {
+				return usageErr(fmt.Sprintf("vanta build: conflicting backend flags (%s and --%s)", selected, v))
+			}
 			continue
-		}
-		if a == "--opt" {
-			opt = true
+		case "--json":
+			jsonFlag = true
 			continue
-		}
-		if a == "--bytecode" {
-			bytecode = true
+		case "--no-fallback":
+			noFallback = true
 			continue
-		}
-		if a == "--strict-contracts" {
+		case "--strict-contracts", "--strict":
 			strictContracts = true
+			continue
+		}
+		if a == "--backend" && i+1 >= len(args) {
+			return usageErr("vanta build: --backend requires a value (opt|native|bytecode)")
+		}
+		if _, next, isBackend := backendFlagValue(args, i); isBackend {
+			v := args[i]
+			if strings.HasPrefix(v, "--backend=") {
+				v = strings.TrimPrefix(v, "--backend=")
+			} else {
+				v = args[i+1]
+			}
+			if !validBackend(v, "opt", "native", "bytecode") {
+				return usageErr(fmt.Sprintf("vanta build: invalid --backend %q (want opt|native|bytecode)", v))
+			}
+			if !setSelected(v) {
+				return usageErr(fmt.Sprintf("vanta build: conflicting backend flags (%s and --backend=%s)", selected, v))
+			}
+			i = next - 1
 			continue
 		}
 		rest = append(rest, a)
 	}
-	if strictContracts && !checkStrictContracts(rest, stderr) {
-		return 1
+	if strictContracts {
+		if ok, diags, human := strictContractFailure(rest); !ok {
+			if jsonFlag {
+				rep := newJSONReport("build", false)
+				rep.Diagnostics = diags
+				rep.ErrorKind = errKindCompile
+				writeJSONReport(stderr, rep)
+			} else {
+				fmt.Fprintln(stderr, human)
+			}
+			return exitCompile
+		}
 	}
 	python := false
 	for _, a := range rest {
 		if a == "--python" {
 			python = true
 		}
-		if a == "--python" && (native || bytecode) {
-			fmt.Fprint(stderr, "vanta build: --python is an --opt mode (cannot be combined with --native/--bytecode)\n\nUsage: vanta build --opt --lib --python <file.vt> [-o <module>]\n")
-			return 2
-		}
 	}
-	if opt || python {
+	if python && selected != "" && selected != "opt" {
+		return usageErr("vanta build: --python is an --opt mode (cannot be combined with --native/--bytecode)")
+	}
+	if python && selected == "" {
 		// --python implies --opt --lib; its failures are final (no
 		// fallback to the native/bytecode backends).
-		return cmdBuildOpt(rest, stdout, stderr)
+		selected = "opt"
 	}
-	// --target=<goos/goarch> is handled inside cmdBuildNative via args scan
-	if native {
-		return cmdBuildNative(rest, stdout, stderr)
-	}
-	if bytecode {
-		return cmdBuildBytecode(rest, stdout, stderr)
+	// Explicit backend: exactly one attempt, no fallback chain.
+	if selected != "" {
+		sub := buildBackendFunc(selected)
+		if jsonFlag {
+			var ob, oe bytes.Buffer
+			out := sub(rest, &ob, &oe)
+			rep := newJSONReport("build", out.rc == 0)
+			rep.Backend = selected
+			if out.rc == 0 {
+				writeJSONReport(stderr, rep)
+				return exitOK
+			}
+			rep.Diagnostics = out.diags
+			if out.kind != "" {
+				rep.ErrorKind = out.kind
+			}
+			writeJSONReport(stderr, rep)
+			return out.rc
+		}
+		return sub(rest, stdout, stderr).rc
 	}
 	// Default: the --opt backend, falling back to --native and finally
 	// to the self-contained bytecode binary when neither compiled
@@ -196,8 +366,14 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 		break
 	}
 	if !hasFile {
+		if jsonFlag {
+			rep := newJSONReport("build", false)
+			rep.Diagnostics = []jsonDiagnostic{usageDiag("vanta build: missing file")}
+			writeJSONReport(stderr, rep)
+			return exitUsage
+		}
 		fmt.Fprint(stderr, "vanta build: missing file\n\nUsage: vanta build <file.vt> [-o <prog>]\n")
-		return 2
+		return exitUsage
 	}
 	hasTarget := false
 	for _, a := range rest {
@@ -205,26 +381,80 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 			hasTarget = true
 		}
 	}
-	if !hasTarget {
+	chain := []string{"opt", "native", "bytecode"}
+	if hasTarget {
+		chain = []string{"native", "bytecode"}
+	}
+	if noFallback {
+		chain = chain[:1]
+	}
+	var failed []failedAttempt
+	for idx, name := range chain {
+		sub := buildBackendFunc(name)
+		last := idx == len(chain)-1
+		if last {
+			if jsonFlag {
+				var ob, oe bytes.Buffer
+				out := sub(rest, &ob, &oe)
+				rep := newJSONReport("build", out.rc == 0)
+				rep.Backend = name
+				if out.rc == 0 {
+					if len(failed) > 0 {
+						rep.Fallback = makeFallback(failed, name)
+						if wd := warningDiags(failed); len(wd) > 0 {
+							rep.Diagnostics = wd
+						}
+					}
+					writeJSONReport(stderr, rep)
+					return exitOK
+				}
+				rep.Diagnostics = out.diags
+				if out.kind != "" {
+					rep.ErrorKind = out.kind
+				}
+				writeJSONReport(stderr, rep)
+				return out.rc
+			}
+			return sub(rest, stdout, stderr).rc
+		}
 		var ob, oe bytes.Buffer
-		if cmdBuildOpt(rest, &ob, &oe) == 0 {
+		out := sub(rest, &ob, &oe)
+		if out.rc == 0 {
+			if jsonFlag {
+				rep := newJSONReport("build", true)
+				rep.Backend = name
+				if len(failed) > 0 {
+					rep.Fallback = makeFallback(failed, name)
+					if wd := warningDiags(failed); len(wd) > 0 {
+						rep.Diagnostics = wd
+					}
+				}
+				writeJSONReport(stderr, rep)
+				return exitOK
+			}
 			stdout.Write(ob.Bytes())
 			stderr.Write(oe.Bytes())
-			return 0
+			return exitOK
 		}
-		fmt.Fprintln(stderr, "vanta build: --opt backend unavailable; falling back to --native")
+		failed = append(failed, failedAttempt{backend: name, outcome: out})
+		if !jsonFlag {
+			next := chain[idx+1]
+			if name == "opt" {
+				fmt.Fprintln(stderr, "vanta build: --opt backend unavailable; falling back to --native")
+			} else {
+				fmt.Fprintln(stderr, "vanta build: --native backend unavailable; falling back to bytecode")
+			}
+			fmt.Fprintf(stderr, "vanta: fallback %s->%s reason=%s\n", name, next, fallbackReasonForKind(out.kind))
+		}
 	}
-	var nb, ne bytes.Buffer
-	if cmdBuildNative(rest, &nb, &ne) == 0 {
-		stdout.Write(nb.Bytes())
-		stderr.Write(ne.Bytes())
-		return 0
-	}
-	fmt.Fprintln(stderr, "vanta build: --native backend unavailable; falling back to bytecode")
-	return cmdBuildBytecode(rest, stdout, stderr)
+	return exitOK // unreachable: the last chain element always returns
 }
 
-func cmdBuildBytecode(rest []string, stdout, stderr io.Writer) int {
+func cmdBuild(args []string, stdout, stderr io.Writer) int {
+	return cmdBuildMode(args, stdout, stderr, cliMode{})
+}
+
+func cmdBuildBytecodeMode(rest []string, stdout, stderr io.Writer) buildOutcome {
 	var file, out string
 	for i := 0; i < len(rest); i++ {
 		a := rest[i]
@@ -239,50 +469,56 @@ func cmdBuildBytecode(rest []string, stdout, stderr io.Writer) int {
 	}
 	if file == "" {
 		fmt.Fprint(stderr, "vanta build: missing file\n\nUsage: vanta build <file.vt> [-o <prog>]\n")
-		return 2
+		return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build: missing file")}}
+	}
+	ioFail := func(err error) buildOutcome {
+		fmt.Fprintln(stderr, "vanta build:", err)
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{ioDiag(err.Error())}}
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
-		fmt.Fprintln(stderr, "vanta build:", err)
-		return 1
+		return ioFail(err)
 	}
-	prog, err := ParseSource(string(data), file)
+	src := string(data)
+	prog, err := ParseSource(src, file)
 	if err != nil {
-		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), string(data)))
-		return 1
+		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), src))
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{makeJSONDiag(err.Error(), src, file, "VANTA030")}}
 	}
 	if errs := CheckProgram(prog, file); len(errs) > 0 {
 		for _, e := range errs {
-			fmt.Fprintln(stderr, FormatDiagnostic(e, string(data)))
+			fmt.Fprintln(stderr, FormatDiagnostic(e, src))
 		}
-		return 1
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: diagsFromCheckerErrs(errs, src, file)}
 	}
 	p, err := CompileProgram(prog, file, fileDirOf(file))
 	if err != nil {
 		fmt.Fprintln(stderr, formatErr(err))
-		return 1
+		firstLine := formatErr(err)
+		if idx := strings.IndexByte(firstLine, '\n'); idx >= 0 {
+			firstLine = firstLine[:idx]
+		}
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{makeJSONDiag(firstLine, src, file, "")}}
 	}
 	payload, err := SerializeProgram(p)
 	if err != nil {
 		fmt.Fprintln(stderr, "vanta build: serialize:", err)
-		return 1
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{ioDiag(err.Error())}}
 	}
 	if out == "" {
 		out = strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
 	}
 	if err := secCheckOutputNotSource(file, out); err != nil {
 		fmt.Fprintln(stderr, "vanta build:", err)
-		return 1
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{{Code: "VANTA099", Severity: "error", Message: err.Error()}}}
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		fmt.Fprintln(stderr, "vanta build:", err)
-		return 1
+		return ioFail(err)
 	}
 	binBytes, err := os.ReadFile(exe)
 	if err != nil {
-		fmt.Fprintln(stderr, "vanta build:", err)
-		return 1
+		return ioFail(err)
 	}
 	var trailer [16]byte
 	binary.LittleEndian.PutUint64(trailer[:8], uint64(len(payload)))
@@ -291,39 +527,34 @@ func cmdBuildBytecode(rest []string, stdout, stderr io.Writer) int {
 	// failed build never leaves a truncated executable (or clobbers a file).
 	f, err := os.CreateTemp(filepath.Dir(out), "."+filepath.Base(out)+".tmp-*")
 	if err != nil {
-		fmt.Fprintln(stderr, "vanta build:", err)
-		return 1
+		return ioFail(err)
 	}
 	tmpOut := f.Name()
 	for _, chunk := range [][]byte{binBytes, payload, trailer[:]} {
 		if _, err := f.Write(chunk); err != nil {
 			f.Close()
 			os.Remove(tmpOut)
-			fmt.Fprintln(stderr, "vanta build:", err)
-			return 1
+			return ioFail(err)
 		}
 	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmpOut)
-		fmt.Fprintln(stderr, "vanta build:", err)
-		return 1
+		return ioFail(err)
 	}
 	if err := os.Chmod(tmpOut, 0755); err != nil {
 		os.Remove(tmpOut)
-		fmt.Fprintln(stderr, "vanta build:", err)
-		return 1
+		return ioFail(err)
 	}
 	if err := os.Rename(tmpOut, out); err != nil {
 		os.Remove(tmpOut)
-		fmt.Fprintln(stderr, "vanta build:", err)
-		return 1
+		return ioFail(err)
 	}
 	fmt.Fprintf(stdout, "built %s (%s, %d bytes bytecode)\n", out, file, len(payload))
-	return 0
+	return buildOutcome{rc: exitOK}
 }
 
 // cmdBuildNative transpiles Vanta to Go and compiles a native binary.
-func cmdBuildNative(args []string, stdout, stderr io.Writer) int {
+func cmdBuildNativeMode(args []string, stdout, stderr io.Writer) buildOutcome {
 	var file, out, target string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -342,45 +573,49 @@ func cmdBuildNative(args []string, stdout, stderr io.Writer) int {
 	}
 	if file == "" {
 		fmt.Fprint(stderr, "vanta build --native: missing file\n\nUsage: vanta build --native <file.vt> [-o <prog>]\n")
-		return 2
+		return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --native: missing file")}}
+	}
+	ioFail := func(err error) buildOutcome {
+		fmt.Fprintln(stderr, "vanta build --native:", err)
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{ioDiag(err.Error())}}
 	}
 	goBin, err := exec.LookPath("go")
 	if err != nil {
 		fmt.Fprintln(stderr, "vanta build --native: `go` toolchain not found in PATH (required for native builds)")
-		return 1
+		return buildOutcome{rc: exitToolchain, kind: errKindToolchain, diags: []jsonDiagnostic{{Code: "VANTA091", Severity: "error", Message: "`go` toolchain not found in PATH (required for native builds)"}}}
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
-		fmt.Fprintln(stderr, "vanta build --native:", err)
-		return 1
+		return ioFail(err)
 	}
-	prog, err := ParseSource(string(data), file)
+	srcText := string(data)
+	prog, err := ParseSource(srcText, file)
 	if err != nil {
-		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), string(data)))
-		return 1
+		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), srcText))
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{makeJSONDiag(err.Error(), srcText, file, "VANTA030")}}
 	}
 	if errs := CheckProgram(prog, file); len(errs) > 0 {
 		for _, e := range errs {
-			fmt.Fprintln(stderr, FormatDiagnostic(e, string(data)))
+			fmt.Fprintln(stderr, FormatDiagnostic(e, srcText))
 		}
-		return 1
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: diagsFromCheckerErrs(errs, srcText, file)}
 	}
 	src, err := TranspileProgram(prog, file)
 	if err != nil {
 		fmt.Fprintln(stderr, formatErr(err))
-		return 1
+		kind := classifyError(err)
+		return buildOutcome{rc: exitCodeForKind(kind), kind: kind, diags: diagsFromError(err, srcText, file)}
 	}
 	if out == "" {
 		out = strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
 	}
 	if err := secCheckOutputNotSource(file, out); err != nil {
 		fmt.Fprintln(stderr, "vanta build --native:", err)
-		return 1
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{{Code: "VANTA099", Severity: "error", Message: err.Error()}}}
 	}
 	dir, err := os.MkdirTemp("", "vanta-native-*")
 	if err != nil {
-		fmt.Fprintln(stderr, "vanta build --native:", err)
-		return 1
+		return ioFail(err)
 	}
 	goFile := filepath.Join(dir, "main.go")
 	if ffiData, ferr := os.ReadFile(filepath.Join(fileDirOf(file), "ffi.go")); ferr == nil {
@@ -388,9 +623,8 @@ func cmdBuildNative(args []string, stdout, stderr io.Writer) int {
 	}
 	keepNative := os.Getenv("VANTA_KEEP_NATIVE") != ""
 	if err := os.WriteFile(goFile, []byte(src), 0644); err != nil {
-		fmt.Fprintln(stderr, "vanta build --native:", err)
 		os.RemoveAll(dir)
-		return 1
+		return ioFail(err)
 	}
 	if keepNative {
 		fmt.Fprintf(stdout, "native source: %s\n", goFile)
@@ -406,8 +640,9 @@ func cmdBuildNative(args []string, stdout, stderr io.Writer) int {
 		}
 		cmd.Env = env
 	}
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
+	goOut, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		io.WriteString(stderr, string(goOut))
 		fmt.Fprintln(stderr, "vanta build --native: go build failed")
 		keep := filepath.Join(filepath.Dir(absOut(out)), filepath.Base(out)+".native.go")
 		os.WriteFile(keep, []byte(src), 0644)
@@ -415,17 +650,21 @@ func cmdBuildNative(args []string, stdout, stderr io.Writer) int {
 		if !keepNative {
 			os.RemoveAll(dir)
 		}
-		return 1
+		msg := strings.TrimSpace(string(goOut))
+		if msg == "" {
+			msg = "go build failed"
+		}
+		return buildOutcome{rc: exitToolchain, kind: errKindToolchain, diags: []jsonDiagnostic{{Code: "VANTA091", Severity: "error", Message: msg}}}
 	}
 	if !keepNative {
 		os.RemoveAll(dir)
 	}
 	fmt.Fprintf(stdout, "built %s (%s, native)\n", out, file)
-	return 0
+	return buildOutcome{rc: exitOK}
 }
 
 // cmdBuildOpt compiles Vanta directly to zero-GC C11 and optimizes via Clang/LLVM -O3.
-func cmdBuildOpt(args []string, stdout, stderr io.Writer) int {
+func cmdBuildOptMode(args []string, stdout, stderr io.Writer) buildOutcome {
 	var file, out string
 	var opts optBuildOpts
 	for i := 0; i < len(args); i++ {
@@ -458,25 +697,25 @@ func cmdBuildOpt(args []string, stdout, stderr io.Writer) int {
 	}
 	if file == "" {
 		fmt.Fprint(stderr, "vanta build --opt: missing file\n\nUsage: vanta build --opt [--debug|--lib|--python|--freestanding] <file.vanta> [-o <out>]\n")
-		return 2
+		return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --opt: missing file")}}
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
 		fmt.Fprintln(stderr, "vanta build --opt:", err)
-		return 1
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{ioDiag(err.Error())}}
 	}
 	if opts.Python {
 		if opts.Freestanding {
 			fmt.Fprint(stderr, "vanta build --python: --freestanding is not supported: Python extension builds are dynamic (hosted libc + libpython ABI)\n\nUsage: vanta build --opt --lib --python <file.vt> [-o <module>]\n")
-			return 2
+			return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --python: --freestanding is not supported")}}
 		}
 		outPath, perr := compilePyExt(string(data), file, out, opts.Debug)
 		if perr != nil {
 			fmt.Fprintln(stderr, "vanta build --python:", perr)
-			return 1
+			return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{{Code: "VANTA099", Severity: "error", Message: perr.Error()}}}
 		}
 		fmt.Fprintf(stdout, "built %s (%s, CPython extension)\n", outPath, file)
-		return 0
+		return buildOutcome{rc: exitOK}
 	}
 	if out == "" {
 		base := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
@@ -490,11 +729,12 @@ func cmdBuildOpt(args []string, stdout, stderr io.Writer) int {
 	}
 	if err := secCheckOutputNotSource(file, out); err != nil {
 		fmt.Fprintln(stderr, "vanta build --opt:", err)
-		return 1
+		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{{Code: "VANTA099", Severity: "error", Message: err.Error()}}}
 	}
 	if err := compileOptArtifact(string(data), file, absOut(out), opts); err != nil {
 		fmt.Fprintln(stderr, FormatDiagnostic(err.Error(), string(data)))
-		return 1
+		kind := classifyError(err)
+		return buildOutcome{rc: exitCodeForKind(kind), kind: kind, diags: diagsFromError(err, string(data), file)}
 	}
 	mode := "opt/LLVM"
 	if opts.Freestanding {
@@ -505,7 +745,7 @@ func cmdBuildOpt(args []string, stdout, stderr io.Writer) int {
 		mode = "opt/LLVM + DWARF debug"
 	}
 	fmt.Fprintf(stdout, "built %s (%s, %s)\n", out, file, mode)
-	return 0
+	return buildOutcome{rc: exitOK}
 }
 
 // secCheckOutputNotSource refuses a build whose output file is the source

@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-19-feature-flags",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "CHECK dark\nENABLE dark\nCHECK dark\nDISABLE dark\nCHECK dark\nCHECK other\n"
+      },
+      "stdout": "false\ntrue\nfalse\nfalse\n",
+      "exit_code": 0
+    },
+    {
+      "name": "enable-twice",
+      "args": [],
+      "inputs": {
+        "input.txt": "ENABLE x\nENABLE x\nCHECK x\n"
+      },
+      "stdout": "true\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

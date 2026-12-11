@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "task_id": "cli-18-slugify",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "Hello",
+        "World!"
+      ],
+      "inputs": {},
+      "stdout": "hello-world\n",
+      "exit_code": 0
+    },
+    {
+      "name": "punct",
+      "args": [
+        "C++",
+        "Rocks",
+        "2024"
+      ],
+      "inputs": {},
+      "stdout": "c-rocks-2024\n",
+      "exit_code": 0
+    },
+    {
+      "name": "spaces",
+      "args": [
+        "a",
+        "b",
+        "c"
+      ],
+      "inputs": {},
+      "stdout": "a-b-c\n",
+      "exit_code": 0
+    }
+  ]
+}

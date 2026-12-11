@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "task_id": "num-05-is-prime",
+  "cases": [
+    {
+      "name": "prime",
+      "args": [
+        "29"
+      ],
+      "inputs": {},
+      "stdout": "true\n",
+      "exit_code": 0
+    },
+    {
+      "name": "composite",
+      "args": [
+        "28"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    },
+    {
+      "name": "one",
+      "args": [
+        "1"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    },
+    {
+      "name": "two",
+      "args": [
+        "2"
+      ],
+      "inputs": {},
+      "stdout": "true\n",
+      "exit_code": 0
+    }
+  ]
+}

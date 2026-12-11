@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "task_id": "svc-05-rate-limiter",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "2",
+        "10"
+      ],
+      "inputs": {
+        "input.txt": "0\n1\n2\n10\n11\n25\n"
+      },
+      "stdout": "ALLOW\nALLOW\nDENY\nALLOW\nDENY\nALLOW\n",
+      "exit_code": 0
+    },
+    {
+      "name": "burst",
+      "args": [
+        "3",
+        "5"
+      ],
+      "inputs": {
+        "input.txt": "0\n0\n0\n0\n5\n"
+      },
+      "stdout": "ALLOW\nALLOW\nALLOW\nDENY\nALLOW\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single",
+      "args": [
+        "1",
+        "10"
+      ],
+      "inputs": {
+        "input.txt": "100\n"
+      },
+      "stdout": "ALLOW\n",
+      "exit_code": 0
+    }
+  ]
+}

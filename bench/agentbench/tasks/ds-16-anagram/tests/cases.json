@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "task_id": "ds-16-anagram",
+  "cases": [
+    {
+      "name": "anagram",
+      "args": [
+        "listen",
+        "silent"
+      ],
+      "inputs": {},
+      "stdout": "true\n",
+      "exit_code": 0
+    },
+    {
+      "name": "not-anagram",
+      "args": [
+        "hello",
+        "world"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    },
+    {
+      "name": "diff-length",
+      "args": [
+        "ab",
+        "aab"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    }
+  ]
+}

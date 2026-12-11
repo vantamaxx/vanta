@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "num-02-factorial",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "6"
+      ],
+      "inputs": {},
+      "stdout": "720\n",
+      "exit_code": 0
+    },
+    {
+      "name": "zero",
+      "args": [
+        "0"
+      ],
+      "inputs": {},
+      "stdout": "1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "larger",
+      "args": [
+        "12"
+      ],
+      "inputs": {},
+      "stdout": "479001600\n",
+      "exit_code": 0
+    }
+  ]
+}

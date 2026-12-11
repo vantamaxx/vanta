@@ -17,20 +17,36 @@ import (
 // one binary per file, each test wrapped in try/catch so a failing test
 // does not stop the others.
 func runOptTests(src, file string, tests []string, stdout, stderr io.Writer) (passed, failed int) {
+	p, f, _, _ := runOptTestsMode(src, file, tests, stdout, stderr, false)
+	return p, f
+}
+
+// runOptTestsMode is runOptTests with --json collection: on a backend
+// build failure it returns the classified kind and structured
+// diagnostics instead of printing the FAIL line; individual test
+// failures become VANTA071 diagnostics (PASS lines still go to stdout).
+func runOptTestsMode(src, file string, tests []string, stdout, stderr io.Writer, jsonMode bool) (passed, failed int, kind errorKind, diags []jsonDiagnostic) {
 	if len(tests) == 0 {
-		return 0, 0
+		return 0, 0, "", nil
 	}
 	harness := optTestHarness(src, file, tests)
 	tmp, err := os.MkdirTemp("", "vanta-test-opt-*")
 	if err != nil {
+		if jsonMode {
+			return 0, len(tests), errKindToolchain, []jsonDiagnostic{{Code: "VANTA091", Severity: "error", Message: err.Error(), File: file}}
+		}
 		fmt.Fprintf(stderr, "FAIL %s: %v\n", file, err)
-		return 0, len(tests)
+		return 0, len(tests), errKindToolchain, nil
 	}
 	defer os.RemoveAll(tmp)
 	bin := filepath.Join(tmp, "prog")
 	if err := compileOptBinary(harness, file, bin); err != nil {
-		fmt.Fprintf(stderr, "FAIL %s: --opt build: %v\n", file, err)
-		return 0, len(tests)
+		kind = classifyError(err)
+		diags = diagsFromError(err, harness, file)
+		if !jsonMode {
+			fmt.Fprintf(stderr, "FAIL %s: --opt build: %v\n", file, err)
+		}
+		return 0, len(tests), kind, diags
 	}
 	cmd := exec.Command(bin)
 	cmd.Dir = fileDirOf(file)
@@ -44,7 +60,11 @@ func runOptTests(src, file string, tests []string, stdout, stderr io.Writer) (pa
 		switch {
 		case strings.HasPrefix(ln, "FAIL "):
 			f++
-			io.WriteString(stderr, ln)
+			if jsonMode {
+				diags = append(diags, jsonDiagnostic{Code: "VANTA071", Severity: "error", Message: strings.TrimSpace(strings.TrimPrefix(ln, "FAIL ")), File: file})
+			} else {
+				io.WriteString(stderr, ln)
+			}
 		case strings.HasPrefix(ln, "PASS "):
 			p++
 			io.WriteString(stdout, ln)
@@ -52,15 +72,27 @@ func runOptTests(src, file string, tests []string, stdout, stderr io.Writer) (pa
 			io.WriteString(stdout, ln)
 		}
 	}
-	io.WriteString(stderr, errBuf.String())
+	if jsonMode {
+		if msg := strings.TrimSpace(errBuf.String()); msg != "" {
+			diags = append(diags, jsonDiagnostic{Code: "VANTA070", Severity: "error", Message: msg, File: file})
+		}
+	} else {
+		io.WriteString(stderr, errBuf.String())
+	}
 	if runErr != nil && p+f == 0 {
-		return 0, len(tests)
+		if jsonMode && len(diags) == 0 {
+			diags = append(diags, jsonDiagnostic{Code: "VANTA070", Severity: "error", Message: fmt.Sprintf("opt test binary exited with error: %v", runErr), File: file})
+		}
+		return 0, len(tests), "", diags
 	}
 	if p+f < len(tests) {
 		// the program died mid-run: the remaining tests failed
+		if jsonMode {
+			diags = append(diags, jsonDiagnostic{Code: "VANTA070", Severity: "error", Message: fmt.Sprintf("opt test binary died before running all tests (%d of %d reported)", p+f, len(tests)), File: file})
+		}
 		f += len(tests) - (p + f)
 	}
-	return p, f
+	return p, f, "", diags
 }
 
 // optTestHarness appends a driver to a test file's source that calls each

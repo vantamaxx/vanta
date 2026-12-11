@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "task_id": "file-17-last-n-lines",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "2"
+      ],
+      "inputs": {
+        "input.txt": "a\nb\nc\nd\n"
+      },
+      "stdout": "c\nd\n",
+      "exit_code": 0
+    },
+    {
+      "name": "more-than-file",
+      "args": [
+        "10"
+      ],
+      "inputs": {
+        "input.txt": "a\nb\n"
+      },
+      "stdout": "a\nb\n",
+      "exit_code": 0
+    },
+    {
+      "name": "zero",
+      "args": [
+        "0"
+      ],
+      "inputs": {
+        "input.txt": "a\nb\n"
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

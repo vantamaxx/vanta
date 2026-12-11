@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "held-01-checksum",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "hello"
+      ],
+      "inputs": {},
+      "stdout": "532\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single",
+      "args": [
+        "A"
+      ],
+      "inputs": {},
+      "stdout": "65\n",
+      "exit_code": 0
+    },
+    {
+      "name": "digits",
+      "args": [
+        "abc123"
+      ],
+      "inputs": {},
+      "stdout": "444\n",
+      "exit_code": 0
+    }
+  ]
+}

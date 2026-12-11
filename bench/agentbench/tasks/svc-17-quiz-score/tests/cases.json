@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-17-quiz-score",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "KEY A B C\nANSWER A\nANSWER X\nSCORE\nANSWER C\nSCORE\n"
+      },
+      "stdout": "true\nfalse\n1/2\ntrue\n2/3\n",
+      "exit_code": 0
+    },
+    {
+      "name": "no-answers",
+      "args": [],
+      "inputs": {
+        "input.txt": "KEY A B\nSCORE\n"
+      },
+      "stdout": "0/0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty-file",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

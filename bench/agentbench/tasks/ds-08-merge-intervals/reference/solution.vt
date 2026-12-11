@@ -1,0 +1,44 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut starts: list<int> = []
+let mut ends: list<int> = []
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    starts.push(int(parts[0]))
+    ends.push(int(parts[1]))
+}
+for i in 0..starts.len() {
+    for j in i + 1..starts.len() {
+        if starts[j] < starts[i] {
+            let ts = starts[i]
+            starts[i] = starts[j]
+            starts[j] = ts
+            let te = ends[i]
+            ends[i] = ends[j]
+            ends[j] = te
+        }
+    }
+}
+let mut ci = 0
+while ci < starts.len() {
+    let mut s = starts[ci]
+    let mut e = ends[ci]
+    let mut j = ci + 1
+    while j < starts.len() && starts[j] <= e {
+        if ends[j] > e { e = ends[j] }
+        j += 1
+    }
+    print("${s} ${e}")
+    ci = j
+}

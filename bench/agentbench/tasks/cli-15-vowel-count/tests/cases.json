@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "task_id": "cli-15-vowel-count",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "hello",
+        "world"
+      ],
+      "inputs": {},
+      "stdout": "3\n",
+      "exit_code": 0
+    },
+    {
+      "name": "no-vowels",
+      "args": [
+        "rhythm"
+      ],
+      "inputs": {},
+      "stdout": "0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "upper",
+      "args": [
+        "AEIOU",
+        "xyz"
+      ],
+      "inputs": {},
+      "stdout": "5\n",
+      "exit_code": 0
+    }
+  ]
+}

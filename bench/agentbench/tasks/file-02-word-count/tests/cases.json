@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-02-word-count",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "hello world\nfoo bar baz\n"
+      },
+      "stdout": "5\n",
+      "exit_code": 0
+    },
+    {
+      "name": "extra-spaces",
+      "args": [],
+      "inputs": {
+        "input.txt": "a  b   c\n\n d \n"
+      },
+      "stdout": "4\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "0\n",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "task_id": "svc-03-log-filter",
+  "cases": [
+    {
+      "name": "warn-up",
+      "args": [
+        "WARN"
+      ],
+      "inputs": {
+        "input.txt": "DEBUG boot\nINFO start\nWARN slow\nERROR boom\nINFO ok\n"
+      },
+      "stdout": "WARN slow\nERROR boom\n",
+      "exit_code": 0
+    },
+    {
+      "name": "error-only",
+      "args": [
+        "ERROR"
+      ],
+      "inputs": {
+        "input.txt": "INFO fine\nERROR bad\n"
+      },
+      "stdout": "ERROR bad\n",
+      "exit_code": 0
+    },
+    {
+      "name": "debug-all",
+      "args": [
+        "DEBUG"
+      ],
+      "inputs": {
+        "input.txt": "DEBUG a\nINFO b\n"
+      },
+      "stdout": "DEBUG a\nINFO b\n",
+      "exit_code": 0
+    }
+  ]
+}

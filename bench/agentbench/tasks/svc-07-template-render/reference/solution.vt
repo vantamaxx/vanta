@@ -1,0 +1,10 @@
+import "io"
+let mut rendered = io.read_file("input.txt")
+for a in args {
+    let parts = a.split("=")
+    let key = parts[0]
+    let mut val = ""
+    if parts.len() > 1 { val = parts[1] }
+    rendered = rendered.replace("{{" + key + "}}", val)
+}
+print(rendered)

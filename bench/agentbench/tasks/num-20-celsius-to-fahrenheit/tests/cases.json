@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "task_id": "num-20-celsius-to-fahrenheit",
+  "float_tol": 1e-06,
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "0.0",
+        "100.0",
+        "37.0"
+      ],
+      "inputs": {},
+      "stdout": "32.0\n212.0\n98.6\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative",
+      "args": [
+        "-40.0"
+      ],
+      "inputs": {},
+      "stdout": "-40.0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "fractional",
+      "args": [
+        "22.5"
+      ],
+      "inputs": {},
+      "stdout": "72.5\n",
+      "exit_code": 0
+    }
+  ]
+}

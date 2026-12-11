@@ -1,0 +1,41 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let cap = int(args[0])
+let mut keys: list<string> = []
+let mut vals: map<string, string> = {}
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    if parts[0] == "PUT" {
+        let mut kept: list<string> = []
+        for k in keys {
+            if k != parts[1] { kept.push(k) }
+        }
+        kept.push(parts[1])
+        keys = kept
+        vals[parts[1]] = parts[2]
+        while keys.len() > cap { keys = keys.slice(1, keys.len()) }
+    } else if parts[0] == "GET" {
+        if parts[1] in vals && keys.contains(parts[1]) {
+            print(vals[parts[1]])
+            let mut kept: list<string> = []
+            for k in keys {
+                if k != parts[1] { kept.push(k) }
+            }
+            kept.push(parts[1])
+            keys = kept
+        } else {
+            print("MISS")
+        }
+    }
+}

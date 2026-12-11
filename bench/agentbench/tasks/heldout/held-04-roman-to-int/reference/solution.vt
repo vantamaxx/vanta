@@ -1,0 +1,23 @@
+fn sorted_keys(m) {
+    return sorted(m.keys())
+}
+
+let mut vals: map<string, int> = {}
+vals["I"] = 1
+vals["V"] = 5
+vals["X"] = 10
+vals["L"] = 50
+vals["C"] = 100
+vals["D"] = 500
+vals["M"] = 1000
+let cs = args[0].chars()
+let mut total = 0
+for i in 0..cs.len() {
+    let v = vals[cs[i]]
+    if i + 1 < cs.len() && vals[cs[i + 1]] > v {
+        total -= v
+    } else {
+        total += v
+    }
+}
+print(total)

@@ -1,0 +1,27 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+fn sorted_keys(m) {
+    return sorted(m.keys())
+}
+
+let mut m: map<string, string> = {}
+for line in input_lines() {
+    let s = line.trim()
+    if s == "" || s.starts_with("#") { continue }
+    let parts = s.split("=")
+    let key = parts[0].trim()
+    let mut val = ""
+    if parts.len() > 1 { val = parts[1].trim() }
+    m[key] = val
+}
+for k in sorted_keys(m) { print("${k}=${m[k]}") }

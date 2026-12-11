@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "task_id": "cli-01-greet",
+  "cases": [
+    {
+      "name": "named",
+      "args": [
+        "Ada"
+      ],
+      "inputs": {},
+      "stdout": "Hello, Ada!\n",
+      "exit_code": 0
+    },
+    {
+      "name": "unnamed",
+      "args": [],
+      "inputs": {},
+      "stdout": "Hello, world!\n",
+      "exit_code": 0
+    },
+    {
+      "name": "extra",
+      "args": [
+        "Grace",
+        "Hopper"
+      ],
+      "inputs": {},
+      "stdout": "Hello, Grace!\n",
+      "exit_code": 0
+    }
+  ]
+}

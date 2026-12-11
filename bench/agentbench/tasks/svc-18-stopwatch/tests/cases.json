@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-18-stopwatch",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "START 0\nLAP 10\nLAP 25\nSTOP 40\n"
+      },
+      "stdout": "10\n15\n40\n",
+      "exit_code": 0
+    },
+    {
+      "name": "double-start",
+      "args": [],
+      "inputs": {
+        "input.txt": "START 5\nSTART 9\nSTOP 10\n"
+      },
+      "stdout": "5\n",
+      "exit_code": 0
+    },
+    {
+      "name": "restart",
+      "args": [],
+      "inputs": {
+        "input.txt": "START 0\nSTOP 3\nSTART 10\nLAP 14\nSTOP 20\n"
+      },
+      "stdout": "3\n4\n10\n",
+      "exit_code": 0
+    }
+  ]
+}

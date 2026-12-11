@@ -1,0 +1,30 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut m: map<string, int> = {}
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    if parts[0] == "ADD" {
+        if parts[1] in m { m[parts[1]] = m[parts[1]] + int(parts[2]) } else { m[parts[1]] = int(parts[2]) }
+    } else if parts[0] == "SELL" {
+        let have = if parts[1] in m { m[parts[1]] } else { 0 }
+        if have >= int(parts[2]) {
+            m[parts[1]] = have - int(parts[2])
+            print("OK")
+        } else {
+            print("INSUFFICIENT")
+        }
+    } else if parts[0] == "STOCK" {
+        if parts[1] in m { print(m[parts[1]]) } else { print(0) }
+    }
+}

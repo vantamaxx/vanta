@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "ds-04-rle-encode",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "aaabbc"
+      ],
+      "inputs": {},
+      "stdout": "a3b2c1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single-runs",
+      "args": [
+        "abc"
+      ],
+      "inputs": {},
+      "stdout": "a1b1c1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "long-run",
+      "args": [
+        "aaaaaaaaaa"
+      ],
+      "inputs": {},
+      "stdout": "a10\n",
+      "exit_code": 0
+    }
+  ]
+}

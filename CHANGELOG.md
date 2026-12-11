@@ -6,6 +6,19 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Machine-readable compiler interaction (`--json`).** `vanta check`,
+  `vanta build`, `vanta test`, and `vanta run` accept `--json` and emit one
+  versioned `vanta-diagnostics/1` document on stderr (program stdout is
+  untouched): stable `VANTA0xx` codes per error class, spans with byte
+  offsets, expected/actual types, verifier proof facts for static
+  bounds/contract violations, and build fallback objects. `vanta build`
+  also accepts `--backend=<opt|native|bytecode>` and `--no-fallback`;
+  fallbacks print a stable `vanta: fallback <from>-><to> reason=...` line.
+  Compiler exit codes are now 0 ok, 1 compile, 2 usage, 3 unsupported
+  backend feature, 4 toolchain failure (previously the opt paths returned
+  1 for unsupported-feature and toolchain failures).
+
 ### Changed
 - **`vanta build` defaults to the `--opt` backend**, falling back to
   `--native` and then the self-contained bytecode binary when a program
@@ -41,6 +54,27 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Checked `int64` arithmetic by default:** `+`, `-`, `*`, `-x`, `abs`, `MinInt64 / -1`, `MinInt64 % -1`, `**`, bit shifts outside `0..63`, `int(float)`/`int(string)` out-of-range, `math.floor`/`ceil`/`round`, and inclusive `..=INT64_MAX` loops now check overflow consistently across all four backends (catching cleanly via `try/catch`).
 
 ### Added
+- **Machine-readable proof status and strict mode (Roadmap Milestone B):**
+  the static verifier now records one proof obligation per evaluated
+  bounds index, `requires`/`ensures` clause, integer arithmetic
+  operation and shift in `VerifyInfo.ProofObligations()` (kinds
+  `bounds`/`contract`/`overflow`/`shift`, statuses
+  `proven`/`violated`/`unknown`, with `ProofSummary()` counts and
+  `ProofSummaryJSON`/`ProofObligationJSON` helpers rendering
+  `{"proven":N,"unknown":M,"violated":K}` and
+  `{"status":...,"kind":...,"detail":...}`). `vanta check|run|build|test
+  --strict` (with `check --verify` and `build --strict-contracts` kept
+  as spellings of the same gate) rejects proven violations at compile
+  time: always-out-of-range indices, provably false contract clauses,
+  and integer operations that always trap (overflow, division by zero,
+  shift counts outside `0..63`). Unknown obligations are never
+  rejected: they keep their runtime checks, and proven-safe programs
+  pass unchanged.
+- **Content-addressed `--opt` artifact cache:** `vanta build --opt` (and
+  `run --opt` / `test --opt`) skip the clang invocation on repeat builds.
+  Keyed on generated C, compiler version, and effective flags; stored in
+  `$VANTA_CACHE_DIR` or `<cache>/vanta/optcache`, capped at 2 GiB
+  oldest-first, disabled by `VANTA_NO_CACHE=1`. See `docs/perf-latency.md`.
 - `copy(x)`: deep copy of any value, on all four backends.
 - `wrapping_add`, `wrapping_sub`, `wrapping_mul` builtins across all four backends (plus fixed-width constructors `int8`..`uint64` in `--opt`) for explicit two's-complement wrapping arithmetic.
 - **Accelerated & parallel bytecode VM (`--fast`):** unboxed `vmVal` scalar stack (zero GC write barriers on scalar pushes/locals), range & local/global-call super-instructions, lock-free reads for immutable globals under concurrency, and multi-core `par for` workers across CPU cores.

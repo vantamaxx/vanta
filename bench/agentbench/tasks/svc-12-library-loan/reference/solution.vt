@@ -1,0 +1,43 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+let mut borrowed: list<string> = []
+for line in input_lines() {
+    if line.trim() == "" { continue }
+    let parts = line.split(" ")
+    let mut title = ""
+    for i in 1..parts.len() {
+        if i > 1 { title += " " }
+        title += parts[i]
+    }
+    if parts[0] == "BORROW" {
+        if borrowed.contains(title) {
+            print("UNAVAILABLE")
+        } else {
+            borrowed.push(title)
+            print("OK")
+        }
+    } else if parts[0] == "RETURN" {
+        if borrowed.contains(title) {
+            print("OK")
+            let mut kept: list<string> = []
+            for t in borrowed {
+                if t != title { kept.push(t) }
+            }
+            borrowed = kept
+        } else {
+            print("NOT_BORROWED")
+        }
+    } else if parts[0] == "AVAILABLE" {
+        print(borrowed.contains(title) == false)
+    }
+}

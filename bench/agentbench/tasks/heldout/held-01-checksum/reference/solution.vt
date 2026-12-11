@@ -1,0 +1,5 @@
+import "raw"
+let bytes = raw.from_string(args[0])
+let mut total = 0
+for i in 0..bytes.len() { total += bytes[i] }
+print(total % 997)

@@ -1,0 +1,4 @@
+import "math"
+let a = float(args[0])
+let b = float(args[1])
+print(math.sqrt(a * a + b * b))

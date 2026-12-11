@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-16-chat-room",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "JOIN ana\nSEND ana hello all\nSEND bob hi\nJOIN bob\nSEND bob hey ana\nLEAVE ana\nSEND ana again\n"
+      },
+      "stdout": "ana: hello all\nbob: hey ana\n",
+      "exit_code": 0
+    },
+    {
+      "name": "send-before-join",
+      "args": [],
+      "inputs": {
+        "input.txt": "SEND x hi\n"
+      },
+      "stdout": "",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

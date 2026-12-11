@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-06-config-parser",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "# comment\nport = 8080\nhost=localhost\nport = 9090\n\ndebug = true\n"
+      },
+      "stdout": "debug=true\nhost=localhost\nport=9090\n",
+      "exit_code": 0
+    },
+    {
+      "name": "only-comments",
+      "args": [],
+      "inputs": {
+        "input.txt": "# one\n# two\n"
+      },
+      "stdout": "",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-20-csv-sum-column",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "apples,10\nbananas,25\npears,5\n"
+      },
+      "stdout": "40\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negatives",
+      "args": [],
+      "inputs": {
+        "input.txt": "a,-3\nb,7\n"
+      },
+      "stdout": "4\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "0\n",
+      "exit_code": 0
+    }
+  ]
+}

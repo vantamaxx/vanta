@@ -1,0 +1,11 @@
+let text = args[0]
+let cs = text.chars()
+let mut out = ""
+let mut i = 0
+while i < cs.len() {
+    let mut j = i + 1
+    while j < cs.len() && cs[j] == cs[i] { j += 1 }
+    out += cs[i] + str(j - i)
+    i = j
+}
+print(out)

@@ -277,10 +277,20 @@ func (it *Interpreter) execBlock(stmts []Stmt, env *Env) (result Value) {
 // declaration order, each object at most once per program). Values still
 // reachable from outer scopes (e.g. moved to the caller) are skipped.
 func (it *Interpreter) runEnvDrops(env *Env, extraRoots ...Value) (firstPanic interface{}) {
+	return it.runEnvDropsExcept(env, "", extraRoots...)
+}
+
+// runEnvDropsExcept is runEnvDrops skipping the binding named exclude (the
+// for-loop variable: it borrows the iterated element, so dropping it would
+// drop a value the container still owns; the VM/native backends agree).
+func (it *Interpreter) runEnvDropsExcept(env *Env, exclude string, extraRoots ...Value) (firstPanic interface{}) {
 	// fast path: no drop candidates in this env -> no snapshot/roots work
 	env.mu.RLock()
 	hasCandidate := false
-	for _, v := range env.vars {
+	for name, v := range env.vars {
+		if name == exclude {
+			continue
+		}
 		if sv, ok := v.(*VStruct); ok {
 			it.mu.Lock()
 			has := it.Methods[sv.Type.Name]["drop"] != nil
@@ -321,6 +331,9 @@ func (it *Interpreter) runEnvDrops(env *Env, extraRoots ...Value) (firstPanic in
 		return false
 	}
 	for i := len(order) - 1; i >= 0; i-- {
+		if order[i] == exclude {
+			continue
+		}
 		sv, ok := vars[order[i]].(*VStruct)
 		if !ok {
 			continue
@@ -616,7 +629,7 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 							for cur := a; cur < b; cur++ {
 								benv := newEnv(env)
 								benv.define(d.Var, cur)
-								if it.execLoopBodyEnv(d.Body, benv) == loopBreak {
+								if it.execLoopBodyEnv(d.Body, benv, d.Var) == loopBreak {
 									break
 								}
 							}
@@ -632,7 +645,7 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 			for cur := lo; cur < hi || (inclusive && cur == hi); cur++ {
 				benv := newEnv(env)
 				benv.define(d.Var, cur)
-				if it.execLoopBodyEnv(d.Body, benv) == loopBreak {
+				if it.execLoopBodyEnv(d.Body, benv, d.Var) == loopBreak {
 					break
 				}
 			}
@@ -654,7 +667,7 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 			}
 			benv := newEnv(env)
 			benv.define(d.Var, v)
-			if it.execLoopBodyEnv(d.Body, benv) == loopBreak {
+			if it.execLoopBodyEnv(d.Body, benv, d.Var) == loopBreak {
 				break
 			}
 		}
@@ -668,7 +681,7 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 			}
 			benv := newEnv(env)
 			benv.define(d.Var, v)
-			if it.execLoopBodyEnv(d.Body, benv) == loopBreak {
+			if it.execLoopBodyEnv(d.Body, benv, d.Var) == loopBreak {
 				return
 			}
 		}
@@ -684,7 +697,7 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 			}
 			benv := newEnv(env)
 			benv.define(d.Var, item)
-			if it.execLoopBodyEnv(d.Body, benv) == loopBreak {
+			if it.execLoopBodyEnv(d.Body, benv, d.Var) == loopBreak {
 				return
 			}
 		}
@@ -706,14 +719,15 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 	for _, item := range items {
 		benv := newEnv(env)
 		benv.define(d.Var, item)
-		if it.execLoopBodyEnv(d.Body, benv) == loopBreak {
+		if it.execLoopBodyEnv(d.Body, benv, d.Var) == loopBreak {
 			return
 		}
 	}
 }
 
-func (it *Interpreter) execLoopBodyEnv(body []Stmt, benv *Env) (out loopOutcome) {
+func (it *Interpreter) execLoopBodyEnv(body []Stmt, benv *Env, loopVar string) (out loopOutcome) {
 	out = loopNormal
+	var panicVal interface{}
 	func() {
 		defer func() {
 			switch r := recover().(type) {
@@ -723,11 +737,22 @@ func (it *Interpreter) execLoopBodyEnv(body []Stmt, benv *Env) (out loopOutcome)
 				out = loopContinue
 			case nil:
 			default:
-				panic(r)
+				panicVal = r
 			}
 		}()
 		it.execStmts(body, benv)
 	}()
+	// Loop-body lets of drop types are dropped at the end of every iteration
+	// (the loop variable itself borrows its element and is excluded), on
+	// normal, break, continue and error exits alike — matching execBlock.
+	if it.hasDropTypes.Load() {
+		if dp := it.runEnvDropsExcept(benv, loopVar); dp != nil && panicVal == nil {
+			panicVal = dp
+		}
+	}
+	if panicVal != nil {
+		panic(panicVal)
+	}
 	return out
 }
 

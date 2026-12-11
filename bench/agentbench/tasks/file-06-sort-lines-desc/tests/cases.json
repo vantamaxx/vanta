@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-06-sort-lines-desc",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "banana\napple\ncherry\n"
+      },
+      "stdout": "cherry\nbanana\napple\n",
+      "exit_code": 0
+    },
+    {
+      "name": "duplicates",
+      "args": [],
+      "inputs": {
+        "input.txt": "b\na\nb\n"
+      },
+      "stdout": "b\nb\na\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

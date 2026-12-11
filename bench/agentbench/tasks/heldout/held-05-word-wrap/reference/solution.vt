@@ -1,0 +1,14 @@
+let w = int(args[0])
+let mut cur = ""
+for i in 1..args.len() {
+    let word = args[i]
+    if cur == "" {
+        cur = word
+    } else if cur.len() + 1 + word.len() <= w {
+        cur += " " + word
+    } else {
+        print(cur)
+        cur = word
+    }
+}
+if cur != "" { print(cur) }

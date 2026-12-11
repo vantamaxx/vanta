@@ -1,0 +1,24 @@
+fn join_space(xs) {
+    let mut s = ""
+    for i in 0..xs.len() {
+        if i > 0 { s += " " }
+        s += str(xs[i])
+    }
+    return s
+}
+
+fn is_prime(n: int) -> bool {
+    if n < 2 { return false }
+    let mut d = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    return true
+}
+let n = int(args[0])
+let mut out: list<int> = []
+for i in 2..n + 1 {
+    if is_prime(i) { out.push(i) }
+}
+if out.len() > 0 { print(join_space(out)) }

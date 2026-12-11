@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-15-count-nonempty",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "a\n\nb\n\nc\n"
+      },
+      "stdout": "3\n",
+      "exit_code": 0
+    },
+    {
+      "name": "all-blank",
+      "args": [],
+      "inputs": {
+        "input.txt": "\n\n"
+      },
+      "stdout": "0\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "0\n",
+      "exit_code": 0
+    }
+  ]
+}

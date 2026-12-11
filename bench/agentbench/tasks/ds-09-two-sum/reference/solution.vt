@@ -1,0 +1,12 @@
+let target = int(args[0])
+let nums = [int(a) for a in args.slice(1, args.len())]
+let mut found = false
+for i in 0..nums.len() {
+    for j in i + 1..nums.len() {
+        if nums[i] + nums[j] == target && found == false {
+            print("${i} ${j}")
+            found = true
+        }
+    }
+}
+if found == false { print("none") }

@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "task_id": "num-09-power",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "2",
+        "10"
+      ],
+      "inputs": {},
+      "stdout": "1024\n",
+      "exit_code": 0
+    },
+    {
+      "name": "zero-exp",
+      "args": [
+        "7",
+        "0"
+      ],
+      "inputs": {},
+      "stdout": "1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative-base",
+      "args": [
+        "-3",
+        "3"
+      ],
+      "inputs": {},
+      "stdout": "-27\n",
+      "exit_code": 0
+    }
+  ]
+}

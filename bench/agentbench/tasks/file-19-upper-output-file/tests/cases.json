@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "task_id": "file-19-upper-output-file",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "hello\nWorld\n"
+      },
+      "stdout": "",
+      "exit_code": 0,
+      "outputs": {
+        "output.txt": "HELLO\nWORLD\n"
+      }
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0,
+      "outputs": {
+        "output.txt": ""
+      }
+    },
+    {
+      "name": "blank-line",
+      "args": [],
+      "inputs": {
+        "input.txt": "a\n\nb\n"
+      },
+      "stdout": "",
+      "exit_code": 0,
+      "outputs": {
+        "output.txt": "A\n\nB\n"
+      }
+    }
+  ]
+}

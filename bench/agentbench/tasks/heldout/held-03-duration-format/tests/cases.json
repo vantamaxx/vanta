@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "task_id": "held-03-duration-format",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "3661"
+      ],
+      "inputs": {},
+      "stdout": "1:01:01\n",
+      "exit_code": 0
+    },
+    {
+      "name": "under-hour",
+      "args": [
+        "125"
+      ],
+      "inputs": {},
+      "stdout": "0:02:05\n",
+      "exit_code": 0
+    },
+    {
+      "name": "zero",
+      "args": [
+        "0"
+      ],
+      "inputs": {},
+      "stdout": "0:00:00\n",
+      "exit_code": 0
+    },
+    {
+      "name": "big-hours",
+      "args": [
+        "90061"
+      ],
+      "inputs": {},
+      "stdout": "25:01:01\n",
+      "exit_code": 0
+    }
+  ]
+}

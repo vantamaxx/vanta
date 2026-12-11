@@ -1,0 +1,11 @@
+let w = int(args[0])
+for i in 1..args.len() {
+    let s = args[i]
+    let mut pad = ""
+    let mut n = w - s.len()
+    while n > 0 {
+        pad += " "
+        n -= 1
+    }
+    print(pad + s)
+}

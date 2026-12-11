@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "task_id": "held-04-roman-to-int",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "MCMXCIV"
+      ],
+      "inputs": {},
+      "stdout": "1994\n",
+      "exit_code": 0
+    },
+    {
+      "name": "subtractive",
+      "args": [
+        "IX"
+      ],
+      "inputs": {},
+      "stdout": "9\n",
+      "exit_code": 0
+    },
+    {
+      "name": "forty-nine",
+      "args": [
+        "XLIX"
+      ],
+      "inputs": {},
+      "stdout": "49\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single",
+      "args": [
+        "VII"
+      ],
+      "inputs": {},
+      "stdout": "7\n",
+      "exit_code": 0
+    }
+  ]
+}

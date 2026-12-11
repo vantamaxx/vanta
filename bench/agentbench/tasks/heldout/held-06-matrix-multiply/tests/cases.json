@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "held-06-matrix-multiply",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "2 3\n1 2 3\n4 5 6\n3 2\n7 8\n9 10\n11 12\n"
+      },
+      "stdout": "58 64\n139 154\n",
+      "exit_code": 0
+    },
+    {
+      "name": "identity",
+      "args": [],
+      "inputs": {
+        "input.txt": "2 2\n1 0\n0 1\n2 2\n5 6\n7 8\n"
+      },
+      "stdout": "5 6\n7 8\n",
+      "exit_code": 0
+    },
+    {
+      "name": "one-by-one",
+      "args": [],
+      "inputs": {
+        "input.txt": "1 1\n6\n1 1\n7\n"
+      },
+      "stdout": "42\n",
+      "exit_code": 0
+    }
+  ]
+}

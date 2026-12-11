@@ -1,0 +1,24 @@
+import "io"
+fn input_lines() -> list<string> {
+    let text = io.read_file("input.txt")
+    if text == "" {
+        let e: list<string> = []
+        return e
+    }
+    let mut ls = text.split("\n")
+    if ls[ls.len() - 1] == "" { ls.pop() }
+    return ls
+}
+
+fn level_rank(lvl: string) -> int {
+    if lvl == "DEBUG" { return 0 }
+    if lvl == "INFO" { return 1 }
+    if lvl == "WARN" { return 2 }
+    return 3
+}
+let thr = level_rank(args[0])
+for line in input_lines() {
+    if line == "" { continue }
+    let lvl = line.split(" ")[0]
+    if level_rank(lvl) >= thr { print(line) }
+}

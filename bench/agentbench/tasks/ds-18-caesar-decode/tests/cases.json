@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "task_id": "ds-18-caesar-decode",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "3",
+        "khoor",
+        "zruog"
+      ],
+      "inputs": {},
+      "stdout": "hello world\n",
+      "exit_code": 0
+    },
+    {
+      "name": "wrap",
+      "args": [
+        "5",
+        "cde"
+      ],
+      "inputs": {},
+      "stdout": "xyz\n",
+      "exit_code": 0
+    },
+    {
+      "name": "mixed",
+      "args": [
+        "1",
+        "BcD"
+      ],
+      "inputs": {},
+      "stdout": "AbC\n",
+      "exit_code": 0
+    }
+  ]
+}

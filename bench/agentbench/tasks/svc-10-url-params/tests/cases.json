@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-10-url-params",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "https://x.io/p?b=2&a=1#frag"
+      ],
+      "inputs": {},
+      "stdout": "a=1\nb=2\n",
+      "exit_code": 0
+    },
+    {
+      "name": "no-query",
+      "args": [
+        "https://x.io/path"
+      ],
+      "inputs": {},
+      "stdout": "",
+      "exit_code": 0
+    },
+    {
+      "name": "bare-key",
+      "args": [
+        "http://h/?flag&x=3"
+      ],
+      "inputs": {},
+      "stdout": "flag=\nx=3\n",
+      "exit_code": 0
+    }
+  ]
+}

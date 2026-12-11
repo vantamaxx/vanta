@@ -1,0 +1,15 @@
+if args.len() > 0 {
+    let mut out = ""
+    for i in 0..args.len() {
+        let w = args[i]
+        let cs = w.chars()
+        let mut t = ""
+        if cs.len() > 0 {
+            t += cs[0].upper()
+            for j in 1..cs.len() { t += cs[j].lower() }
+        }
+        if i > 0 { out += " " }
+        out += t
+    }
+    print(out)
+}

@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "task_id": "ds-09-two-sum",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "9",
+        "2",
+        "7",
+        "11",
+        "15"
+      ],
+      "inputs": {},
+      "stdout": "0 1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "later-pair",
+      "args": [
+        "10",
+        "1",
+        "2",
+        "3",
+        "4"
+      ],
+      "inputs": {},
+      "stdout": "none\n",
+      "exit_code": 0
+    },
+    {
+      "name": "none-pair",
+      "args": [
+        "100",
+        "1",
+        "2",
+        "3"
+      ],
+      "inputs": {},
+      "stdout": "none\n",
+      "exit_code": 0
+    }
+  ]
+}

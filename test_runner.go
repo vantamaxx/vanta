@@ -17,56 +17,177 @@ import (
 // cmdTest discovers *_test.vt files, runs every top-level test_* function
 // in isolation, and reports pass/fail with stack traces.
 func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	mode := "vm"
+	return cmdTestMode(args, stdin, stdout, stderr, cliMode{})
+}
+
+// cmdTestMode is cmdTest with --json support: PASS lines stay on stdout,
+// failures become VANTA071 (runtime) / checker diagnostics on stderr in
+// one JSON document, and --opt/--native backend build failures map to
+// exit 3 (unsupported) / 4 (toolchain). --backend accepts
+// opt|native|vm|interp (bytecode is an alias for vm); --no-fallback is
+// accepted for symmetry with build (test modes never fall back).
+func cmdTestMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode cliMode) int {
+	testMode := "vm"
+	jsonFlag := mode.json
+	strict := mode.strict
 	var paths []string
 	args, sep := dropArgSeparator(args)
-	for i, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if sep >= 0 && i >= sep {
 			paths = append(paths, a) // after `--`: always a path
 			continue
 		}
+		if a == "--json" {
+			jsonFlag = true
+			continue
+		}
+		if a == "--no-fallback" {
+			continue
+		}
+		if strings.HasPrefix(a, "--backend") {
+			v, next, isBackend := backendFlagValue(args, i)
+			usage := func(msg string) int {
+				if jsonFlag {
+					rep := newJSONReport("test", false)
+					rep.Diagnostics = []jsonDiagnostic{usageDiag(msg)}
+					writeJSONReport(stderr, rep)
+					return exitUsage
+				}
+				fmt.Fprintln(stderr, msg)
+				return exitUsage
+			}
+			if !isBackend {
+				return usage("vanta test: --backend requires a value (opt|native|vm|interp)")
+			}
+			if !validBackend(v, "opt", "native", "vm", "interp", "bytecode") {
+				return usage(fmt.Sprintf("vanta test: invalid --backend %q (want opt|native|vm|interp)", v))
+			}
+			if v == "bytecode" {
+				v = "vm"
+			}
+			testMode = v
+			i = next - 1
+			continue
+		}
 		switch a {
+		case "--strict", "--strict-contracts":
+			strict = true
 		case "--interp":
-			mode = "interp"
+			testMode = "interp"
 		case "--native":
-			mode = "native"
+			testMode = "native"
 		case "--opt":
-			mode = "opt"
+			testMode = "opt"
 		case "--fast":
-			mode = "vm"
+			testMode = "vm"
 		default:
 			paths = append(paths, a)
 		}
 	}
+	backendName := testMode
 	if len(paths) == 0 {
 		paths = []string{"."}
 	}
 	files, err := discoverTestFiles(paths)
 	if err != nil {
+		if jsonFlag {
+			rep := newJSONReport("test", false)
+			rep.Backend = backendName
+			rep.ErrorKind = errKindCompile
+			rep.Diagnostics = []jsonDiagnostic{ioDiag(err.Error())}
+			writeJSONReport(stderr, rep)
+			return exitCompile
+		}
 		fmt.Fprintln(stderr, "vanta test:", err)
 		return 1
 	}
 	if len(files) == 0 {
+		if jsonFlag {
+			rep := newJSONReport("test", true)
+			rep.Backend = backendName
+			writeJSONReport(stderr, rep)
+			return exitOK
+		}
 		fmt.Fprintln(stdout, "no test files found")
 		return 0
 	}
 	passed, failed := 0, 0
+	var diags []jsonDiagnostic
+	backendExit := 0
+	var backendKind errorKind
+	anyCompile := false
+	setBackendExit := func(kind errorKind) {
+		if backendExit == 0 {
+			backendExit = exitCodeForKind(kind)
+			backendKind = kind
+		}
+	}
 	for _, file := range files {
 		data, err := os.ReadFile(file)
 		if err != nil {
-			fmt.Fprintf(stderr, "FAIL %s: %v\n", file, err)
+			if jsonFlag {
+				d := ioDiag(err.Error())
+				d.File = file
+				diags = append(diags, d)
+			} else {
+				fmt.Fprintf(stderr, "FAIL %s: %v\n", file, err)
+			}
 			failed++
 			continue
 		}
-		prog, err := ParseSource(string(data), file)
+		src := string(data)
+		prog, err := ParseSource(src, file)
 		if err != nil {
-			fmt.Fprintf(stderr, "FAIL %s: %v\n", file, err)
+			if jsonFlag {
+				diags = append(diags, makeJSONDiag(err.Error(), src, file, "VANTA030"))
+				anyCompile = true
+			} else {
+				fmt.Fprintf(stderr, "FAIL %s: %v\n", file, err)
+			}
 			failed++
 			continue
 		}
-		if errs := CheckProgram(prog, file); len(errs) > 0 {
-			for _, e := range errs {
-				fmt.Fprintf(stderr, "FAIL %s: %s\n", file, e)
+		if strict {
+			// Strict mode needs the verifier's facts, which
+			// CheckProgram discards; proven violations fail the
+			// file without running any of its tests. Unknown
+			// obligations keep their runtime checks.
+			errs, _, _, _, chk := CheckAndCollect(prog, file)
+			if len(errs) > 0 {
+				if jsonFlag {
+					diags = append(diags, diagsFromCheckerErrs(errs, src, file)...)
+					anyCompile = true
+				} else {
+					for _, e := range errs {
+						fmt.Fprintf(stderr, "FAIL %s: %s\n", file, e)
+					}
+				}
+				failed++
+				continue
+			}
+			if chk != nil && chk.Verify != nil {
+				if lines := chk.Verify.StrictViolations(); len(lines) > 0 {
+					if jsonFlag {
+						diags = append(diags, diagsFromCheckerErrs(lines, src, file)...)
+						anyCompile = true
+					} else {
+						for _, line := range lines {
+							fmt.Fprintf(stderr, "FAIL %s: %s\n", file, line)
+						}
+					}
+					failed++
+					continue
+				}
+			}
+		} else if errs := CheckProgram(prog, file); len(errs) > 0 {
+			if jsonFlag {
+				diags = append(diags, diagsFromCheckerErrs(errs, src, file)...)
+				anyCompile = true
+			} else {
+				for _, e := range errs {
+					fmt.Fprintf(stderr, "FAIL %s: %s\n", file, e)
+				}
 			}
 			failed++
 			continue
@@ -77,28 +198,98 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				tests = append(tests, fd.Name)
 			}
 		}
-		if mode == "opt" {
-			p, f := runOptTests(string(data), file, tests, stdout, stderr)
+		if testMode == "opt" {
+			p, f, kind, odiags := runOptTestsMode(src, file, tests, stdout, stderr, jsonFlag)
 			passed += p
 			failed += f
+			if jsonFlag {
+				diags = append(diags, odiags...)
+				if kind != "" {
+					setBackendExit(kind)
+				}
+			}
 			continue
 		}
-		if mode == "native" {
-			p, f := runNativeTests(prog, file, tests, stdout, stderr)
-			passed += p
-			failed += f
+		if testMode == "native" {
+			if jsonFlag {
+				var errBuf bytes.Buffer
+				p, f := runNativeTests(prog, file, tests, stdout, &errBuf)
+				passed += p
+				failed += f
+				for _, ln := range strings.Split(errBuf.String(), "\n") {
+					ln = strings.TrimSpace(ln)
+					if !strings.HasPrefix(ln, "FAIL ") {
+						continue
+					}
+					msg := strings.TrimSpace(strings.TrimPrefix(ln, "FAIL "))
+					code := "VANTA071"
+					if strings.Contains(msg, "go toolchain not found") || strings.Contains(msg, "native build:") {
+						code = "VANTA091"
+						setBackendExit(errKindToolchain)
+					}
+					diags = append(diags, jsonDiagnostic{Code: code, Severity: "error", Message: msg, File: file})
+				}
+			} else {
+				p, f := runNativeTests(prog, file, tests, stdout, stderr)
+				passed += p
+				failed += f
+			}
 			continue
+		}
+		// VM mode compiles the file once and reuses the immutable Program
+		// for every test (each test still gets a fresh VM that re-runs the
+		// top-level script, exactly as when compiling per test).
+		var compiled *Program
+		if testMode == "vm" && len(tests) > 0 {
+			c, err := CompileProgram(prog, file, fileDirOf(file))
+			if err != nil {
+				fmt.Fprintf(stderr, "FAIL %s: %v\n", file, err)
+				failed++
+				continue
+			}
+			compiled = c
 		}
 		for _, name := range tests {
-			okRun, msg := runSingleTest(prog, file, name, mode)
+			okRun, msg := runSingleTest(compiled, prog, file, name, testMode)
 			if okRun {
 				fmt.Fprintf(stdout, "PASS %s::%s\n", file, name)
 				passed++
 			} else {
-				fmt.Fprintf(stderr, "FAIL %s::%s: %s\n", file, name, msg)
+				if jsonFlag {
+					firstLine := msg
+					if idx := strings.IndexByte(firstLine, '\n'); idx >= 0 {
+						firstLine = firstLine[:idx]
+					}
+					d := makeJSONDiag(firstLine, src, file, "VANTA071")
+					d.Message = msg
+					diags = append(diags, d)
+				} else {
+					fmt.Fprintf(stderr, "FAIL %s::%s: %s\n", file, name, msg)
+				}
 				failed++
 			}
 		}
+	}
+	if jsonFlag {
+		rep := newJSONReport("test", failed == 0 && backendExit == 0)
+		rep.Backend = backendName
+		rep.Diagnostics = diags
+		if backendExit != 0 {
+			rep.ErrorKind = backendKind
+			writeJSONReport(stderr, rep)
+			return backendExit
+		}
+		if failed > 0 {
+			if anyCompile {
+				rep.ErrorKind = errKindCompile
+			} else {
+				rep.ErrorKind = errKindRuntime
+			}
+			writeJSONReport(stderr, rep)
+			return exitCompile
+		}
+		writeJSONReport(stderr, rep)
+		return exitOK
 	}
 	fmt.Fprintf(stdout, "ok: %d passed, %d failed\n", passed, failed)
 	if failed > 0 {
@@ -145,7 +336,7 @@ func discoverTestFiles(paths []string) ([]string, error) {
 	return files, nil
 }
 
-func runSingleTest(prog []Stmt, file, name, mode string) (bool, string) {
+func runSingleTest(compiled *Program, prog []Stmt, file, name, mode string) (bool, string) {
 	dir := fileDirOf(file)
 	if mode == "interp" {
 		var outBuf, errBuf bytes.Buffer
@@ -163,11 +354,15 @@ func runSingleTest(prog []Stmt, file, name, mode string) (bool, string) {
 		}
 		return true, ""
 	}
-	// VM mode: compile once per test file call is wasteful; compile here is
-	// acceptable for test-runner scale (files are small).
-	compiled, err := CompileProgram(prog, file, dir)
-	if err != nil {
-		return false, err.Error()
+	// VM mode: `compiled` is built once per file by cmdTest and reused
+	// across tests; the VM only reads it (per-VM globals/frames), and each
+	// test re-runs the top-level script below into a fresh VM.
+	if compiled == nil {
+		var err error
+		compiled, err = CompileProgram(prog, file, dir)
+		if err != nil {
+			return false, err.Error()
+		}
 	}
 	var outBuf, errBuf bytes.Buffer
 	ctx := &CallCtx{Out: &outBuf, ErrOut: &errBuf, In: strings.NewReader(""), LineReader: &lineReader{r: strings.NewReader("")}}

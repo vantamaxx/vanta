@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "task_id": "svc-15-parking-lot",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "2"
+      ],
+      "inputs": {
+        "input.txt": "ENTER A1\nENTER B2\nENTER C3\nCOUNT\nLIST\nEXIT A1\nLIST\nEXIT A1\n"
+      },
+      "stdout": "OK\nOK\nFULL\n2\nA1 B2\nOK\nB2\nNOT_FOUND\n",
+      "exit_code": 0
+    },
+    {
+      "name": "duplicate-enter",
+      "args": [
+        "3"
+      ],
+      "inputs": {
+        "input.txt": "ENTER X9\nENTER X9\nCOUNT\n"
+      },
+      "stdout": "OK\nOK\n1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty-list",
+      "args": [
+        "2"
+      ],
+      "inputs": {
+        "input.txt": "LIST\nCOUNT\n"
+      },
+      "stdout": "\n0\n",
+      "exit_code": 0
+    }
+  ]
+}

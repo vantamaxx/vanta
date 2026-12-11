@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-10-sum-file-numbers",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "10\n20\n12\n"
+      },
+      "stdout": "42\n",
+      "exit_code": 0
+    },
+    {
+      "name": "with-blanks",
+      "args": [],
+      "inputs": {
+        "input.txt": "5\n\n-3\n"
+      },
+      "stdout": "2\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "0\n",
+      "exit_code": 0
+    }
+  ]
+}

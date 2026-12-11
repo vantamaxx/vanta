@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "task_id": "svc-20-lru-cache",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "2"
+      ],
+      "inputs": {
+        "input.txt": "PUT a 1\nPUT b 2\nGET a\nPUT c 3\nGET b\nGET c\nGET a\n"
+      },
+      "stdout": "1\nMISS\n3\n1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "miss",
+      "args": [
+        "2"
+      ],
+      "inputs": {
+        "input.txt": "GET x\n"
+      },
+      "stdout": "MISS\n",
+      "exit_code": 0
+    },
+    {
+      "name": "update-refreshes",
+      "args": [
+        "2"
+      ],
+      "inputs": {
+        "input.txt": "PUT a 1\nPUT b 2\nPUT a 9\nPUT c 3\nGET b\nGET a\n"
+      },
+      "stdout": "MISS\n9\n",
+      "exit_code": 0
+    }
+  ]
+}

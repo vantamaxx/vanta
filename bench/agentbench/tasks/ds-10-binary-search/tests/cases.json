@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "task_id": "ds-10-binary-search",
+  "cases": [
+    {
+      "name": "hit",
+      "args": [
+        "7",
+        "1",
+        "3",
+        "5",
+        "7",
+        "9"
+      ],
+      "inputs": {},
+      "stdout": "3\n",
+      "exit_code": 0
+    },
+    {
+      "name": "miss",
+      "args": [
+        "4",
+        "1",
+        "3",
+        "5",
+        "7"
+      ],
+      "inputs": {},
+      "stdout": "-1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "first-elem",
+      "args": [
+        "1",
+        "1",
+        "2",
+        "3"
+      ],
+      "inputs": {},
+      "stdout": "0\n",
+      "exit_code": 0
+    }
+  ]
+}

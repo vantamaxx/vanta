@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "task_id": "num-16-mean",
+  "float_tol": 1e-06,
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "1.0",
+        "2.0",
+        "3.0",
+        "4.0"
+      ],
+      "inputs": {},
+      "stdout": "2.5\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single",
+      "args": [
+        "2.5"
+      ],
+      "inputs": {},
+      "stdout": "2.5\n",
+      "exit_code": 0
+    },
+    {
+      "name": "with-negatives",
+      "args": [
+        "-2.0",
+        "2.0"
+      ],
+      "inputs": {},
+      "stdout": "0.0\n",
+      "exit_code": 0
+    }
+  ]
+}

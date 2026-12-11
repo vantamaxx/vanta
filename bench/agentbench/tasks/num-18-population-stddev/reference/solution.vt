@@ -1,0 +1,10 @@
+import "math"
+let mut total = 0.0
+for a in args { total += float(a) }
+let mean = total / float(args.len())
+let mut acc = 0.0
+for a in args {
+    let d = float(a) - mean
+    acc += d * d
+}
+print(math.sqrt(acc / float(args.len())))

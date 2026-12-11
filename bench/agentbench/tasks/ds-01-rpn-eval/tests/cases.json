@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "task_id": "ds-01-rpn-eval",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "2",
+        "3",
+        "+",
+        "4",
+        "*"
+      ],
+      "inputs": {},
+      "stdout": "20\n",
+      "exit_code": 0
+    },
+    {
+      "name": "sub-div",
+      "args": [
+        "10",
+        "3",
+        "/",
+        "2",
+        "-"
+      ],
+      "inputs": {},
+      "stdout": "1\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single",
+      "args": [
+        "42"
+      ],
+      "inputs": {},
+      "stdout": "42\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative-div",
+      "args": [
+        "-7",
+        "2",
+        "/"
+      ],
+      "inputs": {},
+      "stdout": "-3\n",
+      "exit_code": 0
+    }
+  ]
+}

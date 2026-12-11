@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "task_id": "cli-05-min-arg",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "3",
+        "9",
+        "4"
+      ],
+      "inputs": {},
+      "stdout": "3\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {},
+      "stdout": "none\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negatives",
+      "args": [
+        "5",
+        "-7",
+        "0"
+      ],
+      "inputs": {},
+      "stdout": "-7\n",
+      "exit_code": 0
+    }
+  ]
+}

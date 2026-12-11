@@ -1,0 +1,160 @@
+# AGENTS.md — writing Vanta with no prior knowledge
+
+Vanta is a statically checked language (`.vt`/`.vanta` files) with four
+backends sharing one semantics. This file is the workflow contract: build
+the compiler, then `check → test → build → run`. Every command and claim
+here was verified against the CLI at this commit. For language rules use
+[VANTA_SPEC.md](VANTA_SPEC.md); for exact stdlib signatures
+[docs/api.md](docs/api.md); for what each backend supports
+[docs/capability-matrix.md](docs/capability-matrix.md).
+
+## Build the `vanta` binary (from this repo)
+
+Requirements: a Go toolchain (the repo builds with `go build`; `go.mod`
+pins the language version). A C compiler (`clang`, else `cc`) is only
+needed for the `--opt` backend — check with `vanta version --verbose`
+(it prints `opt-cc:`).
+
+```sh
+make build                 # → ./vanta in the repo root (static, zero deps)
+# equivalent without make:
+go build -o vanta .
+./vanta version            # vanta 1.1.0
+./vanta --help             # full usage text (source of truth for flags)
+```
+
+Homebrew alternative (no repo build): `brew tap vantamaxx/vanta && brew install vanta`.
+
+## The one predictable workflow
+
+Run these in order, from the repo root or your project directory. File
+extensions `.vt` and `.vanta` are interchangeable.
+
+```sh
+vanta check path/to/file.vt        # 1. parse + type/borrow/ownership/arena check (exit 1 on any error)
+vanta test path/to/project         # 2. run *_test.vt `test_*` functions (VM default; exit 1 if any fail)
+vanta build path/to/file.vt -o prog   # 3. standalone binary (default backend chain, see below)
+./prog arg1 arg2                   # 4. run it; args arrive as the global `args` list
+```
+
+For quick iteration without building a binary:
+
+```sh
+vanta run path/to/file.vt [args...]        # bytecode VM (default)
+vanta run --interp path/to/file.vt         # tree-walking interpreter (reference semantics)
+vanta run --opt path/to/file.vt            # zero-GC Clang/LLVM -O3 (needs clang/cc)
+vanta -e 'print("hello", 21 * 2)'          # inline snippet (checker on)
+vanta run --no-check path/to/file.vt       # VM/interpreter only — skips the checker (see pitfalls)
+vanta run path/to/file.vt -- --weird-arg   # `--` ends flag parsing; the rest are program args
+vanta fmt -w path/to/file.vt               # canonical format in place (multiple files OK)
+vanta doc path/to/file.vt                  # Markdown docs from `///` comments
+```
+
+Exit codes (verified): `0` success · `1` parse/checker errors, uncaught
+`throw`/runtime errors, missing files, failing `vanta test`, explicit-backend
+build failures · `2` usage errors (unknown command, missing argument) and
+channel deadlock · `exit(n)`/`os.exit(n)` in a program propagates `n`.
+
+## Backend selection and fallback (verified)
+
+| Want | Command |
+|---|---|
+| Run (dev) | `vanta run [--fast\|--interp\|--opt] [--no-check] file.vt [args]` (`--fast` = VM, default) |
+| Build binary | `vanta build [--opt\|--native\|--bytecode] [--debug\|--lib\|--freestanding] file.vt -o out` |
+| Test | `vanta test [--interp\|--native\|--opt] [path]` (VM default) |
+
+- Plain `vanta build file.vt -o out` **tries `--opt`, then `--native`, then
+  bytecode**, printing e.g. `vanta build: --opt backend unavailable; falling
+  back to --native` on stderr when it falls back. Use this unless you need a
+  specific backend.
+- Explicit `build --opt`, `build --native`, or `build --bytecode` **never**
+  falls back: unsupported features fail with exit 1 and a `--opt backend: …`
+  (or `native backend: …`) diagnostic. The output binary never overwrites
+  its own source file.
+- `--opt` = zero-GC C11→Clang `-O3` (fastest; `--debug` adds DWARF;
+  `--lib` emits a C-ABI `.a`+header; `--freestanding` emits a zero-libc `.o`).
+- `--native` transpiles to Go and runs `go build` (needs `go` in `PATH`;
+  `--target=goos/goarch` cross-compiles). There is no `vanta run --native`:
+  native code is build-only.
+- `--bytecode` embeds the compiled program in a copy of the `vanta` binary.
+- There is no Erlang-style "native run": to compare backends, run with
+  `run`/`run --interp`/`run --opt`, or build three binaries.
+
+## Language in 60 seconds (details in VANTA_SPEC.md)
+
+- `let x = 1` immutable; `let mut xs = []` mutable. Immutability is
+  **deep**: you cannot `push`, index-assign, or field-assign through a
+  `let` binding — declare `let mut`. Function parameters are mutable.
+- Lists/maps/sets/structs are values. `let b = a` shares storage
+  internally, so the checker forbids using `a` after `b` was mutated
+  (`use of 'a' after the value it shares with 'b' was modified`). Use
+  `copy(x)` for an independent deep copy, or `&mut T` parameters to mutate
+  the caller's value. `sorted(xs)` returns a new list; `xs.sort()` mutates.
+- `string` indexes are runes; negative indexes count from the end
+  (`s[-1]`, `xs[-1]`). Slices use colons, end-exclusive and clamping:
+  `xs[1:3]`, `s[1:3]` — **not** `xs[1..3]`. `m["missing"]` is `none`, never
+  an error. `int` division truncates (`-7/2 == -3`); `1.0/0.0 == inf`.
+- Checked `int` arithmetic everywhere: overflow, `x/0`, `x%0`, shifts
+  outside `0..63`, `MinInt64/-1`, and out-of-range `int(float)` all throw
+  catchable errors (`integer overflow`, `division by zero`, …). Use
+  `wrapping_add/sub/mul`, `int8(200)`, `bigint("…")`, `decimal("…")` explicitly.
+- Typing is gradual and inferred; annotate (`let x: int`, `fn f(a: int) -> int`)
+  when you need the checker to follow ownership/contracts. `T?` options do
+  not nest; `some(v)` is just `v` typed `T?`; patterns `Some(p)`/`none`.
+  `expr?` propagates `none`/`err` from the enclosing function.
+- Errors: `throw "msg"` / `try { … } catch e { … } finally { … }`;
+  `defer f()` runs LIFO on every exit; contracts `requires`/`ensures
+  result …` throw catchable `contract violation in f: requires failed: …`.
+
+## Pitfalls (each verified — see docs/capability-matrix.md for the full list)
+
+1. **`--no-check` does not apply to `--opt`/native**: `run --opt` ignores it
+   and still type-checks; native/opt builds require a clean check.
+2. **Free-function gaps in `--opt`**: `keys(m)`, `values(m)`, `split(s, sep)`,
+   `pop(xs)`, `bool(x)` fail under `--opt` with `undefined variable`.
+   Use methods instead: `m.keys()`, `s.split(sep)`, `xs.pop()`.
+3. **`math.pow(x, y)` is broken by the checker** (declared with 1 parameter):
+   every checked backend rejects it, but the VM/interpreter runtime accepts
+   two arguments under `--no-check`. Use the `**` operator (`2.0 ** 10.0`).
+4. **`len(set)`** throws on interpreter/VM but works on `--native`/`--opt`;
+   use `s.len()` everywhere.
+5. **`random.choice`/`random.shuffle` are unsupported in `--opt`**
+   (clear error suggesting `--native`); plain `vanta build` falls back.
+6. **`vanta check` takes exactly one file**: extra arguments are silently
+   ignored (`check good.vt bad.vt` exits 0). Loop over files yourself.
+   (`vanta fmt` does accept multiple files.)
+7. **`for i in 0..=9223372036854775807` hangs** on the interpreter and
+   `--native` (verified); it completes on VM/`--opt`. Avoid `..=` ending at
+   `INT64_MAX` on those backends.
+8. **`simd.backend()` differs per backend** (`"go-runtime"` / `"native-go"` /
+   `"llvm-simd"`) — never branch on its value for correctness.
+9. **Native rejects `return`/`break` inside an `if`/match expression used as
+   a call argument** (`native backend: return/break inside if expression is
+   not supported … (use --fast)`). Hoist to a variable first.
+10. **Bodiless `extern fn`**: calls C under `--opt`; errors at run time on
+    VM/interpreter, and on `--native` builds without an `Ext_<name>` in a
+    project-local `ffi.go`. An `extern fn` **with a Vanta body** runs
+    everywhere. See docs/bindgen.md.
+11. **Freestanding (`--opt --freestanding`)** cleanly rejects generators,
+    fibers/channels, `defer`, `net`/`http`/`json`, case conversion, and
+    `bigint`/`decimal`; printing an enum value currently fails C
+    compilation (known bug — see capability matrix).
+12. **Deadlock prints a Go goroutine dump** after the `fatal error: all
+    goroutines are asleep - deadlock!` line on interpreter/VM (not `--opt`);
+    exit code is 2 everywhere.
+13. **HTTPS under `--opt` is not verified end-to-end** by this bundle
+    (connection-refused behaviour matches Go backends; TLS needs OpenSSL in
+    the C runtime). Prefer VM/`--native` for HTTPS clients until verified.
+
+## Pointers
+
+- [VANTA_SPEC.md](VANTA_SPEC.md) — 1-page language spec (audited; start here).
+- [docs/api.md](docs/api.md) — stdlib + package signatures (checker-derived).
+- [docs/capability-matrix.md](docs/capability-matrix.md) — backend × feature,
+  probe-verified at this commit.
+- [docs/bindgen.md](docs/bindgen.md) — calling C (`extern`, `@header`/`@link`, `vanta bindgen`).
+- [docs/packages.md](docs/packages.md) — official packages (cli, csv, router, linalg, log, testkit, sqlite).
+- [examples/](examples/) — hello, modern, numeric, concurrent, systems, ffi, project layout.
+- [llms.txt](llms.txt) — machine-readable index of the above.
+- `go test -run TestAgentBundleExamples .` — guards the snippets in docs/api.md
+  and the reference examples against rot (fast, <30s).

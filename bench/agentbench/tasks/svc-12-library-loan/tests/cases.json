@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-12-library-loan",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "BORROW Dune\nAVAILABLE Dune\nBORROW Dune\nRETURN Dune\nAVAILABLE Dune\nRETURN Dune\n"
+      },
+      "stdout": "OK\nfalse\nUNAVAILABLE\nOK\ntrue\nNOT_BORROWED\n",
+      "exit_code": 0
+    },
+    {
+      "name": "titles-with-spaces",
+      "args": [],
+      "inputs": {
+        "input.txt": "BORROW The Hobbit\nRETURN The Hobbit\nAVAILABLE The Hobbit\n"
+      },
+      "stdout": "OK\nOK\ntrue\n",
+      "exit_code": 0
+    },
+    {
+      "name": "return-never-borrowed",
+      "args": [],
+      "inputs": {
+        "input.txt": "RETURN Unknown\n"
+      },
+      "stdout": "NOT_BORROWED\n",
+      "exit_code": 0
+    }
+  ]
+}

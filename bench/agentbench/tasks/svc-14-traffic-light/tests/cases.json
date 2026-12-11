@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "svc-14-traffic-light",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "STATE\nNEXT\nNEXT\nSTATE\nNEXT\nNEXT\n"
+      },
+      "stdout": "RED\nGREEN\nYELLOW\nYELLOW\nRED\nGREEN\n",
+      "exit_code": 0
+    },
+    {
+      "name": "state-only",
+      "args": [],
+      "inputs": {
+        "input.txt": "STATE\n"
+      },
+      "stdout": "RED\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

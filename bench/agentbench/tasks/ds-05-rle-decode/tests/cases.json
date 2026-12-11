@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "ds-05-rle-decode",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "a3b2c1"
+      ],
+      "inputs": {},
+      "stdout": "aaabbc\n",
+      "exit_code": 0
+    },
+    {
+      "name": "multi-digit",
+      "args": [
+        "x12y2"
+      ],
+      "inputs": {},
+      "stdout": "xxxxxxxxxxxxyy\n",
+      "exit_code": 0
+    },
+    {
+      "name": "single",
+      "args": [
+        "q5"
+      ],
+      "inputs": {},
+      "stdout": "qqqqq\n",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "num-10-digit-sum",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "12345"
+      ],
+      "inputs": {},
+      "stdout": "15\n",
+      "exit_code": 0
+    },
+    {
+      "name": "negative",
+      "args": [
+        "-907"
+      ],
+      "inputs": {},
+      "stdout": "16\n",
+      "exit_code": 0
+    },
+    {
+      "name": "zero",
+      "args": [
+        "0"
+      ],
+      "inputs": {},
+      "stdout": "0\n",
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+# Vanta programming language
+
+> Vanta is a statically checked programming language implemented in Go (interpreter, bytecode VM, Go-native transpiler, zero-GC Clang/LLVM -O3 backend) with fibers/channels, algebraic enums, borrow checking, contracts, SIMD, and a built-in LSP/test/format toolchain. This index points at the agent-readable reference bundle in this repository.
+
+## Reference bundle (start here)
+
+- [AGENTS.md](AGENTS.md): build/install the `vanta` binary, the check → test → build → run workflow, backend selection and fallback, and verified pitfalls for coding agents with no prior Vanta knowledge.
+- [VANTA_SPEC.md](VANTA_SPEC.md): compact language specification — CLI modes and exit codes, types, value/ownership semantics, options, control flow, concurrency, backend differences, and C interop.
+- [docs/capability-matrix.md](docs/capability-matrix.md): backend (interpreter/VM/native/opt/freestanding) × feature support matrix, probe-verified at this commit, marking unsupported, partial, and unverified cells.
+- [docs/api.md](docs/api.md): compact stdlib and official-package API signatures extracted from the type checker and runtime, spot-verified by compiling snippets.
+
+## Documentation
+
+- [README.md](README.md): project overview, quick start, language tour, benchmarks, limitations, and project layout.
+- [CHANGELOG.md](CHANGELOG.md): release notes and known-issue history per version.
+- [docs/bindgen.md](docs/bindgen.md): calling C from Vanta — extern declarations, @header/@link/@cname attributes, boundary types, and the `vanta bindgen` header generator.
+- [docs/packages.md](docs/packages.md): official packages (cli, csv, router, linalg, log, testkit, sqlite) — purpose, entry points, and backend notes.
+- [docs/packages-friction.md](docs/packages-friction.md): open language/toolchain friction items with minimal repros found while writing the official packages.
+- [CONTRIBUTING.md](CONTRIBUTING.md): contribution conventions for the repository.
+
+## Examples
+
+- [examples/hello.vt](examples/hello.vt): 30-line tour — interpolation, functions, comprehensions, pipes, match.
+- [examples/modern.vt](examples/modern.vt): enums, tuples, `?` propagation, and SIMD in one program (runs on all backends).
+- [examples/numeric.vt](examples/numeric.vt): bigint/decimal exact numerics and typed arrays.
+- [examples/concurrent.vt](examples/concurrent.vt): fibers and typed channels.
+- [examples/systems.vt](examples/systems.vt): arenas and raw byte buffers.
+- [examples/structs.vt](examples/structs.vt): structs, impl methods, generics, Option/Result.
+- [examples/http_server.vt](examples/http_server.vt): HTTP server and client in one program.
+- [examples/json_demo.vt](examples/json_demo.vt): JSON parse/stringify and file IO.
+- [examples/ownership.vt](examples/ownership.vt): deterministic `drop` and tail recursion.
+- [examples/todo.vt](examples/todo.vt): CLI program reading `args`.
+- [examples/ffi/](examples/ffi/): extern fn with a Vanta default body plus a native `ffi.go` (Ext_hypot).
+- [examples/project/](examples/project/): init-style project layout (vanta.toml, main.vt, lib/, *_test.vt).
+
+## Optional
+
+- [docs/vanta.1](docs/vanta.1): Unix man page for the `vanta` command.
+- [research/report.md](research/report.md): 100%-Vanta N-body astrophysics study (context, not needed to write Vanta).

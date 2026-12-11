@@ -1,0 +1,3 @@
+import "math"
+let r = float(args[0])
+print(math.pi * r * r)

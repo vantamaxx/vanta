@@ -1,0 +1,8 @@
+let n = int(args[0])
+let mut prime = n >= 2
+let mut d = 2
+while d * d <= n {
+    if n % d == 0 { prime = false }
+    d += 1
+}
+print(prime)

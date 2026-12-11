@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "task_id": "file-09-reverse-each-line",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [],
+      "inputs": {
+        "input.txt": "abc\nde\n"
+      },
+      "stdout": "cba\ned\n",
+      "exit_code": 0
+    },
+    {
+      "name": "with-space",
+      "args": [],
+      "inputs": {
+        "input.txt": "a b\n"
+      },
+      "stdout": "b a\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {
+        "input.txt": ""
+      },
+      "stdout": "",
+      "exit_code": 0
+    }
+  ]
+}

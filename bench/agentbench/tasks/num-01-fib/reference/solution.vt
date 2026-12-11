@@ -1,0 +1,11 @@
+fn fib(n: int) -> int {
+    let mut a = 0
+    let mut b = 1
+    for _ in 0..n {
+        let t = a + b
+        a = b
+        b = t
+    }
+    return a
+}
+print(fib(int(args[0])))

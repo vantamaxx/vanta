@@ -1,0 +1,5 @@
+let base = int(args[0])
+let exp = int(args[1])
+let mut p = 1
+for _ in 0..exp { p *= base }
+print(p)

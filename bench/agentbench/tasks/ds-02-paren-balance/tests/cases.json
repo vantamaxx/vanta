@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "task_id": "ds-02-paren-balance",
+  "cases": [
+    {
+      "name": "balanced",
+      "args": [
+        "(a+(b*c))"
+      ],
+      "inputs": {},
+      "stdout": "true\n",
+      "exit_code": 0
+    },
+    {
+      "name": "unbalanced",
+      "args": [
+        "((1+2)"
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    },
+    {
+      "name": "wrong-order",
+      "args": [
+        ")("
+      ],
+      "inputs": {},
+      "stdout": "false\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty-parens",
+      "args": [
+        "()"
+      ],
+      "inputs": {},
+      "stdout": "true\n",
+      "exit_code": 0
+    }
+  ]
+}

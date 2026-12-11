@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "task_id": "cli-04-max-arg",
+  "cases": [
+    {
+      "name": "basic",
+      "args": [
+        "3",
+        "9",
+        "4"
+      ],
+      "inputs": {},
+      "stdout": "9\n",
+      "exit_code": 0
+    },
+    {
+      "name": "empty",
+      "args": [],
+      "inputs": {},
+      "stdout": "none\n",
+      "exit_code": 0
+    },
+    {
+      "name": "all-negative",
+      "args": [
+        "-5",
+        "-2",
+        "-9"
+      ],
+      "inputs": {},
+      "stdout": "-2\n",
+      "exit_code": 0
+    }
+  ]
+}

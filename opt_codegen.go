@@ -7445,8 +7445,10 @@ func (g *optCodegen) genExprAs(e Expr, want *VType, span Span) string {
 	// A lambda literal was already specialized by genLambda to the wanted
 	// signature (genSetWant above), so its code already has the wanted C
 	// type even when the checker's recorded signature differs (any return).
-	_, isLam := e.(*FnExpr)
-	lamWant := isLam && want != nil && want.Ret != nil && want.Ret.Kind != "any" && want.Ret.Kind != "typevar"
+	// Not when the lambda declares its own return type: genLambda honors
+	// that over the want, leaving the adapter below to re-sign.
+	fe2, isLam := e.(*FnExpr)
+	lamWant := isLam && fe2.RetType == nil && want != nil && want.Ret != nil && want.Ret.Kind != "any" && want.Ret.Kind != "typevar"
 	if want != nil && !lamWant && want.Kind == "fn" && from != nil && from.Kind == "fn" && len(want.Params) == len(from.Params) {
 		wantC := g.cType(want, span)
 		fromC := g.cType(from, span)

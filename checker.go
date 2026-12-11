@@ -457,6 +457,7 @@ type sym struct {
 	inferredList  bool        // unannotated `let x = []` refined via .push() (widen on mixed push)
 	initExpr      Expr        // initializer expression for an unannotated `let x = []`
 	name          string      // declared name
+	declPos       Span        // span of the declaring name token (0 when untracked; semantic edits)
 	scope         *scope      // declaring scope
 	refs          []refRoot   // variables this value may hold references into
 	bind          string      // "" for let/param bindings; "for", "pattern" or "catch" otherwise
@@ -476,13 +477,15 @@ type scope struct {
 	vars    map[string]*sym
 	borrows map[*sym][]activeBorrow
 	parent  *scope
-	fnDepth int // function nesting depth of the scope
+	fnDepth int      // function nesting depth of the scope
+	owner   *Checker // checker that created the root scope (semantic-edit registries)
 }
 
 func newScope(parent *scope) *scope {
 	s := &scope{vars: map[string]*sym{}, parent: parent}
 	if parent != nil {
 		s.fnDepth = parent.fnDepth
+		s.owner = parent.owner
 	}
 	return s
 }
@@ -585,6 +588,9 @@ func (s *scope) define(name string, sy *sym) {
 		sy.fnDepth = s.fnDepth
 	}
 	s.vars[name] = sy
+	if s.owner != nil {
+		s.owner.allSyms = append(s.owner.allSyms, sy)
+	}
 }
 
 type structInfo struct {
@@ -717,6 +723,21 @@ type Checker struct {
 	externSig      int             // > 0 while resolving an extern fn signature
 	elem           elemState       // disjoint element borrows and swaps (disjoint.go)
 	aliasSlotStore bool            // aliasMutate: list element store, partners stay valid (alias.go)
+	// Semantic-edit registries (semantic_edit.go): every symbol defined in a
+	// scope owned by this checker, and the symbol each checked VarExpr
+	// resolved to. Speculative re-checks may overwrite resolved entries
+	// with a same-declaration symbol from a later pass; consumers group by
+	// declPos, which is stable across passes.
+	resolved map[Expr]*sym
+	allSyms  []*sym
+}
+
+// recordResolved notes that expression e resolved to symbol sy.
+func (c *Checker) recordResolved(e Expr, sy *sym) {
+	if c.resolved == nil {
+		c.resolved = map[Expr]*sym{}
+	}
+	c.resolved[e] = sy
 }
 
 func appendUniqueStr(dst []string, v string) []string {
@@ -780,6 +801,7 @@ func CheckAndCollect(prog []Stmt, file string) ([]string, map[Expr]*VType, map[P
 		}
 	}
 	global := c.builtinScope()
+	global.owner = c // registries below must not see builtin defines above
 	c.checkStmts(prog, global, true)
 	c.finishOwnership()
 	if len(c.errors) == 0 {
@@ -818,6 +840,7 @@ func CheckProgramSeeded(prog []Stmt, file string, seeds map[string]*VType) []str
 		}
 		global.define(name, &sym{typ: t, mutable: true})
 	}
+	global.owner = c
 	c.checkStmts(prog, global, true)
 	c.finishOwnership()
 	c.resolveElemConds(prog)
@@ -1292,7 +1315,7 @@ func (c *Checker) preRegister(stmts []Stmt, s *scope) {
 			}
 			c.generics = saved
 			c.structs[d.Name] = info
-			s.define(d.Name, &sym{typ: &VType{Kind: "structtype", Name: d.Name}})
+			s.define(d.Name, &sym{typ: &VType{Kind: "structtype", Name: d.Name}, declPos: d.NamePos})
 		case *EnumDecl:
 			if c.enums == nil {
 				c.enums = map[string]*enumInfo{}
@@ -1313,7 +1336,7 @@ func (c *Checker) preRegister(stmts []Stmt, s *scope) {
 			}
 			c.generics = saved
 			c.enums[d.Name] = info
-			s.define(d.Name, &sym{typ: &VType{Kind: "enumtype", Name: d.Name}})
+			s.define(d.Name, &sym{typ: &VType{Kind: "enumtype", Name: d.Name}, declPos: d.NamePos})
 		case *InterfaceDecl:
 			info := &ifaceInfo{methods: map[string]*VType{}}
 			for _, m := range d.Methods {
@@ -1323,7 +1346,7 @@ func (c *Checker) preRegister(stmts []Stmt, s *scope) {
 				c.ifaces = map[string]*ifaceInfo{}
 			}
 			c.ifaces[d.Name] = info
-			s.define(d.Name, &sym{typ: &VType{Kind: "iface", Name: d.Name}})
+			s.define(d.Name, &sym{typ: &VType{Kind: "iface", Name: d.Name}, declPos: d.NamePos})
 		case *ImplDecl:
 			if einfo, isEnum := c.enums[d.TypeName]; isEnum {
 				savedG := c.generics
@@ -1358,7 +1381,7 @@ func (c *Checker) preRegister(stmts []Stmt, s *scope) {
 			if d.RetType == nil && !d.Extern && !ContainsYield(d.Body) && !bodyProducesValue(d.Body) {
 				sig.NoValue = true // no `return <value>` and no trailing expression
 			}
-			s.define(d.Name, &sym{typ: sig, decl: d, fnScope: s})
+			s.define(d.Name, &sym{typ: sig, decl: d, fnScope: s, declPos: d.NamePos})
 			c.registerFn(d, sig, "")
 			c.noteFnScope(d, s)
 			if d.Const {
@@ -1765,7 +1788,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 				}
 			}
 		}
-		sy := &sym{typ: vt, mutable: d.Mutable, isConst: d.Const, fnDepth: c.fnDepth}
+		sy := &sym{typ: vt, mutable: d.Mutable, isConst: d.Const, fnDepth: c.fnDepth, declPos: d.NamePos}
 		if fe, isFn := d.Value.(*FnExpr); isFn {
 			sy.fnExpr = fe
 			sy.fnScope = s
@@ -1819,6 +1842,9 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 				et = vt.Elem
 			}
 			nsy := &sym{typ: et, mutable: d.Mutable, fnDepth: c.fnDepth}
+			if i < len(d.NamePos) {
+				nsy.declPos = d.NamePos[i]
+			}
 			if c.mayHoldRef(et, true) {
 				nsy.refs = c.refsOf(d.Value)
 				for _, r := range nsy.refs {
@@ -1834,7 +1860,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		// signature already pre-registered (top) or register now
 		if _, ok := s.lookup(d.Name); !ok {
 			sig := c.fnSigOfDecl(d, "")
-			s.define(d.Name, &sym{typ: sig, decl: d, fnScope: s})
+			s.define(d.Name, &sym{typ: sig, decl: d, fnScope: s, declPos: d.NamePos})
 			c.registerFn(d, sig, "")
 			c.noteFnScope(d, s)
 		}
@@ -1992,7 +2018,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			}
 		}
 		bs := newScope(s)
-		lv := &sym{typ: elemT, fnDepth: c.fnDepth, bind: "for"}
+		lv := &sym{typ: elemT, fnDepth: c.fnDepth, bind: "for", declPos: d.VarPos}
 		if c.mayHoldRef(elemT, true) {
 			lv.refs = c.refsOf(d.Iter)
 		}
@@ -2079,7 +2105,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		c.checkBlockBodyVoid(d.Body, s)
 		if d.CatchBody != nil {
 			cs := newScope(s)
-			cs.define(d.CatchVar, &sym{typ: tAny, bind: "catch"})
+			cs.define(d.CatchVar, &sym{typ: tAny, bind: "catch", declPos: d.CatchPos})
 			c.checkBlockBodyVoid(d.CatchBody, cs)
 		}
 		if d.Finally != nil {
@@ -2103,7 +2129,7 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 		}
 	}
 	if stdlibNames[d.Path] {
-		s.define(alias, &sym{typ: c.stdlibModule(d.Path)})
+		s.define(alias, &sym{typ: c.stdlibModule(d.Path), declPos: d.AliasPos})
 		c.noteModuleTypes(alias, d.Path, nil)
 		return
 	}
@@ -2171,19 +2197,19 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 				c.mutDirty = true
 				c.errors = append(c.errors, sub.errors...)
 				mt := &VType{Kind: "module", Name: alias, Members: exports}
-				s.define(alias, &sym{typ: mt})
+				s.define(alias, &sym{typ: mt, declPos: d.AliasPos})
 				c.noteModuleTypes(alias, d.Path, exports)
 				c.noteModScope(mt, scope)
 				return
 			} else {
 				c.errAt(d.GetSpan(), "import %s: %v", d.Path, perr)
-				s.define(alias, &sym{typ: tAny})
+				s.define(alias, &sym{typ: tAny, declPos: d.AliasPos})
 				return
 			}
 		}
 	}
 	// already visited (cycle) or unreadable: permissive module
-	s.define(alias, &sym{typ: &VType{Kind: "module", Name: alias, Members: map[string]*VType{}}})
+	s.define(alias, &sym{typ: &VType{Kind: "module", Name: alias, Members: map[string]*VType{}}, declPos: d.AliasPos})
 }
 
 func contractExprText(e Expr) string {
@@ -2209,7 +2235,7 @@ func (c *Checker) checkFnContracts(d *FnDecl, retT *VType, outer *scope) {
 		if prm.Type != nil {
 			pt = c.resolveType(prm.Type)
 		}
-		ps.define(prm.Name, &sym{typ: pt})
+		ps.define(prm.Name, &sym{typ: pt, declPos: prm.Pos})
 	}
 	for _, req := range d.Requires {
 		rt := c.checkExpr(req, ps)
@@ -2248,7 +2274,7 @@ func (c *Checker) checkFnBody(params []Param, retType *TypeExpr, generics []stri
 		if prm.Type != nil {
 			pt = c.resolveType(prm.Type)
 		}
-		psy := &sym{typ: pt, mutable: true, isParam: true, fnDepth: c.fnDepth + 1}
+		psy := &sym{typ: pt, mutable: true, isParam: true, fnDepth: c.fnDepth + 1, declPos: prm.Pos}
 		if pt.Kind == "arena" {
 			c.arenaSeq++
 			psy.isArena = true
@@ -2796,6 +2822,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		return mapOf(kt, vt)
 	case *VarExpr:
 		if sy, ok := s.lookup(ex.Name); ok {
+			c.recordResolved(ex, sy)
 			if c.isMoved(sy) {
 				c.errAt(ex.GetSpan(), "use of moved value '%s'", ex.Name)
 			}
@@ -2873,6 +2900,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 				} else if !isMut && hasMut {
 					c.errAt(ex.GetSpan(), "cannot borrow '%s' as immutable because it is already mutably borrowed", ve.Name)
 				}
+				c.recordResolved(ve, sy)
 				if c.types != nil {
 					c.types[ve] = sy.typ
 				}
@@ -3134,7 +3162,7 @@ func (c *Checker) checkFnExpr(ex *FnExpr, s *scope) *VType {
 			pt = hints[i]
 		}
 		paramTypes = append(paramTypes, pt)
-		psy := &sym{typ: pt, mutable: true, isParam: true, fnDepth: c.fnDepth + 1}
+		psy := &sym{typ: pt, mutable: true, isParam: true, fnDepth: c.fnDepth + 1, declPos: prm.Pos}
 		if pt.Kind == "arena" {
 			c.arenaSeq++
 			psy.isArena = true
@@ -3211,7 +3239,7 @@ func (c *Checker) checkFnExpr(ex *FnExpr, s *scope) *VType {
 	ft.UserFn = true
 	c.recordExprFnTargets(ex, []*sbTarget{c.targetOfFnExpr(ex, s)})
 	if ex.Name != "" {
-		s.define(ex.Name, &sym{typ: ft, fnExpr: ex, fnScope: s})
+		s.define(ex.Name, &sym{typ: ft, fnExpr: ex, fnScope: s, declPos: ex.NamePos})
 	}
 	return ft
 }
@@ -3414,6 +3442,7 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 			}
 			return vt
 		}
+		c.recordResolved(tgt, sy)
 		if sy.builtin {
 			c.errAt(ex.GetSpan(), "cannot assign to builtin '%s'", tgt.Name)
 			return vt
@@ -4174,6 +4203,9 @@ func (c *Checker) checkCall(ex *CallExpr, s *scope) *VType {
 	// Special: struct construction  Name(...)
 	if ve, ok := ex.Fn.(*VarExpr); ok {
 		if info, isStruct := c.structs[ve.Name]; isStruct {
+			if sy, inScope := s.lookup(ve.Name); inScope && sy.typ != nil && sy.typ.Kind == "structtype" {
+				c.recordResolved(ve, sy) // semantic edits: construction-site reference
+			}
 			if _, inScope := s.lookup(ve.Name); !inScope {
 				c.unqualifiedModuleCtor(ve)
 			}
@@ -5097,7 +5129,7 @@ func (c *Checker) bindPattern(pat Pattern, scrut *VType, s *scope) {
 	switch pp := pat.(type) {
 	case *PatWildcard:
 	case *PatVar:
-		psy := &sym{typ: scrut, fnDepth: c.fnDepth, bind: "pattern"}
+		psy := &sym{typ: scrut, fnDepth: c.fnDepth, bind: "pattern", declPos: pp.Pos}
 		if c.movePlaceType(scrut) {
 			c.patMoveBinds++
 			psy.noMove = c.patNoMove

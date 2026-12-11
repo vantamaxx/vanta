@@ -200,6 +200,7 @@ type FnExpr struct {
 	baseExpr
 	MatchWrapper bool   // compiler-generated match IIFE (VM): returns use sentinel
 	Name         string // "" for anonymous
+	NamePos      Span   // span of the name token when Name != "" (semantic edits)
 	Params       []Param
 	RetType      *TypeExpr
 	Generics     []string
@@ -333,6 +334,7 @@ type ExprStmt struct {
 type LetStmt struct {
 	baseStmt
 	Name    string
+	NamePos Span // span of the bound name token (semantic edits)
 	Type    *TypeExpr
 	Value   Expr // may be nil
 	Mutable bool
@@ -342,6 +344,7 @@ type LetStmt struct {
 type LetTupleStmt struct {
 	baseStmt
 	Names   []string
+	NamePos []Span // per-name token spans, parallel to Names (may be nil)
 	Mutable bool
 	Value   Expr
 }
@@ -355,12 +358,19 @@ type FnDecl struct {
 	MemoPolicy string // "", "lru", or "arena"
 	CName      string // optional C symbol override from @cname("...")
 	Name       string
+	NamePos    Span // span of the declared name token (semantic edits)
 	Params     []Param
 	RetType    *TypeExpr
 	Generics   []string
 	Requires   []Expr // precondition contracts (`requires <cond>`)
 	Ensures    []Expr // postcondition contracts (`ensures <cond>`, may reference `result`)
 	Body       []Stmt
+	// BodyOpen/BodyClose span the `{`/`}` tokens of a block body (zero for
+	// arrow bodies and bodiless externs); ArrowPos spans the `=>` token of
+	// an arrow body. Recorded for `vanta edit replace-fn` span splicing.
+	BodyOpen  Span
+	BodyClose Span
+	ArrowPos  Span
 }
 
 type StructField struct {
@@ -372,6 +382,7 @@ type StructField struct {
 type StructDecl struct {
 	baseStmt
 	Name     string
+	NamePos  Span
 	Generics []string
 	Fields   []StructField
 }
@@ -385,6 +396,7 @@ type EnumVariant struct {
 type EnumDecl struct {
 	baseStmt
 	Name     string
+	NamePos  Span
 	Generics []string
 	Variants []EnumVariant
 }
@@ -392,20 +404,23 @@ type EnumDecl struct {
 type InterfaceDecl struct {
 	baseStmt
 	Name    string
+	NamePos Span
 	Methods []*FnDecl // signatures only (Body is nil)
 }
 
 type ImplDecl struct {
 	baseStmt
 	TypeName string
+	TypePos  Span // span of the type-name token (semantic edits)
 	Generics []string
 	Methods  []*FnDecl
 }
 
 type ImportStmt struct {
 	baseStmt
-	Path  string
-	Alias string
+	Path     string
+	Alias    string
+	AliasPos Span // span of the alias token when written with `as` (zero otherwise)
 }
 
 // LinkDirectiveStmt records `@link("...")`, `@header("...")`, or `@include("...")`,
@@ -430,6 +445,7 @@ type WhileStmt struct {
 type ForStmt struct {
 	baseStmt
 	Var      string
+	VarPos   Span // span of the loop-variable token (semantic edits)
 	Iter     Expr
 	Body     []Stmt
 	Parallel bool // `par for` multi-core data-parallel loop
@@ -463,6 +479,7 @@ type TryStmt struct {
 	baseStmt
 	Body      []Stmt
 	CatchVar  string
+	CatchPos  Span // span of the catch-variable token (semantic edits)
 	CatchBody []Stmt
 	Finally   []Stmt // may be nil
 }

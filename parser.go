@@ -17,6 +17,10 @@ type Parser struct {
 	file   string
 	errors []string
 	depth  int // current syntactic nesting depth (guards against stack overflow)
+	// lastBlockOpen/lastBlockClose are the brace tokens of the most recently
+	// finished parseBlock (consumed by parseFnDecl for span splicing).
+	lastBlockOpen  Span
+	lastBlockClose Span
 	// parenMatch[i] is the index of the ')' matching the '(' at token i (lazy)
 	parenMatch []int
 }
@@ -162,7 +166,7 @@ func (p *Parser) parseProgram() []Stmt {
 }
 
 func (p *Parser) parseBlock() []Stmt {
-	p.expect(T_LBRACE, "'{'")
+	openTok := p.expect(T_LBRACE, "'{'")
 	var stmts []Stmt
 	for !p.at(T_RBRACE) && !p.at(T_EOF) {
 		if p.match(T_SEMI) {
@@ -173,7 +177,8 @@ func (p *Parser) parseBlock() []Stmt {
 			stmts = append(stmts, s)
 		}
 	}
-	p.expect(T_RBRACE, "'}'")
+	closeTok := p.expect(T_RBRACE, "'}'")
+	p.lastBlockOpen, p.lastBlockClose = openTok.Span, closeTok.Span
 	return stmts
 }
 
@@ -302,9 +307,11 @@ func (p *Parser) parseStatement() Stmt {
 		s.Pos = t.Span
 		if p.match(T_LPAREN) {
 			var names []string
+			var namePos []Span
 			for {
 				nt := p.expect(T_IDENT, "loop destructuring variable")
 				names = append(names, nt.Lit)
+				namePos = append(namePos, nt.Span)
 				if !p.match(T_COMMA) {
 					break
 				}
@@ -319,13 +326,14 @@ func (p *Parser) parseStatement() Stmt {
 			body := p.parseBlock()
 			ve := &VarExpr{Name: s.Var}
 			ve.Pos = t.Span
-			lt := &LetTupleStmt{Names: names, Value: ve}
+			lt := &LetTupleStmt{Names: names, NamePos: namePos, Value: ve}
 			lt.Pos = t.Span
 			s.Body = append([]Stmt{lt}, body...)
 			return s
 		}
 		nameTok := p.expect(T_IDENT, "loop variable name")
 		s.Var = nameTok.Lit
+		s.VarPos = nameTok.Span
 		p.expect(T_IN, "'in'")
 		s.Iter = p.parseExpression()
 		s.Body = p.parseBlock()
@@ -337,7 +345,9 @@ func (p *Parser) parseStatement() Stmt {
 		s.Body = p.parseBlock()
 		if p.match(T_CATCH) {
 			if p.at(T_IDENT) {
-				s.CatchVar = p.next().Lit
+				ct := p.next()
+				s.CatchVar = ct.Lit
+				s.CatchPos = ct.Span
 			} else {
 				s.CatchVar = "e"
 			}
@@ -374,9 +384,11 @@ func (p *Parser) parseLet() Stmt {
 	}
 	if !isConst && p.match(T_LPAREN) {
 		var names []string
+		var namePos []Span
 		for {
 			nt := p.expect(T_IDENT, "tuple destructuring variable")
 			names = append(names, nt.Lit)
+			namePos = append(namePos, nt.Span)
 			if !p.match(T_COMMA) {
 				break
 			}
@@ -388,7 +400,7 @@ func (p *Parser) parseLet() Stmt {
 		p.expect(T_ASSIGN, "'=' in tuple destructuring")
 		val := p.parseExpression()
 		p.match(T_SEMI)
-		lt := &LetTupleStmt{Names: names, Mutable: mut, Value: val}
+		lt := &LetTupleStmt{Names: names, NamePos: namePos, Mutable: mut, Value: val}
 		lt.Pos = tok.Span
 		return lt
 	}
@@ -396,6 +408,7 @@ func (p *Parser) parseLet() Stmt {
 	s.Pos = tok.Span
 	nameTok := p.expect(T_IDENT, "variable name")
 	s.Name = nameTok.Lit
+	s.NamePos = nameTok.Span
 	if p.match(T_COLON) {
 		s.Type = p.parseType()
 	}
@@ -450,7 +463,7 @@ func (p *Parser) parseGenerics() []string {
 func (p *Parser) parseFnDecl() Stmt {
 	fnTok := p.next() // fn
 	nameTok := p.expect(T_IDENT, "function name")
-	d := &FnDecl{Name: nameTok.Lit}
+	d := &FnDecl{Name: nameTok.Lit, NamePos: nameTok.Span}
 	d.Pos = fnTok.Span
 	d.Generics = p.parseGenerics()
 	d.Params = p.parseParams()
@@ -467,13 +480,15 @@ func (p *Parser) parseFnDecl() Stmt {
 			d.Ensures = append(d.Ensures, cond)
 		}
 	}
-	if p.match(T_FATARROW) {
+	if p.at(T_FATARROW) {
+		d.ArrowPos = p.next().Span
 		e := p.parseExpression()
 		rs := &ReturnStmt{Value: e}
 		rs.Pos = e.GetSpan()
 		d.Body = []Stmt{rs}
 	} else {
 		d.Body = p.parseBlock()
+		d.BodyOpen, d.BodyClose = p.lastBlockOpen, p.lastBlockClose
 	}
 	return d
 }
@@ -493,7 +508,7 @@ func (p *Parser) parseExternDecl() Stmt {
 	}
 	p.expect(T_FN, "'fn' or 'type' after 'extern'")
 	nameTok := p.expect(T_IDENT, "function name")
-	d := &FnDecl{Name: nameTok.Lit, Extern: true}
+	d := &FnDecl{Name: nameTok.Lit, NamePos: nameTok.Span, Extern: true}
 	d.Pos = tok.Span
 	d.Generics = p.parseGenerics()
 	d.Params = p.parseParams()
@@ -510,13 +525,15 @@ func (p *Parser) parseExternDecl() Stmt {
 			d.Ensures = append(d.Ensures, cond)
 		}
 	}
-	if p.match(T_FATARROW) {
+	if p.at(T_FATARROW) {
+		d.ArrowPos = p.next().Span
 		e := p.parseExpression()
 		rs := &ReturnStmt{Value: e}
 		rs.Pos = e.GetSpan()
 		d.Body = []Stmt{rs}
 	} else if p.at(T_LBRACE) {
 		d.Body = p.parseBlock()
+		d.BodyOpen, d.BodyClose = p.lastBlockOpen, p.lastBlockClose
 	}
 	// else: no default body (Body == nil)
 	return d
@@ -527,7 +544,9 @@ func (p *Parser) parseFnExpr() Expr {
 	fe := &FnExpr{}
 	fe.Pos = fnTok.Span
 	if p.at(T_IDENT) {
-		fe.Name = p.next().Lit
+		nt := p.next()
+		fe.Name = nt.Lit
+		fe.NamePos = nt.Span
 	}
 	fe.Generics = p.parseGenerics()
 	fe.Params = p.parseParams()
@@ -549,7 +568,7 @@ func (p *Parser) parseFnExpr() Expr {
 func (p *Parser) parseStructDecl() Stmt {
 	tok := p.next()
 	nameTok := p.expect(T_IDENT, "struct name")
-	d := &StructDecl{Name: nameTok.Lit}
+	d := &StructDecl{Name: nameTok.Lit, NamePos: nameTok.Span}
 	d.Pos = tok.Span
 	d.Generics = p.parseGenerics()
 	p.expect(T_LBRACE, "'{'")
@@ -569,7 +588,7 @@ func (p *Parser) parseStructDecl() Stmt {
 func (p *Parser) parseEnumDecl() Stmt {
 	tok := p.next() // enum
 	nameTok := p.expect(T_IDENT, "enum name")
-	d := &EnumDecl{Name: nameTok.Lit}
+	d := &EnumDecl{Name: nameTok.Lit, NamePos: nameTok.Span}
 	d.Pos = tok.Span
 	d.Generics = p.parseGenerics()
 	p.expect(T_LBRACE, "'{'")
@@ -602,7 +621,7 @@ func (p *Parser) parseEnumDecl() Stmt {
 func (p *Parser) parseInterfaceDecl() Stmt {
 	tok := p.next() // interface
 	nameTok := p.expect(T_IDENT, "interface name")
-	d := &InterfaceDecl{Name: nameTok.Lit}
+	d := &InterfaceDecl{Name: nameTok.Lit, NamePos: nameTok.Span}
 	d.Pos = tok.Span
 	p.expect(T_LBRACE, "'{'")
 	for !p.at(T_RBRACE) && !p.at(T_EOF) {
@@ -631,7 +650,7 @@ func (p *Parser) parseInterfaceDecl() Stmt {
 func (p *Parser) parseImplDecl() Stmt {
 	tok := p.next()
 	typeTok := p.expect(T_IDENT, "type name")
-	d := &ImplDecl{TypeName: typeTok.Lit}
+	d := &ImplDecl{TypeName: typeTok.Lit, TypePos: typeTok.Span}
 	d.Pos = tok.Span
 	// optional generics on impl: impl Box<T> { ... }
 	if p.at(T_LT) {
@@ -660,6 +679,7 @@ func (p *Parser) parseImport() Stmt {
 	if p.match(T_AS) {
 		at := p.expect(T_IDENT, "import alias")
 		s.Alias = at.Lit
+		s.AliasPos = at.Span
 	}
 	p.match(T_SEMI)
 	return s
@@ -1352,6 +1372,7 @@ func (p *Parser) parseInterpSnippet(part StringInterpPart) Expr {
 
 type compClause struct {
 	Var    string
+	VarPos Span
 	Iter   Expr
 	Guards []Expr
 	Pos    Span
@@ -1374,7 +1395,7 @@ func (p *Parser) parseListOrComprehension() Expr {
 			varTok := p.expect(T_IDENT, "comprehension variable")
 			p.expect(T_IN, "'in'")
 			iter := p.parseExpression()
-			cl := compClause{Var: varTok.Lit, Iter: iter, Pos: forTok.Span}
+			cl := compClause{Var: varTok.Lit, VarPos: varTok.Span, Iter: iter, Pos: forTok.Span}
 			for p.at(T_IF) {
 				p.next()
 				g := p.parseExpression()
@@ -1422,7 +1443,7 @@ func desugarComprehension(body Expr, clauses []compClause, span Span) Expr {
 			es := &ExprStmt{Expr: ife}
 			bodyStmts = []Stmt{es}
 		}
-		return []Stmt{&ForStmt{Var: cl.Var, Iter: cl.Iter, Body: bodyStmts}}
+		return []Stmt{&ForStmt{Var: cl.Var, VarPos: cl.VarPos, Iter: cl.Iter, Body: bodyStmts}}
 	}
 	LetStmtInst := &LetStmt{Name: accName, Mutable: true}
 	letVal := &ListLit{}

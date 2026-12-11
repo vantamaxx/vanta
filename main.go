@@ -45,8 +45,12 @@ func runMain(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runREPL(stdin, stdout, stderr)
 	case "check":
 		return cmdCheck(argv[1:], stdout, stderr)
-	case "fix":
+<	case "fix":
 		return cmdFix(argv[1:], stdout, stderr)
+	case "prefix-check":
+		return cmdPrefixCheck(argv[1:], stdin, stdout, stderr)
+	case "edit":
+		return cmdEdit(argv[1:], stdin, stdout, stderr)
 	case "build":
 		return cmdBuild(argv[1:], stdout, stderr)
 	case "bench":
@@ -142,6 +146,20 @@ Usage:
   vanta mcp                   start MCP server (stdio) for coding agents: check/test/symbols/run/format/verify/docs/build/repair tools
   vanta bench                 run the benchmark suite vs Rust / Python 3 / Node
   vanta fmt [-w] <file.vanta> format source (stdout, or -w to rewrite)
+  vanta prefix-check [--json] <file.vanta|->  classify partial source as
+                              ok|incomplete|invalid (syntax only — a valid
+                              prefix is not type- or behavior-correct);
+                              exit 0 ok, 3 incomplete, 1 invalid
+  vanta edit rename <file> <old> <new> [--dry-run] [--json] [--at line:col]
+                              scope-aware rename (span splice; shadowed
+                              bindings untouched); prints a hash-guarded
+                              vanta-edit/1 patch with --json/--dry-run
+  vanta edit replace-fn <file> <name> <bodyfile|-> [--dry-run] [--json]
+                              replace a top-level function body, keeping
+                              its signature
+  vanta edit add-import <file> <path> [--dry-run] [--json]
+                              insert an import after the import block
+                              (idempotent)
   vanta bindgen <header.h> [-o out.vt] [--prefix p] [-I dir]...  generate extern
                               declarations for a C library
   vanta pyext <file.vt> [-o <module>] [--debug]

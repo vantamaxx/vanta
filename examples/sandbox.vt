@@ -1,0 +1,14 @@
+permissions {
+    fs.read("./examples")
+    fs.write("./examples")
+    network.none
+    subprocess.none
+    ffi.none
+}
+import "io"
+import "os"
+
+io.write_file("./examples/sandbox-out.txt", "hello sandbox\n")
+let s = io.read_file("./examples/sandbox-out.txt")
+print(s.len())
+os.remove("./examples/sandbox-out.txt")

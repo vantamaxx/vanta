@@ -1527,7 +1527,9 @@ func vPrint(args ...any) any {
 	for i, a := range args {
 		parts[i] = vStr(a)
 	}
-	fmt.Fprintln(os.Stdout, strings.Join(parts, " "))
+	line := strings.Join(parts, " ")
+	pSandboxOutputCheck(len(line) + 1)
+	fmt.Fprintln(os.Stdout, line)
 	return nil
 }
 
@@ -1536,7 +1538,9 @@ func vEprint(args ...any) any {
 	for i, a := range args {
 		parts[i] = vStr(a)
 	}
-	fmt.Fprintln(os.Stderr, strings.Join(parts, " "))
+	line := strings.Join(parts, " ")
+	pSandboxOutputCheck(len(line) + 1)
+	fmt.Fprintln(os.Stderr, line)
 	return nil
 }
 
@@ -2882,6 +2886,20 @@ func pSandboxProcCheck() {
 func pSandboxWriteCheck() {
 	if pSandboxNoWrite {
 		vThrowf("sandbox: filesystem write denied")
+	}
+}
+
+var pSandboxOutputLimit int64
+var pSandboxOutBytes int64
+
+func pSandboxOutputCheck(n int) {
+	if pSandboxOutputLimit <= 0 {
+		return
+	}
+	pSandboxOutBytes += int64(n)
+	if pSandboxOutBytes > pSandboxOutputLimit {
+		fmt.Fprintln(os.Stderr, "sandbox: output limit exceeded")
+		os.Exit(1)
 	}
 }
 

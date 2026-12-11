@@ -1705,8 +1705,50 @@ func (c *Checker) checkStmts(stmts []Stmt, s *scope, top bool) *VType {
 		c.collectCapturedAssigns(stmts)
 		c.preRegister(stmts, s)
 		c.checkTopLevelInitOrder(stmts)
+		// A permissions block is only meaningful (and only parsed) as
+		// the first statement; a programmatically built AST that puts
+		// it elsewhere, or repeats it, is rejected here too.
+		for i, st := range stmts {
+			if ps, ok := st.(*PermissionsStmt); ok && i != 0 {
+				c.errAt(ps.GetSpan(), "permissions: block must be the first statement in the file")
+			}
+		}
 	}
 	return c.checkStmtSeq(stmts, s, true, false)
+}
+
+// checkPermissions re-validates a manifest block's directives (the
+// parser already does, but ASTs can be built programmatically, and
+// --no-check runs still get parse-time validation). Errors carry the
+// "permissions:" prefix so --json maps them to VANTA092.
+func (c *Checker) checkPermissions(d *PermissionsStmt) {
+	seenScalar := map[string]bool{}
+	for _, dir := range d.Directives {
+		switch dir.Capability {
+		case "fs.read", "fs.write":
+			if dir.Mode != "paths" {
+				c.errAt(dir.Pos, "permissions: %s expects a parenthesized path list, e.g. %s(\"./data\")", dir.Capability, dir.Capability)
+			}
+			if len(dir.Paths) == 0 {
+				c.errAt(dir.Pos, "permissions: %s requires at least one path string", dir.Capability)
+			}
+			for _, p := range dir.Paths {
+				if msg := validatePermissionPath(dir.Capability, p); msg != "" {
+					c.errAt(dir.Pos, "%s", msg)
+				}
+			}
+		case "network", "subprocess", "ffi":
+			if dir.Mode != "none" && dir.Mode != "all" {
+				c.errAt(dir.Pos, "permissions: %s expects 'none' or 'all', got %q", dir.Capability, dir.Mode)
+			}
+			if seenScalar[dir.Capability] {
+				c.errAt(dir.Pos, "permissions: duplicate directive %q (declare %s once)", dir.Capability, dir.Capability)
+			}
+			seenScalar[dir.Capability] = true
+		default:
+			c.errAt(dir.Pos, "permissions: unknown directive %q (expected fs.read, fs.write, network, subprocess, or ffi)", dir.Capability)
+		}
+	}
 }
 
 // checkBlockBody checks a block's statements; registers decls first for forward refs.
@@ -1937,6 +1979,9 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		return tVoid
 	case *LinkDirectiveStmt:
 		c.recordLinkDirective(d)
+		return tVoid
+	case *PermissionsStmt:
+		c.checkPermissions(d)
 		return tVoid
 	case *ReturnStmt:
 		if c.fnDepth == 0 {

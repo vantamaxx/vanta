@@ -528,9 +528,10 @@ func cmdBuildBytecodeModeSandbox(rest []string, stdout, stderr io.Writer, sb *Sa
 		}
 		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{makeJSONDiag(firstLine, src, file, "")}}
 	}
-	if sb.active() {
-		p.Sandbox = sb
-	}
+	// Embed the effective config: CLI flags intersected with the
+	// source's permissions manifest (CompileProgram recorded the
+	// manifest in p.Sandbox; nil when the source declares none).
+	p.Sandbox = intersectSandbox(sb, p.Sandbox)
 	payload, err := SerializeProgram(p)
 	if err != nil {
 		fmt.Fprintln(stderr, "vanta build: serialize:", err)

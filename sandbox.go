@@ -59,6 +59,11 @@ type SandboxConfig struct {
 	// was present (possibly granting nothing), so an empty root list
 	// still denies rather than falling back to unrestricted.
 	ManifestPresent bool
+	// BaseDir anchors relative FS roots: the directory of the source
+	// file that declared the manifest ("" = process working
+	// directory). Roots baked into compiled binaries are absolutized
+	// against it at build time. See permissions.go.
+	BaseDir string
 }
 
 func (c *SandboxConfig) active() bool { return c != nil && c.Enabled }
@@ -71,6 +76,7 @@ type sandboxState struct {
 	start    time.Time
 	baseHeap uint64
 	steps    atomic.Uint64
+	outBytes atomic.Int64
 }
 
 func newSandboxState(cfg *SandboxConfig) *sandboxState {
@@ -176,6 +182,22 @@ func (c *CallCtx) checkSandboxWrite() error {
 	return rtErr(Span{}, "%s", sandboxErrWrite)
 }
 
+// checkSandboxOutput accounts n more bytes of program output against
+// OutputLimitBytes (stdout+stderr combined, counted by the print/eprint
+// builtins in the interpreter and VM). Exceeding the limit panics with
+// sandboxLimitError, like the time/memory limits, so user try/catch
+// cannot swallow it; builtins panic with the returned error.
+func (c *CallCtx) checkSandboxOutput(n int) error {
+	if c == nil || !c.Sandbox.active() || c.Sandbox.OutputLimitBytes <= 0 {
+		return nil
+	}
+	st := c.sandboxState()
+	if st.outBytes.Add(int64(n)) > c.Sandbox.OutputLimitBytes {
+		return sandboxLimitError{sandboxErrOutput}
+	}
+	return nil
+}
+
 // externError is the error a bodiless extern call reports: the sandbox FFI
 // denial when the sandbox forbids FFI, else the historical message.
 func (c *CallCtx) externError(name string) string {
@@ -240,7 +262,7 @@ func parseSandboxArg(cfg **SandboxConfig, args []string, i int) (int, error) {
 			c.AllowFFI = v
 		}
 		return 1, nil
-	case "--mem-limit", "--time-limit", "--cpu-limit":
+	case "--mem-limit", "--time-limit", "--cpu-limit", "--output-limit":
 		v := val
 		consumed := 1
 		if !hasEq {
@@ -251,7 +273,13 @@ func parseSandboxArg(cfg **SandboxConfig, args []string, i int) (int, error) {
 			consumed = 2
 		}
 		c := ensure()
-		if name == "--mem-limit" {
+		if name == "--output-limit" {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n <= 0 {
+				return 0, fmt.Errorf("vanta: --output-limit expects a positive integer (bytes), got %q", v)
+			}
+			c.OutputLimitBytes = n
+		} else if name == "--mem-limit" {
 			n, err := strconv.ParseInt(v, 10, 64)
 			if err != nil || n <= 0 {
 				return 0, fmt.Errorf("vanta: --mem-limit expects a positive integer (MB), got %q", v)
@@ -435,6 +463,7 @@ func sandboxUsageText() string {
   --allow-ffi          permit extern (FFI) calls in compiled builds
   --mem-limit <MB>     memory limit in MiB (interp/VM: heap growth; compiled: RLIMIT_AS)
   --time-limit <sec>   wall/CPU time limit in seconds (--cpu-limit is an alias)
+  --output-limit <B>   cap total stdout+stderr bytes (interp/VM enforced; --opt builds reject it)
 Any sandbox flag enables the sandbox; without the flag nothing is restricted.
 `
 }

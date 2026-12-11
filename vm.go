@@ -462,15 +462,13 @@ func RunCompiledProgram(p *Program, stdin io.Reader, stdout, stderr io.Writer, p
 	return RunCompiledProgramSandbox(p, stdin, stdout, stderr, progArgs, nil)
 }
 
-// RunCompiledProgramSandbox runs a compiled program; an explicit sb wins
-// over the build-time sandbox embedded in the program (Program.Sandbox).
+// RunCompiledProgramSandbox runs a compiled program; the effective
+// sandbox is the intersection of any explicit sb with the sandbox
+// embedded in the program (Program.Sandbox: CLI build flags and/or the
+// source's permissions manifest, already intersected at build time).
 func RunCompiledProgramSandbox(p *Program, stdin io.Reader, stdout, stderr io.Writer, progArgs []string, sb *SandboxConfig) (code int, err error) {
 	ctx := &CallCtx{Out: stdout, ErrOut: stderr, In: stdin, Args: progArgs, LineReader: &lineReader{r: stdin}}
-	if sb.active() {
-		ctx.Sandbox = sb
-	} else if p.Sandbox.active() {
-		ctx.Sandbox = p.Sandbox
-	}
+	ctx.Sandbox = intersectSandbox(sb, p.Sandbox)
 	ctx.initSandbox()
 	vm := NewVM(p, ctx)
 	defer func() {

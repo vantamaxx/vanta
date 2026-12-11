@@ -265,7 +265,10 @@ func osPathMembers() map[string]Value {
 	members["dirname"] = str1("dirname", filepath.Dir)
 	members["basename"] = str1("basename", filepath.Base)
 	members["extname"] = str1("extname", filepath.Ext)
-	bool1 := func(name string, f func(string) bool) Value {
+	// exists/is_dir reveal filesystem metadata, so under a manifest
+	// they are reads: a path outside the read roots is denied (the
+	// denial throws, like io.read_file, rather than reporting false).
+	fsBool := func(name string, f func(string) bool) Value {
 		return bi("os."+name, func(c *CallCtx, args []Value) (Value, error) {
 			if err := needArgs(name, args, 1); err != nil {
 				return nil, err
@@ -274,17 +277,23 @@ func osPathMembers() map[string]Value {
 			if err != nil {
 				return nil, err
 			}
+			if err := c.checkSandboxFSRead(s); err != nil {
+				return nil, err
+			}
 			return f(s), nil
 		})
 	}
-	members["exists"] = bool1("exists", func(p string) bool { _, err := os.Stat(p); return err == nil })
-	members["is_dir"] = bool1("is_dir", func(p string) bool { st, err := os.Stat(p); return err == nil && st.IsDir() })
+	members["exists"] = fsBool("exists", func(p string) bool { _, err := os.Stat(p); return err == nil })
+	members["is_dir"] = fsBool("is_dir", func(p string) bool { st, err := os.Stat(p); return err == nil && st.IsDir() })
 	members["list_dir"] = bi("os.list_dir", func(c *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("list_dir", args, 1); err != nil {
 			return nil, err
 		}
 		s, err := needString(args[0], "list_dir argument")
 		if err != nil {
+			return nil, err
+		}
+		if err := c.checkSandboxFSRead(s); err != nil {
 			return nil, err
 		}
 		entries, err := os.ReadDir(s)
@@ -303,14 +312,14 @@ func osPathMembers() map[string]Value {
 		return out, nil
 	})
 	members["mkdir_all"] = bi("os.mkdir_all", func(c *CallCtx, args []Value) (Value, error) {
-		if err := c.checkSandboxWrite(); err != nil {
-			return nil, err
-		}
 		if err := needArgs("mkdir_all", args, 1); err != nil {
 			return nil, err
 		}
 		s, err := needString(args[0], "mkdir_all argument")
 		if err != nil {
+			return nil, err
+		}
+		if err := c.checkSandboxFSWritePath(s); err != nil {
 			return nil, err
 		}
 		if err := os.MkdirAll(s, 0755); err != nil {
@@ -319,14 +328,14 @@ func osPathMembers() map[string]Value {
 		return true, nil
 	})
 	members["remove"] = bi("os.remove", func(c *CallCtx, args []Value) (Value, error) {
-		if err := c.checkSandboxWrite(); err != nil {
-			return nil, err
-		}
 		if err := needArgs("remove", args, 1); err != nil {
 			return nil, err
 		}
 		s, err := needString(args[0], "remove argument")
 		if err != nil {
+			return nil, err
+		}
+		if err := c.checkSandboxFSWritePath(s); err != nil {
 			return nil, err
 		}
 		if err := os.RemoveAll(s); err != nil {

@@ -78,7 +78,11 @@ func builtinValues() map[string]Value {
 		for i, a := range args {
 			parts[i] = vantaStr(a)
 		}
-		fmt.Fprintln(ctx.Out, strings.Join(parts, " "))
+		line := strings.Join(parts, " ")
+		if err := ctx.checkSandboxOutput(len(line) + 1); err != nil {
+			panic(err)
+		}
+		fmt.Fprintln(ctx.Out, line)
 		return nil, nil
 	})
 	m["eprint"] = bi("eprint", func(ctx *CallCtx, args []Value) (Value, error) {
@@ -86,7 +90,11 @@ func builtinValues() map[string]Value {
 		for i, a := range args {
 			parts[i] = vantaStr(a)
 		}
-		fmt.Fprintln(ctx.ErrOut, strings.Join(parts, " "))
+		line := strings.Join(parts, " ")
+		if err := ctx.checkSandboxOutput(len(line) + 1); err != nil {
+			panic(err)
+		}
+		fmt.Fprintln(ctx.ErrOut, line)
 		return nil, nil
 	})
 	m["len"] = bi("len", func(ctx *CallCtx, args []Value) (Value, error) {
@@ -2185,6 +2193,9 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			if err != nil {
 				return nil, err
 			}
+			if err := c.checkSandboxFSRead(p); err != nil {
+				return nil, err
+			}
 			b, err := os.ReadFile(p)
 			if err != nil {
 				return nil, rtErr(Span{}, "io.read_file: %v", err)
@@ -2192,14 +2203,14 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			return string(b), nil
 		})
 		members["write_file"] = bi("io.write_file", func(c *CallCtx, args []Value) (Value, error) {
-			if err := c.checkSandboxWrite(); err != nil {
-				return nil, err
-			}
 			if err := needArgs("write_file", args, 2); err != nil {
 				return nil, err
 			}
 			p, err := needString(args[0], "write_file path")
 			if err != nil {
+				return nil, err
+			}
+			if err := c.checkSandboxFSWritePath(p); err != nil {
 				return nil, err
 			}
 			data, err := needString(args[1], "write_file data")

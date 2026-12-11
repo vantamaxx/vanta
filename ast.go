@@ -431,6 +431,26 @@ type LinkDirectiveStmt struct {
 	Value string
 }
 
+// PermissionDirective is one entry of a permissions{} block:
+// fs.read("./data") / fs.write("./out") carry Mode "paths";
+// network.none / subprocess.all / ffi.none carry Mode "none"|"all".
+type PermissionDirective struct {
+	Capability string // "fs.read", "fs.write", "network", "subprocess", "ffi"
+	Mode       string // "paths", "none", or "all"
+	Paths      []string
+	Pos        Span
+}
+
+// PermissionsStmt is the in-language capability manifest block
+// (`permissions { ... }`), allowed only as the first statement of a
+// file. Backends execute it as a no-op; the effective sandbox is
+// derived from it (see permissions.go). Keeping it in the []Stmt
+// stream preserves the ParseSource API used by every backend.
+type PermissionsStmt struct {
+	baseStmt
+	Directives []PermissionDirective
+}
+
 type ReturnStmt struct {
 	baseStmt
 	Value Expr // may be nil
@@ -535,6 +555,7 @@ func (*ImplDecl) stmtNode()          {}
 func (*InterfaceDecl) stmtNode()     {}
 func (*ImportStmt) stmtNode()        {}
 func (*LinkDirectiveStmt) stmtNode() {}
+func (*PermissionsStmt) stmtNode()   {}
 func (*ReturnStmt) stmtNode()        {}
 func (*WhileStmt) stmtNode()         {}
 func (*ForStmt) stmtNode()           {}

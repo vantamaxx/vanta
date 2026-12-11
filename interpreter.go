@@ -186,6 +186,13 @@ func (it *Interpreter) Ctx() *CallCtx { return it.ctx }
 // Run executes a parsed program in the global env. fileDir is the directory
 // used to resolve relative imports ("" = cwd).
 func (it *Interpreter) Run(prog []Stmt, fileDir string) (err error) {
+	// An in-language permissions manifest narrows (or, when no CLI
+	// sandbox was set, activates) the sandbox for this run.
+	if man := manifestSandboxConfig(prog, ""); man != nil {
+		it.ctx.Sandbox = intersectSandbox(it.ctx.Sandbox, man)
+		it.ctx.sandboxSt = nil
+		it.ctx.initSandbox()
+	}
 	// register const functions for compile-time length evaluation
 	it.constFns = map[string]*FnDecl{}
 	for _, st := range prog {
@@ -501,6 +508,8 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 		return nil
 	case *LinkDirectiveStmt:
 		return nil
+	case *PermissionsStmt:
+		return nil // manifest: applied by Run via manifestSandboxConfig
 	case *ReturnStmt:
 		if ce, ok := d.Value.(*CallExpr); ok && ce.DynWant() == nil {
 			if p, prepared := it.prepareCall(ce, env); prepared {

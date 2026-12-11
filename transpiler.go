@@ -189,6 +189,9 @@ func transpileProgram(prog []Stmt, file string, testNames []string, sb *SandboxC
 		if !sb.AllowWrite {
 			sbCall += "\tpSandboxNoWrite = true\n"
 		}
+		if sb.OutputLimitBytes > 0 {
+			sbCall += fmt.Sprintf("\tpSandboxOutputLimit = %d\n", sb.OutputLimitBytes)
+		}
 	}
 	// main()
 	if testNames == nil {

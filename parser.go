@@ -5,6 +5,7 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -153,16 +154,108 @@ func (p *Parser) fail(tok Token, format string, args ...interface{}) {
 
 func (p *Parser) parseProgram() []Stmt {
 	var stmts []Stmt
+	first := true
 	for !p.at(T_EOF) && !p.at(T_RBRACE) {
 		if p.match(T_SEMI) {
 			continue
 		}
-		s := p.parseStatement()
-		if s != nil {
-			stmts = append(stmts, s)
+		// The permissions{} manifest is only recognized as the very
+		// first statement of a file; elsewhere parseStatement rejects it.
+		if first && p.at(T_IDENT) && p.peek().Lit == "permissions" && p.peekAt(1).Kind == T_LBRACE {
+			stmts = append(stmts, p.parsePermissions())
+		} else {
+			s := p.parseStatement()
+			if s != nil {
+				stmts = append(stmts, s)
+			}
 		}
+		first = false
 	}
 	return stmts
+}
+
+// parsePermissions parses a top-of-file capability manifest:
+//
+//	permissions {
+//	    fs.read("./data"); fs.write("./output");
+//	    network.none; subprocess.none; ffi.none;
+//	}
+//
+// All validation failures are positioned parse errors prefixed
+// "permissions:" (VANTA092 in --json output; see diag.go). Paths must
+// be plain string literals, relative, forward-slash, and free of ".."
+// elements (validatePermissionPath).
+func (p *Parser) parsePermissions() Stmt {
+	kw := p.next() // permissions
+	p.expect(T_LBRACE, "'{' after 'permissions'")
+	st := &PermissionsStmt{}
+	st.Pos = kw.Span
+	seenScalar := map[string]bool{}
+	for !p.at(T_RBRACE) && !p.at(T_EOF) {
+		if p.match(T_SEMI) {
+			continue
+		}
+		nameTok := p.expect(T_IDENT, "permissions directive (fs.read, fs.write, network, subprocess, or ffi)")
+		name := nameTok.Lit
+		if p.match(T_DOT) {
+			if p.at(T_NONE) {
+				p.next()
+				name += ".none"
+			} else {
+				second := p.expect(T_IDENT, "directive name after '.' in permissions block")
+				name += "." + second.Lit
+			}
+		}
+		switch {
+		case name == "fs.read" || name == "fs.write":
+			p.expect(T_LPAREN, "'(' after '"+name+"'")
+			var paths []string
+			if p.at(T_RPAREN) {
+				p.fail(nameTok, "permissions: %s requires at least one path string", name)
+			}
+			for {
+				strTok := p.expect(T_STRING, "path string in '"+name+"' directive")
+				if strTok.HasInterp {
+					p.fail(strTok, "permissions: %s path must be a plain string literal, not an interpolated string", name)
+				}
+				if msg := validatePermissionPath(name, strTok.Lit); msg != "" {
+					p.fail(strTok, "%s", msg)
+				}
+				paths = append(paths, filepath.Clean(strTok.Lit))
+				if !p.match(T_COMMA) {
+					break
+				}
+				if p.at(T_RPAREN) {
+					break
+				}
+			}
+			p.expect(T_RPAREN, "')'")
+			st.Directives = append(st.Directives, PermissionDirective{Capability: name, Mode: "paths", Paths: paths, Pos: nameTok.Span})
+		case name == "network.none" || name == "network.all" ||
+			name == "subprocess.none" || name == "subprocess.all" ||
+			name == "ffi.none" || name == "ffi.all":
+			capName, mode := name[:strings.IndexByte(name, '.')], name[strings.IndexByte(name, '.')+1:]
+			if seenScalar[capName] {
+				p.fail(nameTok, "permissions: duplicate directive %q (declare %s once, as %s.none or %s.all)", name, capName, capName, capName)
+			}
+			seenScalar[capName] = true
+			st.Directives = append(st.Directives, PermissionDirective{Capability: capName, Mode: mode, Pos: nameTok.Span})
+		case name == "network" || name == "subprocess" || name == "ffi":
+			p.fail(nameTok, "permissions: %s expects '.none' or '.all', found %q", name, name)
+		case strings.HasPrefix(name, "network.") || strings.HasPrefix(name, "subprocess.") || strings.HasPrefix(name, "ffi."):
+			capName := name[:strings.IndexByte(name, '.')]
+			suffix := name[strings.IndexByte(name, '.')+1:]
+			p.fail(nameTok, "permissions: %s expects 'none' or 'all', got %q", capName, suffix)
+		case strings.HasPrefix(name, "fs."):
+			p.fail(nameTok, "permissions: unknown directive %q (expected fs.read or fs.write)", name)
+		default:
+			p.fail(nameTok, "permissions: unknown directive %q (expected fs.read, fs.write, network, subprocess, or ffi)", name)
+		}
+		p.match(T_SEMI)
+	}
+	p.expect(T_RBRACE, "'}' to close permissions block")
+	p.match(T_SEMI)
+	return st
 }
 
 func (p *Parser) parseBlock() []Stmt {
@@ -214,6 +307,12 @@ func (p *Parser) parseStatement() Stmt {
 	case T_AT:
 		return p.parseAttribute()
 	case T_IDENT:
+		// `permissions { ... }` is only valid as the first statement of
+		// a file (see parseProgram); anywhere else it is rejected here
+		// rather than parsed as a variable reference.
+		if t.Lit == "permissions" && p.peekAt(1).Kind == T_LBRACE {
+			p.fail(t, "permissions block must be the first statement in the file")
+		}
 		// contextual `memo fn ...` or `memo(lru=N) fn ...`
 		if t.Lit == "memo" {
 			if p.peekAt(1).Kind == T_FN && p.peekAt(2).Kind == T_IDENT {

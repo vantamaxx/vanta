@@ -894,6 +894,9 @@ func CompileProgram(prog []Stmt, file, dir string) (result *Program, err error) 
 		moduleCache:  map[string]int{},
 		mutGlobals:   map[int]bool{},
 		defGlobals:   map[int]int{},
+		// The entry file's permissions manifest (nil when absent);
+		// intersected with any CLI/build-time sandbox at run time.
+		Sandbox: manifestSandboxConfig(prog, file),
 	}
 	scanProgramFlags(p, prog)
 	p.builtinNames = map[string]bool{"args": true}
@@ -1238,6 +1241,8 @@ func (c *Compiler) compileStmt(st Stmt) {
 		c.compileImport(d, span)
 	case *LinkDirectiveStmt:
 		// C linking directive handled by --opt build
+	case *PermissionsStmt:
+		// capability manifest: recorded in Program.Sandbox by CompileProgram
 	case *ReturnStmt:
 		if c.fnType == fnScript {
 			c.fail(span, "'return' outside a function")

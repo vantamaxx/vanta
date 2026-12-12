@@ -126,6 +126,32 @@ The package tests drive the real `vanta mcp` server and the
 `examples/echo_server.vt` fixture over subprocesses when a `vanta`
 binary is reachable (`$VANTA_BIN`, `./vanta`, or PATH).
 
+## python
+
+Bidirectional Python interoperability over a long-lived `python3`
+subprocess: `python_worker.py` (shipped beside `python.vt`) speaks
+one-JSON-object-per-line on loopback TCP, and the package lazily
+spawns it in the background, reads its ephemeral port from a port
+file, and holds one connection for the session — the transport the
+`mcp` package's batch spooling cannot offer, because stdlib `proc`
+has no interactive pipe. `python.call(module, func, args)` imports
+and calls, `python.eval(expr, vars)` evaluates with session globals
+plus `vars` as locals, and `python.exec(code)` runs statements whose
+definitions persist across requests until `python.shutdown()` (the
+next request respawns a fresh worker). Values cross as JSON
+(none/bool/int/float/string/list/map; NumPy results via `.tolist()`),
+and a Python exception throws `python: <Type>: <message>` while the
+worker keeps serving. The worker is located via
+`$VANTA_PYTHON_WORKER`, else by walking up from the working directory
+for `packages/python/`, `vendor/python/` or `./python_worker.py`
+(there is no `__file__` to be relative to). It is a subprocess, not
+libpython embedding — no Vanta callbacks into Python yet — and it
+executes arbitrary Python by design: spawning/connecting sit behind
+the proc/net sandbox gates (`--allow-proc`/`--allow-net`), but the
+worker itself is unconfined, so only trusted code should cross.
+`examples/python-bridge.vt` demos it; the opposite direction
+(Python calling Vanta) is `docs/python-interop.md`.
+
 ## agent
 
 A pure task-graph runner: tasks with named dependencies, deterministic

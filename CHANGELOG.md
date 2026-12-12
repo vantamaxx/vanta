@@ -14,6 +14,14 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Go package split. No behavior change.
 
 ### Added
+- **`python` package: Vanta calling Python (Roadmap §08).** A long-lived
+  `python3` subprocess (`packages/python/python_worker.py`) speaks
+  JSON-lines over loopback TCP (stdio for batch use); `python.call`,
+  `python.eval` and `python.exec` share session globals, values cross
+  as JSON (NumPy via `.tolist()`), and Python exceptions throw
+  `python: <Type>: <message>`. Spawn/connect sit behind the proc/net
+  sandbox gates; no Vanta callbacks into Python yet. See
+  `packages/python/README.md` and `examples/python-bridge.vt`.
 - **Machine-readable compiler interaction (`--json`).** `vanta check`,
   `vanta build`, `vanta test`, and `vanta run` accept `--json` and emit one
   versioned `vanta-diagnostics/1` document on stderr (program stdout is

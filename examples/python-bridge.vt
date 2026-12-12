@@ -1,0 +1,24 @@
+// python-bridge.vt — Vanta calling Python over the `python` package.
+// Run: vanta run examples/python-bridge.vt   (from the repo root; needs python3)
+//
+// In the repo the package is imported by path; in your own project run
+// `vanta get python` once and write `import "python"` instead. The
+// worker (packages/python/python_worker.py) is located relative to
+// the working directory or via $VANTA_PYTHON_WORKER.
+import "../packages/python/python.vt" as python
+print("eval:", python.eval("21 * 2", {}))
+print("call math.sqrt:", python.call("math", "sqrt", [16.0]))
+print("call builtins.len:", python.call("builtins", "len", [[1, 2, 3]]))
+python.exec("counter = 41")
+print("after exec:", python.eval("counter + 1", {}))
+print("vars:", python.eval("x * y", {"x": 6, "y": 7}))
+try {
+    python.eval("1 / 0", {})
+}
+catch e {
+    print("caught:", e)
+}
+python.shutdown()
+print("after respawn:", python.eval("6 * 7", {}))
+python.close()
+print("done")

@@ -117,6 +117,15 @@
         }
       }
     },
+    "python": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/python"
+        }
+      }
+    },
     "router": {
       "latest": "0.1.0",
       "versions": {

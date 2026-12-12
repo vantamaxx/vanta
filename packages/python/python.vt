@@ -1,0 +1,355 @@
+// python: bidirectional Python interoperability from Vanta, over a
+// long-lived python3 subprocess speaking JSON-lines on loopback TCP.
+//
+//   import "python"
+//
+//   print(python.eval("21 * 2", {}))                    // 42
+//   print(python.call("math", "sqrt", [16.0]))          // 4
+//   python.exec("counter = 41")                         // session state...
+//   print(python.eval("counter + 1", {}))               // 42 (persists)
+//   python.shutdown()                                   // next call respawns
+//
+// Architecture: the first request lazily spawns
+// `python3 python_worker.py --port-file <tmp>` in the background (via
+// proc.run_shell with stdio redirected to /dev/null), reads the
+// ephemeral loopback port from the port file, and keeps one TCP
+// connection open for the session. Requests are one JSON object per
+// line ({"op": ..., "id": N}); replies echo the id. The worker keeps
+// one globals dict per process, so state set with `exec` persists
+// across later `eval`/`exec`/`call` requests until `shutdown()`.
+// This is a subprocess bridge, not libpython embedding: see README.md
+// for the protocol, value conversion, transports and limits.
+//
+// Worker location (python_worker.py), first match wins:
+//   1. $VANTA_PYTHON_WORKER (explicit override; must exist)
+//   2. walking up from the working directory: packages/python/,
+//      vendor/python/ (the `vanta get python` layout), then ./
+// Vanta has no __file__, so resolution is cwd-based; running from the
+// repo root (or any subdirectory of it, or of a vendoring project)
+// finds the worker. `python.find_worker()` reports the choice.
+//
+// Sandbox: spawning goes through stdlib proc and connecting through
+// stdlib net, so under `vanta run --sandbox` the session needs
+// --allow-proc and --allow-net; without them the first request throws
+// the sandbox denial (wrapped with context). The worker itself runs
+// arbitrary Python with this user's privileges by design: only ever
+// feed it trusted code, and run under an OS sandbox/container when
+// the Python side is not fully trusted.
+import "crypto"
+import "io"
+import "json"
+import "net"
+import "os"
+import "proc"
+import "time"
+// ------------------------------------------------------------ session state
+// One implicit long-lived session per process. `_conn` holds the TCP
+// conn (an opaque stdlib value, hence `any`); none means "not started".
+let mut _conn: any = none
+let mut _next_id = 1
+let mut _port_file = ""
+/// True when a worker session is currently started.
+fn running() -> bool {
+    return _conn != none
+}
+/// True when a `python3` interpreter answers on PATH.
+fn available() -> bool {
+    let mut ok = false
+    try {
+        let r = proc.run(["python3", "--version"])
+        let st = r["status"] ?? -1
+        ok = type(st) == "int" && int(st) == 0
+    }
+    catch e {
+        ok = false
+    }
+    return ok
+}
+// ------------------------------------------------------------ worker location
+/// Worker path candidates under one directory, in priority order:
+/// the in-repo layout, the `vanta get` vendored layout, then a copy
+/// sitting in the directory itself.
+fn candidates_at(dir: string) -> list<string> {
+    return [os.join(dir, "packages/python/python_worker.py"), os.join(dir, "vendor/python/python_worker.py"), os.join(dir, "python_worker.py")]
+}
+/// Locates python_worker.py: $VANTA_PYTHON_WORKER first, else the
+/// first candidate found walking up from the working directory (up
+/// to 8 parents). Returns "" when nothing is found; spawn then throws
+/// naming the override variable.
+fn find_worker() -> string {
+    let env = os.getenv("VANTA_PYTHON_WORKER")
+    if env != "" {
+        return env
+    }
+    let mut dir = os.cwd()
+    let mut depth = 0
+    while depth < 8 {
+        for c in candidates_at(dir) {
+            if os.exists(c) {
+                return c
+            }
+        }
+        let parent = os.dirname(dir)
+        if parent == dir {
+            break
+        }
+        dir = parent
+        depth = depth + 1
+    }
+    return ""
+}
+fn try_remove(path: string) -> bool {
+    let mut removed = false
+    try {
+        removed = os.remove(path)
+    }
+    catch e {
+        removed = false
+    }
+    return removed
+}
+fn unique_suffix() -> string {
+    let hex = crypto.sha256_hex(crypto.random_bytes(8))
+    return hex[:12]
+}
+/// Single-quotes a string for POSIX sh.
+fn shell_quote(s: string) -> string {
+    let mut out = "'"
+    for c in s.chars() {
+        let ch = str(c)
+        if ch == "'" {
+            out += "'\\''"
+        } else {
+            out += ch
+        }
+    }
+    return out + "'"
+}
+// ------------------------------------------------------------ protocol builders
+/// The call request line: import module, traverse func (a dotted
+/// attribute path like "a.b.c" works), call with *args.
+fn build_call_request(id: int, module: string, func: string, args: list<any>) -> string {
+    return json.stringify({"op": "call", "id": id, "module": module, "func": func, "args": args})
+}
+/// The eval request line: evaluate expr with the session globals as
+/// globals and vars as locals.
+fn build_eval_request(id: int, expr: string, vars: map<string, any>) -> string {
+    return json.stringify({"op": "eval", "id": id, "expr": expr, "vars": vars})
+}
+/// The exec request line: execute code in the session globals
+/// (persisting); vars, when non-empty, are merged into the globals.
+fn build_exec_request(id: int, code: string, vars: map<string, any>) -> string {
+    return json.stringify({"op": "exec", "id": id, "code": code, "vars": vars})
+}
+/// The shutdown request line: reply ok, then the worker exits.
+fn build_shutdown_request(id: int) -> string {
+    return json.stringify({"op": "shutdown", "id": id})
+}
+/// Parses one response line into its envelope map. Throws on invalid
+/// JSON or a non-object response.
+fn parse_envelope(line: string) -> any {
+    let mut doc: any = none
+    try {
+        doc = json.parse(line)
+    }
+    catch e {
+        throw "python: invalid JSON response: " + str(e)
+    }
+    if type(doc) != "map" {
+        throw "python: response is not a JSON object"
+    }
+    return doc
+}
+/// The "result" of a parsed envelope. On a worker error this throws
+/// "python: <Type>: <message>" carried from the Python exception.
+fn result_of(resp: any) -> any {
+    if type(resp) != "map" {
+        throw "python: response is not a JSON object"
+    }
+    let ok = resp["ok"] ?? none
+    if ok == true {
+        return resp["result"] ?? none
+    }
+    let err = resp["error"] ?? none
+    if type(err) == "map" {
+        throw "python: " + str(err["type"] ?? "Error") + ": " + str(err["message"] ?? "unknown error")
+    }
+    throw "python: worker error: " + str(err)
+}
+/// Parses one response line and returns its result, throwing with
+/// the Python exception's type and message on a worker error. This
+/// is the pure (no subprocess) form of a request round trip.
+fn parse_response(line: string) -> any {
+    return result_of(parse_envelope(line))
+}
+// ------------------------------------------------------------ transport
+/// Drops the session without a shutdown request: closes the conn,
+/// removes the port file, clears state. The next request respawns.
+fn forget_session() -> void {
+    let c = _conn
+    _conn = none
+    let pf = _port_file
+    _port_file = ""
+    if c != none {
+        try {
+            c.close()
+        }
+        // already gone; cleanup continues below
+    }
+    if pf != "" {
+        try_remove(pf)
+    }
+}
+/// Starts the worker session if needed: spawns
+/// `python3 <worker> --port-file <tmp>` in the background, waits for
+/// the port file, and connects to 127.0.0.1 on the chosen port.
+/// Throws when the worker cannot be located, spawned (needs the
+/// proc sandbox gate), or reached (needs the net sandbox gate).
+fn ensure_started() -> void {
+    if _conn != none {
+        return
+    }
+    let worker = find_worker()
+    if worker == "" {
+        throw "python: python_worker.py not found (set VANTA_PYTHON_WORKER to its path; searched the working directory and its parents for packages/python/, vendor/python/ and ./python_worker.py)"
+    }
+    let env = os.getenv("VANTA_PYTHON_WORKER")
+    if env != "" && !os.exists(worker) {
+        throw "python: VANTA_PYTHON_WORKER=${worker} does not exist"
+    }
+    let port_file = "/tmp/vanta-python-" + unique_suffix() + ".port"
+    let cmd = shell_quote("python3") + " " + shell_quote(worker) + " --port-file " + shell_quote(port_file) + " </dev/null >/dev/null 2>/dev/null &"
+    // NOTE: no free-function calls inside the catch blocks: the
+    // native transpiler mis-emits control-flow checks there (see
+    // docs/packages-friction.md). Record, clean up, then throw.
+    let mut spawn_error = ""
+    let mut spawn_status = -1
+    try {
+        let r = proc.run_shell(cmd)
+        let st = r["status"] ?? -1
+        if type(st) == "int" {
+            spawn_status = int(st)
+        }
+    }
+    catch e {
+        spawn_error = str(e)
+    }
+    if spawn_error != "" {
+        throw "python: failed to spawn python3 worker (under --sandbox this needs --allow-proc): " + spawn_error
+    }
+    if spawn_status != 0 {
+        throw "python: worker spawn command exited ${spawn_status}"
+    }
+    let mut port = ""
+    let mut tries = 0
+    while port == "" && tries < 120 {
+        if os.exists(port_file) {
+            let mut text = ""
+            try {
+                text = io.read_file(port_file)
+            }
+            catch e {
+                text = ""
+            }
+            port = text.trim()
+        }
+        if port == "" {
+            time.sleep(0.05)
+        }
+        tries = tries + 1
+    }
+    if port == "" {
+        try_remove(port_file)
+        throw "python: worker did not start (no port file from ${worker} within 6s; is python3 working?)"
+    }
+    let mut conn: any = none
+    let mut dial_error = ""
+    try {
+        conn = net.dial("127.0.0.1:" + port)
+    }
+    catch e {
+        dial_error = str(e)
+    }
+    if dial_error != "" {
+        try_remove(port_file)
+        throw "python: failed to connect to worker on 127.0.0.1:${port} (under --sandbox this needs --allow-net): " + dial_error
+    }
+    _conn = conn
+    _port_file = port_file
+}
+/// Starts the worker session explicitly. Requests start it lazily,
+/// so this is only needed to fail early or to make setup obvious.
+fn start() -> void {
+    ensure_started()
+}
+/// Sends one request line on the session conn and returns the
+/// validated result. Throws on a worker error (via result_of), on a
+/// mismatched id, or when the worker has died (the session is then
+/// forgotten, so the next request respawns it).
+fn round_trip(line: string, id: int) -> any {
+    _conn.write(line + "\n")
+    let resp_line = _conn.read_line()
+    if resp_line == "" {
+        forget_session()
+        throw "python: worker closed the connection (no response to id ${id}); the next request will respawn it"
+    }
+    let env = parse_envelope(resp_line)
+    let rid = env["id"] ?? none
+    if type(rid) != "int" || int(rid) != id {
+        throw "python: protocol error: response id ${rid} does not match request id ${id}"
+    }
+    return result_of(env)
+}
+/// Calls python: import module, traverse func (dotted attribute
+/// paths allowed, e.g. "a.b.c"; module may be "builtins"), call with
+/// *args. Args and the result cross as JSON values (none/bool/int/
+/// float/string/list/map). A Python exception throws
+/// "python: <Type>: <message>".
+fn call(module: string, func: string, args: list<any>) -> any {
+    ensure_started()
+    let id = _next_id
+    _next_id = _next_id + 1
+    return round_trip(build_call_request(id, module, func, args), id)
+}
+/// Evaluates expr in the worker session: the session globals are
+/// the globals, vars are the locals. Returns the JSON value.
+fn eval(expr: string, vars: map<string, any>) -> any {
+    ensure_started()
+    let id = _next_id
+    _next_id = _next_id + 1
+    return round_trip(build_eval_request(id, expr, vars), id)
+}
+/// Executes code (statements) in the session globals; definitions
+/// persist for later eval/exec/call requests in this session.
+fn exec(code: string) -> void {
+    exec_with(code, {})
+}
+/// Executes code in the session globals, first merging vars into
+/// those globals. Definitions persist for the session.
+fn exec_with(code: string, vars: map<string, any>) -> void {
+    ensure_started()
+    let id = _next_id
+    _next_id = _next_id + 1
+    round_trip(build_exec_request(id, code, vars), id)
+}
+// ------------------------------------------------------------ shutdown
+/// Asks the worker to exit, closes the session and removes the port
+/// file. Idempotent; the next request starts a fresh worker (session
+/// state is lost). A worker that already died is silently dropped.
+fn shutdown() -> void {
+    if _conn == none {
+        return
+    }
+    let id = _next_id
+    _next_id = _next_id + 1
+    try {
+        _conn.write(build_shutdown_request(id) + "\n")
+        _conn.read_line()
+    }
+    // worker already gone; forget_session below still cleans up
+    forget_session()
+}
+/// Alias for shutdown().
+fn close() -> void {
+    shutdown()
+}

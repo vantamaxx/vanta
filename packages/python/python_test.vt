@@ -1,0 +1,209 @@
+import "python"
+import "json"
+import "os"
+import "proc"
+// Bridge tests drive a real python3 subprocess (python_worker.py over
+// loopback TCP) when one is reachable; without python3 (or without a
+// locatable worker) they pass trivially, like the mcp package tests
+// without a vanta binary. Pure protocol tests always assert.
+fn py_ready() -> bool {
+    return python.available() && python.find_worker() != ""
+}
+fn test_builders_and_parse_pure() {
+    let call = json.parse(python.build_call_request(9, "math", "sqrt", [16.0]))
+    assert_eq(call["op"], "call")
+    assert_eq(call["id"], 9)
+    assert_eq(call["module"], "math")
+    assert_eq(call["func"], "sqrt")
+    assert_eq(call["args"], [16.0])
+    let ev = json.parse(python.build_eval_request(3, "x + 1", {"x": 41}))
+    assert_eq(ev["op"], "eval")
+    assert_eq(ev["expr"], "x + 1")
+    assert_eq(ev["vars"], {"x": 41})
+    let ex = json.parse(python.build_exec_request(4, "counter = 41", {}))
+    assert_eq(ex["op"], "exec")
+    assert_eq(ex["code"], "counter = 41")
+    let sh = json.parse(python.build_shutdown_request(5))
+    assert_eq(sh["op"], "shutdown")
+    assert_eq(python.parse_response("{\"id\":1,\"ok\":true,\"result\":42}"), 42)
+    assert_eq(python.parse_response("{\"id\":1,\"ok\":true,\"result\":null}"), none)
+    let mut caught = ""
+    try {
+        python.parse_response("{\"id\":2,\"ok\":false,\"error\":{\"type\":\"ZeroDivisionError\",\"message\":\"division by zero\"}}")
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("ZeroDivisionError"))
+    assert(caught.contains("division by zero"))
+    let mut bad = ""
+    try {
+        python.parse_response("not json")
+    }
+    catch e {
+        bad = str(e)
+    }
+    assert(bad.contains("invalid JSON"))
+}
+fn test_worker_resolution_repo() {
+    // From the repo root the in-tree worker must be found (the
+    // documented cwd-relative resolution); elsewhere just skip.
+    if !os.exists("packages/python/python_worker.py") {
+        return
+    }
+    assert(python.find_worker().contains("python_worker.py"))
+}
+fn test_eval_arithmetic() {
+    if !py_ready() {
+        return
+    }
+    assert_eq(python.eval("21 * 2", {}), 42)
+    assert_eq(python.eval("x * 2", {"x": 21}), 42)
+    assert_eq(python.eval("2 ** 10", {}), 1024)
+}
+fn test_call_math_sqrt() {
+    if !py_ready() {
+        return
+    }
+    assert_eq(float(python.call("math", "sqrt", [16.0])), 4.0)
+    let r = float(python.call("math", "sqrt", [2.0]))
+    assert(abs(r - 1.4142135623730951) < 1e-12)
+    assert_eq(python.call("builtins", "len", [[1, 2, 3]]), 3)
+    assert_eq(python.call("builtins", "len", ["hello"]), 5)
+}
+fn test_exec_state_persists() {
+    if !py_ready() {
+        return
+    }
+    python.exec("bridge_counter = 41")
+    assert_eq(python.eval("bridge_counter + 1", {}), 42)
+    python.exec_with("bridge_total = x + y", {"x": 20, "y": 22})
+    assert_eq(python.eval("bridge_total", {}), 42)
+}
+fn test_value_round_trips() {
+    if !py_ready() {
+        return
+    }
+    assert_eq(python.eval("[1, 2.5, 'x', True, None]", {}), [1, 2.5, "x", true, none])
+    assert_eq(python.eval("{'a': 1, 'b': [2, 3]}", {}), {"a": 1, "b": [2, 3]})
+    assert_eq(python.eval("'ab' * 2", {}), "abab")
+    assert_eq(python.eval("xs + [3]", {"xs": [1, 2]}), [1, 2, 3])
+    assert_eq(python.call("builtins", "str", [42]), "42")
+}
+fn test_exception_propagates() {
+    if !py_ready() {
+        return
+    }
+    let mut caught = ""
+    try {
+        python.eval("1 / 0", {})
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("ZeroDivisionError"))
+    assert(caught.contains("division by zero"))
+    let mut caught2 = ""
+    try {
+        python.call("definitely_not_a_module_bridge_xyz", "f", [])
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("ModuleNotFoundError"))
+    // the worker survives Python exceptions and keeps serving
+    assert_eq(python.eval("1 + 1", {}), 2)
+}
+fn test_numpy_when_available() {
+    if !py_ready() {
+        return
+    }
+    let mut imported = true
+    try {
+        python.exec("import numpy as _bridge_np")
+    }
+    catch e {
+        imported = false
+    }
+    if !imported {
+        return // numpy not installed: skip-guard
+    }
+    assert_eq(python.eval("int(_bridge_np.sum(_bridge_np.array([1, 2, 3])))", {}), 6)
+    assert_eq(python.eval("_bridge_np.arange(4).tolist()", {}), [0, 1, 2, 3])
+    assert_eq(python.call("numpy", "sum", [[1, 2, 3]]), 6)
+}
+fn test_shutdown_and_respawn() {
+    if !py_ready() {
+        return
+    }
+    python.exec("bridge_counter = 41")
+    assert(python.running())
+    python.shutdown()
+    assert(!python.running())
+    python.shutdown() // idempotent: no session, no throw
+    let mut caught = ""
+    try {
+        python.eval("bridge_counter", {})
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("NameError"))
+    // the eval above respawned a fresh worker with clean globals
+    assert(python.running())
+    assert_eq(python.eval("21 * 2", {}), 42)
+}
+fn find_vanta_bin() -> string {
+    let mut candidates: list<string> = []
+    let env = os.getenv("VANTA_BIN")
+    if env != "" {
+        candidates.push(env)
+    }
+    candidates.push("./vanta")
+    candidates.push("vanta")
+    for c in candidates {
+        let mut ok = false
+        try {
+            let r = proc.run([c, "version"])
+            let st = r["status"] ?? -1
+            ok = type(st) == "int" && int(st) == 0
+        }
+        catch e {
+            ok = false
+        }
+        if ok {
+            return c
+        }
+    }
+    return ""
+}
+fn example_path() -> string {
+    // cwd may be the repo root or the package directory (or packages/)
+    if os.exists("examples/python-bridge.vt") {
+        return "examples/python-bridge.vt"
+    }
+    if os.exists("../../examples/python-bridge.vt") {
+        return "../../examples/python-bridge.vt"
+    }
+    if os.exists("../examples/python-bridge.vt") {
+        return "../examples/python-bridge.vt"
+    }
+    return ""
+}
+fn test_example_bridge() {
+    let bin = find_vanta_bin()
+    let path = example_path()
+    if bin == "" || path == "" {
+        return // no vanta binary or example reachable; bridge tests above still ran
+    }
+    let r = proc.run([bin, "run", path])
+    assert_eq(r["status"], 0)
+    let out = str(r["stdout"] ?? "")
+    assert(out.contains("eval: 42"))
+    assert(out.contains("call math.sqrt: 4"))
+    assert(out.contains("after exec: 42"))
+    assert(out.contains("caught:"))
+    assert(out.contains("ZeroDivisionError"))
+    assert(out.contains("after respawn: 42"))
+    assert(out.ends_with("done\n"))
+}

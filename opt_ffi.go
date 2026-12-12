@@ -84,7 +84,7 @@ func (g *optCodegen) classifyFFI(te *TypeExpr, vt *VType, isRet bool) *ffiSlot {
 		}
 		switch te.Name {
 		case "int":
-			s.kind, s.ctype, s.ityp = ffiInt, "int64_t", ffiIntType{"int64_t", 64, false}
+			s.kind, s.ctype, s.ityp = ffiInt, "int64_t", ffiIntType{Ctype: "int64_t", Bits: 64, Unsigned: false}
 			return s
 		case "float":
 			s.kind, s.ctype = ffiFloat, "double"

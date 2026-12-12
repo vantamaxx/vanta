@@ -371,7 +371,7 @@ func SandboxRlimitsC(sb *SandboxConfig) string {
 
 const NativeSandboxLimitsUnix = `//go:build !windows
 
-package compiler
+package main
 
 import "syscall"
 

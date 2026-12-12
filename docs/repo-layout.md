@@ -43,10 +43,11 @@ packages/            self-hosted std packages (cli, csv, router, ...)
 1. ✅ `compiler` package: `ast.go`, `lexer.go`, `parser.go`, `printer.go`
    (+ `VType` from `checker.go`); root keeps type-alias shims
    (`compiler_shim.go`). Verified by `go test ./compiler/` + full subsets.
-2. Checker + verifier into `compiler` — **blocked** on splitting
-   `value.go`'s pure data types from `CallCtx` runtime hooks (methods in
-   `builtins.go`/interpreter/VM). Attempted; see `compiler/README.md`.
-3. Interpreter/VM/bytecode into `compiler` (or sibling `runtime` package).
+2. ✅ Checker + verifier + runtime core (value/sandbox/permissions/
+   builtins/stdlib2/nethttp/interpreter/VM/bytecode/debugger) into
+   `compiler` — moved together since `CallCtx` methods and the
+   `IFunc`/`VMFunction`/`Chunk` definitions live across those files;
+   `bce.go` remains in main (reads opt/transpiler internals).
 4. Native + `--opt` codegen packages; driver (`main.go`, `build.go`,
    `diag.go`, `mcp.go`) into `src/vanta/` as `package main`.
 5. Stdlib runtime files into `library` package.

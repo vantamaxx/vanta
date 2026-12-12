@@ -23,7 +23,11 @@ import (
 // All of them pass on interp, VM and native; linalg also runs under --opt.
 // (packages/inference is documentation-only and intentionally unlisted;
 // packages/blas and packages/sqlite are not registered.)
-var officialPackages = []string{"agent", "autodiff", "cli", "csv", "eval", "fft", "linalg", "llm", "log", "mcp", "mltrain", "ndarray", "ode", "onnx", "optimize", "python", "router", "sandbox", "schema", "science", "tensor", "testkit", "vector"}
+<<<<<<< HEAD
+var officialPackages = []string{"agent", "autodiff", "cli", "csv", "eval", "fft", "linalg", "llm", "log", "mcp", "mltrain", "ndarray", "ode", "onnx", "optimize", "python", "router", "sandbox", "schema", "science", "symbolic", "tensor", "testkit", "vector"}
+=======
+var officialPackages = []string{"agent", "cli", "csv", "eval", "fft", "linalg", "llm", "log", "mcp", "mltrain", "ode", "onnx", "optimize", "plot", "router", "sandbox", "schema", "science", "tensor", "testkit", "vector"}
+>>>>>>> 79fa489 (plot package: multipanel SVG/PNG/HTML figures in pure Vanta (registered))
 
 var vantaTestSummary = regexp.MustCompile(`ok: (\d+) passed, (\d+) failed`)
 

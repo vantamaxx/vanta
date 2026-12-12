@@ -1,0 +1,1969 @@
+// plot: publication-quality figures from pure Vanta.
+//
+//	import "plot"
+//
+//	let mut f = plot.figure_grid(1200, 800, 1, 2)
+//	f = plot.with_title(f, "Treatment response")
+//	f = plot.set_panel(f, 0, "A. Growth curves", "time (h)", "OD600")
+//	f = plot.add_line(f, 0, [0.0, 1.0, 2.0], [0.1, 0.4, 0.9], "treated")
+//	f = plot.add_scatter(f, 0, [0.0, 1.0, 2.0], [0.12, 0.38, 0.95], "replicates")
+//	let svg = plot.svg(f)
+//
+// A Figure is a rows x cols grid of panels. Each panel holds any mix of
+// series: line, scatter, bar, histogram, box, quiver (vector field) and
+// 3-D surface (shaded faces plus wireframe, simple perspective). Builders
+// are copy-returning: they take a Figure and return a new one, so calls
+// chain or reassign (`f = plot.add_line(f, ...)`).
+//
+// Exports:
+//   svg(f)            deterministic SVG (primary, paper-ready)
+//   png(f)            PNG bytes as a string (lossless RGB; write with
+//                     io.write_file). No text is rasterised — see README.
+//   html(f)           standalone HTML: inline SVG + hover tooltips
+//   dashboard_html    HTML plus series-toggle checkboxes + SVG download
+//   animated_html     HTML stepping precomputed Figures via
+//                     requestAnimationFrame (frames are computed in Vanta)
+//
+// All user text (titles, labels, annotations, series names, descriptions)
+// is XML-escaped in SVG/HTML. LaTeX-flavoured labels such as "$x^2$" are
+// passed through literally (braces and `$` are shown as text); there is no
+// TeX typesetting — see README "Limits".
+//
+// Pure Vanta over stdlib only (math, io, raw); no other package imports.
+import "math"
+import "io"
+import "raw"
+// --------------------------------------------------------------- types
+/// One plotted series. Build with line/scatter/bar/hist/box/boxes/
+/// quiver/surface/wireframe, then optionally with_color.
+struct Series {
+    kind: string,
+    label: string,
+    color: string,
+    xs: list<float>,
+    ys: list<float>,
+    us: list<float>,
+    vs: list<float>,
+    bins: int,
+    groups: list<list<float>>,
+    cats: list<string>,
+    zs: list<float>,
+}
+/// A text annotation placed at data coordinates (clamped to the panel).
+struct Annotation {
+    x: float,
+    y: float,
+    text: string,
+}
+/// One panel of a figure grid.
+struct Panel {
+    title: string,
+    xlabel: string,
+    ylabel: string,
+    series: list<Series>,
+    annotations: list<Annotation>,
+    xmin: float,
+    xmax: float,
+    ymin: float,
+    ymax: float,
+    xlim_set: bool,
+    ylim_set: bool,
+    legend: bool,
+}
+/// A whole figure: `rows * cols` panels on a `width` x `height` canvas.
+struct Figure {
+    title: string,
+    desc: string,
+    width: int,
+    height: int,
+    rows: int,
+    cols: int,
+    panels: list<Panel>,
+}
+/// Box-plot statistics for one dataset (Tukey fences).
+struct BoxStats {
+    q1: float,
+    med: float,
+    q3: float,
+    whisk_lo: float,
+    whisk_hi: float,
+    outliers: list<float>,
+    minv: float,
+    maxv: float,
+}
+// ------------------------------------------------------------- helpers
+fn fabs(x: float) -> float {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+fn fmin(a: float, b: float) -> float {
+    if a < b {
+        return a
+    }
+    return b
+}
+fn fmax(a: float, b: float) -> float {
+    if a > b {
+        return a
+    }
+    return b
+}
+fn finite(x: float) -> bool {
+    return x > -1e+308 && x < 1e+308
+}
+/// Fixed-decimal formatting. Falls back to str() for huge magnitudes so
+/// formatting never overflows checked int conversion.
+fn fmt_num(x: float, dec: int) -> string {
+    if !finite(x) {
+        return str(x)
+    }
+    let ax = fabs(x)
+    if ax > 1e+12 {
+        return str(x)
+    }
+    let mut factor = 1
+    for _i in 0..dec {
+        factor = factor * 10
+    }
+    let scaled = math.round(ax * float(factor))
+    let ip = scaled / factor
+    let fp = scaled % factor
+    let mut frac = str(fp)
+    while len(frac) < dec {
+        frac = "0" + frac
+    }
+    let mut s = str(ip)
+    if dec > 0 {
+        s = s + "." + frac
+    }
+    if x < 0.0 && scaled > 0 {
+        s = "-" + s
+    }
+    return s
+}
+fn fmt2(x: float) -> string {
+    return fmt_num(x, 2)
+}
+/// Tick label: fixed decimals for the step size, trailing zeros trimmed.
+fn fmt_tick(x: float, step: float) -> string {
+    if !finite(x) || !finite(step) || fabs(x) > 1e+12 {
+        return str(x)
+    }
+    let mut dec = 4
+    let a = fabs(step)
+    if a >= 1.0 {
+        dec = 0
+    } else if a >= 0.1 {
+        dec = 1
+    } else if a >= 0.01 {
+        dec = 2
+    } else if a >= 0.001 {
+        dec = 3
+    }
+    let mut s = fmt_num(x, dec)
+    if s.contains(".") {
+        while s.ends_with("0") {
+            s = s[0:len(s) - 1]
+        }
+        if s.ends_with(".") {
+            s = s[0:len(s) - 1]
+        }
+    }
+    if s == "-0" {
+        s = "0"
+    }
+    return s
+}
+/// XML/HTML escaping for all user text.
+fn xml_escape(s: string) -> string {
+    let mut out = ""
+    for c in s.chars() {
+        if c == "&" {
+            out += "&amp;"
+        } else if c == "<" {
+            out += "&lt;"
+        } else if c == ">" {
+            out += "&gt;"
+        } else if c == "\"" {
+            out += "&quot;"
+        } else if c == "'" {
+            out += "&apos;"
+        } else {
+            out += c
+        }
+    }
+    return out
+}
+/// Colourblind-safe (Okabe-Ito) default palette.
+fn palette() -> list<string> {
+    return ["#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#D55E00", "#CC79A7"]
+}
+fn series_color(s: Series, idx: int) -> string {
+    if s.color != "" {
+        return s.color
+    }
+    let p = palette()
+    let n = len(p)
+    return p[(idx % n + n) % n]
+}
+fn hex_val(c: string) -> int {
+    if c == "0" {
+        return 0
+    }
+    if c == "1" {
+        return 1
+    }
+    if c == "2" {
+        return 2
+    }
+    if c == "3" {
+        return 3
+    }
+    if c == "4" {
+        return 4
+    }
+    if c == "5" {
+        return 5
+    }
+    if c == "6" {
+        return 6
+    }
+    if c == "7" {
+        return 7
+    }
+    if c == "8" {
+        return 8
+    }
+    if c == "9" {
+        return 9
+    }
+    if c == "a" || c == "A" {
+        return 10
+    }
+    if c == "b" || c == "B" {
+        return 11
+    }
+    if c == "c" || c == "C" {
+        return 12
+    }
+    if c == "d" || c == "D" {
+        return 13
+    }
+    if c == "e" || c == "E" {
+        return 14
+    }
+    if c == "f" || c == "F" {
+        return 15
+    }
+    return 0
+}
+/// "#RRGGBB" -> [r, g, b]; anything else -> black.
+fn hex_rgb(color: string) -> list<int> {
+    if len(color) != 7 || !color.starts_with("#") {
+        return [0, 0, 0]
+    }
+    let cs = color.chars()
+    let r = hex_val(cs[1]) * 16 + hex_val(cs[2])
+    let g = hex_val(cs[3]) * 16 + hex_val(cs[4])
+    let b = hex_val(cs[5]) * 16 + hex_val(cs[6])
+    return [r, g, b]
+}
+fn hex2(v: int) -> string {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+    let mut vv = v
+    if vv < 0 {
+        vv = 0
+    }
+    if vv > 255 {
+        vv = 255
+    }
+    return digits[vv / 16] + digits[vv % 16]
+}
+fn rgb_hex(r: int, g: int, b: int) -> string {
+    return "#" + hex2(r) + hex2(g) + hex2(b)
+}
+fn mix_white(v: int, t: float) -> int {
+    return int(float(v) + (255.0 - float(v)) * t)
+}
+/// Blend a base hex colour toward white by `t` (0 = base, 1 = white).
+fn shade_color(base: string, t: float) -> string {
+    let mut tt = t
+    if tt < 0.0 {
+        tt = 0.0
+    }
+    if tt > 1.0 {
+        tt = 1.0
+    }
+    let c = hex_rgb(base)
+    return rgb_hex(mix_white(c[0], tt), mix_white(c[1], tt), mix_white(c[2], tt))
+}
+fn finite_vals(vals: list<float>) -> list<float> {
+    let mut out: list<float> = []
+    for v in vals {
+        if finite(v) {
+            out.push(v)
+        }
+    }
+    return out
+}
+fn vmin(vals: list<float>) -> float {
+    let mut m = 0.0
+    let mut first = true
+    for v in vals {
+        if finite(v) {
+            if first || v < m {
+                m = v
+            }
+            first = false
+        }
+    }
+    return m
+}
+fn vmax(vals: list<float>) -> float {
+    let mut m = 0.0
+    let mut first = true
+    for v in vals {
+        if finite(v) {
+            if first || v > m {
+                m = v
+            }
+            first = false
+        }
+    }
+    return m
+}
+// -------------------------------------------------------------- ranges
+/// Nice tick step (1/2/5 x 10^k) for a span; 0.25 for degenerate spans.
+fn nice_step(span: float) -> float {
+    if !finite(span) || !(span > 0.0) {
+        return 0.25
+    }
+    let raw = span / 4.0
+    let mag_exp = math.floor(math.log10(raw))
+    if mag_exp < -300 || mag_exp > 300 {
+        return raw
+    }
+    let mag = 10.0 ** float(mag_exp)
+    let norm = raw / mag
+    let mut mult = 10.0
+    if norm < 1.5 {
+        mult = 1.0
+    } else if norm < 3.5 {
+        mult = 2.0
+    } else if norm < 7.5 {
+        mult = 5.0
+    }
+    return mag * mult
+}
+/// [lo, hi, any01]: extend a running range with finite values.
+fn acc_range(lohi: list<float>, vals: list<float>) -> list<float> {
+    let mut lo = lohi[0]
+    let mut hi = lohi[1]
+    let mut have = lohi[2] > 0.5
+    for v in vals {
+        if finite(v) {
+            if !have {
+                lo = v
+                hi = v
+                have = true
+            } else if v < lo {
+                lo = v
+            } else if v > hi {
+                hi = v
+            }
+        }
+    }
+    let mut a01 = 0.0
+    if have {
+        a01 = 1.0
+    }
+    return [lo, hi, a01]
+}
+/// Auto axis range for a dataset: 5% padding, constant and empty inputs
+/// expanded, then snapped outward to nice tick bounds.
+/// Returns [lo, hi, step].
+fn auto_range(vals: list<float>) -> list<float> {
+    return finalize_range(acc_range([0.0, 0.0, 0.0], vals), false)
+}
+/// [lo, hi, step] for a raw accumulated range [lo, hi, any01].
+/// `include_zero` forces the axis to span 0 (bars, histograms).
+fn finalize_range(lohi: list<float>, include_zero: bool) -> list<float> {
+    let mut lo = lohi[0]
+    let mut hi = lohi[1]
+    let have = lohi[2] > 0.5
+    if !have {
+        return [0.0, 1.0, 0.25]
+    }
+    if include_zero {
+        if lo > 0.0 {
+            lo = 0.0
+        }
+        if hi < 0.0 {
+            hi = 0.0
+        }
+    }
+    if lo == hi {
+        let mut d = fabs(lo) * 0.1
+        if d < 0.5 {
+            d = 0.5
+        }
+        lo = lo - d
+        hi = hi + d
+    }
+    let span = hi - lo
+    let pad = span * 0.05
+    lo = lo - pad
+    hi = hi + pad
+    if include_zero {
+        if lo > 0.0 {
+            lo = 0.0
+        }
+        if hi < 0.0 {
+            hi = 0.0
+        }
+    }
+    let step = nice_step(hi - lo)
+    if finite(step) && step > 0.0 {
+        let qlo = lo / step
+        let qhi = hi / step
+        if fabs(qlo) < 1e+15 && fabs(qhi) < 1e+15 {
+            lo = float(math.floor(qlo)) * step
+            hi = float(math.ceil(qhi)) * step
+        }
+    }
+    if include_zero {
+        // keep the zero baseline exact after snapping (no negative axis
+        // for all-positive bars/histograms, and vice versa)
+        if lohi[0] >= 0.0 && lo < 0.0 {
+            lo = 0.0
+        }
+        if lohi[1] <= 0.0 && hi > 0.0 {
+            hi = 0.0
+        }
+    }
+    if lo == hi {
+        hi = lo + step
+    }
+    return [lo, hi, step]
+}
+/// Tick positions for a finalized range [lo, hi, step].
+fn tick_values(r: list<float>) -> list<float> {
+    let mut out: list<float> = []
+    let lo = r[0]
+    let hi = r[1]
+    let step = r[2]
+    if !(step > 0.0) || !finite(step) {
+        out.push(lo)
+        return out
+    }
+    let mut i = 0
+    while i < 40 {
+        let v = lo + float(i) * step
+        if v > hi + step * 0.01 && i > 0 {
+            break
+        }
+        out.push(v)
+        i += 1
+    }
+    if len(out) == 0 {
+        out.push(lo)
+    }
+    return out
+}
+// ------------------------------------------------------------ statistics
+/// Histogram bin counts for `data` (`bins` bins over [min, max]).
+/// Empty data yields zero counts; constant data lands in the middle bin.
+fn hist_counts(data: list<float>, bins: int) -> list<int> {
+    let nb = if bins < 1 {
+        1
+    } else {
+        bins
+    }
+    let mut counts: list<int> = []
+    for _i in 0..nb {
+        counts.push(0)
+    }
+    let vals = finite_vals(data)
+    if len(vals) == 0 {
+        return counts
+    }
+    let lo = vmin(vals)
+    let hi = vmax(vals)
+    let mut width = (hi - lo) / float(nb)
+    let mut base = lo
+    if width == 0.0 {
+        width = 1.0
+        base = lo - float(nb) / 2.0
+    }
+    for v in vals {
+        let mut idx = int((v - base) / width)
+        if idx < 0 {
+            idx = 0
+        }
+        if idx >= nb {
+            idx = nb - 1
+        }
+        counts[idx] = counts[idx] + 1
+    }
+    return counts
+}
+/// [min, q1, median, q3, max] with linear-interpolation percentiles.
+/// Empty input yields five zeros.
+fn quartiles(data: list<float>) -> list<float> {
+    let mut xs = finite_vals(data)
+    if len(xs) == 0 {
+        return [0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+    xs = xs.sorted()
+    return [xs[0], pct(xs, 0.25), pct(xs, 0.5), pct(xs, 0.75), xs[len(xs) - 1]]
+}
+fn pct(sorted_xs: list<float>, p: float) -> float {
+    let n = len(sorted_xs)
+    if n == 0 {
+        return 0.0
+    }
+    if n == 1 {
+        return sorted_xs[0]
+    }
+    let pos = p * float(n - 1)
+    let lo = int(math.floor(pos))
+    let hi = lo + 1
+    if hi >= n {
+        return sorted_xs[n - 1]
+    }
+    let frac = pos - float(lo)
+    return sorted_xs[lo] + frac * (sorted_xs[hi] - sorted_xs[lo])
+}
+/// Full box-plot statistics: quartiles, Tukey whiskers (1.5 * IQR
+/// fences), and the points beyond the fences as outliers.
+fn box_stats(data: list<float>) -> BoxStats {
+    let q = quartiles(data)
+    let iqr = q[3] - q[1]
+    let flo = q[1] - 1.5 * iqr
+    let fhi = q[3] + 1.5 * iqr
+    let mut whisk_lo = q[4]
+    let mut whisk_hi = q[0]
+    let mut outliers: list<float> = []
+    let mut seen_lo = false
+    let mut seen_hi = false
+    for v in finite_vals(data) {
+        if v < flo || v > fhi {
+            outliers.push(v)
+        } else {
+            if !seen_lo || v < whisk_lo {
+                whisk_lo = v
+                seen_lo = true
+            }
+            if !seen_hi || v > whisk_hi {
+                whisk_hi = v
+                seen_hi = true
+            }
+        }
+    }
+    if len(finite_vals(data)) == 0 {
+        whisk_lo = 0.0
+        whisk_hi = 0.0
+    }
+    return BoxStats(q1: q[1], med: q[2], q3: q[3], whisk_lo: whisk_lo, whisk_hi: whisk_hi, outliers: outliers, minv: q[0], maxv: q[4])
+}
+// ------------------------------------------------------------ constructors
+fn empty_panel() -> Panel {
+    return Panel(title: "", xlabel: "", ylabel: "", series: [], annotations: [], xmin: 0.0, xmax: 0.0, ymin: 0.0, ymax: 0.0, xlim_set: false, ylim_set: false, legend: true)
+}
+/// A figure with a single panel on a `width` x `height` canvas.
+fn figure(width: int, height: int) -> Figure {
+    return figure_grid(width, height, 1, 1)
+}
+/// A figure with a `rows` x `cols` panel grid. Sizes below 1 are clamped.
+fn figure_grid(width: int, height: int, rows: int, cols: int) -> Figure
+    requires width >= 50
+    requires height >= 50
+{
+    let mut r = rows
+    let mut c = cols
+    if r < 1 {
+        r = 1
+    }
+    if c < 1 {
+        c = 1
+    }
+    let mut panels: list<Panel> = []
+    for _i in 0..r * c {
+        panels.push(empty_panel())
+    }
+    return Figure(title: "", desc: "", width: width, height: height, rows: r, cols: c, panels: panels)
+}
+/// A copy of `f` with a main title.
+fn with_title(f: Figure, title: string) -> Figure {
+    let mut g = copy(f)
+    g.title = title
+    return g
+}
+/// A copy of `f` with a text alternative (SVG <desc>). When empty, a
+/// summary is generated from panel/series labels and data ranges.
+fn with_desc(f: Figure, desc: string) -> Figure {
+    let mut g = copy(f)
+    g.desc = desc
+    return g
+}
+fn check_panel(f: Figure, idx: int) -> void
+    requires idx >= 0 && idx < len(f.panels)
+{
+}
+fn with_panel(f: Figure, idx: int, p: Panel) -> Figure {
+    let mut g = copy(f)
+    g.panels[idx] = p
+    return g
+}
+fn rebuild_panel(p: Panel, series: list<Series>, annotations: list<Annotation>) -> Panel {
+    return Panel(title: p.title, xlabel: p.xlabel, ylabel: p.ylabel, series: series, annotations: annotations, xmin: p.xmin, xmax: p.xmax, ymin: p.ymin, ymax: p.ymax, xlim_set: p.xlim_set, ylim_set: p.ylim_set, legend: p.legend)
+}
+/// Sets a panel's title and axis labels.
+fn set_panel(f: Figure, idx: int, title: string, xlabel: string, ylabel: string) -> Figure {
+    check_panel(f, idx)
+    let p = f.panels[idx]
+    let np = rebuild_panel(Panel(title: title, xlabel: xlabel, ylabel: ylabel, series: p.series, annotations: p.annotations, xmin: p.xmin, xmax: p.xmax, ymin: p.ymin, ymax: p.ymax, xlim_set: p.xlim_set, ylim_set: p.ylim_set, legend: p.legend), p.series, p.annotations)
+    return with_panel(f, idx, np)
+}
+/// Fixes a panel's x-axis limits.
+fn set_xlim(f: Figure, idx: int, lo: float, hi: float) -> Figure
+    requires finite(lo) && finite(hi) && hi > lo
+{
+    check_panel(f, idx)
+    let p = f.panels[idx]
+    let np = Panel(title: p.title, xlabel: p.xlabel, ylabel: p.ylabel, series: p.series, annotations: p.annotations, xmin: lo, xmax: hi, ymin: p.ymin, ymax: p.ymax, xlim_set: true, ylim_set: p.ylim_set, legend: p.legend)
+    return with_panel(f, idx, np)
+}
+/// Fixes a panel's y-axis limits.
+fn set_ylim(f: Figure, idx: int, lo: float, hi: float) -> Figure
+    requires finite(lo) && finite(hi) && hi > lo
+{
+    check_panel(f, idx)
+    let p = f.panels[idx]
+    let np = Panel(title: p.title, xlabel: p.xlabel, ylabel: p.ylabel, series: p.series, annotations: p.annotations, xmin: p.xmin, xmax: p.xmax, ymin: lo, ymax: hi, xlim_set: p.xlim_set, ylim_set: true, legend: p.legend)
+    return with_panel(f, idx, np)
+}
+/// Shows or hides a panel's legend.
+fn set_legend(f: Figure, idx: int, show: bool) -> Figure {
+    check_panel(f, idx)
+    let p = f.panels[idx]
+    let np = Panel(title: p.title, xlabel: p.xlabel, ylabel: p.ylabel, series: p.series, annotations: p.annotations, xmin: p.xmin, xmax: p.xmax, ymin: p.ymin, ymax: p.ymax, xlim_set: p.xlim_set, ylim_set: p.ylim_set, legend: show)
+    return with_panel(f, idx, np)
+}
+/// Adds a text annotation at data coordinates (clamped inside the panel).
+fn annotate(f: Figure, idx: int, x: float, y: float, text: string) -> Figure {
+    check_panel(f, idx)
+    let p = f.panels[idx]
+    let mut anns = copy(p.annotations)
+    anns.push(Annotation(x: x, y: y, text: text))
+    let np = rebuild_panel(p, p.series, anns)
+    return with_panel(f, idx, np)
+}
+// ------------------------------------------------------------- series
+fn mk_series(kind: string, label: string, xs: list<float>, ys: list<float>) -> Series {
+    return Series(kind: kind, label: label, color: "", xs: xs, ys: ys, us: [], vs: [], bins: 0, groups: [], cats: [], zs: [])
+}
+/// A polyline series (`xs`/`ys` may differ in length: the shorter wins).
+fn line(xs: list<float>, ys: list<float>, label: string) -> Series {
+    return mk_series("line", label, xs, ys)
+}
+/// A scatter series.
+fn scatter(xs: list<float>, ys: list<float>, label: string) -> Series {
+    return mk_series("scatter", label, xs, ys)
+}
+/// A bar series: bars centred at `xs` with heights `ys`.
+fn bar(xs: list<float>, ys: list<float>, label: string) -> Series {
+    return mk_series("bar", label, xs, ys)
+}
+/// A histogram series over `data` with `bins` bins.
+fn hist(data: list<float>, bins: int, label: string) -> Series {
+    let mut s = mk_series("hist", label, data, [])
+    s.bins = (if bins < 1 {
+        1
+    } else {
+        bins
+    })
+    return s
+}
+/// A single box plot over `data`, centred at x = 0.
+fn box(data: list<float>, label: string) -> Series {
+    let mut s = mk_series("box", label, [], [])
+    s.groups = [data]
+    return s
+}
+/// Box plots, one per group in `groups`, labelled by `cats`
+/// (0-based centres 0, 1, 2, ...).
+fn boxes(groups: list<list<float>>, cats: list<string>, label: string) -> Series {
+    let mut s = mk_series("box", label, [], [])
+    s.groups = groups
+    s.cats = cats
+    return s
+}
+/// A quiver (vector field) series: arrows from (xs, ys) with
+/// components (us, vs).
+fn quiver(xs: list<float>, ys: list<float>, us: list<float>, vs: list<float>, label: string) -> Series {
+    let mut s = mk_series("quiver", label, xs, ys)
+    s.us = us
+    s.vs = vs
+    return s
+}
+/// A shaded 3-D surface with wireframe overlay. `xs`/`ys` are the grid
+/// axes and `zs` holds ny rows of nx values (row-major, row = y).
+fn surface(xs: list<float>, ys: list<float>, zs: list<float>, label: string) -> Series
+    requires len(xs) >= 2 && len(ys) >= 2
+    requires len(zs) == len(xs) * len(ys)
+{
+    let mut s = mk_series("surface", label, xs, ys)
+    s.zs = zs
+    return s
+}
+/// A wireframe-only 3-D surface (see surface for the data layout).
+fn wireframe(xs: list<float>, ys: list<float>, zs: list<float>, label: string) -> Series
+    requires len(xs) >= 2 && len(ys) >= 2
+    requires len(zs) == len(xs) * len(ys)
+{
+    let mut s = mk_series("wireframe", label, xs, ys)
+    s.zs = zs
+    return s
+}
+/// A copy of `s` with an explicit hex colour ("#RRGGBB"). The default
+/// "" colour cycles through the colourblind-safe palette per series.
+fn with_color(s: Series, color: string) -> Series
+    requires color == "" || len(color) == 7 && color.starts_with("#")
+{
+    let mut t = copy(s)
+    t.color = color
+    return t
+}
+/// Appends a series to a panel, returning the new figure.
+fn add(f: Figure, idx: int, s: Series) -> Figure {
+    check_panel(f, idx)
+    let p = f.panels[idx]
+    let mut series = copy(p.series)
+    series.push(s)
+    let np = rebuild_panel(p, series, p.annotations)
+    return with_panel(f, idx, np)
+}
+/// Convenience wrappers mirroring the series constructors.
+fn add_line(f: Figure, idx: int, xs: list<float>, ys: list<float>, label: string) -> Figure {
+    return add(f, idx, line(xs, ys, label))
+}
+fn add_scatter(f: Figure, idx: int, xs: list<float>, ys: list<float>, label: string) -> Figure {
+    return add(f, idx, scatter(xs, ys, label))
+}
+fn add_bar(f: Figure, idx: int, xs: list<float>, ys: list<float>, label: string) -> Figure {
+    return add(f, idx, bar(xs, ys, label))
+}
+fn add_hist(f: Figure, idx: int, data: list<float>, bins: int, label: string) -> Figure {
+    return add(f, idx, hist(data, bins, label))
+}
+fn add_box(f: Figure, idx: int, data: list<float>, label: string) -> Figure {
+    return add(f, idx, box(data, label))
+}
+fn add_boxes(f: Figure, idx: int, groups: list<list<float>>, cats: list<string>, label: string) -> Figure {
+    return add(f, idx, boxes(groups, cats, label))
+}
+fn add_quiver(f: Figure, idx: int, xs: list<float>, ys: list<float>, us: list<float>, vs: list<float>, label: string) -> Figure {
+    return add(f, idx, quiver(xs, ys, us, vs, label))
+}
+fn add_surface(f: Figure, idx: int, xs: list<float>, ys: list<float>, zs: list<float>, label: string) -> Figure {
+    return add(f, idx, surface(xs, ys, zs, label))
+}
+// -------------------------------------------------------------- geometry
+/// Plot rectangle in pixels.
+struct Rect {
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+}
+fn panel_rect(f: Figure, idx: int) -> Rect {
+    let col = idx % f.cols
+    let row = idx / f.cols
+    let mut top = 14.0
+    if f.title != "" {
+        top = 42.0
+    }
+    let gap = 8.0
+    let avail_w = float(f.width) - 20.0 - gap * float(f.cols - 1)
+    let avail_h = float(f.height) - top - 10.0 - gap * float(f.rows - 1)
+    let cell_w = avail_w / float(f.cols)
+    let cell_h = avail_h / float(f.rows)
+    let cx = 10.0 + float(col) * (cell_w + gap)
+    let cy = top + float(row) * (cell_h + gap)
+    let left = 56.0
+    let right = 12.0
+    let ptop = 26.0
+    let pbot = 46.0
+    return Rect(x0: cx + left, y0: cy + ptop, x1: cx + cell_w - right, y1: cy + cell_h - pbot)
+}
+/// [xmin, xmax, ymin, ymax] raw (pre-nice) panel ranges from series data.
+fn panel_raw_ranges(p: Panel) -> list<float> {
+    let mut xr = [0.0, 0.0, 0.0]
+    let mut yr = [0.0, 0.0, 0.0]
+    for s in p.series {
+        if s.kind == "line" || s.kind == "scatter" || s.kind == "bar" {
+            xr = acc_range(xr, s.xs)
+            yr = acc_range(yr, s.ys)
+        } else if s.kind == "hist" {
+            xr = acc_range(xr, s.xs)
+            let counts = hist_counts(s.xs, s.bins)
+            let mut cmax: list<float> = []
+            for c in counts {
+                cmax.push(float(c))
+            }
+            yr = acc_range(yr, cmax)
+        } else if s.kind == "box" {
+            let mut gi = 0
+            for g in s.groups {
+                yr = acc_range(yr, g)
+                let center = float(gi)
+                xr = acc_range(xr, [center - 0.5, center + 0.5])
+                gi += 1
+            }
+            if len(s.groups) == 0 {
+                xr = acc_range(xr, [-0.5, 0.5])
+            }
+        } else if s.kind == "quiver" {
+            xr = acc_range(xr, s.xs)
+            yr = acc_range(yr, s.ys)
+            let mut tips_x: list<float> = []
+            let mut tips_y: list<float> = []
+            for i in 0..seq_len3(s) {
+                tips_x.push(s.xs[i] + s.us[i])
+                tips_y.push(s.ys[i] + s.vs[i])
+            }
+            xr = acc_range(xr, tips_x)
+            yr = acc_range(yr, tips_y)
+        } else if s.kind == "surface" || s.kind == "wireframe" {
+            xr = acc_range(xr, s.xs)
+            yr = acc_range(yr, s.zs)
+        }
+    }
+    return [xr[0], xr[1], xr[2], yr[0], yr[1], yr[2]]
+}
+fn seq_len3(s: Series) -> int {
+    let mut n = len(s.xs)
+    if len(s.ys) < n {
+        n = len(s.ys)
+    }
+    if len(s.us) < n {
+        n = len(s.us)
+    }
+    if len(s.vs) < n {
+        n = len(s.vs)
+    }
+    return n
+}
+fn seq_len2(xs: list<float>, ys: list<float>) -> int {
+    if len(xs) < len(ys) {
+        return len(xs)
+    }
+    return len(ys)
+}
+/// Final [xrange, yrange] where each is [lo, hi, step].
+fn panel_ranges(p: Panel) -> list<list<float>> {
+    let raw = panel_raw_ranges(p)
+    let mut x_any = raw[2] > 0.5
+    let mut y_any = raw[5] > 0.5
+    let mut include_zero_y = false
+    for s in p.series {
+        if s.kind == "bar" || s.kind == "hist" {
+            include_zero_y = true
+        }
+    }
+    if p.xlim_set {
+        x_any = true
+    }
+    if p.ylim_set {
+        y_any = true
+    }
+    let mut xr: list<float>
+    if p.xlim_set {
+        let step = nice_step(p.xmax - p.xmin)
+        xr = [p.xmin, p.xmax, step]
+    } else {
+        xr = finalize_range([raw[0], raw[1], if x_any {
+            1.0
+        } else {
+            0.0
+        }], false)
+    }
+    let mut yr: list<float>
+    if p.ylim_set {
+        let step = nice_step(p.ymax - p.ymin)
+        yr = [p.ymin, p.ymax, step]
+    } else {
+        yr = finalize_range([raw[3], raw[4], if y_any {
+            1.0
+        } else {
+            0.0
+        }], include_zero_y)
+    }
+    return [xr, yr]
+}
+fn map_x(r: Rect, xr: list<float>, v: float) -> float {
+    let span = xr[1] - xr[0]
+    if span == 0.0 || !finite(span) {
+        return (r.x0 + r.x1) / 2.0
+    }
+    return r.x0 + (v - xr[0]) / span * (r.x1 - r.x0)
+}
+fn map_y(r: Rect, yr: list<float>, v: float) -> float {
+    let span = yr[1] - yr[0]
+    if span == 0.0 || !finite(span) {
+        return (r.y0 + r.y1) / 2.0
+    }
+    return r.y1 - (v - yr[0]) / span * (r.y1 - r.y0)
+}
+fn clamp(v: float, lo: float, hi: float) -> float {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+// ------------------------------------------------------------------ SVG
+fn tip_text(s: Series, x: float, y: float) -> string {
+    let head = if s.label != "" {
+        s.label
+    } else {
+        s.kind
+    }
+    return head + " (" + fmt_tick(x, 1.0) + ", " + fmt_tick(y, 1.0) + ")"
+}
+fn points_attr(pts: list<float>) -> string {
+    // pts is a flat [x0, y0, x1, y1, ...] pixel list.
+    let mut parts: list<string> = []
+    let mut i = 0
+    while i + 1 < len(pts) {
+        parts.push(fmt2(pts[i]) + "," + fmt2(pts[i + 1]))
+        i += 2
+    }
+    return parts.join(" ")
+}
+/// 3-D simple-perspective projection. Inputs are normalised:
+/// u, v in [-1, 1] (grid axes), w in [-0.7, 0.7] (height).
+/// Returns [sx, sy] unit screen coordinates (sy grows downward).
+fn project(u: float, v: float, w: float) -> list<float> {
+    let az = 0.610865
+    let el = 0.436332
+    let ca = math.cos(az)
+    let sa = math.sin(az)
+    let ce = math.cos(el)
+    let se = math.sin(el)
+    let x1 = u * ca - v * sa
+    let y1 = u * sa + v * ca
+    let z2 = y1 * se + w * ce
+    return [x1, -z2]
+}
+/// One surface face ready for painter-sorted output.
+struct Face {
+    pts: list<float>,
+    depth: float,
+    zn: float,
+}
+fn render_surface(s: Series, rect: Rect, base_color: string, global_idx: int) -> string {
+    let nx = len(s.xs)
+    let ny = len(s.ys)
+    if nx < 2 || ny < 2 || len(s.zs) != nx * ny {
+        return ""
+    }
+    let zvals = finite_vals(s.zs)
+    let zmin = if len(zvals) > 0 {
+        vmin(zvals)
+    } else {
+        0.0
+    }
+    let zmax = if len(zvals) > 0 {
+        vmax(zvals)
+    } else {
+        1.0
+    }
+    let zr = [vmin(s.xs), vmax(s.xs), zmin, zmax]
+    let ygrid = [vmin(s.ys), vmax(s.ys)]
+    // zr = [xmin, xmax, zmin, zmax], ygrid = [ymin, ymax]
+    let mut faces: list<Face> = []
+    let zspan = zmax - zmin
+    for iy in 0..ny - 1 {
+        for ix in 0..nx - 1 {
+            let corners = surf_corners(s, ix, iy, rect, zr, ygrid)
+            let zavg = (surf_z(s, ix, iy) + surf_z(s, ix + 1, iy) + surf_z(s, ix, iy + 1) + surf_z(s, ix + 1, iy + 1)) / 4.0
+            let mut zn = 0.5
+            if zspan != 0.0 && finite(zavg) {
+                zn = (zavg - zmin) / zspan
+            }
+            faces.push(Face(pts: corners, depth: avg_depth(s, ix, iy, zr, ygrid), zn: zn))
+        }
+    }
+    faces = sort_faces(faces)
+    let mut lines: list<string> = []
+    lines.push("<g class=\"series\" data-series=\"${global_idx}\" data-label=\"" + xml_escape(s.label) + "\">")
+    if s.kind == "surface" {
+        for fc in faces {
+            let fill = shade_color(base_color, 0.75 * fc.zn)
+            lines.push("<polygon points=\"" + points_attr(fc.pts) + "\" fill=\"" + fill + "\" fill-opacity=\"0.92\" stroke=\"" + xml_escape(base_color) + "\" stroke-width=\"0.6\"/>")
+        }
+    }
+    // wireframe grid lines (rows then columns)
+    for iy in 0..ny {
+        let mut pts: list<float> = []
+        for ix in 0..nx {
+            let pp = surf_pt(s, ix, iy, rect, zr, ygrid)
+            pts.push(pp[0])
+            pts.push(pp[1])
+        }
+        lines.push("<polyline points=\"" + points_attr(pts) + "\" fill=\"none\" stroke=\"" + xml_escape(base_color) + "\" stroke-width=\"1\" stroke-opacity=\"0.55\"/>")
+    }
+    for ix in 0..nx {
+        let mut pts: list<float> = []
+        for iy in 0..ny {
+            let pp = surf_pt(s, ix, iy, rect, zr, ygrid)
+            pts.push(pp[0])
+            pts.push(pp[1])
+        }
+        lines.push("<polyline points=\"" + points_attr(pts) + "\" fill=\"none\" stroke=\"" + xml_escape(base_color) + "\" stroke-width=\"1\" stroke-opacity=\"0.55\"/>")
+    }
+    lines.push("</g>")
+    return lines.join("\n")
+}
+fn surf_z(s: Series, ix: int, iy: int) -> float {
+    return s.zs[iy * len(s.xs) + ix]
+}
+/// Projected pixel point for grid vertex (ix, iy).
+/// zr = [xmin, xmax, zmin, zmax]; ygrid = [ymin, ymax] of the y axis.
+fn surf_pt(s: Series, ix: int, iy: int, rect: Rect, zr: list<float>, ygrid: list<float>) -> list<float> {
+    let x = s.xs[ix]
+    let y = s.ys[iy]
+    let z = surf_z(s, ix, iy)
+    let mut u01 = 0.5
+    if zr[1] - zr[0] != 0.0 {
+        u01 = (x - zr[0]) / (zr[1] - zr[0])
+    }
+    let mut v01 = 0.5
+    if ygrid[1] - ygrid[0] != 0.0 {
+        v01 = (y - ygrid[0]) / (ygrid[1] - ygrid[0])
+    }
+    let mut w01 = 0.5
+    if zr[3] - zr[2] != 0.0 && finite(z) {
+        w01 = (z - zr[2]) / (zr[3] - zr[2])
+    }
+    let pr = project(u01 * 2.0 - 1.0, v01 * 2.0 - 1.0, (w01 * 2.0 - 1.0) * 0.7)
+    let cx = (rect.x0 + rect.x1) / 2.0
+    let cy = (rect.y0 + rect.y1) / 2.0
+    let scale = fmin(rect.x1 - rect.x0, rect.y1 - rect.y0) * 0.4
+    return [cx + pr[0] * scale, cy + pr[1] * scale]
+}
+fn surf_corners(s: Series, ix: int, iy: int, rect: Rect, zr: list<float>, ygrid: list<float>) -> list<float> {
+    let mut out: list<float> = []
+    let a = surf_pt(s, ix, iy, rect, zr, ygrid)
+    let b = surf_pt(s, ix + 1, iy, rect, zr, ygrid)
+    let c = surf_pt(s, ix + 1, iy + 1, rect, zr, ygrid)
+    let d = surf_pt(s, ix, iy + 1, rect, zr, ygrid)
+    out.push(a[0])
+    out.push(a[1])
+    out.push(b[0])
+    out.push(b[1])
+    out.push(c[0])
+    out.push(c[1])
+    out.push(d[0])
+    out.push(d[1])
+    return out
+}
+fn avg_depth(s: Series, ix: int, iy: int, zr: list<float>, ygrid: list<float>) -> float {
+    // Larger = farther back (drawn first): use the projected y of the
+    // face centre before the screen flip (screen y grows downward, so
+    // far faces sit higher). Depth key = -(mean screen y).
+    let mut total = 0.0
+    let a = surf_pt(s, ix, iy, Rect(x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0), zr, ygrid)
+    let b = surf_pt(s, ix + 1, iy, Rect(x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0), zr, ygrid)
+    let c = surf_pt(s, ix + 1, iy + 1, Rect(x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0), zr, ygrid)
+    let d = surf_pt(s, ix, iy + 1, Rect(x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0), zr, ygrid)
+    total = -(a[1] + b[1] + c[1] + d[1]) / 4.0
+    return total
+}
+fn sort_faces(faces: list<Face>) -> list<Face> {
+    // Selection sort by depth descending (far faces first).
+    let mut out = copy(faces)
+    let n = len(out)
+    for i in 0..n {
+        let mut best = i
+        for j in i + 1..n {
+            if out[j].depth > out[best].depth {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = out[i]
+            out[i] = out[best]
+            out[best] = tmp
+        }
+    }
+    return out
+}
+fn render_series(s: Series, rect: Rect, xr: list<float>, yr: list<float>, local_idx: int, global_idx: int) -> string {
+    let color = xml_escape(series_color(s, local_idx))
+    let mut lines: list<string> = []
+    lines.push("<g class=\"series\" data-series=\"${global_idx}\" data-label=\"" + xml_escape(s.label) + "\">")
+    if s.kind == "line" {
+        let n = seq_len2(s.xs, s.ys)
+        let mut seg: list<float> = []
+        let mut first_x = 0.0
+        let mut first_y = 0.0
+        let mut have_first = false
+        for i in 0..n {
+            let x = s.xs[i]
+            let y = s.ys[i]
+            if finite(x) && finite(y) {
+                if !have_first {
+                    first_x = x
+                    first_y = y
+                    have_first = true
+                }
+                seg.push(map_x(rect, xr, x))
+                seg.push(map_y(rect, yr, y))
+            } else if len(seg) >= 4 {
+                lines.push("<polyline points=\"" + points_attr(seg) + "\" fill=\"none\" stroke=\"" + color + "\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\" data-tip=\"" + xml_escape(tip_text(s, first_x, first_y)) + "\"/>")
+                seg = []
+                have_first = false
+            } else {
+                if len(seg) == 2 {
+                    lines.push("<circle cx=\"" + fmt2(seg[0]) + "\" cy=\"" + fmt2(seg[1]) + "\" r=\"2.5\" fill=\"" + color + "\"/>")
+                }
+                seg = []
+                have_first = false
+            }
+        }
+        if len(seg) >= 4 {
+            lines.push("<polyline points=\"" + points_attr(seg) + "\" fill=\"none\" stroke=\"" + color + "\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\" data-tip=\"" + xml_escape(tip_text(s, first_x, first_y)) + "\"/>")
+        } else if len(seg) == 2 {
+            lines.push("<circle cx=\"" + fmt2(seg[0]) + "\" cy=\"" + fmt2(seg[1]) + "\" r=\"2.5\" fill=\"" + color + "\"/>")
+        }
+    } else if s.kind == "scatter" {
+        let n = seq_len2(s.xs, s.ys)
+        for i in 0..n {
+            let x = s.xs[i]
+            let y = s.ys[i]
+            if finite(x) && finite(y) {
+                let tip = xml_escape(tip_text(s, x, y))
+                lines.push("<circle cx=\"" + fmt2(map_x(rect, xr, x)) + "\" cy=\"" + fmt2(map_y(rect, yr, y)) + "\" r=\"3\" fill=\"" + color + "\" fill-opacity=\"0.85\" stroke=\"#ffffff\" stroke-width=\"0.7\" data-tip=\"" + tip + "\"><title>" + tip + "</title></circle>")
+            }
+        }
+    } else if s.kind == "bar" {
+        let n = seq_len2(s.xs, s.ys)
+        let bw = bar_width(s.xs, xr)
+        let base_y = map_y(rect, yr, yr[0])
+        for i in 0..n {
+            let x = s.xs[i]
+            let y = s.ys[i]
+            if finite(x) && finite(y) {
+                let xpix = map_x(rect, xr, x)
+                let half = bw / 2.0 * (rect.x1 - rect.x0) / fmax(xr[1] - xr[0], 1e-300)
+                let yv = map_y(rect, yr, y)
+                let top = fmin(yv, base_y)
+                let hgt = fmax(fabs(base_y - yv), 0.0)
+                let tip = xml_escape(tip_text(s, x, y))
+                lines.push("<rect x=\"" + fmt2(xpix - half) + "\" y=\"" + fmt2(top) + "\" width=\"" + fmt2(half * 2.0) + "\" height=\"" + fmt2(hgt) + "\" fill=\"" + color + "\" fill-opacity=\"0.88\" stroke=\"#333333\" stroke-width=\"0.6\" data-tip=\"" + tip + "\"><title>" + tip + "</title></rect>")
+            }
+        }
+    } else if s.kind == "hist" {
+        let counts = hist_counts(s.xs, s.bins)
+        let vals = finite_vals(s.xs)
+        let lo = if len(vals) > 0 {
+            vmin(vals)
+        } else {
+            0.0
+        }
+        let hi = if len(vals) > 0 {
+            vmax(vals)
+        } else {
+            1.0
+        }
+        let mut width = (hi - lo) / float(len(counts))
+        let mut base = lo
+        if width == 0.0 {
+            width = 1.0
+            base = lo - float(len(counts)) / 2.0
+        }
+        let base_y = map_y(rect, yr, yr[0])
+        for i in 0..len(counts) {
+            let c = counts[i]
+            if c > 0 {
+                let x0d = base + float(i) * width
+                let x1d = x0d + width
+                let xp0 = map_x(rect, xr, x0d)
+                let xp1 = map_x(rect, xr, x1d)
+                let yv = map_y(rect, yr, float(c))
+                let top = fmin(yv, base_y)
+                let hgt = fmax(fabs(base_y - yv), 0.0)
+                let tip = xml_escape(s.label) + " bin [" + fmt_tick(x0d, width) + ", " + fmt_tick(x1d, width) + "): " + str(c)
+                lines.push("<rect x=\"" + fmt2(xp0) + "\" y=\"" + fmt2(top) + "\" width=\"" + fmt2(fmax(xp1 - xp0 - 1.0, 0.5)) + "\" height=\"" + fmt2(hgt) + "\" fill=\"" + color + "\" fill-opacity=\"0.88\" stroke=\"#333333\" stroke-width=\"0.6\" data-tip=\"" + tip + "\"><title>" + tip + "</title></rect>")
+            }
+        }
+    } else if s.kind == "box" {
+        let base_y = yr[0]
+        let ng = len(s.groups)
+        for gi in 0..ng {
+            let st = box_stats(s.groups[gi])
+            let center = float(gi)
+            let wpix = 0.3 * (rect.x1 - rect.x0) / fmax(xr[1] - xr[0], 1e-300) * fmax((xr[1] - xr[0]) / fmax(float(ng), 1.0), 0.0)
+            let cxp = map_x(rect, xr, center)
+            let half = fmax(wpix / 2.0, 3.0)
+            let y_q1 = map_y(rect, yr, st.q1)
+            let y_q3 = map_y(rect, yr, st.q3)
+            let y_med = map_y(rect, yr, st.med)
+            let y_lo = map_y(rect, yr, st.whisk_lo)
+            let y_hi = map_y(rect, yr, st.whisk_hi)
+            let tip = xml_escape(s.label) + " median " + fmt_tick(st.med, 1.0) + " [" + fmt_tick(st.q1, 1.0) + ", " + fmt_tick(st.q3, 1.0) + "]"
+            lines.push("<line x1=\"" + fmt2(cxp) + "\" y1=\"" + fmt2(y_lo) + "\" x2=\"" + fmt2(cxp) + "\" y2=\"" + fmt2(y_hi) + "\" stroke=\"" + color + "\" stroke-width=\"1.4\"/>")
+            lines.push("<line x1=\"" + fmt2(cxp - half / 2.0) + "\" y1=\"" + fmt2(y_lo) + "\" x2=\"" + fmt2(cxp + half / 2.0) + "\" y2=\"" + fmt2(y_lo) + "\" stroke=\"" + color + "\" stroke-width=\"1.4\"/>")
+            lines.push("<line x1=\"" + fmt2(cxp - half / 2.0) + "\" y1=\"" + fmt2(y_hi) + "\" x2=\"" + fmt2(cxp + half / 2.0) + "\" y2=\"" + fmt2(y_hi) + "\" stroke=\"" + color + "\" stroke-width=\"1.4\"/>")
+            let top = fmin(y_q1, y_q3)
+            let hgt = fabs(y_q1 - y_q3)
+            lines.push("<rect x=\"" + fmt2(cxp - half) + "\" y=\"" + fmt2(top) + "\" width=\"" + fmt2(half * 2.0) + "\" height=\"" + fmt2(fmax(hgt, 1.0)) + "\" fill=\"" + color + "\" fill-opacity=\"0.45\" stroke=\"" + color + "\" stroke-width=\"1.4\" data-tip=\"" + tip + "\"><title>" + tip + "</title></rect>")
+            lines.push("<line x1=\"" + fmt2(cxp - half) + "\" y1=\"" + fmt2(y_med) + "\" x2=\"" + fmt2(cxp + half) + "\" y2=\"" + fmt2(y_med) + "\" stroke=\"#222222\" stroke-width=\"1.8\"/>")
+            for ov in st.outliers {
+                if finite(ov) {
+                    lines.push("<circle cx=\"" + fmt2(cxp) + "\" cy=\"" + fmt2(map_y(rect, yr, ov)) + "\" r=\"2.5\" fill=\"none\" stroke=\"" + color + "\" stroke-width=\"1.4\"/>")
+                }
+            }
+        }
+    } else if s.kind == "quiver" {
+        let n = seq_len3(s)
+        for i in 0..n {
+            let x = s.xs[i]
+            let y = s.ys[i]
+            let u = s.us[i]
+            let v = s.vs[i]
+            if finite(x) && finite(y) && finite(u) && finite(v) {
+                let x0p = map_x(rect, xr, x)
+                let y0p = map_y(rect, yr, y)
+                let x1p = map_x(rect, xr, x + u)
+                let y1p = map_y(rect, yr, y + v)
+                let ang = math.atan2(y1p - y0p, x1p - x0p)
+                let hl = 7.0
+                let a1 = ang + 2.7
+                let a2 = ang - 2.7
+                let tip = xml_escape(s.label) + " (" + fmt_tick(u, 1.0) + ", " + fmt_tick(v, 1.0) + ")"
+                lines.push("<line x1=\"" + fmt2(x0p) + "\" y1=\"" + fmt2(y0p) + "\" x2=\"" + fmt2(x1p) + "\" y2=\"" + fmt2(y1p) + "\" stroke=\"" + color + "\" stroke-width=\"1.6\" data-tip=\"" + tip + "\"/>")
+                lines.push("<polyline points=\"" + fmt2(x1p) + "," + fmt2(y1p) + " " + fmt2(x1p + hl * math.cos(a1)) + "," + fmt2(y1p + hl * math.sin(a1)) + "\" fill=\"none\" stroke=\"" + color + "\" stroke-width=\"1.6\"/>")
+                lines.push("<polyline points=\"" + fmt2(x1p) + "," + fmt2(y1p) + " " + fmt2(x1p + hl * math.cos(a2)) + "," + fmt2(y1p + hl * math.sin(a2)) + "\" fill=\"none\" stroke=\"" + color + "\" stroke-width=\"1.6\"/>")
+            }
+        }
+    } else if s.kind == "surface" || s.kind == "wireframe" {
+        return render_surface(s, rect, series_color(s, local_idx), global_idx)
+    }
+    lines.push("</g>")
+    return lines.join("\n")
+}
+fn bar_width(xs: list<float>, xr: list<float>) -> float {
+    let sorted_xs = finite_vals(xs).sorted()
+    let mut best = 0.0
+    let mut first = true
+    for i in 1..len(sorted_xs) {
+        let d = sorted_xs[i] - sorted_xs[i - 1]
+        if d > 0.0 && (first || d < best) {
+            best = d
+            first = false
+        }
+    }
+    if first || best == 0.0 {
+        let span = xr[1] - xr[0]
+        if span > 0.0 {
+            return span / fmax(float(len(sorted_xs) + 1), 1.0) * 0.8
+        }
+        return 0.8
+    }
+    return best * 0.8
+}
+fn legend_lines(p: Panel, rect: Rect, base_idx_of_panel: int) -> string {
+    if !p.legend {
+        return ""
+    }
+    let mut labeled: list<Series> = []
+    for s in p.series {
+        if s.label != "" {
+            labeled.push(s)
+        }
+    }
+    if len(labeled) == 0 {
+        return ""
+    }
+    let mut maxw = 0.0
+    for s in labeled {
+        let w = float(len(s.label)) * 6.0 + 34.0
+        if w > maxw {
+            maxw = w
+        }
+    }
+    let box_w = maxw
+    let box_h = float(len(labeled)) * 17.0 + 10.0
+    let bx = rect.x1 - box_w - 8.0
+    let by = rect.y0 + 8.0
+    let mut lines: list<string> = []
+    lines.push("<g class=\"legend\">")
+    lines.push("<rect x=\"" + fmt2(bx) + "\" y=\"" + fmt2(by) + "\" width=\"" + fmt2(box_w) + "\" height=\"" + fmt2(box_h) + "\" fill=\"#ffffff\" fill-opacity=\"0.9\" stroke=\"#999999\" stroke-width=\"0.8\"/>")
+    let mut i = 0
+    for li0 in 0..len(p.series) {
+        let s = p.series[li0]
+        if s.label == "" {
+            continue
+        }
+        let color = xml_escape(series_color(s, li0))
+        let ly = by + 11.0 + float(i) * 17.0
+        if s.kind == "line" {
+            lines.push("<line x1=\"" + fmt2(bx + 6.0) + "\" y1=\"" + fmt2(ly + 4.0) + "\" x2=\"" + fmt2(bx + 22.0) + "\" y2=\"" + fmt2(ly + 4.0) + "\" stroke=\"" + color + "\" stroke-width=\"2\"/>")
+        } else if s.kind == "scatter" {
+            lines.push("<circle cx=\"" + fmt2(bx + 14.0) + "\" cy=\"" + fmt2(ly + 4.0) + "\" r=\"3\" fill=\"" + color + "\"/>")
+        } else {
+            lines.push("<rect x=\"" + fmt2(bx + 6.0) + "\" y=\"" + fmt2(ly) + "\" width=\"16\" height=\"9\" fill=\"" + color + "\" fill-opacity=\"0.85\" stroke=\"#333333\" stroke-width=\"0.6\"/>")
+        }
+        lines.push("<text x=\"" + fmt2(bx + 27.0) + "\" y=\"" + fmt2(ly + 8.0) + "\" font-family=\"sans-serif\" font-size=\"10\" fill=\"#222222\">" + xml_escape(s.label) + "</text>")
+        i += 1
+    }
+    lines.push("</g>")
+    return lines.join("\n")
+}
+fn render_panel(f: Figure, idx: int, global_base: int) -> string {
+    let p = f.panels[idx]
+    let rect = panel_rect(f, idx)
+    let ranges = panel_ranges(p)
+    let xr = ranges[0]
+    let yr = ranges[1]
+    let mut lines: list<string> = []
+    // gridlines
+    for tv in tick_values(xr) {
+        let gx = map_x(rect, xr, tv)
+        lines.push("<line x1=\"" + fmt2(gx) + "\" y1=\"" + fmt2(rect.y0) + "\" x2=\"" + fmt2(gx) + "\" y2=\"" + fmt2(rect.y1) + "\" stroke=\"#e3e6ea\" stroke-width=\"1\"/>")
+    }
+    for tv in tick_values(yr) {
+        let gy = map_y(rect, yr, tv)
+        lines.push("<line x1=\"" + fmt2(rect.x0) + "\" y1=\"" + fmt2(gy) + "\" x2=\"" + fmt2(rect.x1) + "\" y2=\"" + fmt2(gy) + "\" stroke=\"#e3e6ea\" stroke-width=\"1\"/>")
+    }
+    // series
+    let mut li = 0
+    for s in p.series {
+        lines.push(render_series(s, rect, xr, yr, li, global_base + li))
+        li += 1
+    }
+    // annotations (clamped)
+    for a in p.annotations {
+        let ax = clamp(map_x(rect, xr, a.x), rect.x0, rect.x1)
+        let ay = clamp(map_y(rect, yr, a.y), rect.y0, rect.y1)
+        lines.push("<text x=\"" + fmt2(ax) + "\" y=\"" + fmt2(ay) + "\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#222222\" text-anchor=\"middle\" stroke=\"#ffffff\" stroke-width=\"3\" paint-order=\"stroke\">" + xml_escape(a.text) + "</text>")
+    }
+    // frame
+    lines.push("<rect x=\"" + fmt2(rect.x0) + "\" y=\"" + fmt2(rect.y0) + "\" width=\"" + fmt2(rect.x1 - rect.x0) + "\" height=\"" + fmt2(rect.y1 - rect.y0) + "\" fill=\"none\" stroke=\"#333333\" stroke-width=\"1\"/>")
+    // tick labels + marks
+    for tv in tick_values(xr) {
+        let gx = map_x(rect, xr, tv)
+        lines.push("<line x1=\"" + fmt2(gx) + "\" y1=\"" + fmt2(rect.y1) + "\" x2=\"" + fmt2(gx) + "\" y2=\"" + fmt2(rect.y1 + 4.0) + "\" stroke=\"#333333\" stroke-width=\"1\"/>")
+        lines.push("<text x=\"" + fmt2(gx) + "\" y=\"" + fmt2(rect.y1 + 15.0) + "\" font-family=\"sans-serif\" font-size=\"9.5\" fill=\"#333333\" text-anchor=\"middle\">" + xml_escape(fmt_tick(tv, xr[2])) + "</text>")
+    }
+    for tv in tick_values(yr) {
+        let gy = map_y(rect, yr, tv)
+        lines.push("<line x1=\"" + fmt2(rect.x0 - 4.0) + "\" y1=\"" + fmt2(gy) + "\" x2=\"" + fmt2(rect.x0) + "\" y2=\"" + fmt2(gy) + "\" stroke=\"#333333\" stroke-width=\"1\"/>")
+        lines.push("<text x=\"" + fmt2(rect.x0 - 7.0) + "\" y=\"" + fmt2(gy + 3.0) + "\" font-family=\"sans-serif\" font-size=\"9.5\" fill=\"#333333\" text-anchor=\"end\">" + xml_escape(fmt_tick(tv, yr[2])) + "</text>")
+    }
+    // box category labels
+    for s in p.series {
+        if s.kind == "box" && len(s.cats) > 0 {
+            for ci in 0..len(s.cats) {
+                if ci < len(s.groups) {
+                    let gx = map_x(rect, xr, float(ci))
+                    lines.push("<text x=\"" + fmt2(gx) + "\" y=\"" + fmt2(rect.y1 + 29.0) + "\" font-family=\"sans-serif\" font-size=\"9.5\" fill=\"#333333\" text-anchor=\"middle\">" + xml_escape(s.cats[ci]) + "</text>")
+                }
+            }
+        }
+    }
+    // titles and axis labels
+    if p.title != "" {
+        let cxp = (rect.x0 + rect.x1) / 2.0
+        lines.push("<text x=\"" + fmt2(cxp) + "\" y=\"" + fmt2(rect.y0 - 9.0) + "\" font-family=\"sans-serif\" font-size=\"12\" font-weight=\"bold\" fill=\"#111111\" text-anchor=\"middle\">" + xml_escape(p.title) + "</text>")
+    }
+    if p.xlabel != "" {
+        let cxp = (rect.x0 + rect.x1) / 2.0
+        lines.push("<text x=\"" + fmt2(cxp) + "\" y=\"" + fmt2(rect.y1 + 42.0) + "\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#111111\" text-anchor=\"middle\">" + xml_escape(p.xlabel) + "</text>")
+    }
+    if p.ylabel != "" {
+        let cyp = (rect.y0 + rect.y1) / 2.0
+        let lx = rect.x0 - 44.0
+        lines.push("<text x=\"" + fmt2(lx) + "\" y=\"" + fmt2(cyp) + "\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#111111\" text-anchor=\"middle\" transform=\"rotate(-90 " + fmt2(lx) + " " + fmt2(cyp) + ")\">" + xml_escape(p.ylabel) + "</text>")
+    }
+    let leg = legend_lines(p, rect, global_base)
+    if leg != "" {
+        lines.push(leg)
+    }
+    return lines.join("\n")
+}
+fn fig_desc(f: Figure) -> string {
+    if f.desc != "" {
+        return f.desc
+    }
+    let mut parts: list<string> = []
+    if f.title != "" {
+        parts.push("Figure: " + f.title + ".")
+    }
+    let mut pi = 0
+    for p in f.panels {
+        pi += 1
+        let mut head = "Panel " + str(pi)
+        if p.title != "" {
+            head += " (" + p.title + ")"
+        }
+        let mut names: list<string> = []
+        for s in p.series {
+            if s.label != "" {
+                names.push(s.kind + " '" + s.label + "'")
+            } else {
+                names.push(s.kind)
+            }
+        }
+        if len(names) > 0 {
+            head += ": " + names.join(", ") + "."
+        } else {
+            head += ": no series."
+        }
+        parts.push(head)
+    }
+    return parts.join(" ")
+}
+/// Deterministic SVG document for a figure.
+fn svg(f: Figure) -> string {
+    let lines0 = svg_lines(f)
+    return lines0.join("\n") + "\n"
+}
+fn svg_lines(f: Figure) -> list<string> {
+    let mut lines: list<string> = []
+    lines.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    let title_txt = if f.title != "" {
+        f.title
+    } else {
+        "Figure"
+    }
+    lines.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${f.width}\" height=\"${f.height}\" viewBox=\"0 0 ${f.width} ${f.height}\" role=\"img\" aria-label=\"" + xml_escape(title_txt) + "\">")
+    lines.push("<title>" + xml_escape(title_txt) + "</title>")
+    lines.push("<desc>" + xml_escape(fig_desc(f)) + "</desc>")
+    lines.push("<rect x=\"0\" y=\"0\" width=\"${f.width}\" height=\"${f.height}\" fill=\"#ffffff\"/>")
+    if f.title != "" {
+        lines.push("<text x=\"" + fmt2(float(f.width) / 2.0) + "\" y=\"26\" font-family=\"sans-serif\" font-size=\"16\" font-weight=\"bold\" fill=\"#111111\" text-anchor=\"middle\">" + xml_escape(f.title) + "</text>")
+    }
+    let mut base = 0
+    for idx in 0..len(f.panels) {
+        lines.push(render_panel(f, idx, base))
+        base += len(f.panels[idx].series)
+    }
+    lines.push("</svg>")
+    return lines
+}
+/// SVG body without the XML declaration (for embedding in HTML).
+fn svg_body(f: Figure) -> string {
+    let all = svg_lines(f)
+    let mut body: list<string> = []
+    for i in 1..len(all) {
+        body.push(all[i])
+    }
+    return body.join("\n")
+}
+// ------------------------------------------------------------------ PNG
+// No stdlib compression exists in Vanta (no gzip/zlib module), so PNG
+// IDAT payloads are zlib "stored" (uncompressed) deflate blocks — valid
+// PNG, deterministic, just larger than compressed output. See README.
+fn crc32_byte(crc: int, byte: int) -> int {
+    let mut c = crc & 4294967295 ^ byte
+    for _k in 0..8 {
+        if c & 1 == 1 {
+            c = (c >> 1 ^ 3988292384) & 4294967295
+        } else {
+            c = c >> 1 & 4294967295
+        }
+    }
+    return c & 4294967295
+}
+fn crc32(bytes: list<int>) -> int {
+    let mut crc = 4294967295
+    for b in bytes {
+        crc = crc32_byte(crc, b & 255)
+    }
+    return (crc ^ 4294967295) & 4294967295
+}
+fn be32(v: int) -> list<int> {
+    return [v >> 24 & 255, v >> 16 & 255, v >> 8 & 255, v & 255]
+}
+fn png_chunk(typ: list<int>, data: list<int>) -> list<int> {
+    let mut out = be32(len(data))
+    out = out + typ
+    out = out + data
+    let mut crc_data: list<int> = []
+    crc_data = crc_data + typ
+    crc_data = crc_data + data
+    out = out + be32(crc32(crc_data))
+    return out
+}
+fn px_set(px: &mut list<int>, w: int, h: int, x: int, y: int, rgb: list<int>) -> void {
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return
+    }
+    let idx = (y * w + x) * 3
+    px[idx] = rgb[0]
+    px[idx + 1] = rgb[1]
+    px[idx + 2] = rgb[2]
+}
+fn px_disc(px: &mut list<int>, w: int, h: int, cx: int, cy: int, radius: int, rgb: list<int>) -> void {
+    for k in 0..2 * radius + 1 {
+        let dy = k - radius
+        for m in 0..2 * radius + 1 {
+            let dx = m - radius
+            if dx * dx + dy * dy <= radius * radius {
+                px_set(px, w, h, cx + dx, cy + dy, rgb)
+            }
+        }
+    }
+}
+fn px_line(px: &mut list<int>, w: int, h: int, x0: float, y0: float, x1: float, y1: float, rgb: list<int>) -> void {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let mut steps_f = fmax(fabs(dx), fabs(dy))
+    if !finite(steps_f) || steps_f > 200000.0 {
+        steps_f = 200000.0
+    }
+    let mut steps = int(steps_f)
+    if steps < 1 {
+        steps = 1
+    }
+    for i in 0..steps + 1 {
+        let t = float(i) / float(steps)
+        let x = int(x0 + dx * t + 0.5)
+        let y = int(y0 + dy * t + 0.5)
+        px_set(px, w, h, x, y, rgb)
+        px_set(px, w, h, x, y + 1, rgb)
+    }
+}
+fn px_rect(px: &mut list<int>, w: int, h: int, x0: int, y0: int, x1: int, y1: int, rgb: list<int>) -> void {
+    let xa = if x0 < x1 {
+        x0
+    } else {
+        x1
+    }
+    let xb = if x0 < x1 {
+        x1
+    } else {
+        x0
+    }
+    let ya = if y0 < y1 {
+        y0
+    } else {
+        y1
+    }
+    let yb = if y0 < y1 {
+        y1
+    } else {
+        y0
+    }
+    for y in ya..yb + 1 {
+        for x in xa..xb + 1 {
+            px_set(px, w, h, x, y, rgb)
+        }
+    }
+}
+fn px_rect_outline(px: &mut list<int>, w: int, h: int, x0: int, y0: int, x1: int, y1: int, rgb: list<int>) -> void {
+    px_line(px, w, h, float(x0), float(y0), float(x1), float(y0), rgb)
+    px_line(px, w, h, float(x0), float(y1), float(x1), float(y1), rgb)
+    px_line(px, w, h, float(x0), float(y0), float(x0), float(y1), rgb)
+    px_line(px, w, h, float(x1), float(y0), float(x1), float(y1), rgb)
+}
+/// Rasterise a figure to RGB bytes (row-major, no filter bytes).
+fn rasterize(f: Figure) -> list<int> {
+    let w = f.width
+    let h = f.height
+    let mut px: list<int> = []
+    for _i in 0..w * h * 3 {
+        px.push(255)
+    }
+    let grid_rgb = [225, 230, 234]
+    let axis_rgb = [51, 51, 51]
+    for idx in 0..len(f.panels) {
+        let p = f.panels[idx]
+        let rect = panel_rect(f, idx)
+        let ranges = panel_ranges(p)
+        let xr = ranges[0]
+        let yr = ranges[1]
+        for tv in tick_values(xr) {
+            let gx = int(map_x(rect, xr, tv) + 0.5)
+            px_line(&mut px, w, h, float(gx), rect.y0, float(gx), rect.y1, grid_rgb)
+        }
+        for tv in tick_values(yr) {
+            let gy = int(map_y(rect, yr, tv) + 0.5)
+            px_line(&mut px, w, h, rect.x0, float(gy), rect.x1, float(gy), grid_rgb)
+        }
+        let mut li = 0
+        for s in p.series {
+            let rgb = hex_rgb(series_color(s, li))
+            if s.kind == "line" {
+                let n = seq_len2(s.xs, s.ys)
+                let mut have_prev = false
+                let mut px_prev = 0.0
+                let mut py_prev = 0.0
+                for i in 0..n {
+                    if finite(s.xs[i]) && finite(s.ys[i]) {
+                        let cxp = map_x(rect, xr, s.xs[i])
+                        let cyp = map_y(rect, yr, s.ys[i])
+                        if have_prev {
+                            px_line(&mut px, w, h, px_prev, py_prev, cxp, cyp, rgb)
+                        }
+                        px_prev = cxp
+                        py_prev = cyp
+                        have_prev = true
+                    } else {
+                        have_prev = false
+                    }
+                }
+            } else if s.kind == "scatter" {
+                let n = seq_len2(s.xs, s.ys)
+                for i in 0..n {
+                    if finite(s.xs[i]) && finite(s.ys[i]) {
+                        px_disc(&mut px, w, h, int(map_x(rect, xr, s.xs[i]) + 0.5), int(map_y(rect, yr, s.ys[i]) + 0.5), 3, rgb)
+                    }
+                }
+            } else if s.kind == "bar" {
+                let n = seq_len2(s.xs, s.ys)
+                let bw = bar_width(s.xs, xr)
+                let half = bw / 2.0 * (rect.x1 - rect.x0) / fmax(xr[1] - xr[0], 1e-300)
+                for i in 0..n {
+                    if finite(s.xs[i]) && finite(s.ys[i]) {
+                        let cxp = map_x(rect, xr, s.xs[i])
+                        let yv = map_y(rect, yr, s.ys[i])
+                        let byv = map_y(rect, yr, yr[0])
+                        px_rect(&mut px, w, h, int(cxp - half + 0.5), int(fmin(yv, byv) + 0.5), int(cxp + half + 0.5), int(fmax(yv, byv) + 0.5), rgb)
+                    }
+                }
+            } else if s.kind == "hist" {
+                let counts = hist_counts(s.xs, s.bins)
+                let vals = finite_vals(s.xs)
+                let lo = if len(vals) > 0 {
+                    vmin(vals)
+                } else {
+                    0.0
+                }
+                let hi = if len(vals) > 0 {
+                    vmax(vals)
+                } else {
+                    1.0
+                }
+                let mut width = (hi - lo) / float(len(counts))
+                let mut base = lo
+                if width == 0.0 {
+                    width = 1.0
+                    base = lo - float(len(counts)) / 2.0
+                }
+                for i in 0..len(counts) {
+                    if counts[i] > 0 {
+                        let xp0 = map_x(rect, xr, base + float(i) * width)
+                        let xp1 = map_x(rect, xr, base + float(i + 1) * width)
+                        let yv = map_y(rect, yr, float(counts[i]))
+                        let byv = map_y(rect, yr, yr[0])
+                        px_rect(&mut px, w, h, int(xp0 + 0.5), int(fmin(yv, byv) + 0.5), int(xp1 - 0.5 + 0.5), int(fmax(yv, byv) + 0.5), rgb)
+                    }
+                }
+            } else if s.kind == "box" {
+                for gi in 0..len(s.groups) {
+                    let st = box_stats(s.groups[gi])
+                    let cxp = map_x(rect, xr, float(gi))
+                    let half_data = (xr[1] - xr[0]) / fmax(float(len(s.groups)), 1.0) * 0.3
+                    let half = half_data * (rect.x1 - rect.x0) / fmax(xr[1] - xr[0], 1e-300)
+                    let yq1 = map_y(rect, yr, st.q1)
+                    let yq3 = map_y(rect, yr, st.q3)
+                    let ymed = map_y(rect, yr, st.med)
+                    let ylo = map_y(rect, yr, st.whisk_lo)
+                    let yhi = map_y(rect, yr, st.whisk_hi)
+                    px_rect_outline(&mut px, w, h, int(cxp - half + 0.5), int(fmin(yq1, yq3) + 0.5), int(cxp + half + 0.5), int(fmax(yq1, yq3) + 0.5), rgb)
+                    px_line(&mut px, w, h, cxp - half, ymed, cxp + half, ymed, rgb)
+                    px_line(&mut px, w, h, cxp, ylo, cxp, yhi, rgb)
+                    px_line(&mut px, w, h, cxp - half / 2.0, ylo, cxp + half / 2.0, ylo, rgb)
+                    px_line(&mut px, w, h, cxp - half / 2.0, yhi, cxp + half / 2.0, yhi, rgb)
+                }
+            } else if s.kind == "quiver" {
+                let n = seq_len3(s)
+                for i in 0..n {
+                    if finite(s.xs[i]) && finite(s.ys[i]) && finite(s.us[i]) && finite(s.vs[i]) {
+                        let x0p = map_x(rect, xr, s.xs[i])
+                        let y0p = map_y(rect, yr, s.ys[i])
+                        let x1p = map_x(rect, xr, s.xs[i] + s.us[i])
+                        let y1p = map_y(rect, yr, s.ys[i] + s.vs[i])
+                        px_line(&mut px, w, h, x0p, y0p, x1p, y1p, rgb)
+                    }
+                }
+            } else if s.kind == "surface" || s.kind == "wireframe" {
+                let nx = len(s.xs)
+                let ny = len(s.ys)
+                if nx >= 2 && ny >= 2 && len(s.zs) == nx * ny {
+                    let zvals = finite_vals(s.zs)
+                    let zmin = if len(zvals) > 0 {
+                        vmin(zvals)
+                    } else {
+                        0.0
+                    }
+                    let zmax = if len(zvals) > 0 {
+                        vmax(zvals)
+                    } else {
+                        1.0
+                    }
+                    let zr = [vmin(s.xs), vmax(s.xs), zmin, zmax]
+                    let ygrid = [vmin(s.ys), vmax(s.ys)]
+                    for iy in 0..ny {
+                        for ix in 0..nx - 1 {
+                            let a = surf_pt(s, ix, iy, rect, zr, ygrid)
+                            let b = surf_pt(s, ix + 1, iy, rect, zr, ygrid)
+                            px_line(&mut px, w, h, a[0], a[1], b[0], b[1], rgb)
+                        }
+                    }
+                    for ix in 0..nx {
+                        for iy in 0..ny - 1 {
+                            let a = surf_pt(s, ix, iy, rect, zr, ygrid)
+                            let b = surf_pt(s, ix, iy + 1, rect, zr, ygrid)
+                            px_line(&mut px, w, h, a[0], a[1], b[0], b[1], rgb)
+                        }
+                    }
+                }
+            }
+            li += 1
+        }
+        px_rect_outline(&mut px, w, h, int(rect.x0 + 0.5), int(rect.y0 + 0.5), int(rect.x1 + 0.5), int(rect.y1 + 0.5), axis_rgb)
+    }
+    return px
+}
+/// Encode RGB pixels as a PNG byte string (stored-deflate zlib).
+fn encode_png(pixels: list<int>, w: int, h: int) -> string {
+    // raw scanlines: filter byte 0 + RGB per row
+    let mut raw_data: list<int> = []
+    for y in 0..h {
+        raw_data.push(0)
+        for x in 0..w {
+            let idx = (y * w + x) * 3
+            raw_data.push(pixels[idx] & 255)
+            raw_data.push(pixels[idx + 1] & 255)
+            raw_data.push(pixels[idx + 2] & 255)
+        }
+    }
+    // zlib stored blocks
+    let mut idat: list<int> = [120, 1]
+    let mut pos = 0
+    let total = len(raw_data)
+    if total == 0 {
+        idat.push(1)
+        idat.push(0)
+        idat.push(0)
+        idat.push(255)
+        idat.push(255)
+    }
+    while pos < total {
+        let mut take = total - pos
+        if take > 65535 {
+            take = 65535
+        }
+        let last = pos + take >= total
+        idat.push(if last {
+            1
+        } else {
+            0
+        })
+        idat.push(take & 255)
+        idat.push(take >> 8 & 255)
+        let nlen = 65535 - take
+        idat.push(nlen & 255)
+        idat.push(nlen >> 8 & 255)
+        for i in pos..pos + take {
+            idat.push(raw_data[i] & 255)
+        }
+        pos += take
+    }
+    // adler32
+    let mut a = 1
+    let mut b = 0
+    for v in raw_data {
+        a = (a + (v & 255)) % 65521
+        b = (b + a) % 65521
+    }
+    idat.push(b >> 8 & 255)
+    idat.push(b & 255)
+    idat.push(a >> 8 & 255)
+    idat.push(a & 255)
+    let mut png: list<int> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let mut ihdr: list<int> = []
+    ihdr = ihdr + be32(w)
+    ihdr = ihdr + be32(h)
+    ihdr.push(8)
+    ihdr.push(2)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    png = png + png_chunk([73, 72, 68, 82], ihdr)
+    png = png + png_chunk([73, 68, 65, 84], idat)
+    png = png + png_chunk([73, 69, 78, 68], [])
+    let mut buf = raw.alloc(len(png))
+    for i in 0..len(png) {
+        buf[i] = png[i] & 255
+    }
+    return buf.to_string()
+}
+/// PNG bytes (as a string) for a figure. Write with io.write_file.
+/// Limitation: no text is rasterised (titles/labels/ticks stay SVG/HTML
+/// only); axes, grid and data series are drawn. Surface shading and
+/// quiver arrowheads degrade to plain lines in PNG.
+fn png(f: Figure) -> string {
+    return encode_png(rasterize(f), f.width, f.height)
+}
+/// Writes the SVG document to `path`.
+fn write_svg(f: Figure, path: string) -> void {
+    io.write_file(path, svg(f))
+}
+/// Writes the PNG bytes to `path`.
+fn write_png(f: Figure, path: string) -> void {
+    io.write_file(path, png(f))
+}
+// ----------------------------------------------------------------- HTML
+fn html_head(title: string) -> list<string> {
+    return ["<!DOCTYPE html>", "<html lang=\"en\">", "<head>", "<meta charset=\"utf-8\">", "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">", "<title>" + xml_escape(title) + "</title>", "<style>", "body{font-family:sans-serif;margin:24px;color:#111111;background:#ffffff;}", "#plot-tip{position:absolute;display:none;background:#111111;color:#ffffff;padding:4px 8px;border-radius:4px;font-size:12px;pointer-events:none;z-index:10;}", ".frame{display:none;}", ".frame.active{display:block;}", "button{margin:4px;padding:4px 10px;}", "label{margin-right:12px;}", "</style>", "</head>", "<body>"]
+}
+fn tooltip_script() -> string {
+    return "<script>\ndocument.addEventListener('DOMContentLoaded',function(){\nvar tip=document.getElementById('plot-tip');\nif(!tip){return;}\ndocument.querySelectorAll('[data-tip]').forEach(function(el){\nel.addEventListener('mousemove',function(e){tip.textContent=el.getAttribute('data-tip');tip.style.display='block';tip.style.left=(e.pageX+12)+'px';tip.style.top=(e.pageY+12)+'px';});\nel.addEventListener('mouseleave',function(){tip.style.display='none';});\n});\n});\n</script>"
+}
+/// Standalone HTML page: inline SVG with hover tooltips on data points.
+/// Series are emitted as <g class="series" data-series="N"> groups.
+fn html(f: Figure) -> string {
+    let title_txt = if f.title != "" {
+        f.title
+    } else {
+        "Figure"
+    }
+    let mut lines = html_head(title_txt)
+    if f.title != "" {
+        lines.push("<h1>" + xml_escape(f.title) + "</h1>")
+    }
+    lines.push("<p>" + xml_escape(fig_desc(f)) + "</p>")
+    lines.push("<div id=\"plot-tip\"></div>")
+    lines.push(svg_body(f))
+    lines.push(tooltip_script())
+    lines.push("</body>")
+    lines.push("</html>")
+    return lines.join("\n") + "\n"
+}
+/// Writes the standalone HTML page to `path`.
+fn write_html(f: Figure, path: string) -> void {
+    io.write_file(path, html(f))
+}
+/// Interactive dashboard page: the html() figure plus a toolbar with a
+/// checkbox per series (toggling its SVG group) and a "Download SVG"
+/// button that serialises the inline SVG. This is static JS wiring —
+/// no server round-trips; data does not change after generation.
+fn dashboard_html(f: Figure, title: string) -> string {
+    let title_txt = if title != "" {
+        title
+    } else if f.title != "" {
+        f.title
+    } else {
+        "Dashboard"
+    }
+    let mut lines = html_head(title_txt)
+    lines.push("<h1>" + xml_escape(title_txt) + "</h1>")
+    lines.push("<p>" + xml_escape(fig_desc(f)) + "</p>")
+    lines.push("<div id=\"toolbar\">")
+    let mut gidx = 0
+    for idx in 0..len(f.panels) {
+        let p = f.panels[idx]
+        let mut li = 0
+        for s in p.series {
+            let label_txt = if s.label != "" {
+                s.label
+            } else {
+                s.kind + " (panel " + str(idx + 1) + ")"
+            }
+            lines.push("<label><input type=\"checkbox\" class=\"series-toggle\" data-series=\"${gidx}\" checked> " + xml_escape(label_txt) + "</label>")
+            gidx += 1
+            li += 1
+        }
+    }
+    lines.push("<button id=\"dl-svg\" type=\"button\">Download SVG</button>")
+    lines.push("</div>")
+    lines.push("<div id=\"plot-tip\"></div>")
+    lines.push(svg_body(f))
+    lines.push(tooltip_script())
+    lines.push("<script>")
+    lines.push("document.addEventListener('DOMContentLoaded',function(){")
+    lines.push("document.querySelectorAll('.series-toggle').forEach(function(cb){")
+    lines.push("cb.addEventListener('change',function(){")
+    lines.push("var n=cb.getAttribute('data-series');")
+    lines.push("document.querySelectorAll('[data-series=\"'+n+'\"]').forEach(function(g){g.style.display=cb.checked?'':'none';});")
+    lines.push("});});")
+    lines.push("var btn=document.getElementById('dl-svg');")
+    lines.push("if(btn){btn.addEventListener('click',function(){var svg=document.querySelector('svg');if(!svg){return;}var blob=new Blob([new XMLSerializer().serializeToString(svg)],{type:'image/svg+xml'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='figure.svg';a.click();});}")
+    lines.push("});")
+    lines.push("</script>")
+    lines.push("</body>")
+    lines.push("</html>")
+    return lines.join("\n") + "\n"
+}
+/// Writes the dashboard page to `path`.
+fn write_dashboard_html(f: Figure, path: string, title: string) -> void {
+    io.write_file(path, dashboard_html(f, title))
+}
+/// Animated page stepping precomputed figures with
+/// requestAnimationFrame. Frames are ordinary Figures computed by the
+/// caller (e.g. in a Vanta simulation loop); the browser only cycles
+/// visibility, with play/pause and a scrub slider. `fps` is clamped to
+/// 1..120 frames per second.
+fn animated_html(frames: list<Figure>, title: string, fps: int) -> string {
+    let title_txt = if title != "" {
+        title
+    } else {
+        "Animation"
+    }
+    let mut fps_c = fps
+    if fps_c < 1 {
+        fps_c = 1
+    }
+    if fps_c > 120 {
+        fps_c = 120
+    }
+    let delay_ms = 1000 / fps_c
+    let mut lines = html_head(title_txt)
+    lines.push("<h1>" + xml_escape(title_txt) + "</h1>")
+    lines.push("<div>")
+    lines.push("<button id=\"play-btn\" type=\"button\">Pause</button>")
+    lines.push("<input id=\"scrub\" type=\"range\" min=\"0\" max=\"" + str(len(frames) - 1) + "\" value=\"0\">")
+    lines.push("<span id=\"fcount\"></span>")
+    lines.push("</div>")
+    for i in 0..len(frames) {
+        let cls = if i == 0 {
+            "frame active"
+        } else {
+            "frame"
+        }
+        lines.push("<div class=\"${cls}\" id=\"frame-${i}\">" + svg_body(frames[i]) + "</div>")
+    }
+    if len(frames) == 0 {
+        lines.push("<p>No frames.</p>")
+    }
+    lines.push("<script>")
+    lines.push("var frames=document.querySelectorAll('.frame');")
+    lines.push("var cur=0;var playing=true;var last=0;")
+    lines.push("var scrub=document.getElementById('scrub');var fcount=document.getElementById('fcount');var btn=document.getElementById('play-btn');")
+    lines.push("function show(i){cur=i;for(var j=0;j<frames.length;j++){frames[j].classList.toggle('active',j===i);}if(scrub){scrub.value=String(i);}if(fcount){fcount.textContent='Frame '+(i+1)+' / '+frames.length;}}")
+    lines.push("if(frames.length>0){show(0);}")
+    lines.push("if(btn){btn.addEventListener('click',function(){playing=!playing;btn.textContent=playing?'Pause':'Play';});}")
+    lines.push("if(scrub){scrub.addEventListener('input',function(){show(parseInt(scrub.value,10)||0);});}")
+    lines.push("function tick(ts){if(playing&&frames.length>0&&ts-last>=" + str(delay_ms) + "){show((cur+1)%frames.length);last=ts;}requestAnimationFrame(tick);}")
+    lines.push("requestAnimationFrame(tick);")
+    lines.push("</script>")
+    lines.push("</body>")
+    lines.push("</html>")
+    return lines.join("\n") + "\n"
+}
+/// Writes the animated page to `path`.
+fn write_animated_html(frames: list<Figure>, path: string, title: string, fps: int) -> void {
+    io.write_file(path, animated_html(frames, title, fps))
+}

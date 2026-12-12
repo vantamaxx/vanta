@@ -1,0 +1,70 @@
+// Animated simulation: a pendulum integrated with RK4 in Vanta, one
+// Figure per frame, stepped in the browser with requestAnimationFrame.
+// Run from packages/plot:  vanta run examples/animated.vt [out.html]
+// Default output: animated.html in the current directory.
+import "plot"
+import "math"
+import "io"
+import "os"
+// Returns [theta, omega] after one RK4 step of size h.
+// theta'' = -(g/L) sin(theta), with g/L = 9.81 (L = 1 m).
+fn pend_step(th: float, om: float, h: float) -> list<float> {
+    let k1_th = om
+    let k1_om = -9.81 * math.sin(th)
+    let k2_th = om + h / 2.0 * k1_om
+    let k2_om = -9.81 * math.sin(th + h / 2.0 * k1_th)
+    let k3_th = om + h / 2.0 * k2_om
+    let k3_om = -9.81 * math.sin(th + h / 2.0 * k2_th)
+    let k4_th = om + h * k3_om
+    let k4_om = -9.81 * math.sin(th + h * k3_th)
+    let nth = th + h * (k1_th + 2.0 * k2_th + 2.0 * k3_th + k4_th) / 6.0
+    let nom = om + h * (k1_om + 2.0 * k2_om + 2.0 * k3_om + k4_om) / 6.0
+    return [nth, nom]
+}
+fn fmt_t(t: float) -> string {
+    let tenths = int(t * 10.0 + 0.5)
+    return str(tenths / 10) + "." + str(tenths % 10)
+}
+let h = 0.016
+let steps_per_frame = 3
+let n_frames = 160
+let mut th = 1.2
+let mut om = 0.0
+let mut t = 0.0
+let mut trail_x: list<float> = []
+let mut trail_y: list<float> = []
+let mut frames = []
+for fi in 0..n_frames {
+    for _s in 0..steps_per_frame {
+        let nxt = pend_step(th, om, h)
+        th = nxt[0]
+        om = nxt[1]
+        t += h
+    }
+    let bx = math.sin(th)
+    let by = -math.cos(th)
+    trail_x.push(bx)
+    trail_y.push(by)
+    if len(trail_x) > 40 {
+        trail_x = trail_x[1:]
+        trail_y = trail_y[1:]
+    }
+    let mut f = plot.figure(720, 520)
+    f = plot.with_title(f, "Pendulum (RK4 in Vanta, L = 1 m)")
+    f = plot.set_panel(f, 0, "Bob position and trail", "x (m)", "y (m)")
+    f = plot.set_xlim(f, 0, -1.25, 1.25)
+    f = plot.set_ylim(f, 0, -1.25, 1.25)
+    f = plot.add_line(f, 0, copy(trail_x), copy(trail_y), "trail")
+    f = plot.add(f, 0, plot.with_color(plot.line([0.0, bx], [0.0, by], "rod"), "#222222"))
+    f = plot.add_scatter(f, 0, [bx], [by], "bob")
+    f = plot.add_scatter(f, 0, [0.0], [0.0], "pivot")
+    f = plot.annotate(f, 0, 0.0, 1.08, "t = " + fmt_t(t) + " s")
+    frames.push(f)
+}
+let out = if len(os.args) > 0 {
+    os.args[0]
+} else {
+    "animated.html"
+}
+io.write_file(out, plot.animated_html(frames, "Pendulum animation (computed in Vanta)", 30))
+print("wrote", out, "frames", len(frames))

@@ -13,8 +13,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/autodiff"
+          "dir": "packages/autodiff",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -103,8 +103,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/ndarray"
+          "dir": "packages/ndarray",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -135,12 +135,21 @@
         }
       }
     },
+    "plot": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/plot",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
     "python": {
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/python"
+          "dir": "packages/python",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -176,6 +185,15 @@
       "versions": {
         "0.1.0": {
           "dir": "packages/science",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "symbolic": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/symbolic",
           "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }

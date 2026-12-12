@@ -1,0 +1,230 @@
+import "plot"
+import "raw"
+fn count_occ(s: string, sub: string) -> int {
+    return len(s.split(sub)) - 1
+}
+fn sample_fig() -> plot.Figure {
+    let mut f = plot.figure_grid(800, 600, 2, 2)
+    f = plot.with_title(f, "Sample figure")
+    f = plot.set_panel(f, 0, "A. Line & scatter", "x-axis", "y-axis")
+    f = plot.add_line(f, 0, [0.0, 1.0, 2.0, 3.0], [0.0, 1.0, 0.5, 2.0], "curve")
+    f = plot.add_scatter(f, 0, [0.5, 2.5], [0.8, 1.2], "points")
+    f = plot.set_panel(f, 1, "B. Bars", "category", "value")
+    f = plot.add_bar(f, 1, [0.0, 1.0, 2.0], [3.0, 7.0, 5.0], "amounts")
+    f = plot.set_panel(f, 2, "C. Histogram", "measurement", "count")
+    f = plot.add_hist(f, 2, [1.0, 1.0, 2.0, 3.0, 3.0, 3.0, 9.0], 4, "samples")
+    f = plot.set_panel(f, 3, "D. Boxes", "group", "value")
+    f = plot.add_boxes(f, 3, [[1.0, 2.0, 3.0, 4.0], [2.0, 4.0, 6.0, 10.0]], ["ctrl", "treat"], "groups")
+    return f
+}
+fn test_svg_structure() {
+    let s = plot.svg(sample_fig())
+    assert(s.starts_with("<?xml version=\"1.0\""))
+    assert(s.contains("<svg "))
+    assert(s.contains("</svg>"))
+    assert(s.contains("<desc>"))
+    assert(s.contains("Sample figure"))
+    assert(s.contains("A. Line &amp; scatter"))
+    assert(s.contains("x-axis"))
+    assert(s.contains("y-axis"))
+    assert(s.contains("count"))
+    assert_eq(count_occ(s, "<svg"), count_occ(s, "</svg>"))
+    assert_eq(count_occ(s, "<g class=\"series\""), count_occ(s, "</g>") - count_occ(s, "<g class=\"legend\">"))
+    assert(count_occ(s, "<polyline") >= 1)
+    assert(count_occ(s, "<circle") >= 1)
+    assert(count_occ(s, "<rect") >= 5)
+    assert(s.contains("ctrl"))
+    assert(s.contains("treat"))
+    assert(s.contains("curve"))
+}
+fn test_svg_escaping() {
+    let mut f = plot.figure(400, 300)
+    f = plot.with_title(f, "a <b> & \"c\" 'd'")
+    f = plot.set_panel(f, 0, "t<x>", "a&b", "c>d")
+    f = plot.add_line(f, 0, [0.0, 1.0], [1.0, 2.0], "s<&>\"'")
+    f = plot.annotate(f, 0, 0.5, 1.5, "note <here> & there")
+    let s = plot.svg(f)
+    assert(s.contains("&lt;b&gt;"))
+    assert(s.contains("&amp;"))
+    assert(s.contains("&quot;"))
+    assert(s.contains("&apos;"))
+    assert(s.contains("&lt;here&gt;"))
+    assert(!s.contains("<b>"))
+    assert(!s.contains("a&b<"))
+}
+fn test_empty_constant_huge() {
+    // empty figure: default axes, still labelled
+    let mut f0 = plot.figure(400, 300)
+    f0 = plot.set_panel(f0, 0, "empty", "x", "y")
+    let s0 = plot.svg(f0)
+    assert(s0.contains("empty"))
+    assert(s0.contains(">0<") || s0.contains(">0.25<") || s0.contains(">1<"))
+    assert_eq(plot.auto_range([]), [0.0, 1.0, 0.25])
+    // constant series: zero-range axis expands around the value
+    let r = plot.auto_range([5.0, 5.0, 5.0])
+    assert(r[0] < 5.0 && r[1] > 5.0)
+    let mut f1 = plot.figure(400, 300)
+    f1 = plot.set_panel(f1, 0, "flat", "x", "y")
+    f1 = plot.add_line(f1, 0, [0.0, 1.0, 2.0], [5.0, 5.0, 5.0], "const")
+    assert(plot.svg(f1).contains("<polyline"))
+    // huge values render (tick formatting falls back to str())
+    let mut f2 = plot.figure(400, 300)
+    f2 = plot.set_panel(f2, 0, "huge", "x", "y")
+    f2 = plot.add_line(f2, 0, [0.0, 1.0], [0.0, 1e+12], "big")
+    assert(plot.svg(f2).contains("<polyline"))
+    // non-finite points are skipped, not fatal
+    let inf = 1.0 / 0.0
+    let mut f3 = plot.figure(400, 300)
+    f3 = plot.add_line(f3, 0, [0.0, 1.0, 2.0], [1.0, inf, 3.0], "gap")
+    assert(plot.svg(f3).contains("<circle"))
+    // mismatched xs/ys lengths: shorter wins
+    let mut f4 = plot.figure(320, 240)
+    f4 = plot.add_line(f4, 0, [0.0, 1.0, 2.0], [1.0, 2.0], "short")
+    assert(plot.svg(f4).contains("<polyline"))
+    // empty series data
+    let mut f5 = plot.figure(320, 240)
+    f5 = plot.add_line(f5, 0, [], [], "nothing")
+    f5 = plot.add_hist(f5, 0, [], 5, "empty-hist")
+    let s5 = plot.svg(f5)
+    assert(s5.contains("<svg"))
+}
+fn test_hist_quartiles_box() {
+    assert_eq(plot.hist_counts([1.0, 1.0, 2.0, 9.0], 4), [3, 0, 0, 1])
+    assert_eq(plot.hist_counts([], 3), [0, 0, 0])
+    assert_eq(sum_list(plot.hist_counts([1.0, 2.0, 3.0], 5)), 3)
+    assert_eq(plot.quartiles([1.0, 2.0, 3.0, 4.0]), [1.0, 1.75, 2.5, 3.25, 4.0])
+    assert_eq(plot.quartiles([]), [0.0, 0.0, 0.0, 0.0, 0.0])
+    assert_eq(plot.quartiles([7.0]), [7.0, 7.0, 7.0, 7.0, 7.0])
+    let st = plot.box_stats([1.0, 2.0, 3.0, 4.0, 5.0, 100.0])
+    assert_eq(st.outliers, [100.0])
+    assert_eq(st.whisk_hi, 5.0)
+    assert_eq(st.whisk_lo, 1.0)
+    assert_eq(st.med, 3.5)
+}
+fn sum_list(xs: list<int>) -> int {
+    let mut t = 0
+    for v in xs {
+        t += v
+    }
+    return t
+}
+fn test_png_signature_and_ihdr() {
+    let mut f = plot.figure(320, 240)
+    f = plot.with_title(f, "png test")
+    f = plot.set_panel(f, 0, "panel", "x", "y")
+    f = plot.add_line(f, 0, [0.0, 1.0, 2.0], [0.0, 2.0, 1.0], "data")
+    f = plot.add_scatter(f, 0, [0.5], [1.5], "pt")
+    let bytes = raw.from_string(plot.png(f))
+    assert(len(bytes) > 45)
+    assert_eq([bytes.get(0), bytes.get(1), bytes.get(2), bytes.get(3), bytes.get(4), bytes.get(5), bytes.get(6), bytes.get(7)], [137, 80, 78, 71, 13, 10, 26, 10])
+    // IHDR: length 13, type "IHDR", width 320 big-endian, height 240
+    assert_eq([bytes.get(8), bytes.get(9), bytes.get(10), bytes.get(11)], [0, 0, 0, 13])
+    assert_eq([bytes.get(12), bytes.get(13), bytes.get(14), bytes.get(15)], [73, 72, 68, 82])
+    assert_eq([bytes.get(16), bytes.get(17), bytes.get(18), bytes.get(19)], [0, 0, 1, 64])
+    assert_eq([bytes.get(20), bytes.get(21), bytes.get(22), bytes.get(23)], [0, 0, 0, 240])
+    assert_eq(bytes.get(24), 8)
+    assert_eq(bytes.get(25), 2)
+    // trailing IEND chunk type
+    let n = len(bytes)
+    assert_eq([bytes.get(n - 8), bytes.get(n - 7), bytes.get(n - 6), bytes.get(n - 5)], [73, 69, 78, 68])
+}
+fn test_html_animation_dashboard() {
+    let f = sample_fig()
+    let h = plot.html(f)
+    assert(h.contains("<!DOCTYPE html>"))
+    assert(h.contains("<script>"))
+    assert(h.contains("data-tip"))
+    assert(h.contains("plot-tip"))
+    assert(h.contains("<svg"))
+    let frames = [f, f, f]
+    let anim = plot.animated_html(frames, "anim", 30)
+    assert(anim.contains("requestAnimationFrame"))
+    assert_eq(count_occ(anim, "class=\"frame"), 3)
+    assert(anim.contains("scrub"))
+    let dash = plot.dashboard_html(f, "My dashboard")
+    assert(dash.contains("series-toggle"))
+    assert(dash.contains("Download SVG"))
+    assert(dash.contains("<script>"))
+    assert(dash.contains("My dashboard"))
+}
+fn test_deterministic_output() {
+    let a = sample_fig()
+    let b = sample_fig()
+    assert_eq(plot.svg(a), plot.svg(b))
+    assert_eq(plot.html(a), plot.html(b))
+    assert(bytes_eq(plot.png(a), plot.png(b)))
+    let s1 = plot.svg(a)
+    let s2 = plot.svg(a)
+    assert_eq(s1, s2)
+}
+fn bytes_eq(x: string, y: string) -> bool {
+    let bx = raw.from_string(x)
+    let by = raw.from_string(y)
+    if len(bx) != len(by) {
+        return false
+    }
+    for i in 0..len(bx) {
+        if bx.get(i) != by.get(i) {
+            return false
+        }
+    }
+    return true
+}
+fn test_surface_quiver_box_svg() {
+    let mut f = plot.figure_grid(900, 400, 1, 3)
+    f = plot.set_panel(f, 0, "surf", "x", "z")
+    let xs = [-2.0, -1.0, 0.0, 1.0, 2.0]
+    let ys = [-2.0, -1.0, 0.0, 1.0, 2.0]
+    let mut zs: list<float> = []
+    for y in ys {
+        for x in xs {
+            zs.push(x * y)
+        }
+    }
+    f = plot.add_surface(f, 0, xs, ys, zs, "xy")
+    f = plot.add(f, 0, plot.with_color(plot.wireframe(xs, ys, zs, "wire"), "#FF0000"))
+    f = plot.set_panel(f, 1, "quiver", "x", "y")
+    f = plot.add_quiver(f, 1, [0.0, 1.0], [0.0, 1.0], [1.0, 0.0], [0.5, 1.0], "vec")
+    f = plot.set_panel(f, 2, "box", "g", "v")
+    f = plot.add_box(f, 2, [1.0, 2.0, 3.0, 100.0], "single")
+    let s = plot.svg(f)
+    assert(s.contains("<polygon"))
+    assert(s.contains("<polyline"))
+    assert(s.contains("<line"))
+    assert(s.contains("#FF0000"))
+    assert(s.contains("<circle"))
+    // PNG rasterises surface + quiver without crashing
+    let bytes = raw.from_string(plot.png(f))
+    assert_eq(bytes.get(1), 80)
+}
+fn test_limits_annotations_desc() {
+    let mut f = plot.figure(500, 400)
+    f = plot.set_panel(f, 0, "lim", "x", "y")
+    f = plot.add_line(f, 0, [0.0, 5.0], [0.0, 5.0], "diag")
+    f = plot.set_xlim(f, 0, 0.0, 10.0)
+    f = plot.set_ylim(f, 0, 0.0, 10.0)
+    f = plot.annotate(f, 0, 5.0, 5.0, "midpoint")
+    f = plot.with_desc(f, "A custom <description>.")
+    let s = plot.svg(f)
+    assert(s.contains("midpoint"))
+    assert(s.contains("A custom &lt;description&gt;."))
+    assert(s.contains(">10<"))
+    // generated desc mentions the series label
+    let mut g = plot.figure(400, 300)
+    g = plot.add_line(g, 0, [0.0, 1.0], [1.0, 2.0], "myseries")
+    assert(plot.svg(g).contains("myseries"))
+    assert(plot.svg(g).contains("<desc>"))
+}
+fn test_custom_color_and_legend_toggle() {
+    let mut f = plot.figure(400, 300)
+    f = plot.add(f, 0, plot.with_color(plot.line([0.0, 1.0], [1.0, 2.0], "red-one"), "#FF0000"))
+    f = plot.add_scatter(f, 0, [0.5], [1.5], "blue-one")
+    let s = plot.svg(f)
+    assert(s.contains("#FF0000"))
+    assert(s.contains("#56B4E9"))
+    assert(s.contains("red-one"))
+    let mut g = plot.set_legend(f, 0, false)
+    assert(!plot.svg(g).contains("class=\"legend\""))
+    g = plot.set_legend(g, 0, true)
+    assert(plot.svg(g).contains("class=\"legend\""))
+}

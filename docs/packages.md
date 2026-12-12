@@ -271,6 +271,30 @@ and read gradients with `grad(g, id)`. Tests validate every op
 against central finite differences (eps 1e-6, tol 1e-5). No
 higher-order derivatives, axis reductions or batched matmul.
 
+## plot
+
+Publication-quality figures from pure Vanta: `plot.figure_grid` builds a
+rows×cols panel grid; `set_panel`/`set_xlim`/`set_ylim`/`annotate`
+configure panels; `line`/`scatter`/`bar`/`hist`/`box`/`boxes`/`quiver`/
+`surface`/`wireframe` series (appended with `add`/`add_*`,
+copy-returning like the router builder) render with auto nice-tick
+axes, legends and a colourblind-safe (Okabe–Ito) palette. Exports are
+deterministic SVG (primary; XML-escaped text, `<desc>` alternatives),
+PNG via an in-package rasteriser with stored-deflate zlib (the stdlib
+has no compression module; PNG carries no text), standalone HTML with
+hover tooltips, a dashboard page (per-series toggle checkboxes +
+Download-SVG, static JS), and `animated_html` stepping caller-computed
+frames via `requestAnimationFrame`. LaTeX-ish labels pass through
+literally — there is no TeX typesetting. See
+`packages/plot/README.md` and its examples (multipanel paper figure,
+RK4 pendulum animation, climate dashboard).
+
+## symbolic
+
+Multivariate polynomial algebra over `bigint` coefficients: parse/format,
+add/sub/mul/pow, degree, derivative, evaluation, and exact univariate
+GCD (primitive pseudo-remainder sequence). See `packages/symbolic/README.md`.
+
 ## inference (documentation only, not registered)
 
 There is no `import "inference"` module. `packages/inference/README.md`

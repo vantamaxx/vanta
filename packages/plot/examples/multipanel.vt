@@ -1,0 +1,76 @@
+// Paper-ready multipanel figure (SVG).
+// Run from packages/plot:  vanta run examples/multipanel.vt [out.svg]
+// Default output: multipanel.svg in the current directory.
+import "plot"
+import "math"
+import "io"
+import "os"
+let mut xs: list<float> = []
+let mut y_sin: list<float> = []
+let mut y_damp: list<float> = []
+let mut sc_x: list<float> = []
+let mut sc_y: list<float> = []
+for i in 0..101 {
+    let t = float(i) * 0.1
+    xs.push(t)
+    y_sin.push(math.sin(t))
+    y_damp.push(math.exp(-t / 4.0) * math.sin(2.0 * t))
+    if i % 5 == 2 {
+        let jitter = float(i * 37 % 11 - 5) / 25.0
+        sc_x.push(t)
+        sc_y.push(math.sin(t) + jitter)
+    }
+}
+let mut hist_data: list<float> = []
+for i in 0..140 {
+    let u = float(i * 53 % 97) / 97.0
+    let v = float((i * 29 + 7) % 89) / 89.0
+    hist_data.push(2.0 + 3.0 * (u + v) / 2.0 + float(i * 11 % 7) * 0.05)
+}
+let mut g0: list<float> = []
+let mut g1: list<float> = []
+let mut g2: list<float> = []
+for i in 0..24 {
+    g0.push(10.0 + float(i * 31 % 13) + float(i) * 0.05)
+    g1.push(14.0 + float(i * 23 % 19) * 0.8)
+    let mut adj = 0.0
+    if i == 3 {
+        adj = 12.0
+    }
+    g2.push(18.0 + float(i * 41 % 11) - adj)
+}
+let mut surf_xs: list<float> = []
+let mut surf_ys: list<float> = []
+let mut surf_zs: list<float> = []
+for i in 0..21 {
+    surf_xs.push(-2.0 + float(i) * 0.2)
+    surf_ys.push(-2.0 + float(i) * 0.2)
+}
+for y in surf_ys {
+    for x in surf_xs {
+        surf_zs.push(math.sin(x) * math.cos(y) * math.exp(-(x * x + y * y) / 4.0))
+    }
+}
+let mut f = plot.figure_grid(1400, 900, 2, 3)
+f = plot.with_title(f, "Figure 1: Oscillatory response across assays")
+f = plot.set_panel(f, 0, "A. Reference curves", "time (s)", "response")
+f = plot.add_line(f, 0, xs, y_sin, "sin(t)")
+f = plot.add_line(f, 0, xs, y_damp, "damped sin(2t)")
+f = plot.annotate(f, 0, 1.57, 1.0, "first peak")
+f = plot.set_panel(f, 1, "B. Replicate measurements", "time (s)", "response")
+f = plot.add_scatter(f, 1, sc_x, sc_y, "replicates")
+f = plot.set_panel(f, 2, "C. Endpoint assay", "condition", "signal")
+f = plot.add_bar(f, 2, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0], [12.0, 7.0, 19.0, 9.0, 14.0, 5.0], "mean signal")
+f = plot.set_panel(f, 3, "D. Measurement distribution", "value", "count")
+f = plot.add_hist(f, 3, hist_data, 12, "samples")
+f = plot.set_panel(f, 4, "E. Group comparison", "group", "value")
+f = plot.add_boxes(f, 4, [g0, g1, g2], ["control", "treated", "stress"], "value")
+f = plot.set_panel(f, 5, "F. Response surface", "x", "z (surface height)")
+f = plot.add_surface(f, 5, surf_xs, surf_ys, surf_zs, "f(x, y)")
+let out = if len(os.args) > 0 {
+    os.args[0]
+} else {
+    "multipanel.svg"
+}
+io.write_file(out, plot.svg(f))
+print("wrote", out)

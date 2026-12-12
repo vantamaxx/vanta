@@ -1,0 +1,817 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-12T00:57:02Z",
+  "mode": "reduced",
+  "reps": 3,
+  "versions": {
+    "clang": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+    "go": "go1.27.4",
+    "go_raw": "go version go1.27.4 darwin/arm64",
+    "go_runtime": "go1.27.4",
+    "numpy": "2.5.2",
+    "python3": "3.13.13",
+    "python3_raw": "Python 3.13.13",
+    "rustc": "1.100.0",
+    "rustc_raw": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "vanta": "1.1.0",
+    "vanta_raw": "vanta 1.1.0",
+    "vanta_verbose": "vanta 1.1.0\ncommit:  dev\nbuilt:   unknown\nruntime: go1.27.4 (darwin/arm64)\nopt-cc:  /usr/bin/clang\ncreator: ihateSAS\nlicense: Apache-2.0 (the name \"Vanta\" is a trademark, see TRADEMARKS.md)\nhome:    https://github.com/vantamaxx/vanta"
+  },
+  "hardware": {
+    "cpu": "Apple M5",
+    "goarch": "arm64",
+    "goos": "darwin",
+    "mem_bytes": 17179869184,
+    "ncpu_logical": 10,
+    "ncpu_sysctl": 10,
+    "uname": "Darwin MacBook-Air-2.local 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:48:06 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8142 arm64"
+  },
+  "suites": [
+    {
+      "name": "compute",
+      "status": "ok",
+      "note": "median of 3 reps (+1 warm-up). sieve N=200000, fib naive n=21, mandelbrot 256x160 single-threaded (sequential loops in every language; Vanta par-for is a different workload and is not claimed here), numeric loop 2000000 iters.",
+      "cases": [
+        {
+          "name": "sieve",
+          "impls": [
+            {
+              "label": "vanta-vm",
+              "status": "ok",
+              "median_ms": 339.702,
+              "min_ms": 297.096,
+              "max_ms": 510.23,
+              "samples_ms": [
+                510.23,
+                297.096,
+                339.702
+              ],
+              "output": "17984",
+              "peak_rss_bytes": 31653888
+            },
+            {
+              "label": "vanta-opt",
+              "status": "ok",
+              "median_ms": 19.294,
+              "min_ms": 18.418,
+              "max_ms": 42.471,
+              "samples_ms": [
+                19.294,
+                42.471,
+                18.418
+              ],
+              "output": "17984",
+              "peak_rss_bytes": 2048000
+            },
+            {
+              "label": "vanta-native",
+              "status": "skipped",
+              "note": "reduced mode: native backend not built"
+            },
+            {
+              "label": "go",
+              "status": "ok",
+              "median_ms": 9.797,
+              "min_ms": 7.099,
+              "max_ms": 11.26,
+              "samples_ms": [
+                11.26,
+                7.099,
+                9.797
+              ],
+              "output": "17984",
+              "peak_rss_bytes": 4456448
+            },
+            {
+              "label": "rust",
+              "status": "ok",
+              "median_ms": 12.533,
+              "min_ms": 5.421,
+              "max_ms": 26.367,
+              "samples_ms": [
+                26.367,
+                12.533,
+                5.421
+              ],
+              "output": "17984",
+              "peak_rss_bytes": 2146304
+            },
+            {
+              "label": "python3",
+              "status": "ok",
+              "median_ms": 35.028,
+              "min_ms": 26.915,
+              "max_ms": 37.515,
+              "samples_ms": [
+                26.915,
+                35.028,
+                37.515
+              ],
+              "output": "17984",
+              "peak_rss_bytes": 10895360
+            }
+          ]
+        },
+        {
+          "name": "fib_naive",
+          "impls": [
+            {
+              "label": "vanta-vm",
+              "status": "ok",
+              "median_ms": 17.747,
+              "min_ms": 15.516,
+              "max_ms": 106.404,
+              "samples_ms": [
+                15.516,
+                17.747,
+                106.404
+              ],
+              "output": "10946",
+              "peak_rss_bytes": 13844480
+            },
+            {
+              "label": "vanta-opt",
+              "status": "ok",
+              "median_ms": 54.06,
+              "min_ms": 28.169,
+              "max_ms": 86.875,
+              "samples_ms": [
+                28.169,
+                54.06,
+                86.875
+              ],
+              "output": "10946",
+              "peak_rss_bytes": 1753088
+            },
+            {
+              "label": "vanta-native",
+              "status": "skipped",
+              "note": "reduced mode: native backend not built"
+            },
+            {
+              "label": "go",
+              "status": "ok",
+              "median_ms": 18.334,
+              "min_ms": 15.889,
+              "max_ms": 30.152,
+              "samples_ms": [
+                15.889,
+                18.334,
+                30.152
+              ],
+              "output": "10946",
+              "peak_rss_bytes": 4489216
+            },
+            {
+              "label": "rust",
+              "status": "ok",
+              "median_ms": 67.161,
+              "min_ms": 66.197,
+              "max_ms": 72.293,
+              "samples_ms": [
+                72.293,
+                67.161,
+                66.197
+              ],
+              "output": "10946",
+              "peak_rss_bytes": 1916928
+            },
+            {
+              "label": "python3",
+              "status": "ok",
+              "median_ms": 183.714,
+              "min_ms": 179.935,
+              "max_ms": 204.113,
+              "samples_ms": [
+                183.714,
+                204.113,
+                179.935
+              ],
+              "output": "10946",
+              "peak_rss_bytes": 10354688
+            }
+          ]
+        },
+        {
+          "name": "mandelbrot_seq",
+          "impls": [
+            {
+              "label": "vanta-vm",
+              "status": "ok",
+              "median_ms": 1345.689,
+              "min_ms": 1068.024,
+              "max_ms": 1991.421,
+              "samples_ms": [
+                1991.421,
+                1345.689,
+                1068.024
+              ],
+              "output": "2163094",
+              "peak_rss_bytes": 18055168
+            },
+            {
+              "label": "vanta-opt",
+              "status": "ok",
+              "median_ms": 102.277,
+              "min_ms": 61.83,
+              "max_ms": 104.273,
+              "samples_ms": [
+                61.83,
+                104.273,
+                102.277
+              ],
+              "output": "2163094",
+              "peak_rss_bytes": 2179072
+            },
+            {
+              "label": "vanta-native",
+              "status": "skipped",
+              "note": "reduced mode: native backend not built"
+            },
+            {
+              "label": "go",
+              "status": "ok",
+              "median_ms": 54.506,
+              "min_ms": 44.584,
+              "max_ms": 103.457,
+              "samples_ms": [
+                54.506,
+                103.457,
+                44.584
+              ],
+              "output": "2163094",
+              "peak_rss_bytes": 4603904
+            },
+            {
+              "label": "rust",
+              "status": "ok",
+              "median_ms": 20.255,
+              "min_ms": 16.507,
+              "max_ms": 25.185,
+              "samples_ms": [
+                16.507,
+                20.255,
+                25.185
+              ],
+              "output": "2163094",
+              "peak_rss_bytes": 2260992
+            },
+            {
+              "label": "python3",
+              "status": "ok",
+              "median_ms": 1339.393,
+              "min_ms": 1300.543,
+              "max_ms": 2690.529,
+              "samples_ms": [
+                1300.543,
+                2690.529,
+                1339.393
+              ],
+              "output": "2163094",
+              "peak_rss_bytes": 10321920
+            }
+          ]
+        },
+        {
+          "name": "numeric_loop",
+          "impls": [
+            {
+              "label": "vanta-vm",
+              "status": "ok",
+              "median_ms": 512.781,
+              "min_ms": 349.847,
+              "max_ms": 591.74,
+              "samples_ms": [
+                591.74,
+                349.847,
+                512.781
+              ],
+              "output": "95998839",
+              "peak_rss_bytes": 13942784
+            },
+            {
+              "label": "vanta-opt",
+              "status": "ok",
+              "median_ms": 193.53,
+              "min_ms": 119.818,
+              "max_ms": 456.884,
+              "samples_ms": [
+                119.818,
+                193.53,
+                456.884
+              ],
+              "output": "95998839",
+              "peak_rss_bytes": 1753088
+            },
+            {
+              "label": "vanta-native",
+              "status": "skipped",
+              "note": "reduced mode: native backend not built"
+            },
+            {
+              "label": "go",
+              "status": "ok",
+              "median_ms": 251.626,
+              "min_ms": 107.899,
+              "max_ms": 370.168,
+              "samples_ms": [
+                370.168,
+                107.899,
+                251.626
+              ],
+              "output": "95998839",
+              "peak_rss_bytes": 4325376
+            },
+            {
+              "label": "rust",
+              "status": "ok",
+              "median_ms": 46.016,
+              "min_ms": 45.75,
+              "max_ms": 74.623,
+              "samples_ms": [
+                74.623,
+                45.75,
+                46.016
+              ],
+              "output": "95998839",
+              "peak_rss_bytes": 1916928
+            },
+            {
+              "label": "python3",
+              "status": "ok",
+              "median_ms": 1408.745,
+              "min_ms": 1203.653,
+              "max_ms": 2431.039,
+              "samples_ms": [
+                1408.745,
+                1203.653,
+                2431.039
+              ],
+              "output": "95998839",
+              "peak_rss_bytes": 10059776
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "memory",
+      "status": "ok",
+      "note": "peak RSS best-effort, single (median-rep) run per impl; peak RSS via ru_maxrss (bytes on this OS)",
+      "cases": [
+        {
+          "name": "sieve_peak_rss",
+          "impls": [
+            {
+              "label": "vanta-vm",
+              "status": "ok",
+              "median_ms": 547.266,
+              "output": "17984",
+              "peak_rss_bytes": 28721152
+            },
+            {
+              "label": "vanta-opt",
+              "status": "ok",
+              "median_ms": 510.947,
+              "output": "17984",
+              "peak_rss_bytes": 2064384
+            },
+            {
+              "label": "vanta-native",
+              "status": "skipped",
+              "note": "reduced mode: native backend not built"
+            },
+            {
+              "label": "go",
+              "status": "ok",
+              "median_ms": 416.053,
+              "output": "17984",
+              "peak_rss_bytes": 4669440
+            },
+            {
+              "label": "rust",
+              "status": "ok",
+              "median_ms": 269.273,
+              "output": "17984",
+              "peak_rss_bytes": 2129920
+            },
+            {
+              "label": "python3",
+              "status": "ok",
+              "median_ms": 241.927,
+              "output": "17984",
+              "peak_rss_bytes": 11010048
+            }
+          ]
+        },
+        {
+          "name": "mandelbrot_seq_peak_rss",
+          "impls": [
+            {
+              "label": "vanta-vm",
+              "status": "ok",
+              "median_ms": 2304.948,
+              "output": "2163094",
+              "peak_rss_bytes": 16171008
+            },
+            {
+              "label": "vanta-opt",
+              "status": "ok",
+              "median_ms": 295.915,
+              "output": "2163094",
+              "peak_rss_bytes": 2162688
+            },
+            {
+              "label": "vanta-native",
+              "status": "skipped",
+              "note": "reduced mode: native backend not built"
+            },
+            {
+              "label": "go",
+              "status": "ok",
+              "median_ms": 575.413,
+              "output": "2163094",
+              "peak_rss_bytes": 4685824
+            },
+            {
+              "label": "rust",
+              "status": "ok",
+              "median_ms": 399.227,
+              "output": "2163094",
+              "peak_rss_bytes": 2244608
+            },
+            {
+              "label": "python3",
+              "status": "ok",
+              "median_ms": 1966.465,
+              "output": "2163094",
+              "peak_rss_bytes": 9682944
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "compile",
+      "status": "ok",
+      "note": "wall time of `vanta build`; cold = fresh VANTA_CACHE_DIR per rep, warm = shared seeded cache, off = VANTA_NO_CACHE=1",
+      "cases": [
+        {
+          "name": "build_opt_hello_cold",
+          "impls": [
+            {
+              "label": "vanta-cold",
+              "status": "ok",
+              "median_ms": 836.072,
+              "min_ms": 483.213,
+              "max_ms": 5691.414,
+              "samples_ms": [
+                5691.414,
+                836.072,
+                483.213
+              ]
+            }
+          ]
+        },
+        {
+          "name": "build_opt_hello_warm",
+          "impls": [
+            {
+              "label": "vanta-warm",
+              "status": "ok",
+              "median_ms": 106.322,
+              "min_ms": 63.105,
+              "max_ms": 181.197,
+              "samples_ms": [
+                181.197,
+                106.322,
+                63.105
+              ],
+              "output": "built /var/folders/zn/17424zxd5t56bl1ht0y2nd9w0000gn/T/evidence-1043016090/compile/build_opt_hello_warm-out (/Users/djh/.t3/worktrees/scratch/t3-6e362e57-542144df56be4ff5/2026-12-09-build-me-a-progamming-language-5623bc98/examples/hello.vt, opt/LLVM)",
+              "peak_rss_bytes": 16859136
+            }
+          ]
+        },
+        {
+          "name": "build_opt_hello_cache_off",
+          "impls": [
+            {
+              "label": "vanta-off",
+              "status": "ok",
+              "median_ms": 461.433,
+              "min_ms": 434.009,
+              "max_ms": 7182.626,
+              "samples_ms": [
+                461.433,
+                434.009,
+                7182.626
+              ],
+              "output": "built /var/folders/zn/17424zxd5t56bl1ht0y2nd9w0000gn/T/evidence-1043016090/compile/build_opt_hello_cache_off-out (/Users/djh/.t3/worktrees/scratch/t3-6e362e57-542144df56be4ff5/2026-12-09-build-me-a-progamming-language-5623bc98/examples/hello.vt, opt/LLVM)",
+              "peak_rss_bytes": 45907968
+            }
+          ]
+        },
+        {
+          "name": "build_opt_numeric_cold",
+          "impls": [
+            {
+              "label": "vanta-cold",
+              "status": "ok",
+              "median_ms": 1234.772,
+              "min_ms": 1101.079,
+              "max_ms": 1516.219,
+              "samples_ms": [
+                1516.219,
+                1101.079,
+                1234.772
+              ]
+            }
+          ]
+        },
+        {
+          "name": "build_opt_numeric_warm",
+          "impls": [
+            {
+              "label": "vanta-warm",
+              "status": "ok",
+              "median_ms": 181.023,
+              "min_ms": 66.904,
+              "max_ms": 216.366,
+              "samples_ms": [
+                216.366,
+                181.023,
+                66.904
+              ],
+              "output": "built /var/folders/zn/17424zxd5t56bl1ht0y2nd9w0000gn/T/evidence-1043016090/compile/build_opt_numeric_warm-out (/Users/djh/.t3/worktrees/scratch/t3-6e362e57-542144df56be4ff5/2026-12-09-build-me-a-progamming-language-5623bc98/examples/numeric.vt, opt/LLVM)",
+              "peak_rss_bytes": 16465920
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "science",
+      "status": "ok",
+      "note": "matmul 48x48 with identical deterministic inputs; vanta via simd.matmul (--opt binary), reference via numpy @. Checksums printed as int(sum*1e6); numpy BLAS summation order differs from Vanta's ikj loop, so tiny relative differences are expected and recorded, not hidden.",
+      "cases": [
+        {
+          "name": "matmul_vs_numpy",
+          "impls": [
+            {
+              "label": "vanta-opt",
+              "status": "ok",
+              "median_ms": 5.298,
+              "min_ms": 4.611,
+              "max_ms": 6.141,
+              "samples_ms": [
+                4.611,
+                5.298,
+                6.141
+              ],
+              "output": "546875\n-875000",
+              "peak_rss_bytes": 1933312
+            },
+            {
+              "label": "vanta-vm",
+              "status": "ok",
+              "median_ms": 17.314,
+              "min_ms": 16.37,
+              "max_ms": 23.188,
+              "samples_ms": [
+                17.314,
+                16.37,
+                23.188
+              ],
+              "output": "546875\n-875000",
+              "peak_rss_bytes": 14336000
+            },
+            {
+              "label": "numpy",
+              "status": "ok",
+              "median_ms": 187.616,
+              "min_ms": 174.599,
+              "max_ms": 226.986,
+              "samples_ms": [
+                174.599,
+                226.986,
+                187.616
+              ],
+              "output": "546875\n-875000",
+              "peak_rss_bytes": 34078720
+            }
+          ],
+          "note": "checksum agreement: vanta-opt vs numpy relerr=0; vanta-vm vs numpy relerr=0"
+        }
+      ]
+    },
+    {
+      "name": "plot",
+      "status": "skipped",
+      "note": "packages/plot is absent in this tree; there is no plot package to benchmark. Re-run after `vanta get plot` lands.",
+      "cases": [
+        {
+          "name": "plot_package",
+          "impls": [
+            {
+              "label": "plot",
+              "status": "skipped",
+              "note": "packages/plot absent"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "web",
+      "status": "ok",
+      "note": "bounded loopback HTTP only (127.0.0.1, 20 requests per rep). No external network. Server is a Vanta program run via `vanta run`; client is Go net/http in this harness.",
+      "cases": [
+        {
+          "name": "vanta_server_loopback",
+          "impls": [
+            {
+              "label": "vanta-http",
+              "status": "ok",
+              "median_ms": 0.252,
+              "min_ms": 0.148,
+              "max_ms": 8.773,
+              "samples_ms": [
+                8.773,
+                0.378,
+                0.202,
+                0.292,
+                0.21,
+                0.195,
+                0.26,
+                0.289,
+                0.169,
+                0.351,
+                0.492,
+                0.168,
+                0.244,
+                0.271,
+                0.153,
+                0.148,
+                0.229,
+                0.446,
+                0.205,
+                0.303
+              ],
+              "output": "reqs=20 ok=20 median=0.25ms total=14.0ms throughput=1429.6 req/s",
+              "note": "loopback only; median is per-request client latency including connection setup (keep-alive default varies)"
+            }
+          ]
+        },
+        {
+          "name": "http_server_example_selftest",
+          "impls": [
+            {
+              "label": "vanta-example",
+              "status": "ok",
+              "median_ms": 35.139,
+              "min_ms": 31.325,
+              "max_ms": 41.075,
+              "samples_ms": [
+                31.325,
+                35.139,
+                41.075
+              ],
+              "output": "200 hello from vanta\n200 81\n200 hello from vanta\n404 not found: /missing",
+              "peak_rss_bytes": 16269312
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "daily",
+      "status": "ok",
+      "note": "everyday tasks with generated deterministic inputs (csv 500 rows, log 2000 lines). Vanta csv task uses the shipped packages/csv package (csv.vt placed beside the program, the same resolution `vanta get` produces).",
+      "cases": [
+        {
+          "name": "csv_sum",
+          "impls": [
+            {
+              "label": "vanta",
+              "status": "ok",
+              "median_ms": 42.272,
+              "min_ms": 40.401,
+              "max_ms": 44.822,
+              "samples_ms": [
+                42.272,
+                40.401,
+                44.822
+              ],
+              "output": "250750",
+              "peak_rss_bytes": 18382848
+            },
+            {
+              "label": "python3",
+              "status": "ok",
+              "median_ms": 77.47,
+              "min_ms": 68.088,
+              "max_ms": 100.032,
+              "samples_ms": [
+                77.47,
+                100.032,
+                68.088
+              ],
+              "output": "250750",
+              "peak_rss_bytes": 12009472
+            }
+          ]
+        },
+        {
+          "name": "grep_error_count",
+          "impls": [
+            {
+              "label": "vanta",
+              "status": "ok",
+              "median_ms": 64.693,
+              "min_ms": 38.241,
+              "max_ms": 66.965,
+              "samples_ms": [
+                66.965,
+                64.693,
+                38.241
+              ],
+              "output": "118",
+              "peak_rss_bytes": 14368768
+            },
+            {
+              "label": "python3",
+              "status": "ok",
+              "median_ms": 30.262,
+              "min_ms": 25.006,
+              "max_ms": 31.82,
+              "samples_ms": [
+                30.262,
+                31.82,
+                25.006
+              ],
+              "output": "118",
+              "peak_rss_bytes": 10092544
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "safety",
+      "status": "ok",
+      "note": "existing test/fuzz entry points, reported as-is (pass/fail + duration). These are regression suites, not proofs.",
+      "cases": [
+        {
+          "name": "go_fuzz_regression_corpus",
+          "impls": [
+            {
+              "label": "check",
+              "status": "ok",
+              "median_ms": 6581.02,
+              "samples_ms": [
+                6581.02
+              ],
+              "output": "ok  \tvanta\t2.237s"
+            }
+          ]
+        },
+        {
+          "name": "vanta_test_csv_package",
+          "impls": [
+            {
+              "label": "check",
+              "status": "ok",
+              "median_ms": 652.569,
+              "samples_ms": [
+                652.569
+              ],
+              "output": "PASS /Users/djh/.t3/worktrees/scratch/t3-6e362e57-542144df56be4ff5/2026-12-09-build-me-a-progamming-language-5623bc98/packages/csv/csv_test.vt::test_write_maps\nok: 15 passed, 0 failed"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "agent",
+      "status": "ok",
+      "note": "invokes the existing AgentBench harness (src/tools/agentbench) on ONE task with its built-in scripted agent. Scripted = copies reference solutions; this validates harness plumbing end-to-end and is NOT an agent-capability result.",
+      "cases": [
+        {
+          "name": "agentbench_one_task_scripted",
+          "impls": [
+            {
+              "label": "agentbench-scripted",
+              "status": "ok",
+              "median_ms": 672.211,
+              "samples_ms": [
+                672.211
+              ],
+              "output": "exitErr=false output_files=5",
+              "note": "files: results.jsonl, DOCS.md, prompt.md, solution.vt, summary.md"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

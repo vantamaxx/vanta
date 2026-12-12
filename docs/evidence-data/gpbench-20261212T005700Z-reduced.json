@@ -1,0 +1,128 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-12T01:00:04Z",
+  "host": {
+    "cpu": "Apple M5",
+    "goarch": "arm64",
+    "goos": "darwin",
+    "ncpu_logical": 10,
+    "uname": "Darwin MacBook-Air-2.local 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:48:06 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8142 arm64"
+  },
+  "toolchain": {
+    "clang": {
+      "name": "clang",
+      "found": true,
+      "detail": "Apple clang version 21.0.0 (clang-2100.4.1.1)"
+    },
+    "metal": {
+      "name": "metal_compile",
+      "found": false,
+      "detail": "error: error: cannot execute tool 'metal' due to missing Metal Toolchain; use: xcodebuild -downloadComponent MetalToolchain"
+    },
+    "nvcc": {
+      "name": "nvcc",
+      "found": false,
+      "detail": "nvcc not in PATH"
+    },
+    "cuda_headers": {
+      "name": "cuda_headers",
+      "found": false,
+      "detail": "cuda_runtime.h not found in checked prefixes (/usr/local/cuda, /opt/cuda, /usr/include)"
+    },
+    "vulkan": {
+      "name": "vulkaninfo",
+      "found": false,
+      "detail": "vulkaninfo not in PATH"
+    },
+    "moltenvk": {
+      "name": "moltenvk_icd",
+      "found": false,
+      "detail": "MoltenVK_icd.json not found in checked prefixes"
+    },
+    "probes": [
+      {
+        "name": "metal_sdk_headers",
+        "found": true,
+        "detail": "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks/Metal.framework/Headers/Metal.h"
+      },
+      {
+        "name": "vulkan_headers",
+        "found": false,
+        "detail": "vulkan/vulkan.h not found in checked prefixes"
+      },
+      {
+        "name": "host_display_gpu",
+        "found": true,
+        "detail": "Apple M5"
+      }
+    ]
+  },
+  "gpu": {
+    "gpu_compute_benchmarked": false,
+    "gpu_kernels_run": 0,
+    "note": "gpbench runs no GPU kernels and reports no GPU timings. Availability fields record only observed toolchain probes (compiler/headers/ICD presence). See docs/gpu.md."
+  },
+  "cpu_baselines": [
+    {
+      "name": "simd_matmul",
+      "work": "96x96x96 matmul via simd.matmul",
+      "results": [
+        {
+          "backend": "vm",
+          "median_ms": 35.732,
+          "min_ms": 30.896,
+          "samples_ms": [
+            36.479,
+            30.896,
+            35.732
+          ],
+          "output": "1105669250",
+          "status": "ok"
+        },
+        {
+          "backend": "opt",
+          "median_ms": 7.04,
+          "min_ms": 6.905,
+          "samples_ms": [
+            6.905,
+            7.04,
+            7.344
+          ],
+          "output": "1105669250",
+          "status": "ok"
+        }
+      ]
+    },
+    {
+      "name": "simd_dot",
+      "work": "simd.dot over 100000 elems x 3 reps",
+      "results": [
+        {
+          "backend": "vm",
+          "median_ms": 54.146,
+          "min_ms": 50.588,
+          "samples_ms": [
+            50.588,
+            54.146,
+            250.136
+          ],
+          "output": "110925000",
+          "status": "ok"
+        },
+        {
+          "backend": "opt",
+          "median_ms": 12.8,
+          "min_ms": 10.484,
+          "samples_ms": [
+            10.484,
+            13.213,
+            12.8
+          ],
+          "output": "110925000",
+          "status": "ok"
+        }
+      ]
+    }
+  ],
+  "vanta_version": "vanta 1.1.0"
+}

@@ -1143,7 +1143,6 @@ func (c *Compiler) compileStmt(st Stmt) {
 		c.compileExpr(d.Expr)
 		c.emit(OpPop, 0, span)
 	case *LetStmt:
-		slot := c.declareVar(d.Name)
 		if d.Value != nil {
 			c.compileExpr(d.Value)
 		} else {
@@ -1154,6 +1153,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 		} else {
 			c.emitClone(d.Value, span)
 		}
+		slot := c.declareVar(d.Name)
 		if d.Const {
 			if il, ok := d.Value.(*IntLit); ok {
 				c.consTInts[d.Name] = int(il.Val)
@@ -1167,8 +1167,8 @@ func (c *Compiler) compileStmt(st Stmt) {
 		c.defineVarFromStack(d.Name, slot, span)
 	case *LetTupleStmt:
 		tmpName := fmt.Sprintf("__tup_%d_%d", span.Line, span.Col)
-		tmpSlot := c.declareVar(tmpName)
 		c.compileExpr(d.Value)
+		tmpSlot := c.declareVar(tmpName)
 		c.defineVarFromStack(tmpName, tmpSlot, span)
 		for i, name := range d.Names {
 			if name == "_" {
@@ -1377,8 +1377,8 @@ func (c *Compiler) compileFor(d *ForStmt, span Span) {
 	}
 	entryCount := len(c.locals)
 	c.beginScope()
-	collSlot := c.addLocal("__coll")
 	c.compileExpr(d.Iter)
+	collSlot := c.addLocal("__coll")
 	c.locals[collSlot].Depth = c.scopeDepth
 	iterSlot := c.addLocal("__it")
 	c.emit(OpGetLocal, collSlot, span)
@@ -1458,11 +1458,11 @@ func (c *Compiler) compileRangeFor(d *ForStmt, call *CallExpr, inclusive bool, s
 		if varName == "_" {
 			varName = "__for_idx"
 		}
-		varSlot := c.addLocal(varName)
 		c.compileExpr(call.Args[0])
+		varSlot := c.addLocal(varName)
 		c.locals[varSlot].Depth = c.scopeDepth
-		hiSlot := c.addLocal("__hi")
 		c.compileExpr(call.Args[1])
+		hiSlot := c.addLocal("__hi")
 		c.locals[hiSlot].Depth = c.scopeDepth
 
 		initOp := OpForRangeInit
@@ -1494,14 +1494,14 @@ func (c *Compiler) compileRangeFor(d *ForStmt, call *CallExpr, inclusive bool, s
 	}
 	entryCount := len(c.locals)
 	c.beginScope()
-	loSlot := c.addLocal("__lo")
 	c.compileExpr(call.Args[0])
+	loSlot := c.addLocal("__lo")
 	c.locals[loSlot].Depth = c.scopeDepth
-	hiSlot := c.addLocal("__hi")
 	c.compileExpr(call.Args[1])
+	hiSlot := c.addLocal("__hi")
 	c.locals[hiSlot].Depth = c.scopeDepth
-	curSlot := c.addLocal("__cur")
 	c.emit(OpGetLocal, loSlot, span)
+	curSlot := c.addLocal("__cur")
 	c.locals[curSlot].Depth = c.scopeDepth
 
 	start := c.here()
@@ -2702,8 +2702,8 @@ func (c *Compiler) emitLiteral(e Expr, span Span) {
 
 func (c *Compiler) compileMatch(ex *MatchExpr, span Span) {
 	c.beginScope()
-	scrutSlot := c.addLocal("__match_scrut")
 	c.compileExpr(ex.Scr)
+	scrutSlot := c.addLocal("__match_scrut")
 	c.locals[scrutSlot].Depth = c.scopeDepth
 	matchBase := len(c.locals) // locals count including scrut
 

@@ -36,6 +36,15 @@
         }
       }
     },
+    "dataframe": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/dataframe",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
     "eval": {
       "latest": "0.1.0",
       "versions": {
@@ -185,6 +194,15 @@
       "versions": {
         "0.1.0": {
           "dir": "packages/science",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "stats": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/stats",
           "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }

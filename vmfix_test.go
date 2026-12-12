@@ -320,3 +320,56 @@ print("start")
 print(f(3))
 `, "start\n", "ensures failed: result > 0", "")
 }
+
+// Regression: locals declared inside a let initializer (if-expr arms,
+// loops) must not be offset by the pending outer let slot. Previously
+// any loop or nested let inside an if-expression initializer panicked
+// the VM with an out-of-range local index while interp was correct.
+func TestVMLetInitializerSlots(t *testing.T) {
+	vmfixBoth(t, "if-expr nested let", `
+fn f() -> int {
+    let x = if true {
+        let y = 5
+        y + 1
+    } else { 0 }
+    return x
+}
+print(f())
+`, "6\n")
+	vmfixBoth(t, "if-expr range loop", `
+fn f(n: int) -> int {
+    let x = if n >= 2 {
+        let mut ss = 0
+        for i in 0..n { ss += i }
+        ss
+    } else { 0 }
+    return x
+}
+print(f(4))
+`, "6\n")
+	vmfixBoth(t, "if-expr while loop", `
+fn f(s: list<float>) -> float {
+    let m = 2.5
+    let stdv = if len(s) >= 2 {
+        let mut ss = 0.0
+        let mut i = 0
+        while i < len(s) { ss += s[i] - m; i += 1 }
+        ss
+    } else { 0.0 }
+    return stdv
+}
+print(f([1.0, 2.0, 3.0, 4.0]))
+`, "0\n")
+	vmfixBoth(t, "if-expr list loop", `
+fn f(s: list<float>) -> float {
+    let m = 2.5
+    let stdv = if len(s) >= 2 {
+        let mut ss = 0.0
+        for v in s { ss += v - m }
+        ss
+    } else { 0.0 }
+    return stdv
+}
+print(f([1.0, 2.0]))
+`, "-2\n")
+}

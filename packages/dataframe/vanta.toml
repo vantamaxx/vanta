@@ -1,0 +1,3 @@
+name = "dataframe"
+version = "0.1.0"
+description = "Typed-column data frames: CSV ingestion, transforms, groupby, joins, describe"

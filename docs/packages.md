@@ -295,6 +295,19 @@ Multivariate polynomial algebra over `bigint` coefficients: parse/format,
 add/sub/mul/pow, degree, derivative, evaluation, and exact univariate
 GCD (primitive pseudo-remainder sequence). See `packages/symbolic/README.md`.
 
+## dataframe
+
+Typed-column frames from CSV (int/float/string inference), select/filter/
+sort/head/tail, groupby aggregation, inner/left joins, describe summaries
+and CSV round-trips. Transforming operations return new frames.
+See the package README in `packages/dataframe/`.
+
+## stats
+
+Descriptive statistics, correlation and OLS regression, common
+distributions, Welch's t-test helper and seeded sampling. See
+`packages/stats/README.md`.
+
 ## inference (documentation only, not registered)
 
 There is no `import "inference"` module. `packages/inference/README.md`

@@ -196,6 +196,9 @@ func (g *optCodegen) covGenCall(ex *CallExpr, span Span) (string, bool) {
 		switch fe.Name {
 		case "sort", "sorted":
 			if len(ex.Args) == 0 {
+				if fe.Name == "sort" {
+					return g.covSort(recv(), rt, span), true
+				}
 				return g.covSorted(recv(), rt, span), true
 			}
 		case "contains":
@@ -414,8 +417,30 @@ func (g *optCodegen) covElemStr(code string, t *VType, span Span) string {
 	return g.covStrOf(code, t, span)
 }
 
-// covSorted returns a sorted copy of a list (the receiver is not modified,
-// as on the interpreter).
+// covSort sorts the receiver's buffer in place (sort() semantics:
+// the mutation is visible through every alias sharing the buffer)
+// and returns the list header.
+func (g *optCodegen) covSort(listC string, lt *VType, span Span) string {
+	ct := g.cType(lt, span)
+	el := lt.Elem
+	if el == nil {
+		return listC
+	}
+	cmp := g.covCmpFn(el, span)
+	if cmp == "" {
+		g.fail(span, "sort requires comparable elements (got list<%s>)", el)
+	}
+	out := g.temp()
+	ec := g.cType(el, span)
+	if ct == "VVec_bool" {
+		ec = "uint8_t"
+	}
+	g.emit(fmt.Sprintf("    %s %s = %s;", ct, out, listC))
+	g.emit(fmt.Sprintf("    vrt_msort(%s.data, %s.len, sizeof(%s), %s_q);", out, out, ec, cmp))
+	return out
+}
+
+// covSorted returns a sorted copy of a list (the receiver is not modified).
 func (g *optCodegen) covSorted(listC string, lt *VType, span Span) string {
 	ct := g.cType(lt, span)
 	el := lt.Elem

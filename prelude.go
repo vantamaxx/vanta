@@ -1907,6 +1907,15 @@ func vReduceList(l any, fn any, init any) any {
 	return acc
 }
 
+func vSortList(l any) {
+	lst, ok := l.(*VList)
+	if !ok {
+		vThrowf("sort expects a list, got %s", vTypeName(l))
+	}
+	pCheckArena(lst.arena)
+	sort.SliceStable(lst.Elems, func(i, j int) bool { return vCompare(lst.Elems[i], lst.Elems[j]) < 0 })
+}
+
 func vSortedList(l any) any {
 	lst, ok := l.(*VList)
 	if !ok {
@@ -2026,7 +2035,10 @@ func vCallMethod(recv any, name string, args ...any) any {
 				out.Elems = append(out.Elems, r.Elems[i])
 			}
 			return out
-		case "sort", "sorted":
+		case "sort":
+			vSortList(r)
+			return r
+		case "sorted":
 			return vSortedList(r)
 		case "first":
 			if len(r.Elems) == 0 {

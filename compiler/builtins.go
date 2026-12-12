@@ -1101,7 +1101,21 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			return sliceValue(r, args[0], args[1], Span{}), true, nil
 		case "reverse":
 			return r.ReverseCopy(), true, nil
-		case "sort", "sorted":
+		case "sort":
+			var serr error
+			sort.SliceStable(r.Elems, func(i, j int) bool {
+				cmp, ok := compareVals(r.Elems[i], r.Elems[j])
+				if !ok {
+					serr = RtErr(Span{}, "sort requires comparable elements")
+					return false
+				}
+				return cmp < 0
+			})
+			if serr != nil {
+				return nil, true, serr
+			}
+			return r, true, nil
+		case "sorted":
 			out := &VList{Elems: r.Snapshot()}
 			var serr error
 			sort.SliceStable(out.Elems, func(i, j int) bool {

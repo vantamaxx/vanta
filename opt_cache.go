@@ -111,8 +111,9 @@ func optDepHash(mainFile string) string {
 //     `cc --version`, vanta version + commit, GOOS/GOARCH, artifact kind
 //     (exe / lib-static / lib-shared / freestanding-obj), debug/lib/
 //     freestanding/TSan flags, the --target triple and reproducible /
-//     SOURCE_DATE_EPOCH configuration (opt_target.go), working
-//     directory (debug builds only, their
+//     SOURCE_DATE_EPOCH configuration (opt_target.go), measured-tuning
+//     flags (--lto/--vec/--pgo-generate path/--pgo-use path + profile
+//     content hash; see opt_flags.go), working
 //     DWARF comp_dir depends on it), effective FFI + OpenSSL cflags/ldflags,
 //     and the contents of any local files those flags reference (linked
 //     .a/.o/.so, headers under non-system -I dirs). A toolchain or Vanta
@@ -225,7 +226,9 @@ func optCacheWriteField(h interface{ Write([]byte) (int, error) }, s string) {
 func optCacheKey(cSrc, hdrSrc string, opts optBuildOpts, kind, cc, ccVersion string, cflags, ldflags []string) string {
 	h := sha256.New()
 	io_write := func(s string) { h.Write([]byte(s)) }
-	io_write("vanta-opt-cache-v1\x00")
+	// v2: tuning flags (--lto/--vec/PGO) joined the key; the format
+	// change alone invalidates every v1 entry.
+	io_write("vanta-opt-cache-v2\x00")
 	optCacheWriteField(h, vantaVersion+"+"+vantaCommit)
 	// Compiler identity: basename + version line (not the full path, so a
 	// PATH reshuffle between two installs of the same compiler still hits;
@@ -254,6 +257,14 @@ func optCacheKey(cSrc, hdrSrc string, opts optBuildOpts, kind, cc, ccVersion str
 	optCacheWriteField(h, nativeArch)
 	fmt.Fprintf(h, "debug=%v lib=%v freestanding=%v tsan=%v\x00",
 		opts.Debug, opts.Lib, opts.Freestanding, os.Getenv("VANTA_OPT_TSAN") != "")
+	// Measured tuning flags (opt_flags.go): presence, resolved spelling
+	// when known, PGO paths, and the PGO profile *content* hash — a
+	// retrained profile must never be served a stale artifact.
+	fmt.Fprintf(h, "lto=%v vec=%v pgoGenerate=%q pgoUse=%q\x00",
+		opts.LTO, opts.Vec, opts.PGOGenerate, opts.PGOUse)
+	optCacheWriteField(h, "ltoFlag="+opts.LTOFlag)
+	optCacheWriteField(h, "vecFlag="+opts.VecFlag)
+	optCacheWriteField(h, "pgoUseHash="+optPGOUseKeyHash(opts))
 	// Sandbox config changes the artifact (rlimits helper in the C source
 	// plus -DVRT_SANDBOX_* guards supplied at compile time, which are not
 	// part of cSrc), so it must be part of the key — otherwise a denied

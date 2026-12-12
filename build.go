@@ -96,7 +96,7 @@ func strictContractFailure(args []string) (ok bool, diags []jsonDiagnostic, huma
 	file := ""
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "-o" {
+		if a == "-o" || a == "--pgo-generate" || a == "--pgo-use" {
 			i++
 			continue
 		}
@@ -275,7 +275,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			writeJSONReport(stderr, rep)
 			return exitUsage
 		}
-		fmt.Fprintf(stderr, "%s\n\nUsage: vanta build [--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--target=<triple|goos/goarch>] [--reproducible] <file.vt> [-o <prog>]\n", msg)
+		fmt.Fprintf(stderr, "%s\n\nUsage: vanta build [--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--target=<triple|goos/goarch>] [--reproducible] [--lto|--vec|--pgo-generate=<dir>|--pgo-use=<profdata>] <file.vt> [-o <prog>]\n", msg)
 		return exitUsage
 	}
 	setSelected := func(v string) bool {
@@ -285,10 +285,25 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 		selected = v
 		return true
 	}
+	// Measured --opt tuning flags (--lto/--vec/--pgo-generate/--pgo-use):
+	// kept in rest for the opt subcommand to parse, but validated and
+	// recorded here so they imply the opt backend and never leak to the
+	// native/bytecode subcommands (or get mistaken for the input file).
+	var tuningProbe optBuildOpts
+	tuningSeen := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if sep >= 0 && i >= sep {
 			rest = append(rest, a) // after `--`: positional
+			continue
+		}
+		if handled, consumed, msg := consumeOptTuningFlag(args, i, &tuningProbe); handled {
+			if msg != "" {
+				return usageErr(msg)
+			}
+			tuningSeen = true
+			rest = append(rest, args[i:i+consumed]...)
+			i += consumed - 1
 			continue
 		}
 		switch a {
@@ -335,6 +350,19 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			continue
 		}
 		rest = append(rest, a)
+	}
+	if tuningSeen {
+		if msg := validateOptTuningFlags(tuningProbe); msg != "" {
+			return usageErr(msg)
+		}
+		if selected != "" && selected != "opt" {
+			return usageErr("vanta build: --lto/--vec/--pgo-* are --opt flags (cannot be combined with --native/--bytecode)")
+		}
+		if selected == "" {
+			// Tuning flags imply --opt, exactly like --python below:
+			// the native/bytecode backends cannot honor them.
+			selected = "opt"
+		}
 	}
 	if strictContracts {
 		if ok, diags, human := strictContractFailure(rest); !ok {
@@ -764,6 +792,14 @@ func cmdBuildOptModeSandbox(args []string, stdout, stderr io.Writer, sb *Sandbox
 	opts.Sandbox = sb
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if handled, consumed, msg := consumeOptTuningFlag(args, i, &opts); handled {
+			if msg != "" {
+				fmt.Fprintln(stderr, msg)
+				return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag(msg)}}
+			}
+			i += consumed - 1
+			continue
+		}
 		if a == "--debug" || a == "-g" {
 			opts.Debug = true
 			continue
@@ -812,13 +848,22 @@ func cmdBuildOptModeSandbox(args []string, stdout, stderr io.Writer, sb *Sandbox
 		}
 	}
 	if file == "" {
-		fmt.Fprint(stderr, "vanta build --opt: missing file\n\nUsage: vanta build --opt [--debug|--lib|--python|--freestanding] [--target=<triple>] [--reproducible] <file.vanta> [-o <out>]\n")
+		fmt.Fprint(stderr, "vanta build --opt: missing file\n\nUsage: vanta build --opt [--debug|--lib|--python|--freestanding] [--target=<triple>] [--reproducible] [--lto|--vec|--pgo-generate=<dir>|--pgo-use=<profdata>] <file.vanta> [-o <out>]\n")
 		return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --opt: missing file")}}
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
 		fmt.Fprintln(stderr, "vanta build --opt:", err)
 		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{ioDiag(err.Error())}}
+	}
+	if msg := validateOptTuningFlags(opts); msg != "" {
+		fmt.Fprintln(stderr, msg)
+		return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag(msg)}}
+	}
+	if opts.Python && optTuningFlagsRequested(opts) {
+		msg := "vanta build --python: --lto/--vec/--pgo-* are not supported for Python extension builds"
+		fmt.Fprintf(stderr, "%s\n\nUsage: vanta build --opt --lib --python <file.vt> [-o <module>]\n", msg)
+		return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag(msg)}}
 	}
 	if opts.Python {
 		if opts.Target != "" {
@@ -873,6 +918,18 @@ func cmdBuildOptModeSandbox(args []string, stdout, stderr io.Writer, sb *Sandbox
 	}
 	if opts.Reproducible {
 		mode += ", reproducible"
+	}
+	if opts.LTO {
+		mode += " +LTO"
+	}
+	if opts.Vec {
+		mode += " +vec"
+	}
+	if opts.PGOGenerate != "" {
+		mode += " +PGO-generate"
+	}
+	if opts.PGOUse != "" {
+		mode += " +PGO-use"
 	}
 	fmt.Fprintf(stdout, "built %s (%s, %s)\n", out, file, mode)
 	return buildOutcome{rc: exitOK}

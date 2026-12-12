@@ -2876,7 +2876,17 @@ type optBuildOpts struct {
 	Lib          bool
 	Python       bool // build a CPython extension (implies Lib; see pyext.go)
 	Freestanding bool
-	MonoReport   *[]string // when set, receives the generic instantiations (opt_generics.go)
+	// Measured optimization flags (opt_flags.go), all threaded into the
+	// artifact cache key and never combined with fast-math: generated
+	// output must stay byte-identical to a plain --opt build.
+	LTO         bool      // --lto: ThinLTO when the compiler accepts it, else full LTO
+	Vec         bool      // --vec: vectorizer width hint (prefer-, else force-vector-width)
+	PGOGenerate string    // --pgo-generate=<dir>: -fprofile-instr-generate into dir
+	PGOUse      string    // --pgo-use=<profdata>: -fprofile-instr-use the merged profile
+	PGOUseHash  string    // SHA-256 of PGOUse contents; filled in compileOptArtifact
+	LTOFlag     string    // resolved LTO flag ("-flto=thin"/"-flto"); set on cache miss
+	VecFlag     string    // resolved -mllvm vector-width spelling; set on cache miss
+	MonoReport  *[]string // when set, receives the generic instantiations (opt_generics.go)
 	// ExportSigs, when non-nil, receives every top-level function that is a
 	// C-ABI / Python-extension export candidate (non-extern), with its
 	// inferred signature (generic functions marked), whether or not its
@@ -10066,6 +10076,13 @@ func compileOptBinarySandbox(src, file, binPath string, sb *SandboxConfig) error
 	return compileOptArtifact(src, file, binPath, optBuildOpts{Sandbox: sb})
 }
 
+// compileOptBinarySandboxTuning is compileOptBinarySandbox with measured
+// tuning flags (--lto/--vec/--pgo-*) carried on tuning (see opt_flags.go).
+func compileOptBinarySandboxTuning(src, file, binPath string, sb *SandboxConfig, tuning optBuildOpts) error {
+	tuning.Sandbox = sb
+	return compileOptArtifact(src, file, binPath, tuning)
+}
+
 // compileOptBinaryWithOpts compiles Vanta source through C11 + clang/cc into binPath.
 // When debugInfo is true, emits `#line` mappings and compiles with `-g -O0` for LLDB/GDB DWARF debugging.
 func compileOptBinaryWithOpts(src, file, binPath string, debugInfo bool) error {
@@ -10202,6 +10219,12 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	if canonicalTarget != "" && !optIsClangDriver(cc) {
 		return wrapBackendError(errKindUnsupported, fmt.Errorf("vanta --opt: --target=%s requires a clang driver (found %q); gcc/cc do not accept clang-style --target triples — install clang, or omit --target for a host build", canonicalTarget, cc))
 	}
+	// Measured tuning flags (opt_flags.go): absolutize PGO paths and hash
+	// the --pgo-use profile before the cache key is computed, so the key
+	// covers the exact profile contents consumed.
+	if err := optNormalizeTuningFlags(&opts); err != nil {
+		return wrapBackendError(errKindToolchain, err)
+	}
 	// Content-addressed artifact cache (opt_cache.go): keyed on the
 	// generated C, compiler identity/version, and effective flags. On a
 	// hit the clang invocation is skipped entirely; VANTA_NO_CACHE=1 or
@@ -10253,6 +10276,14 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			}
 			return nil
 		}
+	}
+	// Cache miss (or cache disabled): resolve --lto/--vec/--pgo-* against
+	// this compiler. Probing happens here, after the lookup, so warm
+	// builds never pay for it; an honored-flag failure is a hard error,
+	// never a silent drop to a plain build.
+	extraFlags, ferr := optExtraCompileFlags(cc, &opts)
+	if ferr != nil {
+		return wrapBackendError(errKindToolchain, ferr)
 	}
 	dir, err := os.MkdirTemp("", "vanta-opt-*")
 	if err != nil {
@@ -10321,7 +10352,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		if opts.Debug {
 			args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-c", "-o", buildOut, cFile}
 		}
-		out, cerr := optCmd(repro, cc, optCCArgs(withPrefix(args), ffiCFlags, nil, false)...).CombinedOutput()
+		out, cerr := optCmd(repro, cc, optCCArgs(withPrefix(args), optWithExtraFlags(extraFlags, ffiCFlags), nil, false)...).CombinedOutput()
 		if cerr != nil {
 			return wrapBackendError(errKindToolchain, fmt.Errorf("freestanding C compilation failed:\n%s", string(out)))
 		}
@@ -10335,7 +10366,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 				args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-shared", "-fPIC", "-ffp-contract=off", "-pthread", "-o", buildOut, cFile, "-lm"}
 			}
 			args = append(withPrefix(args), stripFlag...)
-			out, cerr := optCmd(repro, cc, optCCArgs(args, ffiCFlags, ffiLDFlags, true)...).CombinedOutput()
+			out, cerr := optCmd(repro, cc, optCCArgs(args, optWithExtraFlags(extraFlags, ffiCFlags), ffiLDFlags, true)...).CombinedOutput()
 			if cerr != nil {
 				return wrapBackendError(errKindToolchain, fmt.Errorf("shared library compilation failed:\n%s", string(out)))
 			}
@@ -10345,7 +10376,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			if opts.Debug {
 				args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-fPIC", "-ffp-contract=off", "-c", "-o", objFile, cFile}
 			}
-			out, cerr := optCmd(repro, cc, optCCArgs(withPrefix(args), ffiCFlags, nil, false)...).CombinedOutput()
+			out, cerr := optCmd(repro, cc, optCCArgs(withPrefix(args), optWithExtraFlags(extraFlags, ffiCFlags), nil, false)...).CombinedOutput()
 			if cerr != nil {
 				return wrapBackendError(errKindToolchain, fmt.Errorf("static library compilation failed:\n%s", string(out)))
 			}
@@ -10404,7 +10435,11 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	// Sanitizer test builds (VANTA_OPT_TSAN / VANTA_OPT_ASAN / VANTA_OPT_UBSAN):
 	// see optSanitizerArgs in opt_fiber.go. The retry below reuses the same
 	// sanitizer arguments so a compile failure cannot silently degrade to a
-	// non-sanitized binary.
+	// non-sanitized binary. Tuning flags cannot combine with sanitizers
+	// (optExtraCompileFlags rejects the combination), so extraFlags is
+	// always empty on the sanitizer path; on the normal path the retry
+	// below drops only the native-arch flag, never a requested tuning
+	// flag (both attempts go through optWithExtraFlags).
 	sanArgs := optSanitizerArgs(buildOut, cFile)
 	if sanArgs != nil {
 		args = sanArgs
@@ -10412,7 +10447,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		args = append(args, stripFlag...)
 	}
 	args = withPrefix(args)
-	cmd := optCmd(repro, cc, optCCArgs(args, ccCFlags, ccLDFlags, true)...)
+	cmd := optCmd(repro, cc, optCCArgs(args, optWithExtraFlags(extraFlags, ccCFlags), ccLDFlags, true)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		// Retry without native arch flag for portable compilers (the
@@ -10428,7 +10463,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		if sanArgs == nil && len(stripFlag) > 0 {
 			fallback = append(fallback, stripFlag...)
 		}
-		cmd2 := optCmd(repro, cc, optCCArgs(withPrefix(fallback), ccCFlags, ccLDFlags, true)...)
+		cmd2 := optCmd(repro, cc, optCCArgs(withPrefix(fallback), optWithExtraFlags(extraFlags, ccCFlags), ccLDFlags, true)...)
 		out2, err2 := cmd2.CombinedOutput()
 		if err2 != nil {
 			return wrapBackendError(errKindToolchain, fmt.Errorf("C compilation failed:\n%s\n%s", string(out), string(out2)))

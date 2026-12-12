@@ -14,6 +14,14 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Go package split. No behavior change.
 
 ### Added
+- **Measured `--opt` tuning flags.** `vanta build --opt` (and
+  `run --opt`) accept `--lto` (ThinLTO where supported, else full
+  LTO), `--vec` (LLVM vectorizer width hint; never `-ffast-math`),
+  and two-phase instrumentation PGO (`--pgo-generate=<dir>` then
+  `--pgo-use=<profdata>`). All are threaded through the artifact
+  cache key — including the PGO profile's content hash — and are
+  measured with byte-identical-output checks in
+  `docs/perf-foundation.md` (harness: `src/bootstrap/bench-opt-flags.py`).
 - **`python` package: Vanta calling Python (Roadmap §08).** A long-lived
   `python3` subprocess (`packages/python/python_worker.py`) speaks
   JSON-lines over loopback TCP (stdio for batch use); `python.call`,

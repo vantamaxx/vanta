@@ -136,7 +136,7 @@ Usage:
   vanta fix [--dry-run|--apply] [--json] [--expect-sha256 <hash>] <file.vt>
                               structured automatic repairs (dry-run default;
                               --apply writes hash-guarded, rechecked patches)
-  vanta build [--strict] [--opt|--native|--bytecode|--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--debug|--lib|--freestanding] [--target=<triple|goos/goarch>] [--reproducible] <file.vanta> -o <out>
+  vanta build [--strict] [--opt|--native|--bytecode|--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--debug|--lib|--freestanding] [--target=<triple|goos/goarch>] [--reproducible] [--lto|--vec|--pgo-generate=<dir>|--pgo-use=<profdata>] <file.vanta> -o <out>
                               (default: tries --opt, then --native, then bytecode;
                                --opt results are cached under $VANTA_CACHE_DIR or
                                <cache>/vanta/optcache — VANTA_NO_CACHE=1 disables;
@@ -189,6 +189,19 @@ Flags for run:
   --interp     tree-walking interpreter (supports fibers/channels)
   --opt        zero-GC LLVM/Clang -O3 native execution (fastest)
   --no-check   skip static type checking
+
+Measured --opt tuning flags (build and run --opt; imply --opt; see
+docs/perf-foundation.md):
+  --lto        link-time optimization (ThinLTO when the compiler accepts
+               it, else full LTO; probed per compiler)
+  --vec        LLVM loop-vectorizer width hint (prefer-vector-width,
+               else force-vector-width; never -ffast-math)
+  --pgo-generate=<dir>
+               phase 1 of two-phase PGO: build an instrumented binary
+               that writes vanta-PID.profraw profiles into <dir> at exit
+  --pgo-use=<profdata>
+               phase 2: optimize with an llvm-profdata-merged profile
+               (its content hash is part of the artifact cache key)
 
 Strict mode (--strict on run/check/build/test; --verify on check and
 --strict-contracts on build are the older spellings of the same gate):
@@ -383,6 +396,7 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 	noFallback := mode.noFallback
 	strict := mode.strict
 	var sb *SandboxConfig
+	var tuningOpts optBuildOpts
 	var file, evalCode string
 	hasEval := false
 	var progArgs []string
@@ -457,6 +471,19 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 			fast = false
 			continue
 		}
+		if file == "" && !hasEval && !optsDone {
+			if handled, consumed, msg := consumeOptTuningFlag(args, i, &tuningOpts); handled {
+				if msg != "" {
+					return runUsage(msg)
+				}
+				if msg := validateOptTuningFlags(tuningOpts); msg != "" {
+					return runUsage(msg)
+				}
+				opt = true // tuning flags imply --opt
+				i += consumed - 1
+				continue
+			}
+		}
 		if file == "" && !hasEval && a == "--opt" {
 			opt = true
 			continue
@@ -524,7 +551,7 @@ func cmdRunMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode c
 		}
 		defer os.RemoveAll(dir)
 		bin := filepath.Join(dir, "prog")
-		if err := compileOptBinarySandbox(src, srcName, bin, sb); err != nil {
+		if err := compileOptBinarySandboxTuning(src, srcName, bin, sb, tuningOpts); err != nil {
 			kind := classifyError(err)
 			if jsonFlag {
 				rep := newJSONReport("run", false)

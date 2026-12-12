@@ -43,10 +43,10 @@ _vanta_completions() {
 
     case "${COMP_WORDS[1]}" in
         run)
-            COMPREPLY=( $(compgen -W "--fast --interp --opt --no-check --sandbox --allow-net --allow-proc --allow-write --allow-ffi --mem-limit --time-limit -e --eval" -- "${cur}") $(compgen -f -X '!*.@(vt|vanta)' -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--fast --interp --opt --lto --vec --pgo-generate= --pgo-use= --no-check --sandbox --allow-net --allow-proc --allow-write --allow-ffi --mem-limit --time-limit -e --eval" -- "${cur}") $(compgen -f -X '!*.@(vt|vanta)' -- "${cur}") )
             ;;
         build)
-            COMPREPLY=( $(compgen -W "--native --opt --debug --lib --freestanding --reproducible --sandbox --allow-net --allow-proc --allow-write --allow-ffi --mem-limit --time-limit -o --target=" -- "${cur}") $(compgen -f -X '!*.@(vt|vanta)' -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--native --opt --debug --lib --freestanding --reproducible --lto --vec --pgo-generate= --pgo-use= --sandbox --allow-net --allow-proc --allow-write --allow-ffi --mem-limit --time-limit -o --target=" -- "${cur}") $(compgen -f -X '!*.@(vt|vanta)' -- "${cur}") )
             ;;
         test)
             COMPREPLY=( $(compgen -W "--interp --native" -- "${cur}") $(compgen -f -- "${cur}") )
@@ -103,10 +103,10 @@ _vanta() {
 
     case "$words[2]" in
         run)
-            _arguments '--fast[Bytecode VM]' '--interp[Tree-walking interpreter]' '--opt[Zero-GC Clang/LLVM -O3]' '--no-check[Skip typecheck]' '--sandbox[Deny net/proc/write/FFI]' '--allow-net[Permit network]' '--allow-proc[Permit process execution]' '--allow-write[Permit filesystem writes]' '--allow-ffi[Permit extern FFI]' '--mem-limit[Memory limit MiB]:MB:' '--time-limit[Time limit seconds]:sec:' '-e[Evaluate inline code]:code:' '*:file:_files -g "*.(vt|vanta)"'
+            _arguments '--fast[Bytecode VM]' '--interp[Tree-walking interpreter]' '--opt[Zero-GC Clang/LLVM -O3]' '--lto[Link-time optimization]' '--vec[LLVM vectorizer width hint]' '--pgo-generate[Instrument for PGO]:dir:' '--pgo-use[Use merged PGO profile]:profdata:_files' '--no-check[Skip typecheck]' '--sandbox[Deny net/proc/write/FFI]' '--allow-net[Permit network]' '--allow-proc[Permit process execution]' '--allow-write[Permit filesystem writes]' '--allow-ffi[Permit extern FFI]' '--mem-limit[Memory limit MiB]:MB:' '--time-limit[Time limit seconds]:sec:' '-e[Evaluate inline code]:code:' '*:file:_files -g "*.(vt|vanta)"'
             ;;
         build)
-            _arguments '--native[Go native backend]' '--opt[Zero-GC Clang/LLVM -O3]' '--debug[Emit DWARF debug info]' '--lib[Build C-ABI static library + header]' '--python[Build CPython extension module]' '--freestanding[Build freestanding zero-libc object]' '--sandbox[Deny net/proc/write/FFI]' '--allow-net[Permit network]' '--allow-proc[Permit process execution]' '--allow-write[Permit filesystem writes]' '--allow-ffi[Permit extern FFI]' '--mem-limit[Memory limit MiB]:MB:' '--time-limit[Time limit seconds]:sec:' '--output-limit[Output limit bytes]:bytes:' '-o[Output path]:output:_files' '*:file:_files -g "*.(vt|vanta)"'
+            _arguments '--native[Go native backend]' '--opt[Zero-GC Clang/LLVM -O3]' '--debug[Emit DWARF debug info]' '--lib[Build C-ABI static library + header]' '--python[Build CPython extension module]' '--freestanding[Build freestanding zero-libc object]' '--lto[Link-time optimization]' '--vec[LLVM vectorizer width hint]' '--pgo-generate[Instrument for PGO]:dir:' '--pgo-use[Use merged PGO profile]:profdata:_files' '--sandbox[Deny net/proc/write/FFI]' '--allow-net[Permit network]' '--allow-proc[Permit process execution]' '--allow-write[Permit filesystem writes]' '--allow-ffi[Permit extern FFI]' '--mem-limit[Memory limit MiB]:MB:' '--time-limit[Time limit seconds]:sec:' '--output-limit[Output limit bytes]:bytes:' '-o[Output path]:output:_files' '*:file:_files -g "*.(vt|vanta)"'
             ;;
         pyext)
             _arguments '--debug[Emit DWARF debug info]' '-o[Module name]:module:' '*:file:_files -g "*.(vt|vanta)"'
@@ -144,6 +144,6 @@ complete -c vanta -n "__fish_use_subcommand" -a "registry" -d "Run self-hosted p
 complete -c vanta -n "__fish_use_subcommand" -a "completion" -d "Generate shell completions"
 complete -c vanta -n "__fish_use_subcommand" -a "version" -d "Show Vanta version"
 complete -c vanta -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
-complete -c vanta -n "__fish_seen_subcommand_from run" -l fast -l interp -l opt -l no-check -l sandbox -l allow-net -l allow-proc -l allow-write -l allow-ffi -l mem-limit -l time-limit -s e
-complete -c vanta -n "__fish_seen_subcommand_from build" -l native -l opt -l debug -l lib -l freestanding -l sandbox -l allow-net -l allow-proc -l allow-write -l allow-ffi -l mem-limit -l time-limit -s o
+complete -c vanta -n "__fish_seen_subcommand_from run" -l fast -l interp -l opt -l lto -l vec -l pgo-generate -l pgo-use -l no-check -l sandbox -l allow-net -l allow-proc -l allow-write -l allow-ffi -l mem-limit -l time-limit -s e
+complete -c vanta -n "__fish_seen_subcommand_from build" -l native -l opt -l debug -l lib -l freestanding -l lto -l vec -l pgo-generate -l pgo-use -l sandbox -l allow-net -l allow-proc -l allow-write -l allow-ffi -l mem-limit -l time-limit -s o
 `

@@ -72,7 +72,9 @@ channel deadlock · `exit(n)`/`os.exit(n)` in a program propagates `n`.
   (or `native backend: …`) diagnostic. The output binary never overwrites
   its own source file.
 - `--opt` = zero-GC C11→Clang `-O3` (fastest; `--debug` adds DWARF;
-  `--lib` emits a C-ABI `.a`+header; `--freestanding` emits a zero-libc `.o`).
+  `--lib` emits a C-ABI `.a`+header; `--freestanding` emits a zero-libc `.o`;
+  measured tuning flags `--lto`/`--vec`/`--pgo-generate=<dir>`/
+  `--pgo-use=<profdata>` — see [docs/perf-foundation.md](docs/perf-foundation.md)).
 - `--native` transpiles to Go and runs `go build` (needs `go` in `PATH`;
   `--target=goos/goarch` cross-compiles). There is no `vanta run --native`:
   native code is build-only.

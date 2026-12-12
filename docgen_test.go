@@ -83,13 +83,13 @@ func TestStdlibRecordsCoverRegistries(t *testing.T) {
 		}
 	}
 	// The receiver-kind list in docgen.go must match checker.go's switch.
-	src, err := os.ReadFile("checker.go")
+	src, err := os.ReadFile("compiler/checker.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := strings.Index(string(src), "func builtinMemberNames")
+	start := strings.Index(string(src), "func BuiltinMemberNames")
 	if start < 0 {
-		t.Fatal("builtinMemberNames not found in checker.go")
+		t.Fatal("BuiltinMemberNames not found in compiler/checker.go")
 	}
 	body := string(src)[start:]
 	if end := strings.Index(body, "\nfunc "); end > 0 {
@@ -213,12 +213,18 @@ func TestDiagnosticsCatalogMatchesDiagGo(t *testing.T) {
 			t.Errorf("diagnostic %s missing title/category", r.Code)
 		}
 	}
-	src, err := os.ReadFile("diag.go")
-	if err != nil {
-		t.Fatal(err)
+	// Codes are emitted from diag.go (classifier) and the run/test
+	// paths in main.go/test_runner.go (VANTA070 runtime, VANTA071 test).
+	src := ""
+	for _, f := range []string{"diag.go", "main.go", "test_runner.go"} {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src += string(b)
 	}
 	want := map[string]bool{}
-	for _, m := range regexp.MustCompile(`\bVANTA\d{3}\b`).FindAllString(string(src), -1) {
+	for _, m := range regexp.MustCompile(`\bVANTA\d{3}\b`).FindAllString(src, -1) {
 		want[m] = true
 	}
 	for code := range want {
@@ -381,7 +387,7 @@ func TestGrammarMatchesLexer(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := string(gram)
-	lexSrc, err := os.ReadFile("lexer.go")
+	lexSrc, err := os.ReadFile("compiler/lexer.go")
 	if err != nil {
 		t.Fatal(err)
 	}

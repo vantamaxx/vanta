@@ -1,0 +1,166 @@
+import "numbertheory"
+// Expected values cross-checked against sympy 1.14.0 (python3):
+//   factorint(999962000357) = {999979: 1, 999983: 1}   (= 999979 * 999983)
+//   factorint(2**64 - 1) = {3, 5, 17, 257, 641, 65537, 6700417}
+//   factorint(1234567891011) = {3, 7, 13, 67, 107, 630803}
+//   totient(100) = 40 ; totient(97) = 96 ; totient(36) = 12
+//   pow(3, 100, 7) = 4 ; pow(123456789, 987654321, 1000000007) = 652541198
+//   pow(17, -1, 3120) = 2753 ; pow(-2, -1, 7) = 3
+//   isprime(2**64 - 59) is True (largest prime below 2^64)
+//   continued fractions: 355/113 -> [3, 7, 16], convergents
+//   (3,1), (22,7), (355,113); -22/7 -> [-4, 1, 6];
+//   415/93 -> [4, 2, 6, 7], convergents (4,1), (9,2), (58,13), (415,93)
+fn fb(xs: list<bigint>) -> list<string> {
+    let mut out: list<string> = []
+    for x in xs {
+        out.push(str(x))
+    }
+    return out
+}
+fn test_floordiv_mod() {
+    assert(numbertheory.floordiv(bigint(-7), bigint(3)) == bigint(-3))
+    assert(numbertheory.floormod(bigint(-7), bigint(3)) == bigint(2))
+    assert(numbertheory.floordiv(bigint(7), bigint(-3)) == bigint(-3))
+    assert(numbertheory.floormod(bigint(7), bigint(-3)) == bigint(-2))
+    assert(numbertheory.floormod(bigint(6), bigint(3)) == bigint(0))
+    // identity a == q*b + r on a spread of signs/sizes
+    let cases = [(bigint(100), bigint(7)), (bigint(-100), bigint(7)), (bigint(100), bigint(-7)), (bigint("-12345678901234567890"), bigint(97))]
+    for __for_tup_33_5 in cases {
+        let (a, b) = __for_tup_33_5
+        let q = numbertheory.floordiv(a, b)
+        let r = numbertheory.floormod(a, b)
+        assert(q * b + r == a)
+    }
+}
+fn test_gcd_lcm_egcd() {
+    assert(numbertheory.gcd(bigint(48), bigint(36)) == bigint(12))
+    assert(numbertheory.gcd(bigint(-48), bigint(36)) == bigint(12))
+    assert(numbertheory.gcd(bigint(0), bigint(5)) == bigint(5))
+    assert(numbertheory.gcd(bigint(0), bigint(0)) == bigint(0))
+    assert(numbertheory.lcm(bigint(21), bigint(6)) == bigint(42))
+    assert(numbertheory.lcm(bigint(0), bigint(6)) == bigint(0))
+    let (g, x, y) = numbertheory.egcd(bigint(240), bigint(46))
+    assert(g == bigint(2))
+    assert(bigint(240) * x + bigint(46) * y == g)
+    let (g2, x2, y2) = numbertheory.egcd(bigint(-240), bigint(46))
+    assert(g2 == bigint(2))
+    assert(bigint(-240) * x2 + bigint(46) * y2 == g2)
+}
+fn test_powmod_inverse() {
+    assert(numbertheory.powmod(bigint(3), bigint(100), bigint(7)) == bigint(4))
+    assert(numbertheory.powmod(bigint(123456789), bigint(987654321), bigint(1000000007)) == bigint(652541198))
+    assert(numbertheory.powmod(bigint(-5), bigint(3), bigint(7)) == bigint(1))
+    assert(numbertheory.powmod(bigint(5), bigint(0), bigint(9)) == bigint(1))
+    assert(numbertheory.powmod(bigint(5), bigint(3), bigint(1)) == bigint(0))
+    assert(numbertheory.mod_inverse(bigint(17), bigint(3120)) == bigint(2753))
+    assert(numbertheory.mod_inverse(bigint(-2), bigint(7)) == bigint(3))
+    let mut threw = false
+    try {
+        numbertheory.mod_inverse(bigint(6), bigint(10))
+    }
+    catch e {
+        threw = true
+    }
+    assert(threw)
+    threw = false
+    try {
+        numbertheory.powmod(bigint(2), bigint(-1), bigint(5))
+    }
+    catch e {
+        threw = true
+    }
+    assert(threw)
+}
+fn test_primes_sieve() {
+    assert(numbertheory.primes_upto(30) == [2, 3, 5, 7, 11, 13, 17, 19, 23, 29])
+    assert(len(numbertheory.primes_upto(100)) == 25)
+    assert(numbertheory.primes_upto(1) == [])
+    assert(numbertheory.primes_upto(2) == [2])
+}
+fn test_is_prime() {
+    assert(numbertheory.is_prime(bigint(2)))
+    assert(numbertheory.is_prime(bigint(97)))
+    assert(!numbertheory.is_prime(bigint(1)))
+    assert(!numbertheory.is_prime(bigint(0)))
+    assert(!numbertheory.is_prime(bigint(-7)))
+    assert(!numbertheory.is_prime(bigint(561))) // Carmichael number
+    assert(!numbertheory.is_prime(bigint(3215031751))) // strong pseudoprime to 2,3,5,7
+    // Largest prime below 2^64; Miller-Rabin over bigint mulmods.
+    assert(numbertheory.is_prime(bigint("18446744073709551557")))
+    // 2^64 - 1 = 3*5*17*257*641*65537*6700417 is composite.
+    assert(!numbertheory.is_prime(bigint("18446744073709551615")))
+    // Cross-check small range against the sieve.
+    let small = numbertheory.primes_upto(200)
+    for n in 0..201 {
+        assert(numbertheory.is_prime(bigint(n)) == small.contains(n))
+    }
+}
+fn test_factorize() {
+    assert(fb(numbertheory.factorize(bigint(12))) == ["2", "2", "3"])
+    assert(numbertheory.factorize(bigint(1)) == [])
+    assert(fb(numbertheory.factorize(bigint(97))) == ["97"])
+    // ~1e12 semiprime of two primes just below 1e6 (Pollard rho).
+    assert(fb(numbertheory.factorize(bigint(999962000357))) == ["999979", "999983"])
+    assert(fb(numbertheory.factorize(bigint(1234567891011))) == ["3", "7", "13", "67", "107", "630803"])
+    // 2^64 - 1 factors completely (largest factor 6700417).
+    assert(fb(numbertheory.factorize(bigint("18446744073709551615"))) == ["3", "5", "17", "257", "641", "65537", "6700417"])
+    // Prime power.
+    assert(fb(numbertheory.factorize(bigint(1030301))) == ["101", "101", "101"])
+    assert(fb(numbertheory.distinct_factors(bigint(360))) == ["2", "3", "5"])
+    // Factors multiply back to n, and every factor is prime.
+    let n = bigint("999962000357")
+    let mut prod = bigint(1)
+    for p in numbertheory.factorize(n) {
+        prod = prod * p
+        assert(numbertheory.is_prime(p))
+    }
+    assert(prod == n)
+    let mut threw = false
+    try {
+        numbertheory.factorize(bigint(0))
+    }
+    catch e {
+        threw = true
+    }
+    assert(threw)
+}
+fn test_totient() {
+    assert(numbertheory.euler_totient(bigint(1)) == bigint(1))
+    assert(numbertheory.euler_totient(bigint(100)) == bigint(40))
+    assert(numbertheory.euler_totient(bigint(97)) == bigint(96))
+    assert(numbertheory.euler_totient(bigint(36)) == bigint(12))
+    assert(numbertheory.euler_totient(bigint(2)) == bigint(1))
+}
+fn test_continued_fractions() {
+    let cf = numbertheory.continued_fraction(bigint(355), bigint(113))
+    assert(fb(cf) == ["3", "7", "16"])
+    let convs = numbertheory.convergents(bigint(355), bigint(113))
+    assert(len(convs) == 3)
+    assert(convs[0] == ((bigint(3), bigint(1))))
+    assert(convs[1] == ((bigint(22), bigint(7))))
+    assert(convs[2] == ((bigint(355), bigint(113))))
+    let convs2 = numbertheory.convergents(bigint(415), bigint(93))
+    assert(convs2[0] == ((bigint(4), bigint(1))))
+    assert(convs2[1] == ((bigint(9), bigint(2))))
+    assert(convs2[2] == ((bigint(58), bigint(13))))
+    assert(convs2[3] == ((bigint(415), bigint(93))))
+    // Negative rationals use floor division.
+    assert(fb(numbertheory.continued_fraction(bigint(-22), bigint(7))) == ["-4", "1", "6"])
+    let neg = numbertheory.convergents(bigint(-22), bigint(7))
+    assert(neg[2] == ((bigint(-22), bigint(7))))
+    assert(fb(numbertheory.continued_fraction(bigint(0), bigint(5))) == ["0"])
+    assert(fb(numbertheory.continued_fraction(bigint(7), bigint(1))) == ["7"])
+    // convergents_from inverts continued_fraction on a value with a
+    // long expansion (sqrt(2) approximant 1393/985).
+    let c2 = numbertheory.convergents(bigint(1393), bigint(985))
+    let last = c2[len(c2) - 1]
+    assert(last == ((bigint(1393), bigint(985))))
+    let mut threw = false
+    try {
+        numbertheory.continued_fraction(bigint(1), bigint(0))
+    }
+    catch e {
+        threw = true
+    }
+    assert(threw)
+}

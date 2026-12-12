@@ -1,0 +1,220 @@
+import "graph"
+// Expected values cross-checked against networkx 3.7 (python3):
+//   Weighted digraph with edges
+//     0->1 (3), 0->2 (8), 0->4 (-4), 1->3 (1), 1->4 (7),
+//     2->1 (4), 3->0 (2), 3->2 (-5), 4->3 (6):
+//   Bellman-Ford from 0 gives dist {0:0, 1:1, 2:-3, 3:2, 4:-4}.
+//   Unweighted digraph 0->1, 0->2, 1->3, 2->3, 3->4 (neighbours
+//   ascending, as networkx yields with edges inserted in order):
+//   BFS visit order [0, 1, 2, 3, 4], DFS preorder [0, 1, 3, 4, 2],
+//   topological order [0, 1, 2, 3, 4].
+//   Non-negative digraph 0->1 (2), 0->2 (5), 1->2 (1), 1->3 (4),
+//   2->3 (1), 2->4 (6), 3->4 (2): Dijkstra from 0 gives
+//   dist {0:0, 1:2, 2:3, 3:4, 4:6} with path 0->1->2->3->4 to 4.
+//   The cycle graph 0->1->2->0 (plus 2->3) has simple cycle
+//   [0, 1, 2]; adding nodes 5, 6 with 5->6 gives undirected
+//   components [[0,1,2,3,4], [5,6]] on the BFS graph above.
+fn weighted_clrs() -> graph.Graph {
+    let mut g = graph.new_graph()
+    g = graph.add_edge(g, 0, 1, 3.0)
+    g = graph.add_edge(g, 0, 2, 8.0)
+    g = graph.add_edge(g, 0, 4, -4.0)
+    g = graph.add_edge(g, 1, 3, 1.0)
+    g = graph.add_edge(g, 1, 4, 7.0)
+    g = graph.add_edge(g, 2, 1, 4.0)
+    g = graph.add_edge(g, 3, 0, 2.0)
+    g = graph.add_edge(g, 3, 2, -5.0)
+    g = graph.add_edge(g, 4, 3, 6.0)
+    return g
+}
+fn layered() -> graph.Graph {
+    let mut g = graph.new_graph()
+    g = graph.add_edge_unit(g, 0, 1)
+    g = graph.add_edge_unit(g, 0, 2)
+    g = graph.add_edge_unit(g, 1, 3)
+    g = graph.add_edge_unit(g, 2, 3)
+    g = graph.add_edge_unit(g, 3, 4)
+    return g
+}
+fn path_cost(g: graph.Graph, path: list<int>) -> float {
+    let mut total = 0.0
+    for i in 0..len(path) - 1 {
+        total += graph.weight(g, path[i], path[i + 1]) ?? -999.0
+    }
+    return total
+}
+fn test_builders_immutable() {
+    let g0 = graph.new_graph()
+    let g1 = graph.add_edge(g0, 0, 1, 2.5)
+    let g2 = graph.add_edge(g1, 0, 2, 1.0)
+    assert(graph.node_count(g0) == 0)
+    assert(graph.node_count(g1) == 2)
+    assert(graph.edge_count(g1) == 1)
+    assert(graph.edge_count(g2) == 2)
+    assert(graph.weight(g1, 0, 1) == 2.5)
+    assert(graph.weight(g1, 0, 2).is_none())
+    assert(graph.weight(g2, 0, 2) == 1.0)
+    assert(graph.nodes(g2) == [0, 1, 2])
+    assert(graph.neighbors(g2, 0) == [1, 2])
+    assert(graph.has_edge(g2, 0, 1))
+    assert(!graph.has_edge(g2, 1, 0))
+    assert(graph.has_node(g2, 2))
+    assert(!graph.has_node(g2, 9))
+    let g3 = graph.add_node(g2, 7)
+    assert(graph.nodes(g3) == [0, 1, 2, 7])
+    assert(graph.nodes(g2) == [0, 1, 2])
+    // Re-adding an edge replaces its weight, in the new graph only.
+    let g4 = graph.add_edge(g3, 0, 1, 9.0)
+    assert(graph.weight(g4, 0, 1) == 9.0)
+    assert(graph.weight(g3, 0, 1) == 2.5)
+}
+fn test_bfs_dfs() {
+    let g = layered()
+    let b = graph.bfs(g, 0)
+    assert(b.order == [0, 1, 2, 3, 4])
+    assert(b.dist[0] == 0)
+    assert(b.dist[3] == 2)
+    assert(b.dist[4] == 3)
+    assert(b.parent[0] == -1)
+    assert(b.parent[3] == 1)
+    assert(graph.shortest_path(b.parent, 0, 4) == [0, 1, 3, 4])
+    assert(path_cost(g, graph.shortest_path(b.parent, 0, 4)) == 3.0)
+    let d = graph.dfs(g, 0)
+    assert(d.order == [0, 1, 3, 4, 2])
+    assert(d.parent[0] == -1)
+    assert(d.parent[1] == 0)
+    assert(d.parent[3] == 1)
+    assert(d.parent[4] == 3)
+    assert(d.depth[4] == 3)
+    assert(d.depth[2] == 1)
+    // Partial reachability: from 4 nothing else is reachable.
+    let b2 = graph.bfs(g, 4)
+    assert(b2.order == [4])
+    assert(graph.shortest_path(b2.parent, 4, 0) == [])
+    assert(graph.shortest_path(b2.parent, 4, 4) == [4])
+    let mut threw = false
+    try {
+        graph.bfs(g, 99)
+    }
+    catch e {
+        threw = true
+    }
+    assert(threw)
+}
+fn test_dijkstra() {
+    let mut g = graph.new_graph()
+    g = graph.add_edge(g, 0, 1, 2.0)
+    g = graph.add_edge(g, 0, 2, 5.0)
+    g = graph.add_edge(g, 1, 2, 1.0)
+    g = graph.add_edge(g, 1, 3, 4.0)
+    g = graph.add_edge(g, 2, 3, 1.0)
+    g = graph.add_edge(g, 3, 4, 2.0)
+    g = graph.add_edge(g, 2, 4, 6.0)
+    let sp = graph.dijkstra(g, 0)
+    assert(sp.dist[0] == 0.0)
+    assert(sp.dist[1] == 2.0)
+    assert(sp.dist[2] == 3.0)
+    assert(sp.dist[3] == 4.0)
+    assert(sp.dist[4] == 6.0)
+    assert(sp.parent[0] == -1)
+    let path = graph.shortest_path(sp.parent, 0, 4)
+    assert(path == [0, 1, 2, 3, 4])
+    assert(path_cost(g, path) == 6.0)
+    // Unreachable target: absent from dist, empty path.
+    let back = graph.dijkstra(g, 4)
+    assert(back.dist.get(0).is_none())
+    assert(graph.shortest_path(back.parent, 4, 0) == [])
+    // Negative weights are refused (use bellman_ford).
+    let mut threw = false
+    try {
+        graph.dijkstra(weighted_clrs(), 0)
+    }
+    catch e {
+        threw = true
+    }
+    assert(threw)
+}
+fn test_bellman_ford() {
+    let g = weighted_clrs()
+    let bf = graph.bellman_ford(g, 0)
+    assert(!bf.negative_cycle)
+    assert(bf.dist[0] == 0.0)
+    assert(bf.dist[1] == 1.0)
+    assert(bf.dist[2] == -3.0)
+    assert(bf.dist[3] == 2.0)
+    assert(bf.dist[4] == -4.0)
+    // Whatever path the parents encode, it must realise the dist.
+    for dst in [1, 2, 3, 4] {
+        let path = graph.shortest_path(bf.parent, 0, dst)
+        assert(len(path) > 0)
+        assert(path_cost(g, path) == bf.dist[dst] ?? -999.0)
+    }
+    // Reachable negative cycle: 0 -> 1 -> 2 -> 1 with total -2.
+    let mut nc = graph.new_graph()
+    nc = graph.add_edge(nc, 0, 1, 1.0)
+    nc = graph.add_edge(nc, 1, 2, -3.0)
+    nc = graph.add_edge(nc, 2, 1, 1.0)
+    assert(graph.bellman_ford(nc, 0).negative_cycle)
+    // The same cycle unreachable from the source must not flag.
+    let mut uc = graph.add_edge_unit(nc, 0, 5)
+    uc = graph.add_edge(uc, 5, 6, 1.0)
+    let far = graph.new_graph()
+    let mut uu = graph.add_edge(far, 0, 1, 1.0)
+    uu = graph.add_edge(uu, 9, 10, -2.0)
+    uu = graph.add_edge(uu, 10, 9, 1.0)
+    let bf2 = graph.bellman_ford(uu, 0)
+    assert(!bf2.negative_cycle)
+    assert(bf2.dist[1] == 1.0)
+}
+fn test_topological_sort() {
+    let g = layered()
+    assert(graph.topological_sort(g) == [0, 1, 2, 3, 4])
+    assert(!graph.has_cycle(g))
+    assert(graph.find_cycle(g) == [])
+    // Diamond with a shortcut: smallest-available-first order.
+    let mut d = graph.new_graph()
+    d = graph.add_edge_unit(d, 2, 0)
+    d = graph.add_edge_unit(d, 2, 1)
+    d = graph.add_edge_unit(d, 0, 1)
+    d = graph.add_node(d, 3)
+    assert(graph.topological_sort(d) == [2, 0, 1, 3])
+    // Cycle: sort throws, find_cycle names the cycle.
+    let mut c = graph.new_graph()
+    c = graph.add_edge_unit(c, 0, 1)
+    c = graph.add_edge_unit(c, 1, 2)
+    c = graph.add_edge_unit(c, 2, 0)
+    c = graph.add_edge_unit(c, 2, 3)
+    let cyc = graph.find_cycle(c)
+    assert(cyc == [0, 1, 2])
+    assert(graph.has_cycle(c))
+    let mut threw = false
+    try {
+        graph.topological_sort(c)
+    }
+    catch e {
+        threw = true
+    }
+    assert(threw)
+    // Self-loop is a cycle of length one.
+    let s = graph.add_edge_unit(graph.new_graph(), 4, 4)
+    assert(graph.find_cycle(s) == [4])
+}
+fn test_components() {
+    let mut g = layered()
+    g = graph.add_node(g, 5)
+    g = graph.add_node(g, 6)
+    g = graph.add_edge_unit(g, 5, 6)
+    assert(graph.components(g) == [[0, 1, 2, 3, 4], [5, 6]])
+    // Direction ignored: a lone reversed edge joins its endpoints.
+    let rev = graph.add_edge_unit(graph.new_graph(), 9, 7)
+    assert(graph.components(rev) == [[7, 9]])
+    assert(graph.components(graph.new_graph()) == [])
+}
+fn test_edges_sorted() {
+    let g = weighted_clrs()
+    let es = graph.edges(g)
+    assert(len(es) == 9)
+    assert(es[0].u == 0 && es[0].v == 1 && es[0].w == 3.0)
+    assert(es[2].u == 0 && es[2].v == 4 && es[2].w == -4.0)
+    assert(es[8].u == 4 && es[8].v == 3 && es[8].w == 6.0)
+}

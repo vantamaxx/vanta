@@ -1,0 +1,12 @@
+// Exact number theory over bigint.
+// Run: vanta run examples/demo.vt   (from packages/numbertheory, or after `vanta get numbertheory`)
+import "numbertheory"
+print("factorize(999962000357) = ${numbertheory.factorize(bigint(999962000357))}")
+print("factorize(2^64 - 1)     = ${numbertheory.factorize(bigint("18446744073709551615"))}")
+print("is_prime(2^64 - 59)     = ${numbertheory.is_prime(bigint("18446744073709551557"))}")
+print("euler_totient(100)      = ${numbertheory.euler_totient(bigint(100))}")
+print("powmod(123456789, 987654321, 1000000007) = ${numbertheory.powmod(bigint(123456789), bigint(987654321), bigint(1000000007))}")
+print("mod_inverse(17, 3120)   = ${numbertheory.mod_inverse(bigint(17), bigint(3120))}")
+let pi_greeting = numbertheory.convergents(bigint(355), bigint(113))
+print("convergents(355/113)    = ${pi_greeting}")
+print("primes_upto(30)         = ${numbertheory.primes_upto(30)}")

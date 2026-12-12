@@ -1,0 +1,445 @@
+// numbertheory: exact integer arithmetic over `bigint`.
+//
+//   import "numbertheory"
+//
+//   print(numbertheory.factorize(bigint(999962000357)))
+//                                           // [999979, 999983]
+//   print(numbertheory.is_prime(bigint("18446744073709551557")))
+//                                           // true
+//   print(numbertheory.euler_totient(bigint(100)))   // 40
+//   print(numbertheory.convergents(bigint(355), bigint(113)))
+//                                           // [(3, 1), (22, 7), (355, 113)]
+//
+// Everything is exact: inputs and outputs are `bigint` (except the
+// sieve, which works on plain `int`), there is no overflow and no
+// floating point anywhere. Primality is deterministic Miller-Rabin
+// for n < 2^64 (the first twelve prime bases are proven correct
+// below 3.3e24); above that range the same test is a strong
+// probable-prime test. Factorisation is trial division by the
+// primes up to 1000 followed by a deterministic Pollard rho
+// (Brent's variant), so it handles semiprimes around 1e12 -- and
+// the product of two ~1e9 primes -- quickly. See the README for
+// the exact contract of each function.
+fn zero() -> bigint {
+    return bigint(0)
+}
+fn one() -> bigint {
+    return bigint(1)
+}
+/// Floor division: the quotient rounded toward negative infinity
+/// (unlike bigint `/`, which truncates toward zero). Throws when
+/// `b` is zero.
+fn floordiv(a: bigint, b: bigint) -> bigint {
+    if b == zero() {
+        throw "numbertheory.floordiv: division by zero"
+    }
+    let mut q = a / b
+    let r = a % b
+    if r != zero() && r < zero() != b < zero() {
+        q = q - one()
+    }
+    return q
+}
+/// Floor modulo: the result has the sign of `b` (or is zero), and
+/// `a == floordiv(a, b) * b + floormod(a, b)` always holds.
+/// Throws when `b` is zero.
+fn floormod(a: bigint, b: bigint) -> bigint {
+    if b == zero() {
+        throw "numbertheory.floormod: division by zero"
+    }
+    let mut r = a % b
+    if r != zero() && r < zero() != b < zero() {
+        r = r + b
+    }
+    return r
+}
+/// Greatest common divisor of a and b; always >= 0, and
+/// gcd(0, 0) is 0.
+fn gcd(a: bigint, b: bigint) -> bigint {
+    let mut x = a.abs()
+    let mut y = b.abs()
+    while y != zero() {
+        let r = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+/// Least common multiple of a and b; always >= 0, and 0 when
+/// either input is 0.
+fn lcm(a: bigint, b: bigint) -> bigint {
+    if a == zero() || b == zero() {
+        return zero()
+    }
+    return a.abs() / gcd(a, b) * b.abs()
+}
+/// Extended Euclidean algorithm: returns (g, x, y) with
+/// g = gcd(a, b) >= 0 and a*x + b*y == g. The coefficients x, y
+/// are the ones produced by the signed (floor-division) Euclidean
+/// algorithm, normalised so g is non-negative.
+fn egcd(a: bigint, b: bigint) -> (bigint, bigint, bigint) {
+    let mut old_r = a
+    let mut r = b
+    let mut old_s = one()
+    let mut s = zero()
+    let mut old_t = zero()
+    let mut t = one()
+    while r != zero() {
+        let q = floordiv(old_r, r)
+        let next_r = old_r - q * r
+        let next_s = old_s - q * s
+        let next_t = old_t - q * t
+        old_r = r
+        r = next_r
+        old_s = s
+        s = next_s
+        old_t = t
+        t = next_t
+    }
+    if old_r < zero() {
+        return (-old_r, -old_s, -old_t)
+    }
+    return (old_r, old_s, old_t)
+}
+/// The modular inverse of a modulo m: the unique x in [0, m) with
+/// a*x == 1 (mod m). Throws when m <= 0 or gcd(a, m) != 1 (no
+/// inverse exists).
+fn mod_inverse(a: bigint, m: bigint) -> bigint {
+    if m <= zero() {
+        throw "numbertheory.mod_inverse: modulus ${m} must be positive"
+    }
+    let (g, x, _y) = egcd(a, m)
+    if g != one() {
+        throw "numbertheory.mod_inverse: ${a} has no inverse modulo ${m} (gcd ${g})"
+    }
+    return floormod(x, m)
+}
+/// base ** exp (mod mod), always in [0, mod). Throws when
+/// exp < 0 or mod <= 0. A negative base is normalised with floor
+/// modulo first, matching Python's three-argument `pow`.
+fn powmod(base: bigint, exp: bigint, mod: bigint) -> bigint {
+    if mod <= zero() {
+        throw "numbertheory.powmod: modulus ${mod} must be positive"
+    }
+    if exp < zero() {
+        throw "numbertheory.powmod: exponent ${exp} must be non-negative"
+    }
+    let mut result = one() % mod
+    let mut b = floormod(base, mod)
+    let mut e = exp
+    let two = bigint(2)
+    while e > zero() {
+        if e % two == one() {
+            result = result * b % mod
+        }
+        e = e / two
+        if e > zero() {
+            b = b * b % mod
+        }
+    }
+    return result
+}
+/// All primes <= n, ascending, by the sieve of Eratosthenes.
+/// Returns [] when n < 2.
+fn primes_upto(n: int) -> list<int> {
+    if n < 2 {
+        return []
+    }
+    let mut composite: list<bool> = []
+    for _i in 0..n + 1 {
+        composite.push(false)
+    }
+    let mut p = 2
+    while p * p <= n {
+        if !composite[p] {
+            let mut multiple = p * p
+            while multiple <= n {
+                composite[multiple] = true
+                multiple += p
+            }
+        }
+        p += 1
+    }
+    let mut out: list<int> = []
+    for i in 2..n + 1 {
+        if !composite[i] {
+            out.push(i)
+        }
+    }
+    return out
+}
+// The first twelve primes. Miller-Rabin with these bases is
+// deterministic for n < 3,317,444,064,679,887,385,961,981 (~3.3e24,
+// Sorenson and Webster 2015), which covers every n < 2^64.
+fn mr_bases() -> list<int> {
+    return [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
+}
+/// Deterministic Miller-Rabin primality test. Exact (never
+/// wrong) for n < 2^64; for larger n it is a strong
+/// probable-prime test against the first twelve prime bases
+/// (no counterexample is known at any size, but exactness is
+/// only proven below 3.3e24). Returns false for n < 2.
+fn is_prime(n: bigint) -> bool {
+    if n < bigint(2) {
+        return false
+    }
+    let bases = mr_bases()
+    for bp in bases {
+        let b = bigint(bp)
+        if n == b {
+            return true
+        }
+        if n % b == zero() {
+            return false
+        }
+    }
+    // Write n - 1 = d * 2^s with d odd.
+    let mut d = n - one()
+    let mut s = 0
+    let two = bigint(2)
+    while d % two == zero() {
+        d = d / two
+        s += 1
+    }
+    let n_minus_one = n - one()
+    for bp in bases {
+        let a = bigint(bp)
+        let mut x = powmod(a, d, n)
+        if x == one() || x == n_minus_one {
+            continue
+        }
+        let mut witnessed = false
+        let mut r = 1
+        while r < s {
+            x = x * x % n
+            if x == n_minus_one {
+                witnessed = true
+                break
+            }
+            r += 1
+        }
+        if !witnessed {
+            return false
+        }
+    }
+    return true
+}
+fn sort_bigints(xs: list<bigint>) -> list<bigint> {
+    // Insertion sort: factor lists are short, so the quadratic
+    // bound is irrelevant and the code stays obviously correct.
+    let mut out: list<bigint> = []
+    for x in xs {
+        let mut i = len(out)
+        while i > 0 && out[i - 1] > x {
+            i -= 1
+        }
+        let mut shifted: list<bigint> = []
+        for j in 0..i {
+            shifted.push(out[j])
+        }
+        shifted.push(x)
+        for j in i..len(out) {
+            shifted.push(out[j])
+        }
+        out = shifted
+    }
+    return out
+}
+fn brent_attempt(n: bigint, c: bigint) -> bigint {
+    // One Brent Pollard-rho attempt on composite n with the
+    // polynomial f(x) = x^2 + c. Returns a gcd that is either a
+    // nontrivial factor or n itself (the caller then retries
+    // with the next c). Deterministic: no randomness anywhere.
+    let mut y = bigint(2)
+    let mut r = 1
+    let mut q = one()
+    let mut g = one()
+    let mut x = bigint(2)
+    let mut ys = bigint(2)
+    let batch = 128
+    while g == one() {
+        x = y
+        for _i in 0..r {
+            y = (y * y + c) % n
+        }
+        let mut k = 0
+        while k < r && g == one() {
+            ys = y
+            let mut lim = batch
+            if r - k < lim {
+                lim = r - k
+            }
+            for _i in 0..lim {
+                y = (y * y + c) % n
+                q = q * (x - y).abs() % n
+            }
+            g = gcd(q, n)
+            k += batch
+        }
+        r = r * 2
+        if r > 1048576 {
+            // Give up on this polynomial; n is returned so the
+            // caller retries with the next c.
+            return n
+        }
+    }
+    if g == n {
+        g = one()
+        let mut steps = 0
+        while g == one() {
+            ys = (ys * ys + c) % n
+            g = gcd((x - ys).abs(), n)
+            steps += 1
+            if steps > 1048576 {
+                return n
+            }
+        }
+    }
+    return g
+}
+fn pollard_rho(n: bigint) -> bigint {
+    // A nontrivial factor of composite n, found deterministically
+    // (tries c = 1, 2, 3, ... in order). Expected ~n^(1/4)
+    // iterations for a balanced semiprime.
+    if n % bigint(2) == zero() {
+        return bigint(2)
+    }
+    let mut c = one()
+    let mut attempts = 0
+    while attempts < 64 {
+        let g = brent_attempt(n, c)
+        if g > one() && g < n {
+            return g
+        }
+        c = c + one()
+        attempts += 1
+    }
+    throw "numbertheory.factorize: Pollard rho failed on ${n}"
+}
+/// Prime factorisation of n with multiplicity, ascending:
+/// factorize(12) is [2, 2, 3] and factorize(1) is []. Throws
+/// for n <= 0. Trial division by the primes up to 1000 first,
+/// then deterministic Pollard rho on what remains.
+fn factorize(n: bigint) -> list<bigint> {
+    if n <= zero() {
+        throw "numbertheory.factorize: ${n} must be positive"
+    }
+    if n == one() {
+        return []
+    }
+    let mut rest = n
+    let mut out: list<bigint> = []
+    for p in primes_upto(1000) {
+        let bp = bigint(p)
+        while rest % bp == zero() {
+            out.push(bp)
+            rest = rest / bp
+        }
+        if rest == one() {
+            break
+        }
+    }
+    if rest > one() {
+        let mut stack: list<bigint> = [rest]
+        while len(stack) > 0 {
+            let m = stack.pop()
+            if m == one() {
+                continue
+            }
+            if is_prime(m) {
+                out.push(m)
+            } else {
+                let d = pollard_rho(m)
+                stack.push(d)
+                stack.push(m / d)
+            }
+        }
+    }
+    return sort_bigints(out)
+}
+/// The distinct prime factors of n, ascending. Throws for
+/// n <= 0; distinct_factors(1) is [].
+fn distinct_factors(n: bigint) -> list<bigint> {
+    let all = factorize(n)
+    let mut out: list<bigint> = []
+    for p in all {
+        if len(out) == 0 || out[len(out) - 1] != p {
+            out.push(p)
+        }
+    }
+    return out
+}
+/// Euler's totient phi(n): the count of integers in [1, n]
+/// coprime to n. phi(1) is 1. Throws for n < 1.
+fn euler_totient(n: bigint) -> bigint {
+    if n < one() {
+        throw "numbertheory.euler_totient: ${n} must be at least 1"
+    }
+    if n == one() {
+        return one()
+    }
+    let mut result = n
+    for p in distinct_factors(n) {
+        result = result / p * (p - one())
+    }
+    return result
+}
+/// The continued-fraction partial quotients of p / q, using
+/// floor division so every remainder is in [0, q):
+/// continued_fraction(355, 113) is [3, 7, 16] and
+/// continued_fraction(-22, 7) is [-4, 1, 6]. Throws when q is
+/// zero. The sign is normalised so the denominator is positive.
+fn continued_fraction(p: bigint, q: bigint) -> list<bigint> {
+    if q == zero() {
+        throw "numbertheory.continued_fraction: denominator is zero"
+    }
+    let mut a = p
+    let mut b = q
+    if b < zero() {
+        a = -a
+        b = -b
+    }
+    let mut out: list<bigint> = []
+    while b != zero() {
+        let ai = floordiv(a, b)
+        out.push(ai)
+        let r = a - ai * b
+        a = b
+        b = r
+    }
+    return out
+}
+/// Convergents of a continued fraction: for cf = [a0, a1, ...],
+/// returns the reduced fractions (num_k, den_k) with den_k > 0
+/// given by the standard recurrence
+///   num_k = a_k * num_{k-1} + num_{k-2}   (num_{-2}=0, num_{-1}=1)
+///   den_k = a_k * den_{k-1} + den_{k-2}   (den_{-2}=1, den_{-1}=0)
+/// Throws on an empty cf or a zero denominator.
+fn convergents_from(cf: list<bigint>) -> list<(bigint, bigint)> {
+    if len(cf) == 0 {
+        throw "numbertheory.convergents_from: empty continued fraction"
+    }
+    let mut out: list<(bigint, bigint)> = []
+    let mut n_prev2 = zero()
+    let mut n_prev1 = one()
+    let mut d_prev2 = one()
+    let mut d_prev1 = zero()
+    for a in cf {
+        let num = a * n_prev1 + n_prev2
+        let den = a * d_prev1 + d_prev2
+        if den == zero() {
+            throw "numbertheory.convergents_from: zero denominator in ${cf}"
+        }
+        out.push((num, den))
+        n_prev2 = n_prev1
+        n_prev1 = num
+        d_prev2 = d_prev1
+        d_prev1 = den
+    }
+    return out
+}
+/// Convergents of p / q: continued_fraction then the recurrence.
+/// convergents(415, 93) is [(4, 1), (9, 2), (58, 13), (415, 93)].
+fn convergents(p: bigint, q: bigint) -> list<(bigint, bigint)> {
+    return convergents_from(continued_fraction(p, q))
+}

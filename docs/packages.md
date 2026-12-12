@@ -308,6 +308,25 @@ Descriptive statistics, correlation and OLS regression, common
 distributions, Welch's t-test helper and seeded sampling. See
 `packages/stats/README.md`.
 
+## numbertheory
+
+Exact integer arithmetic over `bigint`: floor division/modulo,
+gcd/lcm/extended Euclid, `powmod` and modular inverse,
+deterministic Miller-Rabin primality (exact below 2^64) with a
+sieve, factorisation by trial division plus deterministic
+Pollard rho, Euler's totient, and continued-fraction expansions
+with convergents. See `packages/numbertheory/README.md`.
+
+## graph
+
+Directed weighted graphs (`int` nodes, `float` weights) as
+immutable values with copy-returning builders: BFS/DFS
+traversals with parent trees, Dijkstra (throws on negative
+weights) and Bellman-Ford with reachable negative-cycle
+detection, deterministic topological sort (throws on a cycle),
+cycle finding, and connected components of the underlying
+undirected graph. See `packages/graph/README.md`.
+
 ## inference (documentation only, not registered)
 
 There is no `import "inference"` module. `packages/inference/README.md`

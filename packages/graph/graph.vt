@@ -1,0 +1,510 @@
+// graph: directed weighted graphs and classic algorithms.
+//
+//   import "graph"
+//
+//   let g = graph.new_graph()
+//   let g = graph.add_edge(g, 0, 1, 2.0)
+//   let g = graph.add_edge(g, 1, 2, 3.0)
+//   let sp = graph.dijkstra(g, 0)
+//   print(sp.dist)                            // {0: 0, 1: 2, 2: 5}
+//   print(graph.shortest_path(sp.parent, 0, 2))   // [0, 1, 2]
+//
+// Nodes are plain `int` ids and edge weights are `float`. A
+// Graph is an immutable value (an adjacency map): the builders
+// `add_node` / `add_edge` / `add_edge_unit` return a new graph
+// and never mutate their input, and no algorithm mutates its
+// graph. Everything is deterministic: neighbours are always
+// visited in ascending node order and ties break toward the
+// smaller node id, so repeated runs agree exactly. Algorithms
+// that need a source node throw when it is not in the graph.
+// See the README for the full contract.
+struct Edge {
+    u: int,
+    v: int,
+    w: float,
+}
+struct Graph { adj: map<int, map<int, float>> }
+/// Breadth-first search result from one source: `order` is the
+/// visit order, `dist` the hop count from the source, and
+/// `parent` the BFS tree (parent[source] is -1). Unreached nodes
+/// are absent from `dist` and `parent`.
+struct BfsResult {
+    order: list<int>,
+    parent: map<int, int>,
+    dist: map<int, int>,
+}
+/// Depth-first search result from one source: `order` is the
+/// preorder of a depth-first traversal that visits neighbours
+/// in ascending order (exactly the recursive algorithm's
+/// order), `parent` the DFS tree (parent[source] is -1), and
+/// `depth` the tree depth (depth[source] is 0). Unreached nodes
+/// are absent from all three.
+struct DfsResult {
+    order: list<int>,
+    parent: map<int, int>,
+    depth: map<int, int>,
+}
+/// Shortest-path result: `dist` maps reached nodes to their
+/// distance from the source and `parent` gives the predecessor
+/// on a shortest path (parent[source] is -1). Unreached nodes
+/// are absent from both maps.
+struct ShortestPaths { dist: map<int, float>, parent: map<int, int> }
+/// Bellman-Ford result. When `negative_cycle` is true a
+/// negative-weight cycle is reachable from the source and the
+/// distances in `dist`/`parent` are undefined (some entries may
+/// still be missing); otherwise they are exact shortest paths.
+struct BellmanFord {
+    dist: map<int, float>,
+    parent: map<int, int>,
+    negative_cycle: bool,
+}
+// ---------------------------------------------------------------- builders
+/// The empty graph (no nodes, no edges).
+fn new_graph() -> Graph {
+    return Graph(adj: {})
+}
+/// A new graph with `u` added (a no-op copy of `g` when `u` is
+/// already present). `g` is never mutated.
+fn add_node(g: Graph, u: int) -> Graph {
+    if g.adj.has(u) {
+        return Graph(adj: copy(g.adj))
+    }
+    let mut adj = copy(g.adj)
+    adj[u] = {}
+    return Graph(adj: adj)
+}
+/// A new graph with the directed edge u -> v of weight `w`
+/// (existing weight replaced when the edge already exists).
+/// Both endpoints are added automatically. `g` is never mutated.
+fn add_edge(g: Graph, u: int, v: int, w: float) -> Graph {
+    let mut adj = copy(g.adj)
+    let mut outs = copy(adj[u] ?? {})
+    outs[v] = w
+    adj[u] = outs
+    if !adj.has(v) {
+        adj[v] = {}
+    }
+    return Graph(adj: adj)
+}
+/// Like `add_edge` with weight 1.0, for unweighted graphs.
+fn add_edge_unit(g: Graph, u: int, v: int) -> Graph {
+    return add_edge(g, u, v, 1.0)
+}
+// ---------------------------------------------------------------- accessors
+/// True when `u` is a node of g.
+fn has_node(g: Graph, u: int) -> bool {
+    return g.adj.has(u)
+}
+/// True when the directed edge u -> v exists in g.
+fn has_edge(g: Graph, u: int, v: int) -> bool {
+    let outs = g.adj[u] ?? {}
+    return outs.has(v)
+}
+/// The weight of u -> v, or none when the edge does not exist.
+fn weight(g: Graph, u: int, v: int) -> float? {
+    let outs = g.adj[u] ?? {}
+    return outs.get(v)
+}
+/// All node ids of g, ascending.
+fn nodes(g: Graph) -> list<int> {
+    return sorted(g.adj.keys())
+}
+/// Out-neighbours of `u`, ascending ([] when u is not a node).
+fn neighbors(g: Graph, u: int) -> list<int> {
+    let outs = g.adj[u] ?? {}
+    return sorted(outs.keys())
+}
+/// All edges of g, sorted by (u, v).
+fn edges(g: Graph) -> list<Edge> {
+    let mut out: list<Edge> = []
+    for u in nodes(g) {
+        for v in neighbors(g, u) {
+            out.push(Edge(u: u, v: v, w: (g.adj[u] ?? {})[v] ?? 0.0))
+        }
+    }
+    return out
+}
+/// The number of nodes in g.
+fn node_count(g: Graph) -> int {
+    return len(nodes(g))
+}
+/// The number of directed edges in g.
+fn edge_count(g: Graph) -> int {
+    return len(edges(g))
+}
+fn require_source(g: Graph, src: int, who: string) -> void {
+    if !g.adj.has(src) {
+        throw "graph.${who}: source ${src} is not in the graph"
+    }
+}
+// ---------------------------------------------------------------- traversals
+/// Breadth-first search from `src`. Throws when `src` is not a
+/// node of g.
+fn bfs(g: Graph, src: int) -> BfsResult {
+    require_source(g, src, "bfs")
+    let mut order: list<int> = []
+    let mut parent: map<int, int> = {}
+    let mut dist: map<int, int> = {}
+    let mut queue: list<int> = [src]
+    parent[src] = -1
+    dist[src] = 0
+    let mut head = 0
+    while head < len(queue) {
+        let u = queue[head]
+        head += 1
+        order.push(u)
+        for v in neighbors(g, u) {
+            if !dist.has(v) {
+                dist[v] = (dist[u] ?? 0) + 1
+                parent[v] = u
+                queue.push(v)
+            }
+        }
+    }
+    return BfsResult(order: order, parent: parent, dist: dist)
+}
+/// Depth-first search from `src` (iterative, but the visit
+/// order and parent tree are exactly those of the recursive
+/// algorithm with ascending neighbours). Throws when `src` is
+/// not a node of g.
+fn dfs(g: Graph, src: int) -> DfsResult {
+    require_source(g, src, "dfs")
+    let mut order: list<int> = []
+    let mut parent: map<int, int> = {src: -1}
+    let mut depth: map<int, int> = {src: 0}
+    // Explicit stack of frames: stack_node[i] with the next
+    // neighbour to try at stack_idx[i].
+    let mut stack_node: list<int> = [src]
+    let mut stack_idx: list<int> = [0]
+    order.push(src)
+    while len(stack_node) > 0 {
+        let top = len(stack_node) - 1
+        let u = stack_node[top]
+        let nbrs = neighbors(g, u)
+        let idx = stack_idx[top]
+        if idx < len(nbrs) {
+            stack_idx[top] = idx + 1
+            let v = nbrs[idx]
+            if !parent.has(v) {
+                parent[v] = u
+                depth[v] = (depth[u] ?? 0) + 1
+                order.push(v)
+                stack_node.push(v)
+                stack_idx.push(0)
+            }
+        } else {
+            let _popped_node = stack_node.pop()
+            let _popped_idx = stack_idx.pop()
+        }
+    }
+    return DfsResult(order: order, parent: parent, depth: depth)
+}
+// ------------------------------------------------------------------ shortest
+// Binary min-heap over parallel (dist, node) lists, ordered by
+// (dist, node) so equal distances pop the smaller node first.
+// Dijkstra pushes lazy duplicates and skips stale entries.
+fn heap_less(ds: &mut list<float>, ns: &mut list<int>, a: int, b: int) -> bool {
+    if ds[a] != ds[b] {
+        return ds[a] < ds[b]
+    }
+    return ns[a] < ns[b]
+}
+fn heap_swap(ds: &mut list<float>, ns: &mut list<int>, a: int, b: int) -> void {
+    let td = ds[a]
+    ds[a] = ds[b]
+    ds[b] = td
+    let tn = ns[a]
+    ns[a] = ns[b]
+    ns[b] = tn
+}
+fn heap_push(ds: &mut list<float>, ns: &mut list<int>, d: float, n: int) -> void {
+    ds.push(d)
+    ns.push(n)
+    let mut i = len(ds) - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if heap_less(ds, ns, i, p) {
+            heap_swap(ds, ns, i, p)
+            i = p
+        } else {
+            break
+        }
+    }
+}
+fn heap_pop(ds: &mut list<float>, ns: &mut list<int>) -> (float, int) {
+    let top_d = ds[0]
+    let top_n = ns[0]
+    let last_d = ds.pop()
+    let last_n = ns.pop()
+    if len(ds) > 0 {
+        ds[0] = last_d
+        ns[0] = last_n
+        let mut i = 0
+        let mut settled = false
+        while !settled {
+            let left = 2 * i + 1
+            let right = left + 1
+            let mut smallest = i
+            if left < len(ds) && heap_less(ds, ns, left, smallest) {
+                smallest = left
+            }
+            if right < len(ds) && heap_less(ds, ns, right, smallest) {
+                smallest = right
+            }
+            if smallest != i {
+                heap_swap(ds, ns, i, smallest)
+                i = smallest
+            } else {
+                settled = true
+            }
+        }
+    }
+    return (top_d, top_n)
+}
+/// Dijkstra's algorithm from `src`: exact shortest paths for
+/// non-negative weights. Throws when `src` is not a node, or
+/// when g contains any negative-weight edge (use
+/// `bellman_ford` there). Unreached nodes are absent from the
+/// result.
+fn dijkstra(g: Graph, src: int) -> ShortestPaths {
+    require_source(g, src, "dijkstra")
+    for e in edges(g) {
+        if e.w < 0.0 {
+            throw "graph.dijkstra: negative edge weight ${e.w} on ${e.u} -> ${e.v}"
+        }
+    }
+    let mut dist: map<int, float> = {src: 0.0}
+    let mut parent: map<int, int> = {src: -1}
+    let mut hd: list<float> = []
+    let mut hn: list<int> = []
+    heap_push(&mut hd, &mut hn, 0.0, src)
+    while len(hd) > 0 {
+        let (d, u) = heap_pop(&mut hd, &mut hn)
+        let du = dist[u] ?? 1.0 / 0.0
+        if d > du {
+            continue
+        }
+        for v in neighbors(g, u) {
+            let nd = du + ((g.adj[u] ?? {})[v] ?? 0.0)
+            let cur = dist.get(v)
+            if cur.is_none() || nd < cur.unwrap() {
+                dist[v] = nd
+                parent[v] = u
+                heap_push(&mut hd, &mut hn, nd, v)
+            }
+        }
+    }
+    return ShortestPaths(dist: dist, parent: parent)
+}
+/// Bellman-Ford from `src`: exact shortest paths with arbitrary
+/// (including negative) weights among reached nodes. The
+/// `negative_cycle` flag is true exactly when a negative cycle
+/// is reachable from `src`; unreachable negative cycles do not
+/// affect the result. Throws when `src` is not a node.
+fn bellman_ford(g: Graph, src: int) -> BellmanFord {
+    require_source(g, src, "bellman_ford")
+    let all_edges = edges(g)
+    let mut dist: map<int, float> = {src: 0.0}
+    let mut parent: map<int, int> = {src: -1}
+    let n = node_count(g)
+    let mut round = 0
+    while round < n - 1 {
+        for e in all_edges {
+            let du = dist.get(e.u)
+            if du.is_none() {
+                continue
+            }
+            let nd = du.unwrap() + e.w
+            let dv = dist.get(e.v)
+            if dv.is_none() || nd < dv.unwrap() {
+                dist[e.v] = nd
+                parent[e.v] = e.u
+            }
+        }
+        round += 1
+    }
+    let mut negative = false
+    for e in all_edges {
+        let du = dist.get(e.u)
+        if du.is_none() {
+            continue
+        }
+        let nd = du.unwrap() + e.w
+        let dv = dist.get(e.v)
+        if dv.is_none() || nd < dv.unwrap() {
+            negative = true
+        }
+    }
+    return BellmanFord(dist: dist, parent: parent, negative_cycle: negative)
+}
+/// Reconstruct the path src -> ... -> dst from a `parent` map
+/// (as produced by bfs/dfs/dijkstra/bellman_ford). Returns []
+/// when dst is unreachable, and [src] when src == dst.
+/// Throws if the parent chain is malformed (a cycle not
+/// passing through src, or a chain that never reaches src).
+fn shortest_path(parent: map<int, int>, src: int, dst: int) -> list<int> {
+    if !parent.has(dst) {
+        return []
+    }
+    let mut rev: list<int> = []
+    let mut cur = dst
+    let mut guard = 0
+    while cur != src {
+        rev.push(cur)
+        let p = parent.get(cur)
+        if p.is_none() {
+            throw "graph.shortest_path: malformed parent map at ${cur}"
+        }
+        cur = p.unwrap()
+        guard += 1
+        if guard > len(parent) + 1 {
+            throw "graph.shortest_path: parent chain from ${dst} never reaches ${src}"
+        }
+    }
+    rev.push(src)
+    let mut out: list<int> = []
+    let mut i = len(rev) - 1
+    while i >= 0 {
+        out.push(rev[i])
+        i -= 1
+    }
+    return out
+}
+// ------------------------------------------------------- order & components
+/// A topological ordering of g (every edge u -> v has u before
+/// v), choosing the smallest available node at each step so the
+/// result is deterministic. Throws when g has a directed cycle.
+fn topological_sort(g: Graph) -> list<int> {
+    let all_nodes = nodes(g)
+    let mut indeg: map<int, int> = {}
+    for u in all_nodes {
+        indeg[u] = 0
+    }
+    for e in edges(g) {
+        indeg[e.v] = (indeg[e.v] ?? 0) + 1
+    }
+    let mut removed: map<int, bool> = {}
+    let mut out: list<int> = []
+    while len(out) < len(all_nodes) {
+        let mut pick = -1
+        let mut found = false
+        for u in all_nodes {
+            if !removed.has(u) && indeg[u] ?? 0 == 0 {
+                pick = u
+                found = true
+                break
+            }
+        }
+        if !found {
+            throw "graph.topological_sort: graph has a cycle"
+        }
+        removed[pick] = true
+        out.push(pick)
+        for v in neighbors(g, pick) {
+            indeg[v] = (indeg[v] ?? 0) - 1
+        }
+    }
+    return out
+}
+/// One directed cycle of g as its nodes in edge order
+/// ([a, b, c] means a -> b -> c -> a), or [] when g is acyclic.
+/// The cycle found is deterministic: start nodes and neighbours
+/// are tried in ascending order. A self-loop u -> u gives [u].
+fn find_cycle(g: Graph) -> list<int> {
+    // Colour DFS: absent = white (unvisited), 1 = grey (on the
+    // current path), 2 = black (finished). path[i] is the node
+    // of stack frame i, so a grey neighbour closes a cycle.
+    let mut color: map<int, int> = {}
+    let mut path: list<int> = []
+    for start in nodes(g) {
+        if color.has(start) {
+            continue
+        }
+        color[start] = 1
+        let mut stack_node: list<int> = [start]
+        let mut stack_idx: list<int> = [0]
+        path.push(start)
+        while len(stack_node) > 0 {
+            let top = len(stack_node) - 1
+            let u = stack_node[top]
+            let nbrs = neighbors(g, u)
+            let idx = stack_idx[top]
+            if idx < len(nbrs) {
+                stack_idx[top] = idx + 1
+                let v = nbrs[idx]
+                let cv = color[v] ?? 0
+                if cv == 1 {
+                    let mut at = -1
+                    for i in 0..len(path) {
+                        if path[i] == v {
+                            at = i
+                            break
+                        }
+                    }
+                    let mut cycle: list<int> = []
+                    for i in at..len(path) {
+                        cycle.push(path[i])
+                    }
+                    return cycle
+                } else if cv == 0 {
+                    color[v] = 1
+                    path.push(v)
+                    stack_node.push(v)
+                    stack_idx.push(0)
+                }
+            } else {
+                color[u] = 2
+                let _pn = stack_node.pop()
+                let _pi = stack_idx.pop()
+                let _pp = path.pop()
+            }
+        }
+    }
+    return []
+}
+/// True when g contains a directed cycle.
+fn has_cycle(g: Graph) -> bool {
+    return len(find_cycle(g)) > 0
+}
+/// Connected components of the underlying undirected graph
+/// (edge direction ignored). Each component is sorted
+/// ascending, and components are ordered by their smallest
+/// node. Isolated nodes form singleton components.
+fn components(g: Graph) -> list<list<int>> {
+    let mut und: map<int, list<int>> = {}
+    for u in nodes(g) {
+        und[u] = neighbors(g, u)
+    }
+    for e in edges(g) {
+        let back = und[e.v] ?? []
+        if !back.contains(e.u) {
+            let mut nb = copy(back)
+            nb.push(e.u)
+            und[e.v] = nb
+        }
+    }
+    let mut seen: map<int, bool> = {}
+    let mut out: list<list<int>> = []
+    for start in nodes(g) {
+        if seen.has(start) {
+            continue
+        }
+        let mut comp: list<int> = []
+        let mut queue: list<int> = [start]
+        seen[start] = true
+        let mut head = 0
+        while head < len(queue) {
+            let u = queue[head]
+            head += 1
+            comp.push(u)
+            for v in sorted(und[u] ?? []) {
+                if !seen.has(v) {
+                    seen[v] = true
+                    queue.push(v)
+                }
+            }
+        }
+        out.push(sorted(comp))
+    }
+    return out
+}

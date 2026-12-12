@@ -1,0 +1,26 @@
+// Run: vanta run examples/demo.vt   (from packages/autodiff)
+// Fit y = 2x + 1 by gradient descent on w and b (both start at 0).
+import "autodiff"
+fn main() {
+    let xs: list<float> = [1.0, 2.0, 3.0, 4.0]
+    let ys: list<float> = [3.0, 5.0, 7.0, 9.0]
+    let mut w = 0.0
+    let mut b = 0.0
+    for _step in 0..300 {
+        let mut g = autodiff.new_graph()
+        let x = autodiff.leaf_list(&mut g, xs)
+        let t = autodiff.leaf_list(&mut g, ys)
+        let wl = autodiff.leaf_list(&mut g, [w])
+        let bl = autodiff.leaf_list(&mut g, [b])
+        let pred = autodiff.add(&mut g, autodiff.mul(&mut g, x, wl), bl)
+        let diff = autodiff.sub(&mut g, pred, t)
+        let loss = autodiff.mean(&mut g, autodiff.mul(&mut g, diff, diff))
+        autodiff.backward(&mut g, loss)
+        let gw = autodiff.grad(&mut g, wl).data[0]
+        let gb = autodiff.grad(&mut g, bl).data[0]
+        w -= 0.05 * gw
+        b -= 0.05 * gb
+    }
+    print("w =", w, " b =", b)
+}
+main()

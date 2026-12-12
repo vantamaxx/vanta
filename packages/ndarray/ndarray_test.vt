@@ -1,0 +1,224 @@
+import "ndarray"
+// Expected values cross-checked against numpy 2.5.2 (python3):
+//   a=[[1,2,3],[4,5,6]] + [10,20,30]      = [[11,22,33],[14,25,36]]
+//   a * [[2],[3]]                         = [[2,4,6],[12,15,18]]
+//   a / [1,2,3]                           = [[1,1,1],[4,2.5,2]]
+//   a @ [[1,0],[0,1],[1,1]]               = [[4,5],[10,11]]
+//   a.sum(0) = [5,7,9], a.sum(1) = [6,15], a.mean(1) = [2,5]
+//   a.min(0) = [1,2,3], a.max(1) = [3,6]
+//   arange(24).reshape(2,3,4).transpose(2,0,1) asserted below
+//   arange(8).reshape(2,2,2) + [10,20]    = [[[10,21],[12,23]],[[14,25],[16,27]]]
+//   that cube .sum(0) = [[4,6],[8,10]], .sum(2) = [[1,5],[9,13]]
+//   symmetric per-tensor int8 (scale=max/127, clamp [-127,127]):
+//     x=[0.1,-0.5,1,2,-3,0.7] -> codes [4,-21,42,85,-127,30], scale 3/127
+//     y=[1,0.3,-0.2,0.5,0.9,-1.1] -> codes [115,35,-23,58,104,-127], scale 1.1/127
+//     dot(x,y) = -2.72; int8 dot = -2.727118854237709 (err 0.0071 relative-free)
+fn close(a: float, b: float, tol: float) -> bool {
+    let d = a - b
+    return d <= tol && -d <= tol
+}
+fn list_close(a: list<float>, b: list<float>, tol: float) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    for i in 0..len(a) {
+        if !close(a[i], b[i], tol) {
+            return false
+        }
+    }
+    return true
+}
+fn test_construction() {
+    let m = ndarray.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    assert_eq(m.shape, [2, 3])
+    assert_eq(ndarray.size(m), 6)
+    assert_eq(ndarray.rank(m), 2)
+    assert_eq(ndarray.strides(m), [3, 1])
+    assert_eq(ndarray.to_list(m), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    assert_eq(ndarray.to_rows(m), [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    assert_eq(ndarray.to_list(ndarray.zeros([2, 2])), [0.0, 0.0, 0.0, 0.0])
+    assert_eq(ndarray.to_list(ndarray.ones([3])), [1.0, 1.0, 1.0])
+    assert_eq(ndarray.to_list(ndarray.full([2], 7.5)), [7.5, 7.5])
+    assert_eq(ndarray.from_rows([]).shape, [0, 0])
+    let cube = ndarray.from_blocks([[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]])
+    assert_eq(cube.shape, [2, 2, 2])
+    assert_eq(ndarray.strides(cube), [4, 2, 1])
+    assert_eq(ndarray.to_list(cube), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+}
+fn test_arange_and_identity() {
+    assert_eq(ndarray.to_list(ndarray.arange(5)), [0.0, 1.0, 2.0, 3.0, 4.0])
+    assert(list_close(ndarray.to_list(ndarray.arange_step(1.0, 2.0, 0.25)), [1.0, 1.25, 1.5, 1.75], 1e-15))
+    assert_eq(ndarray.to_list(ndarray.arange_step(3.0, 0.0, -1.0)), [3.0, 2.0, 1.0])
+    assert_eq(ndarray.to_rows(ndarray.identity(2)), [[1.0, 0.0], [0.0, 1.0]])
+}
+fn test_get_with_clone_copy_semantics() {
+    let m = ndarray.from_rows([[1.0, 2.0], [3.0, 4.0]])
+    assert_eq(ndarray.get(m, [1, 0]), 3.0)
+    assert_eq(ndarray.get(m, [0, 1]), 2.0)
+    // with() returns a modified copy; the original is untouched
+    let m2 = ndarray.with(m, [1, 1], 9.0)
+    assert_eq(ndarray.get(m2, [1, 1]), 9.0)
+    assert_eq(ndarray.get(m, [1, 1]), 4.0)
+    // clone() is independent storage: mutating the clone's buffer
+    // (allowed through a let mut) leaves the original alone
+    let mut c = ndarray.clone(m)
+    c.data[0] = 99.0
+    assert_eq(ndarray.get(m, [0, 0]), 1.0)
+    assert_eq(ndarray.get(c, [0, 0]), 99.0)
+    // ops never alias inputs either
+    let s = ndarray.add(m, m)
+    assert_eq(ndarray.to_list(s), [2.0, 4.0, 6.0, 8.0])
+    assert_eq(ndarray.to_list(m), [1.0, 2.0, 3.0, 4.0])
+}
+fn test_shape_errors_throw() {
+    let mut caught = ""
+    try {
+        ndarray.from_list([2, 2], [1.0, 2.0])
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("needs 4 values"))
+    let mut caught2 = ""
+    try {
+        ndarray.from_rows([[1.0], [1.0, 2.0]])
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("ragged"))
+    let m = ndarray.from_rows([[1.0, 2.0], [3.0, 4.0]])
+    let mut caught3 = ""
+    try {
+        ndarray.get(m, [5, 0])
+    }
+    catch e {
+        caught3 = str(e)
+    }
+    assert(caught3.contains("out of range"))
+    let mut caught4 = ""
+    try {
+        ndarray.add(ndarray.vec([1.0, 2.0]), ndarray.vec([1.0, 2.0, 3.0]))
+    }
+    catch e {
+        caught4 = str(e)
+    }
+    assert(caught4.contains("cannot broadcast"))
+}
+fn test_broadcasting() {
+    let a = ndarray.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    let row = ndarray.vec([10.0, 20.0, 30.0])
+    assert_eq(ndarray.to_rows(ndarray.add(a, row)), [[11.0, 22.0, 33.0], [14.0, 25.0, 36.0]])
+    let col = ndarray.from_rows([[2.0], [3.0]])
+    assert_eq(ndarray.to_rows(ndarray.mul(a, col)), [[2.0, 4.0, 6.0], [12.0, 15.0, 18.0]])
+    let d = ndarray.div(a, ndarray.vec([1.0, 2.0, 3.0]))
+    assert(list_close(ndarray.to_list(d), [1.0, 1.0, 1.0, 4.0, 2.5, 2.0], 1e-15))
+    assert_eq(ndarray.add(a, row).shape, [2, 3])
+    // 3-D broadcast against the last axis
+    let cube = ndarray.reshape(ndarray.arange(8), [2, 2, 2])
+    let cc = ndarray.add(cube, ndarray.vec([10.0, 20.0]))
+    assert_eq(cc.shape, [2, 2, 2])
+    assert_eq(ndarray.to_list(cc), [10.0, 21.0, 12.0, 23.0, 14.0, 25.0, 16.0, 27.0])
+    // scalar shape [] broadcasts against anything
+    let one = ndarray.from_list([], [100.0])
+    assert_eq(ndarray.to_list(ndarray.add(a, one)), [101.0, 102.0, 103.0, 104.0, 105.0, 106.0])
+    // same-shape sub/scale/scalar helpers
+    assert_eq(ndarray.to_list(ndarray.sub(a, a)), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert_eq(ndarray.to_list(ndarray.scale(ndarray.vec([1.0, 2.0]), 3.0)), [3.0, 6.0])
+    assert_eq(ndarray.to_list(ndarray.add_scalar(ndarray.vec([1.0, 2.0]), 0.5)), [1.5, 2.5])
+    // broadcast_to materializes
+    let bt = ndarray.broadcast_to(row, [2, 3])
+    assert_eq(ndarray.to_rows(bt), [[10.0, 20.0, 30.0], [10.0, 20.0, 30.0]])
+}
+fn test_matmul_dot_matvec() {
+    let a = ndarray.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    let b = ndarray.from_rows([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+    assert_eq(ndarray.to_rows(ndarray.matmul(a, b)), [[4.0, 5.0], [10.0, 11.0]])
+    assert_eq(ndarray.matmul(a, b).shape, [2, 2])
+    assert(close(ndarray.dot(ndarray.vec([1.0, 2.0, 3.0]), ndarray.vec([4.0, 5.0, 6.0])), 32.0, 1e-12))
+    assert_eq(ndarray.to_list(ndarray.matvec(a, ndarray.vec([1.0, 1.0, 1.0]))), [6.0, 15.0])
+}
+fn test_reductions() {
+    let a = ndarray.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    assert_eq(ndarray.to_list(ndarray.sum_axis(a, 0)), [5.0, 7.0, 9.0])
+    assert_eq(ndarray.to_list(ndarray.sum_axis(a, 1)), [6.0, 15.0])
+    assert_eq(ndarray.to_list(ndarray.sum_axis(a, -1)), [6.0, 15.0])
+    assert_eq(ndarray.sum_axis(a, 0).shape, [3])
+    assert_eq(ndarray.to_list(ndarray.mean_axis(a, 1)), [2.0, 5.0])
+    assert_eq(ndarray.to_list(ndarray.min_axis(a, 0)), [1.0, 2.0, 3.0])
+    assert_eq(ndarray.to_list(ndarray.max_axis(a, 1)), [3.0, 6.0])
+    assert_eq(ndarray.sum_all(a), 21.0)
+    assert_eq(ndarray.mean_all(a), 3.5)
+    assert_eq(ndarray.min_all(a), 1.0)
+    assert_eq(ndarray.max_all(a), 6.0)
+    // 3-D reductions drop exactly one axis
+    let cube = ndarray.reshape(ndarray.arange(8), [2, 2, 2])
+    assert_eq(ndarray.sum_axis(cube, 0).shape, [2, 2])
+    assert_eq(ndarray.to_rows(ndarray.sum_axis(cube, 0)), [[4.0, 6.0], [8.0, 10.0]])
+    assert_eq(ndarray.to_rows(ndarray.sum_axis(cube, 2)), [[1.0, 5.0], [9.0, 13.0]])
+    // reducing the only axis of a 1-D array gives a scalar shape []
+    let s = ndarray.sum_axis(ndarray.vec([1.0, 2.0, 3.0]), 0)
+    assert_eq(s.shape, [])
+    assert_eq(ndarray.get(s, []), 6.0)
+}
+fn test_reshape_transpose_permute() {
+    let a = ndarray.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    assert_eq(ndarray.to_rows(ndarray.transpose(a)), [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]])
+    assert_eq(ndarray.reshape(a, [3, 2]).shape, [3, 2])
+    assert_eq(ndarray.reshape(a, [-1]).shape, [6])
+    assert_eq(ndarray.reshape(a, [3, -1]).shape, [3, 2])
+    assert_eq(ndarray.get(ndarray.reshape(a, [3, 2]), [2, 0]), 5.0)
+    let mut caught = ""
+    try {
+        ndarray.reshape(a, [4, 2])
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("element count"))
+    // N-d permute vs numpy: arange(24).reshape(2,3,4).transpose(2,0,1)
+    let cube = ndarray.reshape(ndarray.arange(24), [2, 3, 4])
+    let p = ndarray.permute(cube, [2, 0, 1])
+    assert_eq(p.shape, [4, 2, 3])
+    assert_eq(ndarray.to_list(p), [0.0, 4.0, 8.0, 12.0, 16.0, 20.0, 1.0, 5.0, 9.0, 13.0, 17.0, 21.0, 2.0, 6.0, 10.0, 14.0, 18.0, 22.0, 3.0, 7.0, 11.0, 15.0, 19.0, 23.0])
+    assert_eq(ndarray.flatten_array(a).shape, [6])
+}
+fn test_quantization() {
+    let x = ndarray.vec([0.1, -0.5, 1.0, 2.0, -3.0, 0.7])
+    let qx = ndarray.quantize(x)
+    assert_eq(qx.shape, [6])
+    assert(close(qx.scale, 3.0 / 127.0, 1e-15))
+    assert_eq(qx.codes[0], 4)
+    assert_eq(qx.codes[1], -21)
+    assert_eq(qx.codes[2], 42)
+    assert_eq(qx.codes[3], 85)
+    assert_eq(qx.codes[4], -127)
+    assert_eq(qx.codes[5], 30)
+    let fq = ndarray.fake_quant(x)
+    assert(list_close(ndarray.to_list(fq), [0.09448818897637795, -0.49606299212598426, 0.9921259842519685, 2.0078740157480315, -3.0, 0.7086614173228346], 1e-12))
+    assert(close(ndarray.quant_max_error(x), 0.008661417322834652, 1e-12))
+    // all-zero array: scale falls back to 1.0, codes stay zero
+    let qz = ndarray.quantize(ndarray.zeros([3]))
+    assert_eq(qz.scale, 1.0)
+    assert_eq(ndarray.to_list(ndarray.dequantize(qz)), [0.0, 0.0, 0.0])
+}
+fn test_dot_quant_accuracy() {
+    let x = ndarray.vec([0.1, -0.5, 1.0, 2.0, -3.0, 0.7])
+    let y = ndarray.vec([1.0, 0.3, -0.2, 0.5, 0.9, -1.1])
+    let float_dot = ndarray.dot(x, y)
+    assert(close(float_dot, -2.72, 1e-12))
+    let qd = ndarray.dot_quant(ndarray.quantize(x), ndarray.quantize(y))
+    // numpy reference: codes@codes * scales = -2.727118854237709
+    assert(close(qd, -2.727118854237709, 1e-09))
+    // round trip through dequantize agrees with the integer-domain dot
+    let deq_dot = ndarray.dot(ndarray.dequantize(ndarray.quantize(x)), ndarray.dequantize(ndarray.quantize(y)))
+    assert(close(qd, deq_dot, 1e-12))
+    assert(close(qd - float_dot, -0.007118854237709, 1e-09))
+}
+fn test_readme_example() {
+    let a = ndarray.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    let b = ndarray.vec([10.0, 20.0, 30.0])
+    assert_eq(ndarray.to_rows(ndarray.add(a, b)), [[11.0, 22.0, 33.0], [14.0, 25.0, 36.0]])
+    assert_eq(ndarray.to_list(ndarray.sum_axis(a, 1)), [6.0, 15.0])
+    assert_eq(ndarray.format(ndarray.vec([1.0, 2.0])), "[1, 2]")
+}

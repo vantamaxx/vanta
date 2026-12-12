@@ -1,0 +1,263 @@
+import "autodiff"
+// Analytic expectations cross-checked against numpy 2.5.2 (python3):
+//   mean(x*y), x=[1.5,-0.5,2], y=[0.3,1.2,-0.7]:
+//     d/dx = y/3, d/dy = x/3
+//   mean(A@B), A=[[1,2,3],[4,5,6]], B=[[1,0],[0,1],[1,1]] (=7.5):
+//     dA = 0.25*ones(2,2)@B^T = [[0.25,0.25,0.5],[0.25,0.25,0.5]]
+//     dB = 0.25*A^T@ones(2,2) = [[1.25,1.25],[1.75,1.75],[2.25,2.25]]
+//   mean(relu(A@x)*sigmoid(w)), A=[[1,2],[3,-1]], x=[0.5,-0.4], w=[0.3,0.8]:
+//     f = 0.6554757570712318; h = A@x = [-0.3, 1.9]
+//     grad A = [[0,0],[0.17249362028190313,-0.1379948962255225]]
+//     grad x = [1.0349617216914186, -0.34498724056380625]
+//     grad w = [0.0, 0.20321421169427967]
+//   mean(tanh(v)*v), v=[0.2,-0.7,1.5]:
+//     grad v = [0.12986130560604245, -0.3495618300349615, 0.392069404010113]
+// Every gradient below is additionally validated against central
+// finite differences (eps 1e-6, tolerance 1e-5) computed inside the
+// test by rebuilding the graph with perturbed leaves.
+fn close(a: float, b: float, tol: float) -> bool {
+    let d = a - b
+    return d <= tol && -d <= tol
+}
+fn list_close(a: list<float>, b: list<float>, tol: float) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    for i in 0..len(a) {
+        if !close(a[i], b[i], tol) {
+            return false
+        }
+    }
+    return true
+}
+fn eval_mul_mean(xs: list<float>, ys: list<float>) -> float {
+    let mut g = autodiff.new_graph()
+    let x = autodiff.leaf_list(&mut g, xs)
+    let y = autodiff.leaf_list(&mut g, ys)
+    let f = autodiff.mean(&mut g, autodiff.mul(&mut g, x, y))
+    return autodiff.value(&mut g, f).data[0]
+}
+fn eval_matmul_mean(aflat: list<float>, bflat: list<float>) -> float {
+    let mut g = autodiff.new_graph()
+    let a = autodiff.leaf_rows(&mut g, [[aflat[0], aflat[1], aflat[2]], [aflat[3], aflat[4], aflat[5]]])
+    let b = autodiff.leaf_rows(&mut g, [[bflat[0], bflat[1]], [bflat[2], bflat[3]], [bflat[4], bflat[5]]])
+    let f = autodiff.mean(&mut g, autodiff.matmul(&mut g, a, b))
+    return autodiff.value(&mut g, f).data[0]
+}
+fn eval_chain(aflat: list<float>, xs: list<float>, ws: list<float>) -> float {
+    let mut g = autodiff.new_graph()
+    let a = autodiff.leaf_rows(&mut g, [[aflat[0], aflat[1]], [aflat[2], aflat[3]]])
+    let x = autodiff.leaf_rows(&mut g, [[xs[0]], [xs[1]]])
+    let w = autodiff.leaf_rows(&mut g, [[ws[0]], [ws[1]]])
+    let h = autodiff.relu(&mut g, autodiff.matmul(&mut g, a, x))
+    let f = autodiff.mean(&mut g, autodiff.mul(&mut g, h, autodiff.sigmoid(&mut g, w)))
+    return autodiff.value(&mut g, f).data[0]
+}
+fn eval_tanh_self(vs: list<float>) -> float {
+    let mut g = autodiff.new_graph()
+    let v = autodiff.leaf_list(&mut g, vs)
+    let f = autodiff.mean(&mut g, autodiff.mul(&mut g, autodiff.tanh(&mut g, v), v))
+    return autodiff.value(&mut g, f).data[0]
+}
+fn test_mul_mean_finitediff() {
+    let xs: list<float> = [1.5, -0.5, 2.0]
+    let ys: list<float> = [0.3, 1.2, -0.7]
+    let mut g = autodiff.new_graph()
+    let x = autodiff.leaf_list(&mut g, xs)
+    let y = autodiff.leaf_list(&mut g, ys)
+    let f = autodiff.mean(&mut g, autodiff.mul(&mut g, x, y))
+    autodiff.backward(&mut g, f)
+    let gx = autodiff.to_list(autodiff.grad(&mut g, x))
+    let gy = autodiff.to_list(autodiff.grad(&mut g, y))
+    assert(list_close(gx, [0.1, 0.4, -0.23333333333333334], 1e-12))
+    assert(list_close(gy, [0.5, -0.16666666666666666, 0.6666666666666666], 1e-12))
+    let eps = 1e-06
+    for i in 0..3 {
+        let mut xp: list<float> = copy(xs)
+        xp[i] = xp[i] + eps
+        let mut xm: list<float> = copy(xs)
+        xm[i] = xm[i] - eps
+        let gn = (eval_mul_mean(xp, ys) - eval_mul_mean(xm, ys)) / (2.0 * eps)
+        assert(close(gn, gx[i], 1e-05))
+        let mut yp: list<float> = copy(ys)
+        yp[i] = yp[i] + eps
+        let mut ym: list<float> = copy(ys)
+        ym[i] = ym[i] - eps
+        let gn2 = (eval_mul_mean(xs, yp) - eval_mul_mean(xs, ym)) / (2.0 * eps)
+        assert(close(gn2, gy[i], 1e-05))
+    }
+}
+fn test_matmul_mean_finitediff() {
+    let aflat: list<float> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let bflat: list<float> = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    let mut g = autodiff.new_graph()
+    let a = autodiff.leaf_rows(&mut g, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    let b = autodiff.leaf_rows(&mut g, [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+    let f = autodiff.mean(&mut g, autodiff.matmul(&mut g, a, b))
+    assert(close(autodiff.value(&mut g, f).data[0], 7.5, 1e-12))
+    autodiff.backward(&mut g, f)
+    let ga = autodiff.to_list(autodiff.grad(&mut g, a))
+    let gb = autodiff.to_list(autodiff.grad(&mut g, b))
+    assert(list_close(ga, [0.25, 0.25, 0.5, 0.25, 0.25, 0.5], 1e-12))
+    assert(list_close(gb, [1.25, 1.25, 1.75, 1.75, 2.25, 2.25], 1e-12))
+    let eps = 1e-06
+    for i in 0..6 {
+        let mut ap: list<float> = copy(aflat)
+        ap[i] = ap[i] + eps
+        let mut am: list<float> = copy(aflat)
+        am[i] = am[i] - eps
+        let gn = (eval_matmul_mean(ap, bflat) - eval_matmul_mean(am, bflat)) / (2.0 * eps)
+        assert(close(gn, ga[i], 1e-05))
+        let mut bp: list<float> = copy(bflat)
+        bp[i] = bp[i] + eps
+        let mut bm: list<float> = copy(bflat)
+        bm[i] = bm[i] - eps
+        let gn2 = (eval_matmul_mean(aflat, bp) - eval_matmul_mean(aflat, bm)) / (2.0 * eps)
+        assert(close(gn2, gb[i], 1e-05))
+    }
+}
+fn test_chain_relu_sigmoid_matmul() {
+    let aflat: list<float> = [1.0, 2.0, 3.0, -1.0]
+    let xs: list<float> = [0.5, -0.4]
+    let ws: list<float> = [0.3, 0.8]
+    let mut g = autodiff.new_graph()
+    let a = autodiff.leaf_rows(&mut g, [[1.0, 2.0], [3.0, -1.0]])
+    let x = autodiff.leaf_rows(&mut g, [[0.5], [-0.4]])
+    let w = autodiff.leaf_rows(&mut g, [[0.3], [0.8]])
+    let h = autodiff.relu(&mut g, autodiff.matmul(&mut g, a, x))
+    let f = autodiff.mean(&mut g, autodiff.mul(&mut g, h, autodiff.sigmoid(&mut g, w)))
+    assert(close(autodiff.value(&mut g, f).data[0], 0.6554757570712318, 1e-12))
+    autodiff.backward(&mut g, f)
+    let ga = autodiff.to_list(autodiff.grad(&mut g, a))
+    let gx = autodiff.to_list(autodiff.grad(&mut g, x))
+    let gw = autodiff.to_list(autodiff.grad(&mut g, w))
+    assert(list_close(ga, [0.0, 0.0, 0.17249362028190313, -0.1379948962255225], 1e-09))
+    assert(list_close(gx, [1.0349617216914186, -0.34498724056380625], 1e-09))
+    assert(list_close(gw, [0.0, 0.20321421169427967], 1e-09))
+    // finite differences over all three leaves (eps 1e-6, tol 1e-5)
+    let eps = 1e-06
+    for i in 0..4 {
+        let mut ap: list<float> = copy(aflat)
+        ap[i] = ap[i] + eps
+        let mut am: list<float> = copy(aflat)
+        am[i] = am[i] - eps
+        let gn = (eval_chain(ap, xs, ws) - eval_chain(am, xs, ws)) / (2.0 * eps)
+        assert(close(gn, ga[i], 1e-05))
+    }
+    for i in 0..2 {
+        let mut xp: list<float> = copy(xs)
+        xp[i] = xp[i] + eps
+        let mut xm: list<float> = copy(xs)
+        xm[i] = xm[i] - eps
+        let gn = (eval_chain(aflat, xp, ws) - eval_chain(aflat, xm, ws)) / (2.0 * eps)
+        assert(close(gn, gx[i], 1e-05))
+        let mut wp: list<float> = copy(ws)
+        wp[i] = wp[i] + eps
+        let mut wm: list<float> = copy(ws)
+        wm[i] = wm[i] - eps
+        let gn2 = (eval_chain(aflat, xs, wp) - eval_chain(aflat, xs, wm)) / (2.0 * eps)
+        assert(close(gn2, gw[i], 1e-05))
+    }
+}
+fn test_tanh_shared_node_and_sub() {
+    // v feeds both tanh and the mul: backward must accumulate both paths
+    let vs: list<float> = [0.2, -0.7, 1.5]
+    let mut g = autodiff.new_graph()
+    let v = autodiff.leaf_list(&mut g, vs)
+    let f = autodiff.mean(&mut g, autodiff.mul(&mut g, autodiff.tanh(&mut g, v), v))
+    autodiff.backward(&mut g, f)
+    let gv = autodiff.to_list(autodiff.grad(&mut g, v))
+    assert(list_close(gv, [0.12986130560604245, -0.3495618300349615, 0.392069404010113], 1e-09))
+    let eps = 1e-06
+    for i in 0..3 {
+        let mut vp: list<float> = copy(vs)
+        vp[i] = vp[i] + eps
+        let mut vm: list<float> = copy(vs)
+        vm[i] = vm[i] - eps
+        let gn = (eval_tanh_self(vp) - eval_tanh_self(vm)) / (2.0 * eps)
+        assert(close(gn, gv[i], 1e-05))
+    }
+    // sub: mean(x - y) has grads +1/3 and -1/3
+    let mut g2 = autodiff.new_graph()
+    let x = autodiff.leaf_list(&mut g2, [1.0, 2.0, 3.0])
+    let y = autodiff.leaf_list(&mut g2, [0.5, 0.5, 0.5])
+    autodiff.backward(&mut g2, autodiff.mean(&mut g2, autodiff.sub(&mut g2, x, y)))
+    assert(list_close(autodiff.to_list(autodiff.grad(&mut g2, x)), [0.3333333333333333, 0.3333333333333333, 0.3333333333333333], 1e-12))
+    assert(list_close(autodiff.to_list(autodiff.grad(&mut g2, y)), [-0.3333333333333333, -0.3333333333333333, -0.3333333333333333], 1e-12))
+}
+fn test_broadcast_gradients() {
+    // f = mean(M + b): each bias entry touches 2 of 4 elements -> grad 0.5
+    let mut g = autodiff.new_graph()
+    let m = autodiff.leaf_rows(&mut g, [[1.0, 2.0], [3.0, 4.0]])
+    let b = autodiff.leaf_list(&mut g, [10.0, 20.0])
+    autodiff.backward(&mut g, autodiff.mean(&mut g, autodiff.add(&mut g, m, b)))
+    assert(list_close(autodiff.to_list(autodiff.grad(&mut g, b)), [0.5, 0.5], 1e-12))
+    assert(list_close(autodiff.to_list(autodiff.grad(&mut g, m)), [0.25, 0.25, 0.25, 0.25], 1e-12))
+    // f = mean(M * col), col shape [2,1]: d col = [(1+2)/4, (3+4)/4]
+    let mut g2 = autodiff.new_graph()
+    let m2 = autodiff.leaf_rows(&mut g2, [[1.0, 2.0], [3.0, 4.0]])
+    let col = autodiff.leaf_rows(&mut g2, [[2.0], [3.0]])
+    autodiff.backward(&mut g2, autodiff.mean(&mut g2, autodiff.mul(&mut g2, m2, col)))
+    assert(list_close(autodiff.to_list(autodiff.grad(&mut g2, col)), [0.75, 1.75], 1e-12))
+    // scalar leaf broadcasts against a vector; sum_all seeds ones
+    let mut g3 = autodiff.new_graph()
+    let s = autodiff.leaf_scalar(&mut g3, 2.0)
+    let v = autodiff.leaf_list(&mut g3, [1.0, 2.0, 3.0])
+    autodiff.backward(&mut g3, autodiff.sum_all(&mut g3, autodiff.mul(&mut g3, s, v)))
+    assert(list_close(autodiff.to_list(autodiff.grad(&mut g3, s)), [6.0], 1e-12))
+    assert(list_close(autodiff.to_list(autodiff.grad(&mut g3, v)), [2.0, 2.0, 2.0], 1e-12))
+}
+fn test_backward_recomputes_and_zero_grad() {
+    let mut g = autodiff.new_graph()
+    let x = autodiff.leaf_list(&mut g, [1.0, 2.0])
+    let f = autodiff.mean(&mut g, autodiff.mul(&mut g, x, x))
+    autodiff.backward(&mut g, f)
+    let g1 = autodiff.to_list(autodiff.grad(&mut g, x))
+    assert(list_close(g1, [1.0, 2.0], 1e-12))
+    // backward zeroes first, so a second call recomputes the same
+    // gradients instead of compounding through intermediate nodes
+    autodiff.backward(&mut g, f)
+    assert(list_close(autodiff.to_list(autodiff.grad(&mut g, x)), g1, 1e-12))
+    autodiff.zero_grad(&mut g)
+    assert(list_close(autodiff.to_list(autodiff.grad(&mut g, x)), [0.0, 0.0], 1e-12))
+    autodiff.backward(&mut g, f)
+    assert(list_close(autodiff.to_list(autodiff.grad(&mut g, x)), g1, 1e-12))
+}
+fn test_shape_and_id_errors_throw() {
+    let mut g = autodiff.new_graph()
+    let a = autodiff.leaf_rows(&mut g, [[1.0, 2.0], [3.0, 4.0]])
+    let b = autodiff.leaf_rows(&mut g, [[1.0, 2.0, 3.0]])
+    let mut caught = ""
+    try {
+        autodiff.matmul(&mut g, a, b)
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("inner dimensions differ"))
+    let mut caught2 = ""
+    try {
+        autodiff.add(&mut g, a, 99)
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("out of range"))
+    let mut caught3 = ""
+    try {
+        autodiff.mean(&mut g, autodiff.leaf_zeros(&mut g, [0]))
+    }
+    catch e {
+        caught3 = str(e)
+    }
+    assert(caught3.contains("empty"))
+}
+fn test_readme_example() {
+    let mut g = autodiff.new_graph()
+    let x = autodiff.leaf_list(&mut g, [1.5, -0.5])
+    let y = autodiff.leaf_list(&mut g, [0.3, 1.2])
+    let f = autodiff.mean(&mut g, autodiff.mul(&mut g, x, y))
+    autodiff.backward(&mut g, f)
+    assert_eq(autodiff.to_list(autodiff.grad(&mut g, x)), [0.15, 0.6])
+    assert_eq(autodiff.node_count(&mut g), 4)
+}

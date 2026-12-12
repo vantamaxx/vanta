@@ -9,6 +9,15 @@
         }
       }
     },
+    "autodiff": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/autodiff"
+        }
+      }
+    },
     "cli": {
       "latest": "0.1.0",
       "versions": {
@@ -87,6 +96,15 @@
         "0.1.0": {
           "dir": "packages/mltrain",
           "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "ndarray": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/ndarray"
         }
       }
     },

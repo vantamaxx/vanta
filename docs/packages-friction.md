@@ -366,3 +366,14 @@ Backends: interp = `--interp`, VM = default, native = `--native`/`build
     requests go to a spool file and the server runs as
     `server < spool`. Fine for in-order JSON-RPC servers, but there is
     no true request/response interactivity.
+
+42. **open — stdlib `math` has no `tanh`** (nor `sigmoid`/`sinh`/`cosh`):
+    `math.tanh(0.5)` fails the checker with "module math has no member
+    'tanh' (did you mean 'tan'?)". `packages/autodiff` computes tanh
+    stably from `exp` instead ((1-e^-2x)/(1+e^-2x) for x >= 0, mirrored
+    below 0, which also keeps exp away from overflow). Every
+    activation-function user otherwise re-derives this.
+    ```
+    import "math"
+    print(math.tanh(0.5))   // checker: module math has no member 'tanh'
+    ```

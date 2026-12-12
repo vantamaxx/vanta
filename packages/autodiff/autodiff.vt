@@ -1,0 +1,542 @@
+// autodiff: reverse-mode automatic differentiation over a tape graph
+// of small dense f64 tensors.
+//
+//   import "autodiff"
+//
+//   let mut g = autodiff.new_graph()
+//   let x = autodiff.leaf_list(&mut g, [1.5, -0.5])
+//   let y = autodiff.leaf_list(&mut g, [0.3, 1.2])
+//   let f = autodiff.mean(&mut g, autodiff.mul(&mut g, x, y))
+//   autodiff.backward(&mut g, f)
+//   print(autodiff.to_list(autodiff.grad(&mut g, x)))   // [0.15, 0.6]
+//
+// The package is self-contained (it deliberately does not import
+// `ndarray` or `tensor`, matching the other science packages): a
+// Graph holds every node's value, gradient-so-far and the ids of its
+// operands, and ops append nodes and return their ids. `backward`
+// seeds the output gradient with ones and walks the tape in reverse
+// creation order (operands are always created before results), so
+// shared subexpressions accumulate correctly. Elementwise ops
+// broadcast like NumPy, with gradients summed back down to each
+// operand's shape. See the README for limits.
+import "array"
+import "math"
+/// A dense row-major f64 tensor: `data` holds numel(shape) floats.
+struct Tensor { shape: list<int>, data: array<f64> }
+struct Node {
+    value: Tensor,
+    grad: array<f64>,
+    op: int,
+    a: int,
+    b: int,
+}
+/// The computation tape: every leaf and op result, in creation order.
+struct Graph { nodes: list<Node> }
+// op codes: 0 leaf, 1 add, 2 mul, 3 matmul, 4 relu, 5 sigmoid,
+// 6 tanh, 7 mean, 8 sub, 9 sum_all.
+fn t_numel(shape: list<int>) -> int {
+    let mut n = 1
+    for d in shape {
+        n *= d
+    }
+    return n
+}
+fn t_strides(shape: list<int>) -> list<int> {
+    let n = len(shape)
+    let mut s: list<int> = []
+    for _ in 0..n {
+        s.push(0)
+    }
+    let mut acc = 1
+    let mut i = n - 1
+    while i >= 0 {
+        s[i] = acc
+        acc *= shape[i]
+        i -= 1
+    }
+    return s
+}
+fn t_unravel(shape: list<int>, off: int) -> list<int> {
+    let s = t_strides(shape)
+    let mut idxs: list<int> = []
+    for _ in 0..len(shape) {
+        idxs.push(0)
+    }
+    let mut rem = off
+    for i in 0..len(shape) {
+        idxs[i] = rem / s[i]
+        rem = rem % s[i]
+    }
+    return idxs
+}
+fn t_aligned_offset(oshape: list<int>, out_shape: list<int>, out_idxs: list<int>) -> int {
+    let ra = len(oshape)
+    let shift = len(out_shape) - ra
+    let s = t_strides(oshape)
+    let mut off = 0
+    for i in 0..ra {
+        let mut ix = out_idxs[shift + i]
+        if oshape[i] == 1 {
+            ix = 0
+        }
+        off += ix * s[i]
+    }
+    return off
+}
+fn t_broadcast_shape(op: string, a: Tensor, b: Tensor) -> list<int> {
+    let ra = len(a.shape)
+    let rb = len(b.shape)
+    let r = if ra > rb {
+        ra
+    } else {
+        rb
+    }
+    let mut out: list<int> = []
+    for _ in 0..r {
+        out.push(0)
+    }
+    for i in 0..r {
+        let mut da = 1
+        let mut db = 1
+        if i >= r - ra {
+            da = a.shape[i - (r - ra)]
+        }
+        if i >= r - rb {
+            db = b.shape[i - (r - rb)]
+        }
+        if da == db {
+            out[i] = da
+        } else if da == 1 {
+            out[i] = db
+        } else if db == 1 {
+            out[i] = da
+        } else {
+            throw "autodiff.${op}: shapes ${a.shape} and ${b.shape} cannot broadcast"
+        }
+    }
+    return out
+}
+fn t_elemwise(code: int, a: Tensor, b: Tensor) -> Tensor {
+    let os = t_broadcast_shape("op", a, b)
+    let n = t_numel(os)
+    let mut d = array.f64([])
+    for off in 0..n {
+        let idxs = t_unravel(os, off)
+        let av = a.data[t_aligned_offset(a.shape, os, idxs)]
+        let bv = b.data[t_aligned_offset(b.shape, os, idxs)]
+        if code == 1 {
+            d.push(av + bv)
+        } else if code == 2 {
+            d.push(av * bv)
+        } else {
+            d.push(av - bv)
+        }
+    }
+    return Tensor(shape: os, data: d)
+}
+fn t_matmul(a: Tensor, b: Tensor) -> Tensor {
+    let r = a.shape[0]
+    let k = a.shape[1]
+    let c = b.shape[1]
+    let mut d = array.f64([])
+    for i in 0..r {
+        for j in 0..c {
+            let mut s = 0.0
+            for t in 0..k {
+                s += a.data[i * k + t] * b.data[t * c + j]
+            }
+            d.push(s)
+        }
+    }
+    return Tensor(shape: [r, c], data: d)
+}
+fn t_transpose(a: Tensor) -> Tensor {
+    let r = a.shape[0]
+    let c = a.shape[1]
+    let mut d = array.f64([])
+    for j in 0..c {
+        for i in 0..r {
+            d.push(a.data[i * c + j])
+        }
+    }
+    return Tensor(shape: [c, r], data: d)
+}
+fn t_broadcast_values(a: Tensor, shape: list<int>) -> array<f64> {
+    let n = t_numel(shape)
+    let mut d = array.f64([])
+    for off in 0..n {
+        let idxs = t_unravel(shape, off)
+        d.push(a.data[t_aligned_offset(a.shape, shape, idxs)])
+    }
+    return d
+}
+fn sigmoid_of(x: float) -> float {
+    // branch keeps exp() away from overflow for very negative x
+    if x >= 0.0 {
+        return 1.0 / (1.0 + math.exp(-x))
+    }
+    let e = math.exp(x)
+    return e / (1.0 + e)
+}
+fn tanh_of(x: float) -> float {
+    // stable form, same trick as the sigmoid
+    if x >= 0.0 {
+        let e = math.exp(-2.0 * x)
+        return (1.0 - e) / (1.0 + e)
+    }
+    let e = math.exp(2.0 * x)
+    return (e - 1.0) / (e + 1.0)
+}
+// ---------------------------------------------------------------- tensors
+/// A tensor of the given shape from a row-major list of floats.
+fn tensor_from_list(shape: list<int>, xs: list<float>) -> Tensor {
+    for d in shape {
+        if d < 0 {
+            throw "autodiff.tensor_from_list: negative dimension ${d} in shape ${shape}"
+        }
+    }
+    let n = t_numel(shape)
+    if len(xs) != n {
+        throw "autodiff.tensor_from_list: shape ${shape} needs ${n} values, got ${len(xs)}"
+    }
+    return Tensor(shape: copy(shape), data: array.f64(xs))
+}
+/// A 1-D tensor from a list of floats.
+fn tensor_vec(xs: list<float>) -> Tensor {
+    return Tensor(shape: [len(xs)], data: array.f64(xs))
+}
+/// A 2-D tensor from a list of equally long rows.
+fn tensor_from_rows(rows: list<list<float>>) -> Tensor {
+    if len(rows) == 0 {
+        return Tensor(shape: [0, 0], data: array.f64([]))
+    }
+    let c = len(rows[0])
+    let mut xs: list<float> = []
+    for r in rows {
+        if len(r) != c {
+            throw "autodiff.tensor_from_rows: ragged rows (expected ${c} columns, got ${len(r)})"
+        }
+        for v in r {
+            xs.push(v)
+        }
+    }
+    return Tensor(shape: [len(rows), c], data: array.f64(xs))
+}
+/// A tensor of the given shape filled with x.
+fn tensor_full(shape: list<int>, x: float) -> Tensor {
+    let mut d = array.f64([])
+    for _ in 0..t_numel(shape) {
+        d.push(x)
+    }
+    return Tensor(shape: copy(shape), data: d)
+}
+/// A tensor of zeros with the given shape.
+fn tensor_zeros(shape: list<int>) -> Tensor {
+    return tensor_full(shape, 0.0)
+}
+/// The flat buffer as a plain list of floats.
+fn to_list(t: Tensor) -> list<float> {
+    // manual loop: the native backend has no array.to_list method
+    let mut out: list<float> = []
+    for v in t.data {
+        out.push(v)
+    }
+    return out
+}
+// ---------------------------------------------------------------- graph core
+/// An empty tape.
+fn new_graph() -> Graph {
+    return Graph(nodes: [])
+}
+fn emit(g: &mut Graph, value: Tensor, op: int, a: int, b: int) -> int {
+    let id = len(g.nodes)
+    let mut gr = array.f64([])
+    for _ in 0..t_numel(value.shape) {
+        gr.push(0.0)
+    }
+    g.nodes.push(Node(value: value, grad: gr, op: op, a: a, b: b))
+    return id
+}
+/// How many nodes the tape currently holds.
+fn node_count(g: &mut Graph) -> int {
+    return len(g.nodes)
+}
+/// The value tensor stored at node id.
+fn value(g: &mut Graph, id: int) -> Tensor {
+    return g.nodes[id].value
+}
+/// The accumulated gradient at node id (zeros until `backward` runs).
+fn grad(g: &mut Graph, id: int) -> Tensor {
+    let node = g.nodes[id]
+    return Tensor(shape: copy(node.value.shape), data: copy(node.grad))
+}
+/// Reset every node's gradient to zero (values and structure stay).
+fn zero_grad(g: &mut Graph) -> void {
+    for id in 0..len(g.nodes) {
+        let node = g.nodes[id]
+        let val = node.value
+        let op = node.op
+        let a = node.a
+        let b = node.b
+        let mut gr = array.f64([])
+        for _ in 0..len(node.grad) {
+            gr.push(0.0)
+        }
+        g.nodes[id] = Node(value: val, grad: gr, op: op, a: a, b: b)
+    }
+}
+// ---------------------------------------------------------------- leaves
+/// Append a leaf node holding t; returns its id.
+fn leaf(g: &mut Graph, t: Tensor) -> int {
+    return emit(g, t, 0, -1, -1)
+}
+/// Append a 1-D leaf from a list of floats.
+fn leaf_list(g: &mut Graph, xs: list<float>) -> int {
+    return emit(g, tensor_vec(xs), 0, -1, -1)
+}
+/// Append a 2-D leaf from rows.
+fn leaf_rows(g: &mut Graph, rows: list<list<float>>) -> int {
+    return emit(g, tensor_from_rows(rows), 0, -1, -1)
+}
+/// Append a scalar leaf (shape []).
+fn leaf_scalar(g: &mut Graph, x: float) -> int {
+    return emit(g, Tensor(shape: [], data: array.f64([x])), 0, -1, -1)
+}
+/// Append a leaf of zeros with the given shape.
+fn leaf_zeros(g: &mut Graph, shape: list<int>) -> int {
+    return emit(g, tensor_zeros(shape), 0, -1, -1)
+}
+// ---------------------------------------------------------------- ops
+fn check_id(op: string, g: &mut Graph, id: int) -> void {
+    if id < 0 || id >= len(g.nodes) {
+        throw "autodiff.${op}: node id ${id} out of range (graph has ${len(g.nodes)} nodes)"
+    }
+}
+/// a + b with NumPy-style broadcasting.
+fn add(g: &mut Graph, a: int, b: int) -> int {
+    check_id("add", g, a)
+    check_id("add", g, b)
+    let out = t_elemwise(1, g.nodes[a].value, g.nodes[b].value)
+    return emit(g, out, 1, a, b)
+}
+/// a * b element-wise with NumPy-style broadcasting.
+fn mul(g: &mut Graph, a: int, b: int) -> int {
+    check_id("mul", g, a)
+    check_id("mul", g, b)
+    let out = t_elemwise(2, g.nodes[a].value, g.nodes[b].value)
+    return emit(g, out, 2, a, b)
+}
+/// a - b with NumPy-style broadcasting.
+fn sub(g: &mut Graph, a: int, b: int) -> int {
+    check_id("sub", g, a)
+    check_id("sub", g, b)
+    let out = t_elemwise(8, g.nodes[a].value, g.nodes[b].value)
+    return emit(g, out, 8, a, b)
+}
+/// Matrix product of two 2-D nodes: [r, k] x [k, c] -> [r, c].
+fn matmul(g: &mut Graph, a: int, b: int) -> int {
+    check_id("matmul", g, a)
+    check_id("matmul", g, b)
+    let va = g.nodes[a].value
+    let vb = g.nodes[b].value
+    if len(va.shape) != 2 || len(vb.shape) != 2 {
+        throw "autodiff.matmul: needs 2-D operands, got ${va.shape} and ${vb.shape}"
+    }
+    if va.shape[1] != vb.shape[0] {
+        throw "autodiff.matmul: inner dimensions differ ${va.shape} vs ${vb.shape}"
+    }
+    let out = t_matmul(va, vb)
+    return emit(g, out, 3, a, b)
+}
+/// max(x, 0) element-wise. The derivative at exactly 0 is 0.
+fn relu(g: &mut Graph, a: int) -> int {
+    check_id("relu", g, a)
+    let va = g.nodes[a].value
+    let mut d = array.f64([])
+    for v in va.data {
+        if v > 0.0 {
+            d.push(v)
+        } else {
+            d.push(0.0)
+        }
+    }
+    return emit(g, Tensor(shape: copy(va.shape), data: d), 4, a, -1)
+}
+/// Logistic sigmoid element-wise, numerically stable for large |x|.
+fn sigmoid(g: &mut Graph, a: int) -> int {
+    check_id("sigmoid", g, a)
+    let va = g.nodes[a].value
+    let mut d = array.f64([])
+    for v in va.data {
+        d.push(sigmoid_of(v))
+    }
+    return emit(g, Tensor(shape: copy(va.shape), data: d), 5, a, -1)
+}
+/// Hyperbolic tangent element-wise (no stdlib tanh: computed stably
+/// from exp).
+fn tanh(g: &mut Graph, a: int) -> int {
+    check_id("tanh", g, a)
+    let va = g.nodes[a].value
+    let mut d = array.f64([])
+    for v in va.data {
+        d.push(tanh_of(v))
+    }
+    return emit(g, Tensor(shape: copy(va.shape), data: d), 6, a, -1)
+}
+/// Mean of all elements: a scalar node (shape []). Throws on empty.
+fn mean(g: &mut Graph, a: int) -> int {
+    check_id("mean", g, a)
+    let va = g.nodes[a].value
+    if len(va.data) == 0 {
+        throw "autodiff.mean: cannot take the mean of an empty tensor"
+    }
+    let mut s = 0.0
+    for v in va.data {
+        s += v
+    }
+    return emit(g, Tensor(shape: [], data: array.f64([s / float(len(va.data))])), 7, a, -1)
+}
+/// Sum of all elements: a scalar node (shape []).
+fn sum_all(g: &mut Graph, a: int) -> int {
+    check_id("sum_all", g, a)
+    let va = g.nodes[a].value
+    let mut s = 0.0
+    for v in va.data {
+        s += v
+    }
+    return emit(g, Tensor(shape: [], data: array.f64([s])), 9, a, -1)
+}
+// ---------------------------------------------------------------- backward
+fn accum(g: &mut Graph, id: int, delta: array<f64>, out_shape: list<int>) -> void {
+    // delta is indexed by out_shape offsets; reduce (sum) it down to
+    // the node's own shape when broadcasting stretched the operand.
+    let node = g.nodes[id]
+    let val = node.value
+    let op = node.op
+    let a = node.a
+    let b = node.b
+    let shape = node.value.shape
+    let mut gr = copy(node.grad)
+    if shape == out_shape {
+        for i in 0..len(delta) {
+            gr[i] += delta[i]
+        }
+    } else {
+        for off in 0..len(delta) {
+            let oidxs = t_unravel(out_shape, off)
+            let ooff = t_aligned_offset(shape, out_shape, oidxs)
+            gr[ooff] += delta[off]
+        }
+    }
+    g.nodes[id] = Node(value: val, grad: gr, op: op, a: a, b: b)
+}
+/// Reverse-mode sweep from `out`: zeroes every gradient, seeds
+/// out's gradient with ones (the right seed for scalar losses such
+/// as `mean`/`sum_all`, and a vector-Jacobian product otherwise)
+/// and accumulates into every ancestor. Re-running `backward`
+/// recomputes the same gradients from scratch (no compounding);
+/// `zero_grad` exists for clearing grads without a sweep.
+fn backward(g: &mut Graph, out: int) -> void {
+    check_id("backward", g, out)
+    zero_grad(g)
+    let oshape = copy(g.nodes[out].value.shape)
+    let mut seed = array.f64([])
+    for _ in 0..t_numel(oshape) {
+        seed.push(1.0)
+    }
+    accum(g, out, seed, copy(oshape))
+    let mut id = len(g.nodes) - 1
+    while id >= 0 {
+        let node = g.nodes[id]
+        let op = node.op
+        let a = node.a
+        let b = node.b
+        let val = node.value
+        let gout = copy(node.grad)
+        if op == 1 {
+            // add
+            let oshape2 = copy(val.shape)
+            accum(g, a, copy(gout), copy(oshape2))
+            accum(g, b, gout, oshape2)
+        } else if op == 8 {
+            // sub
+            let oshape2 = copy(val.shape)
+            let mut neg = array.f64([])
+            for v in gout {
+                neg.push(-v)
+            }
+            accum(g, a, copy(gout), copy(oshape2))
+            accum(g, b, neg, oshape2)
+        } else if op == 2 {
+            // mul: dA = gout * broadcast(B), dB = gout * broadcast(A)
+            let va = g.nodes[a].value
+            let vb = g.nodes[b].value
+            let oshape2 = copy(val.shape)
+            let bfull = t_broadcast_values(vb, oshape2)
+            let afull = t_broadcast_values(va, oshape2)
+            let mut da = array.f64([])
+            let mut db = array.f64([])
+            for i in 0..len(gout) {
+                da.push(gout[i] * bfull[i])
+                db.push(gout[i] * afull[i])
+            }
+            accum(g, a, da, copy(oshape2))
+            accum(g, b, db, oshape2)
+        } else if op == 3 {
+            // matmul: dA = gout @ B^T, dB = A^T @ gout
+            let va = g.nodes[a].value
+            let vb = g.nodes[b].value
+            let gt = Tensor(shape: copy(val.shape), data: copy(gout))
+            let da_t = t_matmul(gt, t_transpose(vb))
+            let db_t = t_matmul(t_transpose(va), gt)
+            accum(g, a, copy(da_t.data), copy(da_t.shape))
+            accum(g, b, db_t.data, db_t.shape)
+        } else if op == 4 {
+            // relu
+            let va = g.nodes[a].value
+            let mut d = array.f64([])
+            for i in 0..len(gout) {
+                if va.data[i] > 0.0 {
+                    d.push(gout[i])
+                } else {
+                    d.push(0.0)
+                }
+            }
+            accum(g, a, d, copy(va.shape))
+        } else if op == 5 {
+            // sigmoid: s * (1 - s) with s the stored output
+            let mut d = array.f64([])
+            for i in 0..len(gout) {
+                let s = val.data[i]
+                d.push(gout[i] * s * (1.0 - s))
+            }
+            accum(g, a, d, copy(val.shape))
+        } else if op == 6 {
+            // tanh: 1 - t^2 with t the stored output
+            let mut d = array.f64([])
+            for i in 0..len(gout) {
+                let t = val.data[i]
+                d.push(gout[i] * (1.0 - t * t))
+            }
+            accum(g, a, d, copy(val.shape))
+        } else if op == 7 {
+            // mean: gout / numel everywhere (out is a scalar)
+            let va = g.nodes[a].value
+            let share = gout[0] / float(len(va.data))
+            let mut d = array.f64([])
+            for _ in 0..len(va.data) {
+                d.push(share)
+            }
+            accum(g, a, d, copy(va.shape))
+        } else if op == 9 {
+            // sum_all
+            let va = g.nodes[a].value
+            let mut d = array.f64([])
+            for _ in 0..len(va.data) {
+                d.push(gout[0])
+            }
+            accum(g, a, d, copy(va.shape))
+        }
+        id -= 1
+    }
+}

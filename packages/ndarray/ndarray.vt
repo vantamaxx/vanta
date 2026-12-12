@@ -1,0 +1,742 @@
+// ndarray: N-d dense f64 arrays with broadcasting, reductions and
+// per-tensor int8 quantization helpers.
+//
+//   import "ndarray"
+//
+//   let a = ndarray.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+//   let b = ndarray.vec([10.0, 20.0, 30.0])
+//   print(ndarray.to_rows(ndarray.add(a, b)))   // [[11, 22, 33], [14, 25, 36]]
+//   print(ndarray.to_list(ndarray.sum_axis(a, 1)))  // [6.0, 15.0]
+//
+// An Array is a shape (list of dimension sizes, row-major) plus one
+// flat `array<f64>` buffer, in the `tensor` package's style but with
+// full broadcasting and N-d indexing. Every op returns a fresh array;
+// inputs never alias outputs (`clone`/`with` give independent copies
+// per Vanta's let-mut rules). Shape mismatches throw with both shapes
+// named. Dense CPU only — see the README "Limits" section.
+import "array"
+import "math"
+/// A dense row-major N-d array: `data` holds numel(shape) floats.
+struct Array { shape: list<int>, data: array<f64> }
+/// A symmetric per-tensor int8 quantization: code = clamp(round(x /
+/// scale), -127, 127), scale = max|x| / 127 (1.0 when a is all zero).
+struct Quantized {
+    shape: list<int>,
+    codes: array<i64>,
+    scale: float,
+}
+fn numel_of(shape: list<int>) -> int {
+    let mut n = 1
+    for d in shape {
+        n *= d
+    }
+    return n
+}
+fn check_shape(shape: list<int>) -> void {
+    for d in shape {
+        if d < 0 {
+            throw "ndarray: negative dimension ${d} in shape ${shape}"
+        }
+    }
+}
+fn strides_of(shape: list<int>) -> list<int> {
+    let n = len(shape)
+    let mut s: list<int> = []
+    for _ in 0..n {
+        s.push(0)
+    }
+    let mut acc = 1
+    let mut i = n - 1
+    while i >= 0 {
+        s[i] = acc
+        acc *= shape[i]
+        i -= 1
+    }
+    return s
+}
+fn flat_of(shape: list<int>, idxs: list<int>) -> int {
+    let s = strides_of(shape)
+    let mut off = 0
+    for i in 0..len(idxs) {
+        off += idxs[i] * s[i]
+    }
+    return off
+}
+fn unravel(shape: list<int>, off: int) -> list<int> {
+    let s = strides_of(shape)
+    let mut idxs: list<int> = []
+    for _ in 0..len(shape) {
+        idxs.push(0)
+    }
+    let mut rem = off
+    for i in 0..len(shape) {
+        idxs[i] = rem / s[i]
+        rem = rem % s[i]
+    }
+    return idxs
+}
+fn fabs(x: float) -> float {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+// ---------------------------------------------------------------- construction
+/// An array of the given shape from a row-major list of floats.
+/// Throws unless len(xs) == product(shape).
+fn from_list(shape: list<int>, xs: list<float>) -> Array {
+    check_shape(shape)
+    let n = numel_of(shape)
+    if len(xs) != n {
+        throw "ndarray.from_list: shape ${shape} needs ${n} values, got ${len(xs)}"
+    }
+    return Array(shape: copy(shape), data: array.f64(xs))
+}
+/// A 1-D array from a list of floats.
+fn vec(xs: list<float>) -> Array {
+    return Array(shape: [len(xs)], data: array.f64(xs))
+}
+/// A 2-D array from a list of equally long rows.
+fn from_rows(rows: list<list<float>>) -> Array {
+    if len(rows) == 0 {
+        return Array(shape: [0, 0], data: array.f64([]))
+    }
+    let c = len(rows[0])
+    let mut xs: list<float> = []
+    for r in rows {
+        if len(r) != c {
+            throw "ndarray.from_rows: ragged rows (expected ${c} columns, got ${len(r)})"
+        }
+        for v in r {
+            xs.push(v)
+        }
+    }
+    return Array(shape: [len(rows), c], data: array.f64(xs))
+}
+/// A 3-D array from nested blocks of equally shaped rows.
+fn from_blocks(blocks: list<list<list<float>>>) -> Array {
+    if len(blocks) == 0 {
+        return Array(shape: [0, 0, 0], data: array.f64([]))
+    }
+    let r0 = from_rows(blocks[0])
+    let mut xs: list<float> = []
+    for b in blocks {
+        let m = from_rows(b)
+        if m.shape != r0.shape {
+            throw "ndarray.from_blocks: block shapes differ ${m.shape} vs ${r0.shape}"
+        }
+        for v in m.data {
+            xs.push(v)
+        }
+    }
+    return Array(shape: [len(blocks), r0.shape[0], r0.shape[1]], data: array.f64(xs))
+}
+/// An array of the given shape filled with x.
+fn full(shape: list<int>, x: float) -> Array {
+    check_shape(shape)
+    let mut d = array.f64([])
+    for _ in 0..numel_of(shape) {
+        d.push(x)
+    }
+    return Array(shape: copy(shape), data: d)
+}
+/// An array of zeros with the given shape.
+fn zeros(shape: list<int>) -> Array {
+    return full(shape, 0.0)
+}
+/// An array of ones with the given shape.
+fn ones(shape: list<int>) -> Array {
+    return full(shape, 1.0)
+}
+/// [0.0, 1.0, ..., stop-1].
+fn arange(stop: int) -> Array {
+    return arange_step(0.0, float(stop), 1.0)
+}
+/// [start, start+step, ...) while moving toward stop (step may be
+/// negative). Throws on a zero step.
+fn arange_step(start: float, stop: float, step: float) -> Array {
+    if step == 0.0 {
+        throw "ndarray.arange_step: step must be non-zero"
+    }
+    let mut d = array.f64([])
+    let mut x = start
+    while step > 0.0 && x < stop || step < 0.0 && x > stop {
+        d.push(x)
+        x += step
+    }
+    return Array(shape: [len(d)], data: d)
+}
+/// The n x n identity.
+fn identity(n: int) -> Array {
+    if n < 0 {
+        throw "ndarray.identity: negative size ${n}"
+    }
+    let mut d = array.f64([])
+    for _ in 0..n * n {
+        d.push(0.0)
+    }
+    for i in 0..n {
+        d[i * n + i] = 1.0
+    }
+    return Array(shape: [n, n], data: d)
+}
+// ---------------------------------------------------------------- inspection
+/// Total element count (product of the shape; 1 for a scalar shape []).
+fn size(a: Array) -> int {
+    return len(a.data)
+}
+/// Number of dimensions.
+fn rank(a: Array) -> int {
+    return len(a.shape)
+}
+/// Row-major strides of a's shape, e.g. [12, 4, 1] for shape [2, 3, 4].
+fn strides(a: Array) -> list<int> {
+    return strides_of(a.shape)
+}
+/// An independent deep copy of a (fresh shape list and data buffer).
+fn clone(a: Array) -> Array {
+    return Array(shape: copy(a.shape), data: copy(a.data))
+}
+/// The flat buffer as a plain list of floats.
+fn to_list(a: Array) -> list<float> {
+    // manual loop: the native backend has no array.to_list method
+    let mut out: list<float> = []
+    for v in a.data {
+        out.push(v)
+    }
+    return out
+}
+/// A 2-D array as a list of rows. Throws unless rank is 2.
+fn to_rows(a: Array) -> list<list<float>> {
+    if rank(a) != 2 {
+        throw "ndarray.to_rows: needs a 2-D array, got shape ${a.shape}"
+    }
+    let mut rows: list<list<float>> = []
+    let r = a.shape[0]
+    let c = a.shape[1]
+    for i in 0..r {
+        let mut row: list<float> = []
+        for j in 0..c {
+            row.push(a.data[i * c + j])
+        }
+        rows.push(row)
+    }
+    return rows
+}
+/// Multi-line rendering: rows joined by newlines for 2-D arrays,
+/// flat "[...]" otherwise.
+fn format(a: Array) -> string {
+    if rank(a) == 2 {
+        let mut lines: list<string> = []
+        let rows = to_rows(a)
+        for row in rows {
+            let mut cells: list<string> = []
+            for v in row {
+                cells.push(str(v))
+            }
+            lines.push("[" + cells.join(", ") + "]")
+        }
+        return lines.join("\n")
+    }
+    let mut parts: list<string> = []
+    for v in a.data {
+        parts.push(str(v))
+    }
+    return "[" + parts.join(", ") + "]"
+}
+// ---------------------------------------------------------------- indexing
+/// Flat row-major offset of idxs, throwing on rank/range errors.
+fn flat_index(a: Array, idxs: list<int>) -> int {
+    if len(idxs) != len(a.shape) {
+        throw "ndarray: index ${idxs} has rank ${len(idxs)}, shape is ${a.shape}"
+    }
+    let s = strides_of(a.shape)
+    let mut off = 0
+    for i in 0..len(idxs) {
+        let ix = idxs[i]
+        if ix < 0 || ix >= a.shape[i] {
+            throw "ndarray: index ${ix} out of range for dimension ${i} of shape ${a.shape}"
+        }
+        off += ix * s[i]
+    }
+    return off
+}
+/// Element at the given multi-dimensional index.
+/// `ndarray.get(a, [1, 0])` is row 1, column 0 of a matrix.
+fn get(a: Array, idxs: list<int>) -> float {
+    return a.data[flat_index(a, idxs)]
+}
+/// A copy of a with element idxs set to v. The original is unchanged.
+fn with(a: Array, idxs: list<int>, v: float) -> Array {
+    let mut d = copy(a.data)
+    d[flat_index(a, idxs)] = v
+    return Array(shape: copy(a.shape), data: d)
+}
+// ---------------------------------------------------------------- broadcasting
+fn broadcast_shape(op: string, a: Array, b: Array) -> list<int> {
+    let ra = len(a.shape)
+    let rb = len(b.shape)
+    let r = if ra > rb {
+        ra
+    } else {
+        rb
+    }
+    let mut out: list<int> = []
+    for _ in 0..r {
+        out.push(0)
+    }
+    for i in 0..r {
+        let mut da = 1
+        let mut db = 1
+        if i >= r - ra {
+            da = a.shape[i - (r - ra)]
+        }
+        if i >= r - rb {
+            db = b.shape[i - (r - rb)]
+        }
+        if da == db {
+            out[i] = da
+        } else if da == 1 {
+            out[i] = db
+        } else if db == 1 {
+            out[i] = da
+        } else {
+            throw "ndarray.${op}: shapes ${a.shape} and ${b.shape} cannot broadcast"
+        }
+    }
+    return out
+}
+fn aligned_offset(oshape: list<int>, out_shape: list<int>, out_idxs: list<int>) -> int {
+    let ro = len(out_shape)
+    let ra = len(oshape)
+    let shift = ro - ra
+    let s = strides_of(oshape)
+    let mut off = 0
+    for i in 0..ra {
+        let mut ix = out_idxs[shift + i]
+        if oshape[i] == 1 {
+            ix = 0
+        }
+        off += ix * s[i]
+    }
+    return off
+}
+fn apply_op(code: int, x: float, y: float) -> float {
+    if code == 0 {
+        return x + y
+    }
+    if code == 1 {
+        return x - y
+    }
+    if code == 2 {
+        return x * y
+    }
+    return x / y
+}
+fn elemwise(op: string, code: int, a: Array, b: Array) -> Array {
+    let os = broadcast_shape(op, a, b)
+    let n = numel_of(os)
+    let mut d = array.f64([])
+    for off in 0..n {
+        let idxs = unravel(os, off)
+        let av = a.data[aligned_offset(a.shape, os, idxs)]
+        let bv = b.data[aligned_offset(b.shape, os, idxs)]
+        d.push(apply_op(code, av, bv))
+    }
+    return Array(shape: os, data: d)
+}
+/// Element-wise a + b with NumPy-style broadcasting.
+fn add(a: Array, b: Array) -> Array {
+    return elemwise("add", 0, a, b)
+}
+/// Element-wise a - b with NumPy-style broadcasting.
+fn sub(a: Array, b: Array) -> Array {
+    return elemwise("sub", 1, a, b)
+}
+/// Element-wise a * b with NumPy-style broadcasting.
+fn mul(a: Array, b: Array) -> Array {
+    return elemwise("mul", 2, a, b)
+}
+/// Element-wise a / b with NumPy-style broadcasting (IEEE float
+/// division: x / 0.0 is inf, 0.0 / 0.0 is NaN).
+fn div(a: Array, b: Array) -> Array {
+    return elemwise("div", 3, a, b)
+}
+/// k * a.
+fn scale(a: Array, k: float) -> Array {
+    let mut d = array.f64([])
+    for v in a.data {
+        d.push(v * k)
+    }
+    return Array(shape: copy(a.shape), data: d)
+}
+/// a + k.
+fn add_scalar(a: Array, k: float) -> Array {
+    let mut d = array.f64([])
+    for v in a.data {
+        d.push(v + k)
+    }
+    return Array(shape: copy(a.shape), data: d)
+}
+/// a broadcast (materialized) to the target shape. Throws unless a's
+/// trailing dimensions are 1 or match the target.
+fn broadcast_to(a: Array, shape: list<int>) -> Array {
+    check_shape(shape)
+    let ra = len(a.shape)
+    let ro = len(shape)
+    if ra > ro {
+        throw "ndarray.broadcast_to: cannot broadcast shape ${a.shape} to ${shape}"
+    }
+    for i in 0..ra {
+        let d = a.shape[i]
+        let t = shape[ro - ra + i]
+        if d != 1 && d != t {
+            throw "ndarray.broadcast_to: cannot broadcast shape ${a.shape} to ${shape}"
+        }
+    }
+    let n = numel_of(shape)
+    let mut d = array.f64([])
+    for off in 0..n {
+        let idxs = unravel(shape, off)
+        d.push(a.data[aligned_offset(a.shape, shape, idxs)])
+    }
+    return Array(shape: copy(shape), data: d)
+}
+// ---------------------------------------------------------------- matmul
+/// Dot product of two 1-D arrays.
+fn dot(a: Array, b: Array) -> float {
+    if rank(a) != 1 || rank(b) != 1 {
+        throw "ndarray.dot: needs 1-D arrays, got shapes ${a.shape} and ${b.shape}"
+    }
+    if size(a) != size(b) {
+        throw "ndarray.dot: length mismatch ${a.shape} vs ${b.shape}"
+    }
+    let mut s = 0.0
+    for i in 0..len(a.data) {
+        s += a.data[i] * b.data[i]
+    }
+    return s
+}
+/// Matrix product of two 2-D arrays: [r, k] x [k, c] -> [r, c].
+fn matmul(a: Array, b: Array) -> Array {
+    if rank(a) != 2 || rank(b) != 2 {
+        throw "ndarray.matmul: needs 2-D arrays, got ${a.shape} and ${b.shape}"
+    }
+    let r = a.shape[0]
+    let k = a.shape[1]
+    let c = b.shape[1]
+    if b.shape[0] != k {
+        throw "ndarray.matmul: inner dimensions differ ${a.shape} vs ${b.shape}"
+    }
+    let mut d = array.f64([])
+    for i in 0..r {
+        for j in 0..c {
+            let mut s = 0.0
+            for t in 0..k {
+                s += a.data[i * k + t] * b.data[t * c + j]
+            }
+            d.push(s)
+        }
+    }
+    return Array(shape: [r, c], data: d)
+}
+/// Matrix-vector product: m is [rows, cols], x has shape [cols].
+fn matvec(m: Array, x: Array) -> Array {
+    if rank(m) != 2 || rank(x) != 1 {
+        throw "ndarray.matvec: needs a 2-D matrix and 1-D vector, got ${m.shape} and ${x.shape}"
+    }
+    let rows = m.shape[0]
+    let cols = m.shape[1]
+    if cols != size(x) {
+        throw "ndarray.matvec: matrix ${m.shape} needs a vector of length ${cols}, got ${x.shape}"
+    }
+    let mut d = array.f64([])
+    for i in 0..rows {
+        let mut s = 0.0
+        for j in 0..cols {
+            s += m.data[i * cols + j] * x.data[j]
+        }
+        d.push(s)
+    }
+    return Array(shape: [rows], data: d)
+}
+// ---------------------------------------------------------------- reductions
+fn normalize_axis(op: string, a: Array, axis: int) -> int {
+    let r = len(a.shape)
+    if r == 0 {
+        throw "ndarray.${op}: cannot reduce a scalar (shape []) along axis ${axis}"
+    }
+    let mut ax = axis
+    if ax < 0 {
+        ax += r
+    }
+    if ax < 0 || ax >= r {
+        throw "ndarray.${op}: axis ${axis} out of range for shape ${a.shape}"
+    }
+    return ax
+}
+fn reduce_axis(op: string, mode: int, a: Array, axis: int) -> Array {
+    // mode: 0 = sum, 1 = mean, 2 = min, 3 = max. The axis is dropped.
+    let ax = normalize_axis(op, a, axis)
+    let n_ax = a.shape[ax]
+    if n_ax == 0 && mode != 0 {
+        throw "ndarray.${op}: cannot reduce an empty axis of shape ${a.shape}"
+    }
+    let mut out_shape: list<int> = []
+    for i in 0..len(a.shape) {
+        if i != ax {
+            out_shape.push(a.shape[i])
+        }
+    }
+    let n_out = numel_of(out_shape)
+    let init = if mode == 2 {
+        1.0 / 0.0
+    } else if mode == 3 {
+        -1.0 / 0.0
+    } else {
+        0.0
+    }
+    let mut d = array.f64([])
+    for _ in 0..n_out {
+        d.push(init)
+    }
+    for off in 0..len(a.data) {
+        let idxs = unravel(a.shape, off)
+        let mut oidxs: list<int> = []
+        for i in 0..len(a.shape) {
+            if i != ax {
+                oidxs.push(idxs[i])
+            }
+        }
+        let ooff = flat_of(out_shape, oidxs)
+        let v = a.data[off]
+        if mode == 0 || mode == 1 {
+            d[ooff] += v
+        } else if mode == 2 {
+            if v < d[ooff] {
+                d[ooff] = v
+            }
+        } else if v > d[ooff] {
+            d[ooff] = v
+        }
+    }
+    if mode == 1 {
+        let nf = float(n_ax)
+        for i in 0..n_out {
+            d[i] = d[i] / nf
+        }
+    }
+    return Array(shape: out_shape, data: d)
+}
+/// Sum of all elements.
+fn sum_all(a: Array) -> float {
+    let mut s = 0.0
+    for v in a.data {
+        s += v
+    }
+    return s
+}
+/// Mean of all elements. Throws on an empty array.
+fn mean_all(a: Array) -> float {
+    if len(a.data) == 0 {
+        throw "ndarray.mean_all: cannot take the mean of an empty array"
+    }
+    return sum_all(a) / float(len(a.data))
+}
+/// Minimum of all elements. Throws on an empty array.
+fn min_all(a: Array) -> float {
+    if len(a.data) == 0 {
+        throw "ndarray.min_all: cannot take the min of an empty array"
+    }
+    let mut best = a.data[0]
+    for v in a.data {
+        if v < best {
+            best = v
+        }
+    }
+    return best
+}
+/// Maximum of all elements. Throws on an empty array.
+fn max_all(a: Array) -> float {
+    if len(a.data) == 0 {
+        throw "ndarray.max_all: cannot take the max of an empty array"
+    }
+    let mut best = a.data[0]
+    for v in a.data {
+        if v > best {
+            best = v
+        }
+    }
+    return best
+}
+/// Sum along an axis (the axis is dropped; negatives count from the end).
+fn sum_axis(a: Array, axis: int) -> Array {
+    return reduce_axis("sum_axis", 0, a, axis)
+}
+/// Mean along an axis (the axis is dropped).
+fn mean_axis(a: Array, axis: int) -> Array {
+    return reduce_axis("mean_axis", 1, a, axis)
+}
+/// Minimum along an axis (the axis is dropped).
+fn min_axis(a: Array, axis: int) -> Array {
+    return reduce_axis("min_axis", 2, a, axis)
+}
+/// Maximum along an axis (the axis is dropped).
+fn max_axis(a: Array, axis: int) -> Array {
+    return reduce_axis("max_axis", 3, a, axis)
+}
+// ---------------------------------------------------------------- reshape / permute
+/// Same buffer, new shape, with one dimension allowed to be -1
+/// (inferred from the element count). Strictly negative dimensions
+/// other than -1, or an element-count change, throw.
+fn reshape(a: Array, shape: list<int>) -> Array {
+    let mut neg = 0
+    let mut known = 1
+    for d in shape {
+        if d == -1 {
+            neg += 1
+        } else if d < 0 {
+            throw "ndarray.reshape: negative dimension ${d} in shape ${shape} (only -1 is allowed)"
+        } else {
+            known *= d
+        }
+    }
+    if neg > 1 {
+        throw "ndarray.reshape: at most one dimension may be -1, got shape ${shape}"
+    }
+    let mut target: list<int> = copy(shape)
+    if neg == 1 {
+        if known == 0 {
+            throw "ndarray.reshape: cannot infer -1 with a zero-sized dimension in shape ${shape}"
+        }
+        if len(a.data) % known != 0 {
+            throw "ndarray.reshape: cannot reshape ${a.shape} (${len(a.data)} elements) to ${shape}"
+        }
+        let inferred = len(a.data) / known
+        for i in 0..len(target) {
+            if target[i] == -1 {
+                target[i] = inferred
+            }
+        }
+    } else if known != len(a.data) {
+        throw "ndarray.reshape: shape ${shape} changes element count ${len(a.data)} -> ${known}"
+    }
+    return Array(shape: target, data: copy(a.data))
+}
+/// The same buffer as a 1-D array.
+fn flatten_array(a: Array) -> Array {
+    return Array(shape: [len(a.data)], data: copy(a.data))
+}
+/// Transpose of a 2-D array.
+fn transpose(a: Array) -> Array {
+    if rank(a) != 2 {
+        throw "ndarray.transpose: needs a 2-D array, got ${a.shape} (use permute for N-d)"
+    }
+    return permute(a, [1, 0])
+}
+/// Permute the dimensions: result axis i is input axis axes[i].
+/// axes must be a permutation of 0..rank-1.
+fn permute(a: Array, axes: list<int>) -> Array {
+    let r = len(a.shape)
+    if len(axes) != r {
+        throw "ndarray.permute: axes ${axes} must have length ${r} for shape ${a.shape}"
+    }
+    for i in 0..r {
+        let ax = axes[i]
+        if ax < 0 || ax >= r {
+            throw "ndarray.permute: axis ${ax} out of range in axes ${axes} for shape ${a.shape}"
+        }
+        for j in i + 1..r {
+            if axes[j] == ax {
+                throw "ndarray.permute: axes ${axes} repeats axis ${ax} for shape ${a.shape}"
+            }
+        }
+    }
+    let mut new_shape: list<int> = []
+    for i in 0..r {
+        new_shape.push(a.shape[axes[i]])
+    }
+    let n = len(a.data)
+    let mut d = array.f64([])
+    for off in 0..n {
+        let oidxs = unravel(new_shape, off)
+        let mut iidxs: list<int> = []
+        for _ in 0..r {
+            iidxs.push(0)
+        }
+        for i in 0..r {
+            iidxs[axes[i]] = oidxs[i]
+        }
+        d.push(a.data[flat_of(a.shape, iidxs)])
+    }
+    return Array(shape: new_shape, data: d)
+}
+// ---------------------------------------------------------------- quantization
+/// Symmetric per-tensor int8 quantization of a: codes are clamped
+/// round-to-nearest ints in [-127, 127] (half away from zero, like
+/// `math.round`), scale = max|a| / 127, and 1.0 when a is all zero
+/// (so an all-zero array quantizes to all-zero codes).
+fn quantize(a: Array) -> Quantized {
+    let mut mx = 0.0
+    for v in a.data {
+        let av = fabs(v)
+        if av > mx {
+            mx = av
+        }
+    }
+    let scale = if mx == 0.0 {
+        1.0
+    } else {
+        mx / 127.0
+    }
+    let mut codes = array.i64([])
+    for v in a.data {
+        let mut c = math.round(v / scale)
+        if c > 127 {
+            c = 127
+        }
+        if c < -127 {
+            c = -127
+        }
+        codes.push(c)
+    }
+    return Quantized(shape: copy(a.shape), codes: codes, scale: scale)
+}
+/// The float array obtained by dequantizing q (codes * scale).
+fn dequantize(q: Quantized) -> Array {
+    let mut d = array.f64([])
+    for c in q.codes {
+        d.push(float(c) * q.scale)
+    }
+    return Array(shape: copy(q.shape), data: d)
+}
+/// Fake-quantize: quantize then immediately dequantize, so the result
+/// shows the rounding error a real int8 pipeline would introduce.
+fn fake_quant(a: Array) -> Array {
+    return dequantize(quantize(a))
+}
+/// Dot product of two quantized arrays of the same shape, computed in
+/// the integer domain and rescaled: (sum of code products) *
+/// scale_a * scale_b. Compare with `dot(dequantize(a), dequantize(b))`.
+fn dot_quant(a: Quantized, b: Quantized) -> float {
+    if a.shape != b.shape {
+        throw "ndarray.dot_quant: shape mismatch ${a.shape} vs ${b.shape}"
+    }
+    let mut s = 0.0
+    for i in 0..len(a.codes) {
+        s += float(a.codes[i]) * float(b.codes[i])
+    }
+    return s * a.scale * b.scale
+}
+/// Largest |a - fake_quant(a)| element error.
+fn quant_max_error(a: Array) -> float {
+    let fq = fake_quant(a)
+    let mut best = 0.0
+    for i in 0..len(a.data) {
+        let e = fabs(a.data[i] - fq.data[i])
+        if e > best {
+            best = e
+        }
+    }
+    return best
+}

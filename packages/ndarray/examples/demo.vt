@@ -1,0 +1,14 @@
+// Run: vanta run examples/demo.vt   (from packages/ndarray)
+import "ndarray"
+fn main() {
+    let a = ndarray.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    let b = ndarray.vec([10.0, 20.0, 30.0])
+    print("a + b:")
+    print(ndarray.format(ndarray.add(a, b)))
+    print("row sums:", ndarray.to_list(ndarray.sum_axis(a, 1)))
+    print("a * a^T:")
+    print(ndarray.format(ndarray.matmul(a, ndarray.transpose(a))))
+    let x = ndarray.vec([0.1, -0.5, 1.0, 2.0, -3.0, 0.7])
+    print("fake-quant max error:", ndarray.quant_max_error(x))
+}
+main()

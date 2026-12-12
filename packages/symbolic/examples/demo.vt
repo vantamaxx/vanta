@@ -1,0 +1,13 @@
+// Multivariate polynomials over bigint coefficients.
+// Run: vanta run examples/demo.vt   (from packages/symbolic, or after `vanta get symbolic`)
+import "symbolic"
+
+let p = symbolic.parse("2*x^2 + y")
+print("p            = ${symbolic.format(p)}")
+print("d p / d x    = ${symbolic.format(symbolic.derivative(p, "x"))}")
+print("degree       = ${symbolic.degree(p)}")
+let vals: map<string, bigint> = {"x": bigint(3), "y": bigint(5)}
+print("p(3, 5)      = ${symbolic.evaluate(p, vals)}")
+print("(x + 1)^2    = ${symbolic.format(symbolic.pow_poly(symbolic.parse("x + 1"), 2))}")
+let g = symbolic.gcd_univariate(symbolic.parse("x^2 - 1"), symbolic.parse("x^2 - 3*x + 2"))
+print("gcd(x^2-1, x^2-3x+2) = ${symbolic.format(g)}")

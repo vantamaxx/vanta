@@ -1,0 +1,155 @@
+import "symbolic"
+// Expected values cross-checked against sympy 1.14.0 (python3):
+//   expand((2*x**2 + y)*(x + y)) = 2*x**3 + 2*x**2*y + x*y + y**2
+//   expand((x + y)**2)           = x**2 + 2*x*y + y**2
+//   diff(2*x**2 + y, x) = 4*x ; diff(x**2*y + 3*y**2, x) = 2*x*y
+//   diff(x**2*y + 3*y**2, y) = x**2 + 6*y
+//   (2*x**2 + y).subs(x=3, y=5) = 23
+//   gcd(x**2-1, x**2-3*x+2) = x - 1 ; gcd(x**3-1, x**2-1) = x - 1
+//   gcd(x**2+3*x+2, x**2+4*x+3) = x + 1
+//   gcd(2*x+1, (2*x+1)*(x+2)) over QQ is the monic x + 1/2, whose
+//   primitive integer representative (content 1, leading > 0) is 2*x+1.
+fn fmt(s: string) -> string {
+    return symbolic.format(symbolic.parse(s))
+}
+fn test_parse_and_format() {
+    assert(fmt("2*x^2 + y") == "2*x^2 + y")
+    assert(fmt("y + 2*x^2") == "2*x^2 + y")
+    assert(fmt("x") == "x")
+    assert(fmt("-x") == "-x")
+    assert(fmt("0*x + 5") == "5")
+    assert(fmt("2x^2 y") == "2*x^2*y")
+    assert(fmt("x**2") == "x^2")
+    assert(fmt("(x + 1)^2") == "x^2 + 2*x + 1")
+    assert(fmt("(x + y)^2") == "x^2 + 2*x*y + y^2")
+    let p = symbolic.parse("2*x^2 + y")
+    assert(symbolic.variables(p) == ["x", "y"])
+    let q = symbolic.parse_with(["y", "x"], "x + y")
+    assert(symbolic.variables(q) == ["y", "x"])
+    assert(symbolic.format(q) == "y + x")
+    assert(symbolic.equal(p, symbolic.parse("y + 2*x^2")))
+}
+fn test_constructor_canonical() {
+    let vars = ["x", "y"]
+    let p = symbolic.make(vars, [
+        symbolic.make_term(bigint(1), [1, 0]),
+        symbolic.make_term(bigint(2), [2, 0]),
+        symbolic.make_term(bigint(-1), [1, 0]),
+        symbolic.make_term(bigint(1), [0, 1]),
+        symbolic.make_term(bigint(0), [3, 3]),
+    ])
+    assert(symbolic.format(p) == "2*x^2 + y")
+    assert(len(symbolic.terms(p)) == 2)
+    assert(symbolic.format(symbolic.variable(vars, "y")) == "y")
+    assert(symbolic.format(symbolic.constant_int(vars, 7)) == "7")
+    assert(symbolic.format(symbolic.zero(vars)) == "0")
+    assert(symbolic.is_zero(symbolic.zero(vars)))
+    assert(symbolic.is_constant(symbolic.constant_int(vars, 7)))
+    assert(!symbolic.is_constant(p))
+}
+fn test_add_mul_sub_pow() {
+    let p = symbolic.parse("2*x^2 + y")
+    let q = symbolic.parse("x + y")
+    assert(symbolic.format(symbolic.mul(p, q)) == "2*x^3 + 2*x^2*y + x*y + y^2")
+    assert(symbolic.format(symbolic.sub(symbolic.parse("2*x^2 + y"), symbolic.parse("x - 1"))) == "2*x^2 - x + y + 1")
+    assert(symbolic.format(symbolic.neg(p)) == "-2*x^2 - y")
+    assert(symbolic.format(symbolic.scale(p, bigint(-3))) == "-6*x^2 - 3*y")
+    assert(symbolic.format(symbolic.pow_poly(q, 2)) == "x^2 + 2*x*y + y^2")
+    assert(symbolic.format(symbolic.pow_poly(p, 0)) == "1")
+    // inputs are never mutated
+    assert(symbolic.format(p) == "2*x^2 + y")
+    assert(symbolic.format(q) == "x + y")
+    // simplification collects like terms
+    assert(fmt("x + x + 2*x - y + y") == "4*x")
+    assert(symbolic.format(symbolic.simplify(symbolic.parse("x - x"))) == "0")
+}
+fn test_degree_derivative_evaluate() {
+    let p = symbolic.parse("2*x^2 + y")
+    assert(symbolic.degree(p) == 2)
+    assert(symbolic.degree(symbolic.zero(["x"])) == -1)
+    assert(symbolic.degree_in(p, "x") == 2)
+    assert(symbolic.degree_in(p, "y") == 1)
+    assert(symbolic.format(symbolic.derivative(p, "x")) == "4*x")
+    assert(symbolic.format(symbolic.derivative(p, "y")) == "1")
+    let r = symbolic.parse("x^2*y + 3*y^2")
+    assert(symbolic.format(symbolic.derivative(r, "x")) == "2*x*y")
+    assert(symbolic.format(symbolic.derivative(r, "y")) == "x^2 + 6*y")
+    let vals: map<string, bigint> = {"x": bigint(3), "y": bigint(5)}
+    assert(symbolic.evaluate(p, vals) == bigint(23))
+    assert(symbolic.evaluate_list(p, [bigint(3), bigint(5)]) == bigint(23))
+    // exact big coefficients: no overflow, no rounding
+    let big = symbolic.add(symbolic.parse("12345678901234567890*x + 1"), symbolic.parse("12345678901234567890*x"))
+    assert(symbolic.format(big) == "24691357802469135780*x + 1")
+    assert(symbolic.evaluate_list(symbolic.parse("12345678901234567890*x"), [bigint(10)]) == bigint("123456789012345678900"))
+}
+fn test_gcd_univariate() {
+    let g1 = symbolic.gcd_univariate(symbolic.parse("x^2 - 1"), symbolic.parse("x^2 - 3*x + 2"))
+    assert(symbolic.format(g1) == "x - 1")
+    let g2 = symbolic.gcd_univariate(symbolic.parse("x^3 - 1"), symbolic.parse("x^2 - 1"))
+    assert(symbolic.format(g2) == "x - 1")
+    let g3 = symbolic.gcd_univariate(symbolic.parse("x^2 + 3*x + 2"), symbolic.parse("x^2 + 4*x + 3"))
+    assert(symbolic.format(g3) == "x + 1")
+    // primitive representative: the QQ-gcd is monic x + 1/2
+    let g4 = symbolic.gcd_univariate(symbolic.parse("2*x + 1"), symbolic.parse("(2*x + 1)*(x + 2)"))
+    assert(symbolic.format(g4) == "2*x + 1")
+    let g5 = symbolic.gcd_univariate(symbolic.parse("2*x + 2"), symbolic.parse("4*x^2 - 4"))
+    assert(symbolic.format(g5) == "x + 1")
+    let g0 = symbolic.gcd_univariate(symbolic.zero(["x"]), symbolic.parse("x^2 - 1"))
+    assert(symbolic.format(g0) == "x^2 - 1")
+    let gc = symbolic.gcd_univariate(symbolic.parse("6"), symbolic.parse("10"))
+    assert(symbolic.format(gc) == "2")
+    // coprime inputs give the constant 1
+    let g6 = symbolic.gcd_univariate(symbolic.parse("x^2 + 1"), symbolic.parse("x + 1"))
+    assert(symbolic.format(g6) == "1")
+}
+fn test_errors() {
+    let mut threw = false
+    try {
+        symbolic.parse("x^")
+    } catch e {
+        threw = true
+    }
+    assert(threw)
+    threw = false
+    try {
+        symbolic.parse("x + * y")
+    } catch e {
+        threw = true
+    }
+    assert(threw)
+    threw = false
+    try {
+        symbolic.parse("")
+    } catch e {
+        threw = true
+    }
+    assert(threw)
+    threw = false
+    try {
+        symbolic.parse_with(["x"], "x + z")
+    } catch e {
+        threw = true
+    }
+    assert(threw)
+    threw = false
+    try {
+        symbolic.derivative(symbolic.parse("x + y"), "z")
+    } catch e {
+        threw = true
+    }
+    assert(threw)
+    threw = false
+    try {
+        symbolic.gcd_univariate(symbolic.parse("x + y"), symbolic.parse("x - y"))
+    } catch e {
+        threw = true
+    }
+    assert(threw)
+    threw = false
+    try {
+        symbolic.evaluate(symbolic.parse("x + y"), {"x": bigint(1)})
+    } catch e {
+        threw = true
+    }
+    assert(threw)
+}

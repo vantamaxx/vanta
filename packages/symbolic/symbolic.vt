@@ -1,0 +1,862 @@
+// symbolic: multivariate polynomials over exact `bigint` coefficients.
+//
+//   import "symbolic"
+//
+//   let p = symbolic.parse("2*x^2 + y")
+//   print(symbolic.format(p))            // 2*x^2 + y
+//   print(symbolic.format(symbolic.derivative(p, "x")))
+//                                          // 4*x
+//   let q = symbolic.parse("(x + 1)^2")
+//   print(symbolic.format(q))            // x^2 + 2*x + 1
+//
+// A Poly is an immutable value: a variable list plus canonical terms
+// (like terms combined, zero coefficients dropped, terms ordered by
+// descending total degree then descending exponent vector). Every
+// operation returns a fresh Poly; inputs are never mutated, and
+// add/mul align different variable lists by union. Coefficients are
+// exact bigints, so there is no rounding and no overflow. `parse`
+// accepts integer coefficients only, variables `[A-Za-z_][A-Za-z0-9_]*`,
+// `+ - *` (or juxtaposition), `^` or `**` exponents, and parentheses;
+// see the README for the exact grammar and limits.
+struct Term { coef: bigint, exps: list<int> }
+struct Poly { vars: list<string>, terms: list<Term> }
+/// Parser state threaded (immutably) through the recursive-descent
+/// parser below. Not part of the public API surface.
+struct ParseState {
+    text: string,
+    pos: int,
+    vars: list<string>,
+    fixed: bool,
+}
+fn var_index(vars: list<string>, name: string) -> int {
+    for i in 0..len(vars) {
+        if vars[i] == name {
+            return i
+        }
+    }
+    return -1
+}
+fn check_vars(vars: list<string>) -> void {
+    for i in 0..len(vars) {
+        for j in i + 1..len(vars) {
+            if vars[i] == vars[j] {
+                throw "symbolic: duplicate variable '${vars[i]}' in ${vars}"
+            }
+        }
+    }
+}
+fn zero_exps(n: int) -> list<int> {
+    let mut out: list<int> = []
+    for _r in 0..n {
+        out.push(0)
+    }
+    return out
+}
+fn total_degree_exps(exps: list<int>) -> int {
+    let mut s = 0
+    for e in exps {
+        s += e
+    }
+    return s
+}
+fn exps_key(exps: list<int>) -> string {
+    let mut parts: list<string> = []
+    for e in exps {
+        parts.push(str(e))
+    }
+    return parts.join(",")
+}
+fn pow_bigint(base: bigint, e: int) -> bigint {
+    let mut result = bigint(1)
+    let mut b = base
+    let mut n = e
+    while n > 0 {
+        if n % 2 == 1 {
+            result = result * b
+        }
+        n = n / 2
+        if n > 0 {
+            b = b * b
+        }
+    }
+    return result
+}
+fn bigint_gcd(a: bigint, b: bigint) -> bigint {
+    let mut x = a.abs()
+    let mut y = b.abs()
+    while y != bigint(0) {
+        let r = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+// ------------------------------------------------------------------- terms
+/// A raw term: `coef` times the product of `vars[i] ^ exps[i]`.
+/// Prefer `symbolic.make` to build a canonical polynomial from terms.
+fn make_term(coef: bigint, exps: list<int>) -> Term {
+    for e in exps {
+        if e < 0 {
+            throw "symbolic.make_term: negative exponent ${e} in ${exps}"
+        }
+    }
+    return Term(coef: coef, exps: copy(exps))
+}
+fn term_before(a: Term, b: Term) -> bool {
+    // True when a sorts before b: higher total degree first, then
+    // lexicographically larger exponent vector first.
+    let da = total_degree_exps(a.exps)
+    let db = total_degree_exps(b.exps)
+    if da != db {
+        return da > db
+    }
+    for i in 0..len(a.exps) {
+        if a.exps[i] != b.exps[i] {
+            return a.exps[i] > b.exps[i]
+        }
+    }
+    return false
+}
+fn insert_term_sorted(sorted_terms: list<Term>, t: Term) -> list<Term> {
+    let mut out: list<Term> = []
+    let mut placed = false
+    for existing in sorted_terms {
+        if !placed && term_before(t, existing) {
+            out.push(t)
+            placed = true
+        }
+        out.push(existing)
+    }
+    if !placed {
+        out.push(t)
+    }
+    return out
+}
+fn sort_terms(terms: list<Term>) -> list<Term> {
+    let mut out: list<Term> = []
+    for t in terms {
+        out = insert_term_sorted(out, t)
+    }
+    return out
+}
+fn expand_exps(exps: list<int>, from_vars: list<string>, to_vars: list<string>) -> list<int> {
+    let mut out = zero_exps(len(to_vars))
+    for i in 0..len(to_vars) {
+        let j = var_index(from_vars, to_vars[i])
+        if j >= 0 {
+            out[i] = exps[j]
+        }
+    }
+    return out
+}
+fn expand_term(t: Term, from_vars: list<string>, to_vars: list<string>) -> Term {
+    return Term(coef: t.coef, exps: expand_exps(t.exps, from_vars, to_vars))
+}
+fn union_vars(a: list<string>, b: list<string>) -> list<string> {
+    let mut out = copy(a)
+    for v in b {
+        if var_index(out, v) < 0 {
+            out.push(v)
+        }
+    }
+    return out
+}
+fn aligned_terms(p: Poly, vars: list<string>) -> list<Term> {
+    let mut out: list<Term> = []
+    for t in p.terms {
+        out.push(expand_term(t, p.vars, vars))
+    }
+    return out
+}
+fn rebase(p: Poly, vars: list<string>) -> Poly {
+    for v in p.vars {
+        if var_index(vars, v) < 0 {
+            throw "symbolic: variable '${v}' is not in variable list ${vars}"
+        }
+    }
+    return make(vars, aligned_terms(p, vars))
+}
+// ------------------------------------------------------------- constructors
+/// The canonical polynomial built from `terms` over `vars`: like terms
+/// are combined, zero coefficients dropped, terms sorted canonically.
+/// Throws when a term has the wrong exponent count, a negative
+/// exponent, or `vars` contains a duplicate.
+fn make(vars: list<string>, terms: list<Term>) -> Poly {
+    check_vars(vars)
+    let mut coefs: map<string, bigint> = {}
+    let mut exps_of: map<string, list<int>> = {}
+    for t in terms {
+        if len(t.exps) != len(vars) {
+            throw "symbolic.make: term ${t} has ${len(t.exps)} exponents for ${len(vars)} variables ${vars}"
+        }
+        for e in t.exps {
+            if e < 0 {
+                throw "symbolic.make: negative exponent ${e} in ${t.exps}"
+            }
+        }
+        let key = exps_key(t.exps)
+        if coefs.has(key) {
+            coefs[key] = (coefs[key] ?? bigint(0)) + t.coef
+        } else {
+            coefs[key] = t.coef
+            exps_of[key] = copy(t.exps)
+        }
+    }
+    let mut combined: list<Term> = []
+    for key in coefs.keys() {
+        let c = coefs[key] ?? bigint(0)
+        if c != bigint(0) {
+            combined.push(Term(coef: c, exps: exps_of[key] ?? []))
+        }
+    }
+    return Poly(vars: copy(vars), terms: sort_terms(combined))
+}
+/// The zero polynomial over `vars`.
+fn zero(vars: list<string>) -> Poly {
+    return make(vars, [])
+}
+/// The constant polynomial with value `c`.
+fn constant(vars: list<string>, c: bigint) -> Poly {
+    if c == bigint(0) {
+        return make(vars, [])
+    }
+    return make(vars, [Term(coef: c, exps: zero_exps(len(vars)))])
+}
+/// The constant polynomial with integer value `c`.
+fn constant_int(vars: list<string>, c: int) -> Poly {
+    return constant(vars, bigint(c))
+}
+/// The monomial `name` over `vars`. Throws if `name` is not in `vars`.
+fn variable(vars: list<string>, name: string) -> Poly {
+    check_vars(vars)
+    let idx = var_index(vars, name)
+    if idx < 0 {
+        throw "symbolic.variable: '${name}' is not in ${vars}"
+    }
+    let mut exps = zero_exps(len(vars))
+    exps[idx] = 1
+    return make(vars, [Term(coef: bigint(1), exps: exps)])
+}
+/// Variable names of p, in p's order.
+fn variables(p: Poly) -> list<string> {
+    return copy(p.vars)
+}
+/// Canonical terms of p (fresh copies).
+fn terms(p: Poly) -> list<Term> {
+    let mut out: list<Term> = []
+    for t in p.terms {
+        out.push(Term(coef: t.coef, exps: copy(t.exps)))
+    }
+    return out
+}
+/// Canonicalise p: collect like terms, drop zeros, sort. Polynomials
+/// built through this package are already canonical, so this is a
+/// (copying) no-op for them; it matters for hand-built Poly values.
+fn simplify(p: Poly) -> Poly {
+    return make(p.vars, p.terms)
+}
+/// True when p is the zero polynomial.
+fn is_zero(p: Poly) -> bool {
+    return len(p.terms) == 0
+}
+/// True when p has no variable part (zero included).
+fn is_constant(p: Poly) -> bool {
+    for t in p.terms {
+        if total_degree_exps(t.exps) != 0 {
+            return false
+        }
+    }
+    return true
+}
+/// Mathematical equality, aligning variables by union first.
+fn equal(a: Poly, b: Poly) -> bool {
+    let vars = union_vars(a.vars, b.vars)
+    let ta = sort_terms(aligned_terms(a, vars))
+    let tb = sort_terms(aligned_terms(b, vars))
+    if len(ta) != len(tb) {
+        return false
+    }
+    for i in 0..len(ta) {
+        if ta[i].coef != tb[i].coef || ta[i].exps != tb[i].exps {
+            return false
+        }
+    }
+    return true
+}
+// ---------------------------------------------------------------- arithmetic
+fn common(a: Poly, b: Poly) -> (list<string>, list<Term>, list<Term>) {
+    let vars = union_vars(a.vars, b.vars)
+    return (vars, aligned_terms(a, vars), aligned_terms(b, vars))
+}
+/// a + b, with variables aligned by union.
+fn add(a: Poly, b: Poly) -> Poly {
+    let (vars, ta, tb) = common(a, b)
+    let mut all = copy(ta)
+    for t in tb {
+        all.push(t)
+    }
+    return make(vars, all)
+}
+/// -a.
+fn neg(a: Poly) -> Poly {
+    let mut out: list<Term> = []
+    for t in a.terms {
+        out.push(Term(coef: -t.coef, exps: copy(t.exps)))
+    }
+    return make(a.vars, out)
+}
+/// a - b.
+fn sub(a: Poly, b: Poly) -> Poly {
+    return add(a, neg(b))
+}
+/// k * a for a bigint scalar k.
+fn scale(a: Poly, k: bigint) -> Poly {
+    if k == bigint(0) {
+        return make(a.vars, [])
+    }
+    let mut out: list<Term> = []
+    for t in a.terms {
+        out.push(Term(coef: t.coef * k, exps: copy(t.exps)))
+    }
+    return make(a.vars, out)
+}
+/// a * b, with variables aligned by union.
+fn mul(a: Poly, b: Poly) -> Poly {
+    let (vars, ta, tb) = common(a, b)
+    if len(ta) == 0 || len(tb) == 0 {
+        return make(vars, [])
+    }
+    let mut out: list<Term> = []
+    for x in ta {
+        for y in tb {
+            let mut exps = zero_exps(len(vars))
+            for i in 0..len(vars) {
+                exps[i] = x.exps[i] + y.exps[i]
+            }
+            out.push(Term(coef: x.coef * y.coef, exps: exps))
+        }
+    }
+    return make(vars, out)
+}
+/// a ** n for n >= 0, by repeated multiplication. Note a ** 0 is the
+/// constant 1 (even when a is zero), matching Python's `0 ** 0 == 1`.
+fn pow_poly(a: Poly, n: int) -> Poly
+    requires n >= 0
+{
+    let mut result = constant(a.vars, bigint(1))
+    let mut base = a
+    let mut e = n
+    while e > 0 {
+        if e % 2 == 1 {
+            result = mul(result, base)
+        }
+        e = e / 2
+        if e > 0 {
+            base = mul(base, base)
+        }
+    }
+    return result
+}
+/// Total degree of p: the largest total degree of a term, or -1 for
+/// the zero polynomial.
+fn degree(p: Poly) -> int {
+    let mut best = -1
+    for t in p.terms {
+        let d = total_degree_exps(t.exps)
+        if d > best {
+            best = d
+        }
+    }
+    return best
+}
+/// Degree of p in one variable (-1 for zero). Throws if `var` is not
+/// a variable of p.
+fn degree_in(p: Poly, var: string) -> int {
+    let idx = var_index(p.vars, var)
+    if idx < 0 {
+        throw "symbolic.degree_in: '${var}' is not in ${p.vars}"
+    }
+    let mut best = -1
+    for t in p.terms {
+        if t.exps[idx] > best {
+            best = t.exps[idx]
+        }
+    }
+    return best
+}
+/// d p / d var. Throws if `var` is not a variable of p.
+fn derivative(p: Poly, var: string) -> Poly {
+    let idx = var_index(p.vars, var)
+    if idx < 0 {
+        throw "symbolic.derivative: '${var}' is not in ${p.vars}"
+    }
+    let mut out: list<Term> = []
+    for t in p.terms {
+        let e = t.exps[idx]
+        if e > 0 {
+            let mut exps = copy(t.exps)
+            exps[idx] = e - 1
+            out.push(Term(coef: t.coef * bigint(e), exps: exps))
+        }
+    }
+    return make(p.vars, out)
+}
+/// Evaluate p at `values` (variable name -> bigint). Throws naming
+/// the first variable of p that has no value.
+fn evaluate(p: Poly, values: map<string, bigint>) -> bigint {
+    let mut vals: list<bigint> = []
+    for v in p.vars {
+        let got = values.get(v)
+        if got.is_none() {
+            throw "symbolic.evaluate: no value for variable '${v}'"
+        }
+        vals.push(got.unwrap())
+    }
+    return evaluate_list(p, vals)
+}
+/// Evaluate p at values in p's variable order. Throws on length
+/// mismatch.
+fn evaluate_list(p: Poly, values: list<bigint>) -> bigint {
+    if len(values) != len(p.vars) {
+        throw "symbolic.evaluate_list: ${len(p.vars)} variables ${p.vars} but ${len(values)} values ${values}"
+    }
+    let mut total = bigint(0)
+    for t in p.terms {
+        let mut term_val = t.coef
+        for i in 0..len(p.vars) {
+            if t.exps[i] > 0 {
+                term_val = term_val * pow_bigint(values[i], t.exps[i])
+            }
+        }
+        total = total + term_val
+    }
+    return total
+}
+// ---------------------------------------------------------------- formatting
+fn format_term_abs(t: Term, vars: list<string>) -> string {
+    let mut parts: list<string> = []
+    for i in 0..len(vars) {
+        let e = t.exps[i]
+        if e == 1 {
+            parts.push(vars[i])
+        } else if e > 1 {
+            parts.push("${vars[i]}^${e}")
+        }
+    }
+    let mono = parts.join("*")
+    let mag = t.coef.abs()
+    if mono == "" {
+        return str(mag)
+    }
+    if mag == bigint(1) {
+        return mono
+    }
+    return "${mag}*${mono}"
+}
+/// Canonical string form, e.g. `2*x^2 + y`, `x^2 + 2*x + 1`, `-x + 3`.
+fn format(p: Poly) -> string {
+    if len(p.terms) == 0 {
+        return "0"
+    }
+    let mut out = ""
+    for i in 0..len(p.terms) {
+        let t = p.terms[i]
+        let body = format_term_abs(t, p.vars)
+        if i == 0 {
+            if t.coef < bigint(0) {
+                out = "-" + body
+            } else {
+                out = body
+            }
+        } else if t.coef < bigint(0) {
+            out = out + " - " + body
+        } else {
+            out = out + " + " + body
+        }
+    }
+    return out
+}
+// ------------------------------------------------------------------ parsing
+fn ps_skip(s: ParseState) -> ParseState {
+    let mut pos = s.pos
+    while pos < len(s.text) {
+        let c = s.text[pos]
+        if c == " " || c == "\t" || c == "\n" || c == "\r" {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    return ParseState(text: s.text, pos: pos, vars: s.vars, fixed: s.fixed)
+}
+fn ps_peek(s: ParseState) -> string {
+    if s.pos >= len(s.text) {
+        return ""
+    }
+    return s.text[s.pos]
+}
+fn ps_second(s: ParseState) -> string {
+    if s.pos + 1 >= len(s.text) {
+        return ""
+    }
+    return s.text[s.pos + 1]
+}
+fn ps_advance(s: ParseState) -> ParseState {
+    return ParseState(text: s.text, pos: s.pos + 1, vars: s.vars, fixed: s.fixed)
+}
+fn is_digit(c: string) -> bool {
+    return c >= "0" && c <= "9"
+}
+fn is_name_start(c: string) -> bool {
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_"
+}
+fn is_name_char(c: string) -> bool {
+    return is_name_start(c) || is_digit(c)
+}
+fn digit_value(c: string) -> int {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    return digits.index(c) ?? 0
+}
+fn parse_number(s: ParseState) -> (bigint, ParseState) {
+    let mut value = bigint(0)
+    let mut cur = s
+    while is_digit(ps_peek(cur)) {
+        value = value * bigint(10) + bigint(digit_value(ps_peek(cur)))
+        cur = ps_advance(cur)
+    }
+    return (value, cur)
+}
+fn parse_name(s: ParseState) -> (string, ParseState) {
+    let mut name = ""
+    let mut cur = s
+    while is_name_char(ps_peek(cur)) {
+        name = name + ps_peek(cur)
+        cur = ps_advance(cur)
+    }
+    return (name, cur)
+}
+fn parser_variable(s: ParseState, name: string) -> (Poly, ParseState) {
+    let mut vars = copy(s.vars)
+    if var_index(vars, name) < 0 {
+        if s.fixed {
+            throw "symbolic.parse: unknown variable '${name}' (variables are ${s.vars})"
+        }
+        vars.push(name)
+    }
+    let idx = var_index(vars, name)
+    let mut exps = zero_exps(len(vars))
+    exps[idx] = 1
+    let p = make(vars, [Term(coef: bigint(1), exps: exps)])
+    return (p, ParseState(text: s.text, pos: s.pos, vars: vars, fixed: s.fixed))
+}
+fn has_exponent(s: ParseState) -> bool {
+    let t = ps_skip(s)
+    if ps_peek(t) == "^" {
+        return true
+    }
+    return ps_peek(t) == "*" && ps_second(t) == "*"
+}
+fn parse_exponent(s: ParseState) -> (int, ParseState) {
+    let mut cur = ps_skip(s)
+    if ps_peek(cur) == "^" {
+        cur = ps_advance(cur)
+    } else if ps_peek(cur) == "*" && ps_second(cur) == "*" {
+        cur = ps_advance(ps_advance(cur))
+    } else {
+        throw "symbolic.parse: expected '^' at position ${cur.pos} in '${cur.text}'"
+    }
+    cur = ps_skip(cur)
+    if !is_digit(ps_peek(cur)) {
+        throw "symbolic.parse: expected a non-negative integer exponent at position ${cur.pos} in '${cur.text}'"
+    }
+    let mut value = 0
+    while is_digit(ps_peek(cur)) {
+        value = value * 10 + digit_value(ps_peek(cur))
+        cur = ps_advance(cur)
+    }
+    return (value, cur)
+}
+fn apply_exponent(base: Poly, next: ParseState) -> (Poly, ParseState) {
+    if has_exponent(next) {
+        let (e, after_exp) = parse_exponent(next)
+        return (pow_poly(base, e), after_exp)
+    }
+    return (base, next)
+}
+fn parse_factor(s: ParseState) -> (Poly, ParseState) {
+    let cur = ps_skip(s)
+    let c = ps_peek(cur)
+    if c == "" {
+        throw "symbolic.parse: unexpected end of input in '${cur.text}'"
+    }
+    if c == "(" {
+        let (inner, after) = parse_expr(ps_advance(cur))
+        let closed = ps_skip(after)
+        if ps_peek(closed) != ")" {
+            throw "symbolic.parse: expected ')' at position ${closed.pos} in '${closed.text}'"
+        }
+        return apply_exponent(inner, ps_advance(closed))
+    }
+    if is_digit(c) {
+        let (num, after) = parse_number(cur)
+        return apply_exponent(constant(cur.vars, num), after)
+    }
+    if is_name_start(c) {
+        let (name, after) = parse_name(cur)
+        let (vp, after_var) = parser_variable(after, name)
+        return apply_exponent(vp, after_var)
+    }
+    throw "symbolic.parse: unexpected character '${c}' at position ${cur.pos} in '${cur.text}'"
+}
+fn parse_term(s: ParseState) -> (Poly, ParseState) {
+    let mut cur = ps_skip(s)
+    let mut negated = false
+    if ps_peek(cur) == "-" {
+        negated = true
+        cur = ps_advance(cur)
+    } else if ps_peek(cur) == "+" {
+        cur = ps_advance(cur)
+    }
+    let (first, after_first) = parse_factor(cur)
+    let mut result = first
+    let mut state = after_first
+    let mut done = false
+    while !done {
+        let t = ps_skip(state)
+        let c = ps_peek(t)
+        if c == "*" && ps_second(t) != "*" {
+            let (f, after_f) = parse_factor(ps_advance(t))
+            result = mul(result, f)
+            state = after_f
+        } else if is_name_start(c) || is_digit(c) || c == "(" {
+            let (f, after_f) = parse_factor(t)
+            result = mul(result, f)
+            state = after_f
+        } else {
+            state = t
+            done = true
+        }
+    }
+    if negated {
+        result = neg(result)
+    }
+    return (result, state)
+}
+fn parse_expr(s: ParseState) -> (Poly, ParseState) {
+    let (first, after_first) = parse_term(s)
+    let mut result = first
+    let mut state = after_first
+    let mut done = false
+    while !done {
+        let t = ps_skip(state)
+        let c = ps_peek(t)
+        if c == "+" || c == "-" {
+            let op = c
+            let (term, after_term) = parse_term(ps_advance(t))
+            if op == "+" {
+                result = add(result, term)
+            } else {
+                result = sub(result, term)
+            }
+            state = after_term
+        } else {
+            state = t
+            done = true
+        }
+    }
+    return (result, state)
+}
+fn parse_all(s: ParseState) -> Poly {
+    let (p, after) = parse_expr(s)
+    let end = ps_skip(after)
+    if end.pos < len(end.text) {
+        throw "symbolic.parse: unexpected character '${ps_peek(end)}' at position ${end.pos} in '${end.text}'"
+    }
+    return p
+}
+/// Parse a polynomial, inferring its variables in order of first
+/// appearance: `parse("2*x^2 + y")` has variables `[x, y]`.
+/// Grammar: integer constants and variables combined with `+`, `-`,
+/// `*` or juxtaposition, `^`/`**` non-negative integer exponents, and
+/// parentheses. No division and no negative exponents.
+fn parse(text: string) -> Poly {
+    let state = ParseState(text: text, pos: 0, vars: [], fixed: false)
+    return parse_all(state)
+}
+/// Like `parse`, but the variable list is fixed to `vars` (in that
+/// order); an unknown variable in the text throws.
+fn parse_with(vars: list<string>, text: string) -> Poly {
+    check_vars(vars)
+    let state = ParseState(text: text, pos: 0, vars: copy(vars), fixed: true)
+    let p = parse_all(state)
+    return rebase(p, vars)
+}
+// ------------------------------------------------- univariate GCD over Q
+fn uni_coeffs(p: Poly, vars: list<string>) -> list<bigint> {
+    // Coefficients low-to-high in the single variable; [] for zero.
+    if len(p.terms) == 0 {
+        return []
+    }
+    let idx = if len(vars) == 0 { -1 } else { var_index(vars, vars[0]) }
+    let mut deg = 0
+    for t in p.terms {
+        let e = if idx < 0 { 0 } else { expand_exps(t.exps, p.vars, vars)[idx] }
+        if e > deg {
+            deg = e
+        }
+    }
+    let mut out: list<bigint> = []
+    for _r in 0..deg + 1 {
+        out.push(bigint(0))
+    }
+    for t in p.terms {
+        let e = if idx < 0 { 0 } else { expand_exps(t.exps, p.vars, vars)[idx] }
+        out[e] = out[e] + t.coef
+    }
+    return trim_coeffs(out)
+}
+fn trim_coeffs(cs: list<bigint>) -> list<bigint> {
+    let mut out = copy(cs)
+    while len(out) > 0 && out[len(out) - 1] == bigint(0) {
+        let _dropped = out.pop()
+    }
+    return out
+}
+fn coeffs_degree(cs: list<bigint>) -> int {
+    return len(cs) - 1
+}
+fn coeffs_content(cs: list<bigint>) -> bigint {
+    let mut g = bigint(0)
+    for c in cs {
+        g = bigint_gcd(g, c)
+    }
+    return g
+}
+fn coeffs_primitive(cs: list<bigint>) -> list<bigint> {
+    let trimmed = trim_coeffs(cs)
+    if len(trimmed) == 0 {
+        return []
+    }
+    let content = coeffs_content(trimmed)
+    let mut out: list<bigint> = []
+    for c in trimmed {
+        out.push(c / content)
+    }
+    if out[len(out) - 1] < bigint(0) {
+        let mut flipped: list<bigint> = []
+        for c in out {
+            flipped.push(-c)
+        }
+        out = flipped
+    }
+    return out
+}
+fn coeffs_normalise(cs: list<bigint>) -> list<bigint> {
+    // Primitive (content 1, leading coefficient positive) when the
+    // degree is >= 1; absolute value when constant.
+    let trimmed = trim_coeffs(cs)
+    if len(trimmed) == 0 {
+        return []
+    }
+    if len(trimmed) == 1 {
+        return [trimmed[0].abs()]
+    }
+    return coeffs_primitive(trimmed)
+}
+fn pseudo_remainder(a: list<bigint>, b: list<bigint>) -> list<bigint> {
+    let da = coeffs_degree(a)
+    let db = coeffs_degree(b)
+    if da < db {
+        return trim_coeffs(a)
+    }
+    // Standard pseudo-division: repeat
+    //   r := lc(b) * r - lc(r) * x^(deg(r)-db) * b
+    // which strictly drops deg(r) each step (leading terms cancel).
+    let mut r: list<bigint> = []
+    for c in a {
+        r.push(c)
+    }
+    while len(r) > 0 && coeffs_degree(r) >= db {
+        let dr = coeffs_degree(r)
+        let lc = r[dr]
+        let shift = dr - db
+        let leadb = b[db]
+        let mut next: list<bigint> = []
+        for c in r {
+            next.push(c * leadb)
+        }
+        for i in 0..db + 1 {
+            next[shift + i] = next[shift + i] - lc * b[i]
+        }
+        r = trim_coeffs(next)
+    }
+    return r
+}
+
+fn coeffs_to_poly(cs: list<bigint>, vars: list<string>) -> Poly {
+    if len(cs) == 0 {
+        return make(vars, [])
+    }
+    let mut terms: list<Term> = []
+    for i in 0..len(cs) {
+        if cs[i] != bigint(0) {
+            if len(vars) == 0 {
+                terms.push(Term(coef: cs[i], exps: []))
+            } else {
+                terms.push(Term(coef: cs[i], exps: [i]))
+            }
+        }
+    }
+    return make(vars, terms)
+}
+/// Greatest common divisor of two univariate polynomials over Q,
+/// returned as the primitive integer representative: content 1 and
+/// positive leading coefficient (so the gcd of `2*x + 2` and
+/// `4*x^2 - 4` is `x + 1`), unique up to that normalisation. Constant
+/// inputs keep their magnitude: gcd(0, 6) is 6 and gcd(6, 10) is 2.
+/// Both inputs must involve at most one common variable; throws
+/// otherwise. Implemented by a primitive pseudo-remainder sequence
+/// over the integers, so it is exact.
+fn gcd_univariate(a: Poly, b: Poly) -> Poly {
+    let vars = union_vars(a.vars, b.vars)
+    if len(vars) > 1 {
+        throw "symbolic.gcd_univariate: needs a single variable, got ${vars}"
+    }
+    let ca = uni_coeffs(a, vars)
+    let cb = uni_coeffs(b, vars)
+    if len(ca) == 0 && len(cb) == 0 {
+        return make(vars, [])
+    }
+    if len(ca) == 0 {
+        return coeffs_to_poly(coeffs_normalise(cb), vars)
+    }
+    if len(cb) == 0 {
+        return coeffs_to_poly(coeffs_normalise(ca), vars)
+    }
+    if coeffs_degree(ca) == 0 && coeffs_degree(cb) == 0 {
+        return coeffs_to_poly([bigint_gcd(ca[0], cb[0])], vars)
+    }
+    let mut x = coeffs_primitive(ca)
+    let mut y = coeffs_primitive(cb)
+    let mut result: list<bigint> = [bigint(1)]
+    let mut done = false
+    while !done {
+        if len(y) == 0 {
+            result = x
+            done = true
+        } else if coeffs_degree(y) == 0 {
+            result = [bigint(1)]
+            done = true
+        } else {
+            let r = coeffs_primitive(pseudo_remainder(x, y))
+            if len(r) == 0 {
+                result = y
+                done = true
+            } else {
+                x = y
+                y = r
+            }
+        }
+    }
+    return coeffs_to_poly(result, vars)
+}

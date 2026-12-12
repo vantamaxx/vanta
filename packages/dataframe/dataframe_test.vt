@@ -1,0 +1,64 @@
+import "dataframe"
+
+fn unwrap(r: Result<dataframe.Frame, string>) -> dataframe.Frame {
+    match r {
+        Ok(f) => { return f },
+        Err(e) => { throw e },
+    }
+}
+
+fn test_from_csv_typed() {
+    let df = unwrap(dataframe.from_csv("name,age,score\nalice,30,9.5\nbob,25,7.25\n"))
+    assert(dataframe.nrows(df) == 2)
+    assert(dataframe.ncols(df) == 3)
+    assert(dataframe.kind_name(df.columns[0].kind) == "string")
+    assert(dataframe.kind_name(df.columns[1].kind) == "int")
+    assert(dataframe.kind_name(df.columns[2].kind) == "float")
+    assert(df.columns[0].strs[0] == "alice")
+    assert(df.columns[1].ints[1] == 25)
+}
+
+fn test_from_csv_errors() {
+    match dataframe.from_csv("") {
+        Ok(_) => { throw "expected err" },
+        Err(_) => { },
+    }
+    match dataframe.from_csv("a,a\n1,2\n") {
+        Ok(_) => { throw "expected err" },
+        Err(_) => { },
+    }
+    match dataframe.from_csv("a,b\n1\n") {
+        Ok(_) => { throw "expected err" },
+        Err(_) => { },
+    }
+}
+
+fn test_case() {
+    let df = unwrap(dataframe.from_csv("k,v\na,1\na,3\nb,10\n"))
+    let g = dataframe.group_agg(df, "k", "v", "sum")
+    assert(dataframe.nrows(g) == 2)
+    let g2 = dataframe.group_agg(df, "k", "v", "mean")
+    assert(dataframe.nrows(g2) == 2)
+    let s = dataframe.sort_by(df, "v", false)
+    assert(s.columns[0].strs[0] == "b")
+    let f = dataframe.filter(df, fn(row) { return dataframe.as_int(row["v"]) > 2 })
+    assert(dataframe.nrows(f) == 2)
+    let h = dataframe.head(df, 1)
+    assert(dataframe.nrows(h) == 1)
+    let t = dataframe.to_csv(df)
+    let df2 = unwrap(dataframe.from_csv(t))
+    assert(dataframe.nrows(df2) == 3)
+    assert(df2.columns[1].ints[2] == 10)
+}
+
+fn test_describe_and_join() {
+    let df = unwrap(dataframe.from_csv("x\n1\n2\n3\n4\n"))
+    let d = dataframe.describe(df)
+    assert(dataframe.nrows(d) >= 1)
+    let left = unwrap(dataframe.from_csv("id,v\n1,10\n2,20\n"))
+    let right = unwrap(dataframe.from_csv("id,w\n2,99\n3,77\n"))
+    let j = dataframe.join_frames(left, right, "id", false, "inner_join")
+    assert(dataframe.nrows(j) == 1)
+    let lj = dataframe.join_frames(left, right, "id", true, "left_join")
+    assert(dataframe.nrows(lj) == 2)
+}

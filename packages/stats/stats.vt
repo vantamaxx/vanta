@@ -1,0 +1,456 @@
+// stats: descriptive statistics, correlation, simple linear
+// regression, common distributions and seeded sampling.
+//
+//   import "stats"
+//
+//   let xs = [1.0, 2.0, 3.0, 4.0]
+//   print(stats.mean(xs), stats.median(xs))        // 2.5 2.5
+//   let fit = stats.ols([0.0, 1.0, 2.0], [1.0, 3.0, 5.0])
+//   print(fit.slope, fit.intercept, fit.r2)          // 2 1 1
+//   print(stats.normal_cdf(1.96, 0.0, 1.0))          // ~0.975
+//
+// Samples are plain `list<float>` values (callers with `array<f64>`
+// buffers can pass `arr.to_list()`). Functions never mutate their
+// inputs: order statistics sort a copy. Where a statistic is
+// undefined (empty sample, sample variance of one value, Pearson
+// correlation with a constant series, ...) the function throws with
+// a message naming the operation instead of returning NaN.
+//
+// Conventions (chosen to match numpy/scipy defaults):
+//   - `variance`/`std` are the *sample* versions (denominator n-1);
+//     `variance_pop`/`std_pop` divide by n.
+//   - `quantile` uses linear interpolation between closest ranks
+//     (numpy's default "linear" method): with h = q * (n - 1) over
+//     the sorted sample, the result interpolates between the two
+//     neighbouring order statistics.
+//   - `covariance` is the sample covariance (n-1); `pearson` is the
+//     Pearson product-moment correlation (also `correlation`).
+//   - `normal_cdf` evaluates Phi(z) = 0.5 * (1 + erf(z / sqrt(2)))
+//     with the Abramowitz & Stegun approximation 7.1.26 for erf
+//     (see `erf_approx` below): absolute error <= 1.5e-7.
+//   - `poisson_pmf`/`binomial_pmf` evaluate exp(log pmf) with
+//     log-factorials summed directly (O(k)/O(n) per call), so there
+//     is no gamma approximation to drift for large counts — wide
+//     counts are merely slower, not less accurate.
+//
+// Sampling is fully deterministic and backend-independent: a
+// Park-Miller Lehmer generator (multiplier 48271, modulus 2^31-1)
+// seeded explicitly by the caller. `uniforms` returns values in
+// (0, 1); `normals` applies Box-Muller to successive uniforms in
+// fixed pair order (cosine partner first). Same seed, same output,
+// on every backend. Pure Vanta over `math`: runs everywhere.
+import "math"
+/// Simple linear regression y = intercept + slope * x (see `ols`).
+struct Regression {
+    slope: float,
+    intercept: float,
+    r2: float,
+    n: int,
+}
+/// Welch two-sample t-test result: the t statistic and the
+/// Welch-Satterthwaite degrees of freedom (see `welch_t_test`).
+struct TTest {
+    t: float,
+    df: float,
+}
+fn fabs(x: float) -> float {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+fn require_n(op: string, xs: list<float>, n: int) -> void {
+    if len(xs) < n {
+        throw "stats.${op}: need at least ${n} values, got ${len(xs)}"
+    }
+}
+fn require_same_len(op: string, a: list<float>, b: list<float>) -> void {
+    if len(a) != len(b) {
+        throw "stats.${op}: length mismatch ${len(a)} vs ${len(b)}"
+    }
+}
+// ---------------------------------------------------------------- mean
+/// Arithmetic mean. Throws on an empty sample.
+fn mean(xs: list<float>) -> float {
+    require_n("mean", xs, 1)
+    let mut s = 0.0
+    for x in xs {
+        s += x
+    }
+    return s / float(len(xs))
+}
+fn sum_sq_dev(xs: list<float>, m: float) -> float {
+    let mut s = 0.0
+    for x in xs {
+        let d = x - m
+        s += d * d
+    }
+    return s
+}
+/// Sample variance (denominator n - 1, two-pass). Throws for n < 2.
+fn variance(xs: list<float>) -> float {
+    require_n("variance", xs, 2)
+    return sum_sq_dev(xs, mean(xs)) / float(len(xs) - 1)
+}
+/// Population variance (denominator n). Throws on an empty sample.
+fn variance_pop(xs: list<float>) -> float {
+    require_n("variance_pop", xs, 1)
+    return sum_sq_dev(xs, mean(xs)) / float(len(xs))
+}
+/// Sample standard deviation (square root of `variance`).
+fn std(xs: list<float>) -> float {
+    return math.sqrt(variance(xs))
+}
+/// Population standard deviation (square root of `variance_pop`).
+fn std_pop(xs: list<float>) -> float {
+    return math.sqrt(variance_pop(xs))
+}
+// ---------------------------------------------------------------- order statistics
+/// The q-quantile for q in [0, 1] by linear interpolation between
+/// closest ranks (numpy default): h = q * (n - 1) over the sorted
+/// sample. Throws on an empty sample or q outside [0, 1].
+fn quantile(xs: list<float>, q: float) -> float
+    requires q >= 0.0
+    requires q <= 1.0
+{
+    require_n("quantile", xs, 1)
+    let s = sorted(xs)
+    let n = len(s)
+    if n == 1 {
+        return s[0]
+    }
+    let h = q * float(n - 1)
+    let lo = math.floor(h)
+    if lo >= n - 1 {
+        return s[n - 1]
+    }
+    let frac = h - float(lo)
+    return s[lo] * (1.0 - frac) + s[lo + 1] * frac
+}
+/// Median (the 0.5-quantile, linear interpolation). Throws on empty.
+fn median(xs: list<float>) -> float {
+    return quantile(xs, 0.5)
+}
+/// The most frequent value. Ties resolve to the smallest such
+/// value, so the result is deterministic. Equality is exact (this
+/// suits discrete/rounded data; near-duplicates each count once).
+/// Throws on an empty sample.
+fn mode(xs: list<float>) -> float {
+    require_n("mode", xs, 1)
+    let s = sorted(xs)
+    let mut best = s[0]
+    let mut best_count = 1
+    let mut run_count = 1
+    for i in 1..len(s) {
+        if s[i] == s[i - 1] {
+            run_count += 1
+        } else {
+            run_count = 1
+        }
+        // strictly-greater keeps the smallest value on ties
+        if run_count > best_count {
+            best_count = run_count
+            best = s[i]
+        }
+    }
+    return best
+}
+// ---------------------------------------------------------------- covariance / correlation
+fn cross_dev(x: list<float>, y: list<float>, mx: float, my: float) -> float {
+    let mut s = 0.0
+    for i in 0..len(x) {
+        s += (x[i] - mx) * (y[i] - my)
+    }
+    return s
+}
+/// Sample covariance (denominator n - 1). Throws for n < 2 or
+/// mismatched lengths.
+fn covariance(x: list<float>, y: list<float>) -> float {
+    require_same_len("covariance", x, y)
+    require_n("covariance", x, 2)
+    return cross_dev(x, y, mean(x), mean(y)) / float(len(x) - 1)
+}
+/// Population covariance (denominator n). Throws on empty or
+/// mismatched lengths.
+fn covariance_pop(x: list<float>, y: list<float>) -> float {
+    require_same_len("covariance_pop", x, y)
+    require_n("covariance_pop", x, 1)
+    return cross_dev(x, y, mean(x), mean(y)) / float(len(x))
+}
+/// Pearson product-moment correlation in [-1, 1]. Throws for n < 2,
+/// mismatched lengths, or a constant series (zero variance makes
+/// the correlation undefined).
+fn pearson(x: list<float>, y: list<float>) -> float {
+    require_same_len("pearson", x, y)
+    require_n("pearson", x, 2)
+    let vx = variance(x)
+    let vy = variance(y)
+    if vx == 0.0 || vy == 0.0 {
+        throw "stats.pearson: undefined for a constant series (zero variance)"
+    }
+    return covariance(x, y) / (math.sqrt(vx) * math.sqrt(vy))
+}
+/// Alias for `pearson` (Pearson correlation is the default);
+/// provided so call sites read naturally either way.
+fn correlation(x: list<float>, y: list<float>) -> float {
+    return pearson(x, y)
+}
+// ---------------------------------------------------------------- linear regression (OLS)
+/// Ordinary least squares fit y = intercept + slope * x by the
+/// closed form slope = Sxy / Sxx, intercept = mean(y) - slope *
+/// mean(x), with r2 = 1 - SSE/SST (SST about mean(y); when SST is
+/// 0, r2 is 1.0 for a perfect fit and 0.0 otherwise). Throws for
+/// n < 2, mismatched lengths, or constant x (Sxx = 0).
+fn ols(x: list<float>, y: list<float>) -> Regression {
+    require_same_len("ols", x, y)
+    require_n("ols", x, 2)
+    let mx = mean(x)
+    let my = mean(y)
+    let mut sxx = 0.0
+    let mut sxy = 0.0
+    for i in 0..len(x) {
+        sxx += (x[i] - mx) * (x[i] - mx)
+        sxy += (x[i] - mx) * (y[i] - my)
+    }
+    if sxx == 0.0 {
+        throw "stats.ols: undefined for constant x (Sxx is zero)"
+    }
+    let slope = sxy / sxx
+    let intercept = my - slope * mx
+    let mut sse = 0.0
+    let mut sst = 0.0
+    for i in 0..len(x) {
+        let r = y[i] - (intercept + slope * x[i])
+        sse += r * r
+        let d = y[i] - my
+        sst += d * d
+    }
+    let r2 = if sst == 0.0 {
+        if sse == 0.0 { 1.0 } else { 0.0 }
+    } else {
+        1.0 - sse / sst
+    }
+    return Regression(slope: slope, intercept: intercept, r2: r2, n: len(x))
+}
+/// Predicted y at xv under a fit from `ols`.
+fn predict(fit: Regression, xv: float) -> float {
+    return fit.intercept + fit.slope * xv
+}
+// ---------------------------------------------------------------- erf (Abramowitz & Stegun 7.1.26)
+/// Error function by the Abramowitz-Stegun 7.1.26 rational
+/// approximation: erf(t) = 1 - (a1*t' + ... + a5*t'^5) * exp(-t^2)
+/// with t' = 1/(1 + p*|t|), p = 0.3275911. Absolute error <= 1.5e-7
+/// over the whole real line; odd by construction (sign factored
+/// out), and erf(0) = 0 exactly.
+fn erf_approx(t: float) -> float {
+    if t == 0.0 {
+        return 0.0
+    }
+    let sign = if t < 0.0 { -1.0 } else { 1.0 }
+    let ax = fabs(t)
+    let tt = 1.0 / (1.0 + 0.3275911 * ax)
+    let poly = tt * (0.254829592 + tt * (-0.284496736 + tt * (1.421413741 + tt * (-1.453152027 + tt * 1.061405429))))
+    return sign * (1.0 - poly * math.exp(-ax * ax))
+}
+// ---------------------------------------------------------------- normal distribution
+/// Normal density at x with mean mu and standard deviation sigma
+/// (> 0): exp(-z^2/2) / (sigma * sqrt(2*pi)), z = (x - mu)/sigma.
+fn normal_pdf(x: float, mu: float, sigma: float) -> float
+    requires sigma > 0.0
+{
+    let z = (x - mu) / sigma
+    return math.exp(-0.5 * z * z) / (sigma * math.sqrt(2.0 * math.pi))
+}
+/// Normal cumulative probability P(X <= x): Phi(z) =
+/// 0.5 * (1 + erf(z/sqrt(2))) with the A&S 7.1.26 erf above, so
+/// absolute error is at most ~7.5e-8 plus floating-point rounding.
+/// Throws (contract) unless sigma > 0.
+fn normal_cdf(x: float, mu: float, sigma: float) -> float
+    requires sigma > 0.0
+{
+    let z = (x - mu) / sigma
+    return 0.5 * (1.0 + erf_approx(z / math.sqrt(2.0)))
+}
+// ---------------------------------------------------------------- poisson / binomial pmfs
+fn log_factorial(n: int) -> float {
+    let mut s = 0.0
+    for i in 2..n + 1 {
+        s += math.log(float(i))
+    }
+    return s
+}
+/// Poisson probability P(X = k) for rate lambda >= 0, computed as
+/// exp(-lambda + k*ln(lambda) - ln(k!)) with ln(k!) summed
+/// directly. k < 0 gives 0.0; lambda = 0 gives 1.0 at k = 0 and
+/// 0.0 elsewhere. Throws (contract) for lambda < 0.
+fn poisson_pmf(k: int, lambda: float) -> float
+    requires lambda >= 0.0
+{
+    if k < 0 {
+        return 0.0
+    }
+    if lambda == 0.0 {
+        if k == 0 {
+            return 1.0
+        }
+        return 0.0
+    }
+    let logp = -lambda + float(k) * math.log(lambda) - log_factorial(k)
+    return math.exp(logp)
+}
+/// Binomial probability P(X = k) for n trials with success
+/// probability p, computed as exp(log C(n,k) + k*ln(p) +
+/// (n-k)*ln(1-p)) with log-factorials summed directly. k outside
+/// [0, n] gives 0.0; p = 0 gives 1.0 at k = 0, p = 1 gives 1.0 at
+/// k = n (0.0 elsewhere). Throws (contract) unless n >= 0 and
+/// 0 <= p <= 1.
+fn binomial_pmf(k: int, n: int, p: float) -> float
+    requires n >= 0
+    requires p >= 0.0 && p <= 1.0
+{
+    if k < 0 || k > n {
+        return 0.0
+    }
+    if p == 0.0 {
+        if k == 0 {
+            return 1.0
+        }
+        return 0.0
+    }
+    if p == 1.0 {
+        if k == n {
+            return 1.0
+        }
+        return 0.0
+    }
+    let logc = log_factorial(n) - log_factorial(k) - log_factorial(n - k)
+    let logp = logc + float(k) * math.log(p) + float(n - k) * math.log(1.0 - p)
+    return math.exp(logp)
+}
+// ---------------------------------------------------------------- Welch two-sample t
+/// Welch two-sample t statistic (unequal variances) for samples a
+/// and b: (mean(a) - mean(b)) / sqrt(var(a)/na + var(b)/nb) with
+/// sample variances. Throws when either sample has n < 2, and when
+/// both samples are constant (the standard error is then 0 and t
+/// is undefined — this package throws instead of returning
+/// infinity/NaN). See `welch_t_test` for the degrees of freedom.
+fn t_stat(a: list<float>, b: list<float>) -> float {
+    require_n("t_stat", a, 2)
+    require_n("t_stat", b, 2)
+    let va = variance(a) / float(len(a))
+    let vb = variance(b) / float(len(b))
+    let se2 = va + vb
+    if se2 == 0.0 {
+        throw "stats.t_stat: both samples have zero variance (t is undefined)"
+    }
+    return (mean(a) - mean(b)) / math.sqrt(se2)
+}
+/// Welch-Satterthwaite degrees of freedom for samples a and b
+/// (companion to `t_stat`); same validation.
+fn t_df(a: list<float>, b: list<float>) -> float {
+    require_n("t_df", a, 2)
+    require_n("t_df", b, 2)
+    let va = variance(a) / float(len(a))
+    let vb = variance(b) / float(len(b))
+    let va2 = va * va / float(len(a) - 1)
+    let vb2 = vb * vb / float(len(b) - 1)
+    let total = va + vb
+    if total == 0.0 {
+        throw "stats.t_df: both samples have zero variance (df is undefined)"
+    }
+    return total * total / (va2 + vb2)
+}
+/// Welch two-sample t-test helper returning both the statistic
+/// (`t_stat`) and its degrees of freedom (`t_df`). This is the
+/// statistic only — no p-value is computed (the t distribution
+/// CDF is not part of this package).
+fn welch_t_test(a: list<float>, b: list<float>) -> TTest {
+    return TTest(t: t_stat(a, b), df: t_df(a, b))
+}
+// ---------------------------------------------------------------- seeded sampling (Park-Miller)
+const PM_MODULUS = 2147483647
+const PM_MULTIPLIER = 48271
+fn pm_state(seed: int) -> int {
+    let mut s = seed % PM_MODULUS
+    if s < 0 {
+        s = s + PM_MODULUS
+    }
+    if s == 0 {
+        s = 1
+    }
+    return s
+}
+fn pm_next(state: int) -> int {
+    // state < 2^31 and multiplier < 2^16, so the product stays
+    // far inside int64: no overflow, identical on every backend.
+    return (state * PM_MULTIPLIER) % PM_MODULUS
+}
+/// `n` deterministic uniforms in (0, 1) from the Park-Miller
+/// generator seeded with `seed` (state kept in [1, 2^31-2], so
+/// 0 and 1 never occur; seed 0 and multiples of the modulus map
+/// to state 1, negative seeds wrap into range). Same seed always
+/// reproduces the same sequence on every backend. Period is
+/// ~2.1e9 draws — ample for sampling helpers, not cryptography.
+fn uniforms(seed: int, n: int) -> list<float>
+    requires n >= 0
+{
+    let mut state = pm_state(seed)
+    let mut out: list<float> = []
+    for _ in 0..n {
+        state = pm_next(state)
+        out.push(float(state) / float(PM_MODULUS))
+    }
+    return out
+}
+/// `n` deterministic normal draws (mean mu, standard deviation
+/// sigma >= 0) by Box-Muller over successive `uniforms` values:
+/// each pair (u1, u2) yields z0 = r*cos(2*pi*u2) then z1 =
+/// r*sin(2*pi*u2) with r = sqrt(-2*ln(u1)); an odd trailing draw
+/// discards its unused partner. sigma = 0 returns n copies of mu
+/// (the stream is still consumed the same way). Same output
+/// guarantee as `uniforms`.
+fn normals(seed: int, n: int, mu: float, sigma: float) -> list<float>
+    requires n >= 0
+    requires sigma >= 0.0
+{
+    let mut state = pm_state(seed)
+    let mut out: list<float> = []
+    while len(out) < n {
+        state = pm_next(state)
+        let u1 = float(state) / float(PM_MODULUS)
+        state = pm_next(state)
+        let u2 = float(state) / float(PM_MODULUS)
+        let r = math.sqrt(-2.0 * math.log(u1))
+        let theta = 2.0 * math.pi * u2
+        out.push(mu + sigma * r * math.cos(theta))
+        if len(out) < n {
+            out.push(mu + sigma * r * math.sin(theta))
+        }
+    }
+    return out
+}
+/// A deterministic permutation of [0, n) by Fisher-Yates driven by
+/// the seeded Park-Miller stream: for i = n-1 down to 1, swap
+/// position i with j = floor(u * (i+1)) for the next uniform u.
+/// Same seed always reproduces the same permutation; use it to
+/// shuffle indices/sample without replacement (take the first k).
+fn shuffle_indices(seed: int, n: int) -> list<int>
+    requires n >= 0
+{
+    let mut arr: list<int> = []
+    for i in 0..n {
+        arr.push(i)
+    }
+    let mut state = pm_state(seed)
+    let mut i = n - 1
+    while i >= 1 {
+        state = pm_next(state)
+        let u = float(state) / float(PM_MODULUS)
+        let j = math.floor(u * float(i + 1))
+        let tmp = arr[i]
+        arr[i] = arr[j]
+        arr[j] = tmp
+        i -= 1
+    }
+    return arr
+}

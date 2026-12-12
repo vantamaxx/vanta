@@ -1,0 +1,250 @@
+import "stats"
+// Expected values cross-checked against numpy 2.5.2 / scipy 1.18.1 /
+// statistics (python3 3.13) on 2026-12-11:
+//   xs = [1..8]: mean 4.5, var_pop 5.25, var_samp 6.0,
+//     std_pop 2.29128784747792, std_samp 2.449489742783178,
+//     median 4.5, quantile(.25) 2.75, quantile(.75) 6.25
+//   covariance([1,2,3,4,5],[2,4,5,4,5]) = 1.5 (sample), pearson 0.7745966692414834
+//   ols([0..4],[1.1,2.9,5.2,7.1,8.8]): slope 1.96, intercept 1.1, r2 0.997610886049652
+//   normal: pdf(0,0,1) 0.3989422804014327, pdf(1,0,1) 0.24197072451914337,
+//     pdf(2.5,1,2) 0.15056871607740221, cdf(1.96,0,1) 0.9750021048517795,
+//     cdf(-1,0,1) 0.15865525393145707, cdf(5,2,1.5) 0.9772498680518208
+//   poisson: pmf(3,2) 0.18044704431548356, pmf(0,1) 0.36787944117144233,
+//     pmf(50,50) 0.05632500632519166, pmf(10,5) 0.018132788707821854
+//   binomial: pmf(5,10,.5) 0.24609375, pmf(7,20,.3) 0.16426198521723667,
+//     pmf(100,200,.5) 0.05634847900925642
+//   welch: [1..5] vs [2..6]: t -1.0, df 8.0 (scipy ttest_ind equal_var=False);
+//     second pair: t -2.5988538360308104, df 9.030810588462726
+// Uniforms/normals/shuffles: python3 replica of the documented
+// Park-Miller (a=48271, m=2147483647) + Box-Muller algorithm in
+// stats.vt (not a library RNG), e.g. uniforms(42,5) starts
+// 0.0009440733124241574, 0.5713628640265032, ...; normals(42,4,0,1)
+// starts -3.3634208030192707, -1.6180278021570598, ...;
+// shuffle_indices(7,5) = [1,3,4,2,0].
+fn close(a: float, b: float, tol: float) -> bool {
+    let d = a - b
+    return d <= tol && -d <= tol
+}
+fn thrown(f: fn() -> void) -> string {
+    try {
+        f()
+        return ""
+    } catch e {
+        return str(e)
+    }
+}
+fn test_mean_var_std() {
+    let xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    assert(close(stats.mean(xs), 4.5, 1e-12))
+    assert(close(stats.variance(xs), 6.0, 1e-12))
+    assert(close(stats.variance_pop(xs), 5.25, 1e-12))
+    assert(close(stats.std(xs), 2.449489742783178, 1e-12))
+    assert(close(stats.std_pop(xs), 2.29128784747792, 1e-12))
+    assert(close(stats.mean([5.0]), 5.0, 1e-12))
+    assert(close(stats.variance_pop([5.0]), 0.0, 1e-12))
+    let e1 = thrown(fn() -> void { let _ = stats.mean([]) })
+    assert(e1.contains("stats.mean"))
+    let e2 = thrown(fn() -> void { let _ = stats.variance([1.0]) })
+    assert(e2.contains("stats.variance"))
+    let e3 = thrown(fn() -> void { let _ = stats.variance([]) })
+    assert(e3.contains("stats.variance"))
+    let e4 = thrown(fn() -> void { let _ = stats.std([]) })
+    assert(e4.contains("stats.variance"))
+}
+fn test_median_quantile() {
+    let xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    assert(close(stats.median(xs), 4.5, 1e-12))
+    assert(close(stats.quantile(xs, 0.0), 1.0, 1e-12))
+    assert(close(stats.quantile(xs, 0.25), 2.75, 1e-12))
+    assert(close(stats.quantile(xs, 0.5), 4.5, 1e-12))
+    assert(close(stats.quantile(xs, 0.75), 6.25, 1e-12))
+    assert(close(stats.quantile(xs, 1.0), 8.0, 1e-12))
+    // unsorted input gives the same result and is not mutated
+    let mut shuffled = [8.0, 3.0, 1.0, 5.0, 2.0, 7.0, 4.0, 6.0]
+    assert(close(stats.median(shuffled), 4.5, 1e-12))
+    assert_eq(shuffled[0], 8.0)
+    assert(close(stats.median([3.0]), 3.0, 1e-12))
+    assert(close(stats.quantile([10.0, 20.0], 0.25), 12.5, 1e-12))
+    let e = thrown(fn() -> void { let _ = stats.quantile(xs, 1.5) })
+    assert(e.contains("q <="))
+    let e2 = thrown(fn() -> void { let _ = stats.quantile([], 0.5) })
+    assert(e2.contains("stats.quantile"))
+}
+fn test_mode() {
+    // all values unique: tie resolves to the smallest
+    assert(close(stats.mode([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]), 1.0, 1e-12))
+    assert(close(stats.mode([1.0, 2.0, 2.0, 3.0, 3.0, 3.0, 4.0]), 3.0, 1e-12))
+    // bimodal tie -> smallest
+    assert(close(stats.mode([2.0, 1.0, 2.0, 1.0, 3.0]), 1.0, 1e-12))
+    assert(close(stats.mode([7.0]), 7.0, 1e-12))
+    let e = thrown(fn() -> void { let _ = stats.mode([]) })
+    assert(e.contains("stats.mode"))
+}
+fn test_covariance_pearson() {
+    let x = [1.0, 2.0, 3.0, 4.0, 5.0]
+    let y = [2.0, 4.0, 5.0, 4.0, 5.0]
+    assert(close(stats.covariance(x, y), 1.5, 1e-12))
+    assert(close(stats.covariance_pop(x, y), 1.2000000000000002, 1e-12))
+    assert(close(stats.pearson(x, y), 0.7745966692414834, 1e-12))
+    assert(close(stats.correlation(x, y), 0.7745966692414834, 1e-12))
+    // perfect linear relation y = 2x + 1
+    let yp = [3.0, 5.0, 7.0, 9.0, 11.0]
+    assert(close(stats.pearson(x, yp), 1.0, 1e-12))
+    assert(close(stats.covariance(x, yp), 5.0, 1e-12))
+    // perfect negative relation
+    let yn = [11.0, 9.0, 7.0, 5.0, 3.0]
+    assert(close(stats.pearson(x, yn), -1.0, 1e-12))
+    let e = thrown(fn() -> void { let _ = stats.pearson([1.0, 1.0, 1.0], [2.0, 4.0, 5.0]) })
+    assert(e.contains("zero variance"))
+    let e2 = thrown(fn() -> void { let _ = stats.covariance([1.0, 2.0], [1.0]) })
+    assert(e2.contains("length mismatch"))
+    let e3 = thrown(fn() -> void { let _ = stats.covariance([1.0], [2.0]) })
+    assert(e3.contains("stats.covariance"))
+}
+fn test_ols() {
+    let fit = stats.ols([0.0, 1.0, 2.0, 3.0, 4.0], [1.1, 2.9, 5.2, 7.1, 8.8])
+    assert(close(fit.slope, 1.96, 1e-09))
+    assert(close(fit.intercept, 1.1, 1e-09))
+    assert(close(fit.r2, 0.997610886049652, 1e-09))
+    assert_eq(fit.n, 5)
+    assert(close(stats.predict(fit, 2.0), 5.02, 1e-09))
+    // perfect fit y = 3x - 2
+    let p = stats.ols([0.0, 1.0, 2.0, 3.0], [-2.0, 1.0, 4.0, 7.0])
+    assert(close(p.slope, 3.0, 1e-12))
+    assert(close(p.intercept, -2.0, 1e-12))
+    assert(close(p.r2, 1.0, 1e-12))
+    let e = thrown(fn() -> void { let _ = stats.ols([1.0, 1.0, 1.0], [1.0, 2.0, 3.0]) })
+    assert(e.contains("constant x"))
+    let e2 = thrown(fn() -> void { let _ = stats.ols([1.0], [2.0]) })
+    assert(e2.contains("stats.ols"))
+    let e3 = thrown(fn() -> void { let _ = stats.ols([1.0, 2.0], [1.0]) })
+    assert(e3.contains("length mismatch"))
+}
+fn test_normal() {
+    assert(close(stats.normal_pdf(0.0, 0.0, 1.0), 0.3989422804014327, 1e-12))
+    assert(close(stats.normal_pdf(1.0, 0.0, 1.0), 0.24197072451914337, 1e-12))
+    assert(close(stats.normal_pdf(2.5, 1.0, 2.0), 0.15056871607740221, 1e-12))
+    // cdf tolerance reflects the documented 1.5e-7 erf bound
+    assert(close(stats.normal_cdf(0.0, 0.0, 1.0), 0.5, 1e-12))
+    assert(close(stats.normal_cdf(1.96, 0.0, 1.0), 0.9750021048517795, 1e-06))
+    assert(close(stats.normal_cdf(-1.0, 0.0, 1.0), 0.15865525393145707, 1e-06))
+    assert(close(stats.normal_cdf(5.0, 2.0, 1.5), 0.9772498680518208, 1e-06))
+    assert(close(stats.normal_cdf(0.5, 0.0, 1.0), 0.6914624612740131, 1e-06))
+    // symmetry: Phi(-z) = 1 - Phi(z)
+    assert(close(stats.normal_cdf(-1.3, 0.0, 1.0) + stats.normal_cdf(1.3, 0.0, 1.0), 1.0, 1e-12))
+    let e = thrown(fn() -> void { let _ = stats.normal_pdf(0.0, 0.0, 0.0) })
+    assert(e.contains("sigma > 0.0"))
+    let e2 = thrown(fn() -> void { let _ = stats.normal_cdf(0.0, 0.0, -1.0) })
+    assert(e2.contains("sigma > 0.0"))
+}
+fn test_poisson_binomial() {
+    assert(close(stats.poisson_pmf(3, 2.0), 0.18044704431548356, 1e-11))
+    assert(close(stats.poisson_pmf(0, 1.0), 0.36787944117144233, 1e-12))
+    assert(close(stats.poisson_pmf(0, 2.5), 0.0820849986238988, 1e-11))
+    assert(close(stats.poisson_pmf(50, 50.0), 0.05632500632519166, 1e-11))
+    assert(close(stats.poisson_pmf(10, 5.0), 0.018132788707821854, 1e-11))
+    assert(close(stats.poisson_pmf(-1, 2.0), 0.0, 1e-15))
+    assert(close(stats.poisson_pmf(0, 0.0), 1.0, 1e-15))
+    assert(close(stats.poisson_pmf(4, 0.0), 0.0, 1e-15))
+    let e = thrown(fn() -> void { let _ = stats.poisson_pmf(1, -1.0) })
+    assert(e.contains("lambda >= 0.0"))
+    assert(close(stats.binomial_pmf(5, 10, 0.5), 0.24609375, 1e-11))
+    assert(close(stats.binomial_pmf(7, 20, 0.3), 0.16426198521723667, 1e-11))
+    assert(close(stats.binomial_pmf(0, 10, 0.3), 0.02824752490000001, 1e-11))
+    assert(close(stats.binomial_pmf(10, 10, 0.3), 5.9048999999999975e-06, 1e-13))
+    assert(close(stats.binomial_pmf(100, 200, 0.5), 0.05634847900925642, 1e-11))
+    assert(close(stats.binomial_pmf(-1, 10, 0.5), 0.0, 1e-15))
+    assert(close(stats.binomial_pmf(11, 10, 0.5), 0.0, 1e-15))
+    assert(close(stats.binomial_pmf(0, 10, 0.0), 1.0, 1e-15))
+    assert(close(stats.binomial_pmf(5, 10, 0.0), 0.0, 1e-15))
+    assert(close(stats.binomial_pmf(10, 10, 1.0), 1.0, 1e-15))
+    assert(close(stats.binomial_pmf(5, 10, 1.0), 0.0, 1e-15))
+    let e2 = thrown(fn() -> void { let _ = stats.binomial_pmf(1, 10, 1.5) })
+    assert(e2.contains("p >="))
+    // pmfs sum to 1 over the support (binomial n=20, poisson truncated)
+    let mut sb = 0.0
+    for k in 0..21 {
+        sb += stats.binomial_pmf(k, 20, 0.3)
+    }
+    assert(close(sb, 1.0, 1e-09))
+    let mut spp = 0.0
+    for k in 0..60 {
+        spp += stats.poisson_pmf(k, 5.0)
+    }
+    assert(close(spp, 1.0, 1e-09))
+}
+fn test_welch() {
+    let a = [1.0, 2.0, 3.0, 4.0, 5.0]
+    let b = [2.0, 3.0, 4.0, 5.0, 6.0]
+    assert(close(stats.t_stat(a, b), -1.0, 1e-12))
+    assert(close(stats.t_df(a, b), 8.0, 1e-12))
+    let r = stats.welch_t_test(a, b)
+    assert(close(r.t, -1.0, 1e-12))
+    assert(close(r.df, 8.0, 1e-12))
+    let a2 = [4.0, 5.1, 4.9, 5.5, 5.2, 4.8]
+    let b2 = [5.0, 5.9, 5.4, 6.1, 5.7, 5.3, 5.6]
+    let r2 = stats.welch_t_test(a2, b2)
+    assert(close(r2.t, -2.5988538360308104, 1e-09))
+    assert(close(r2.df, 9.030810588462726, 1e-09))
+    // sign flips when the samples swap
+    assert(close(stats.t_stat(b, a), 1.0, 1e-12))
+    let e = thrown(fn() -> void { let _ = stats.t_stat([1.0], b) })
+    assert(e.contains("t_stat"))
+    let e2 = thrown(fn() -> void { let _ = stats.t_stat([2.0, 2.0], [3.0, 3.0]) })
+    assert(e2.contains("zero variance"))
+}
+fn test_sampling() {
+    let u = stats.uniforms(42, 5)
+    assert_eq(len(u), 5)
+    assert(close(u[0], 0.0009440733124241574, 1e-15))
+    assert(close(u[1], 0.5713628640265032, 1e-15))
+    assert(close(u[2], 0.2568094233315482, 1e-15))
+    assert(close(u[3], 0.44767363716274206, 1e-15))
+    assert(close(u[4], 0.65413948272082, 1e-15))
+    // deterministic: same seed reproduces, different seed differs
+    assert_eq(stats.uniforms(42, 5), u)
+    assert(!close(stats.uniforms(43, 1)[0], u[0], 1e-15))
+    // every draw in (0, 1)
+    for v in stats.uniforms(7, 200) {
+        assert(v > 0.0 && v < 1.0)
+    }
+    assert_eq(stats.uniforms(1, 0), [])
+    let z = stats.normals(42, 4, 0.0, 1.0)
+    assert_eq(len(z), 4)
+    assert(close(z[0], -3.3634208030192707, 1e-09))
+    assert(close(z[1], -1.6180278021570598, 1e-09))
+    assert(close(z[2], -1.5605735521211155, 1e-09))
+    assert(close(z[3], 0.532402304340086, 1e-09))
+    // shifted/scaled: mu + sigma * z with the same stream prefix
+    let z2 = stats.normals(42, 3, 10.0, 2.0)
+    assert(close(z2[0], 3.2731583939614586, 1e-09))
+    assert(close(z2[1], 6.763944395685881, 1e-09))
+    assert(close(z2[2], 6.878852895757769, 1e-09))
+    let zm = stats.normals(9, 3, 5.0, 0.0)
+    assert_eq(zm, [5.0, 5.0, 5.0])
+    assert_eq(stats.normals(9, 0, 5.0, 1.0), [])
+    let e = thrown(fn() -> void { let _ = stats.normals(1, 2, 0.0, -1.0) })
+    assert(e.contains("sigma >= 0.0"))
+    let e2 = thrown(fn() -> void { let _ = stats.uniforms(1, -1) })
+    assert(e2.contains("n >= 0"))
+}
+fn test_shuffle() {
+    assert_eq(stats.shuffle_indices(7, 5), [1, 3, 4, 2, 0])
+    assert_eq(stats.shuffle_indices(42, 8), [7, 5, 6, 4, 2, 1, 3, 0])
+    assert_eq(stats.shuffle_indices(3, 0), [])
+    assert_eq(stats.shuffle_indices(3, 1), [0])
+    // a permutation: sorted copy is 0..n-1, for a larger n too
+    let p = stats.shuffle_indices(123, 50)
+    assert_eq(len(p), 50)
+    assert_eq(sorted(p), range(50))
+}
+fn test_readme_example() {
+    let xs = [1.0, 2.0, 3.0, 4.0]
+    assert(close(stats.mean(xs), 2.5, 1e-12))
+    assert(close(stats.median(xs), 2.5, 1e-12))
+    let fit = stats.ols([0.0, 1.0, 2.0], [1.0, 3.0, 5.0])
+    assert(close(fit.slope, 2.0, 1e-12))
+    assert(close(fit.intercept, 1.0, 1e-12))
+    assert(close(fit.r2, 1.0, 1e-12))
+    assert(close(stats.normal_cdf(1.96, 0.0, 1.0), 0.9750021048517795, 1e-06))
+}

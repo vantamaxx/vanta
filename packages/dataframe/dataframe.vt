@@ -1,0 +1,1537 @@
+// dataframe: a small typed-column table over in-memory data.
+//
+//   import "dataframe"
+//
+//   let df = dataframe.from_csv("city,pop\nParis,2100000\nRome,2800000\n").unwrap()
+//   print(dataframe.nrows(df), dataframe.col_kind(df, "pop") == dataframe.Kind.IntKind)
+//   let big = dataframe.filter(df, fn(row: map<string, dataframe.Cell>) -> bool =>
+//       dataframe.as_int(row["pop"] ?? dataframe.null_cell()) > 2200000)
+//   print(dataframe.to_csv(big))
+//
+// A `Frame` is an ordered list of typed `Column`s. Each column has
+// exactly one kind -- int, float or string -- where nulls are tracked
+// in a parallel mask (an empty CSV field, or a blank field, is null).
+// `from_csv` infers the kind per column from the non-null fields:
+// all-integer text -> int, else all-decimal/exponent text -> float,
+// else string (see `infer_column` for the exact grammar, and the
+// README for the rules that matter). All transforms are pure: they
+// return new frames and never modify their input (declare results
+// `let mut` only if you intend to rebind them).
+//
+// CSV reading/writing below follows the RFC 4180 conventions of the
+// `csv` package (quoted fields, doubled quotes, embedded newlines,
+// CRLF output, "line L, column C" errors), reimplemented here so the
+// package vendors standalone with `vanta get dataframe` -- the same
+// reason `science` does not import `linalg`. I/O is in-memory text
+// only: `from_csv(text)` / `to_csv(df)`; file access is the caller's
+// (`io.read_file` / `io.write_file`), as in the examples.
+import "math"
+/// Column storage kind. A column holds values of one kind only;
+/// nulls are kind-agnostic and live in the null mask.
+enum ColKind { IntKind, FloatKind, StrKind }
+/// One table cell. `NullCell` is a missing value in any column.
+enum Cell { IntCell(int), FloatCell(float), StrCell(string), NullCell }
+/// A named, typed column. Invariant: `ints`, `floats`, `strs` and
+/// `nulls` all have the same length (the row count); only the list
+/// matching `kind` carries meaningful values, the others hold
+/// placeholders (0 / 0.0 / "") in every slot, null slots included.
+struct Column {
+    name: string,
+    kind: ColKind,
+    ints: list<int>,
+    floats: list<float>,
+    strs: list<string>,
+    nulls: list<bool>,
+}
+/// An ordered table: columns in display order, all of equal length.
+struct Frame {
+    columns: list<Column>,
+}
+/// Per-column summary from `summarize`/`describe`: `count` counts
+/// non-null values; the float fields are NaN when undefined (empty
+/// column, or std with a single value) -- `describe` writes those
+/// as null cells instead. Quantiles use linear interpolation
+/// between closest ranks (see `quantile_sorted`).
+struct Summary {
+    column: string,
+    count: int,
+    mean: float,
+    std: float,
+    min: float,
+    q1: float,
+    median: float,
+    q3: float,
+    max: float,
+}
+// ---------------------------------------------------------------- small helpers
+/// `"int"`, `"float"` or `"string"` for a column kind (error
+/// messages and tests).
+fn kind_name(k: ColKind) -> string {
+    return match k {
+        ColKind.IntKind => "int",
+        ColKind.FloatKind => "float",
+        ColKind.StrKind => "string",
+    }
+}
+/// An int cell (convenience constructor; `Cell.IntCell(v)` works too).
+fn int_cell(v: int) -> Cell {
+    return Cell.IntCell(v)
+}
+/// A float cell.
+fn float_cell(v: float) -> Cell {
+    return Cell.FloatCell(v)
+}
+/// A string cell.
+fn string_cell(s: string) -> Cell {
+    return Cell.StrCell(s)
+}
+/// The null cell; handy as `row["x"] ?? dataframe.null_cell()` since
+/// map lookups yield `Cell?`.
+fn null_cell() -> Cell {
+    return Cell.NullCell
+}
+fn cell_kind_name(c: Cell) -> string {
+    return match c {
+        Cell.IntCell(_) => "int",
+        Cell.FloatCell(_) => "float",
+        Cell.StrCell(_) => "string",
+        Cell.NullCell => "null",
+    }
+}
+/// True when the cell is `NullCell`.
+fn is_null(c: Cell) -> bool {
+    return match c {
+        Cell.NullCell => true,
+        _ => false,
+    }
+}
+fn as_int_fail(c: Cell) -> int {
+    throw "dataframe.as_int: expected int cell, got ${cell_kind_name(c)}"
+}
+/// The int in an int cell. Throws on any other cell.
+fn as_int(c: Cell) -> int {
+    return match c {
+        Cell.IntCell(v) => v,
+        _ => as_int_fail(c),
+    }
+}
+fn as_float_fail(c: Cell) -> float {
+    throw "dataframe.as_float: expected numeric cell, got ${cell_kind_name(c)}"
+}
+/// The float in a float cell, promoting an int cell to float.
+/// Throws on string/null cells.
+fn as_float(c: Cell) -> float {
+    return match c {
+        Cell.IntCell(v) => float(v),
+        Cell.FloatCell(v) => v,
+        _ => as_float_fail(c),
+    }
+}
+fn as_string_fail(c: Cell) -> string {
+    throw "dataframe.as_string: expected string cell, got ${cell_kind_name(c)}"
+}
+/// The string in a string cell. Throws on any other cell (use
+/// `cell_text` to render any cell as text).
+fn as_string(c: Cell) -> string {
+    return match c {
+        Cell.StrCell(v) => v,
+        _ => as_string_fail(c),
+    }
+}
+fn is_nan(x: float) -> bool {
+    return x != x
+}
+fn nan_value() -> float {
+    return 0.0 / 0.0
+}
+/// Renders a float for CSV/text output: `str(x)`, with ".0"
+/// appended when the rendering is a bare integer (no '.', 'e' or
+/// inf/nan letters) so float columns re-infer as float on a
+/// `from_csv(to_csv(df))` round trip instead of collapsing to int.
+fn format_float(x: float) -> string {
+    let s = str(x)
+    if s.contains(".") || s.contains("e") || s.contains("n") {
+        return s
+    }
+    return s + ".0"
+}
+/// Text form of a cell: null -> "", int -> its digits, float ->
+/// `format_float`, string -> itself. This is what `to_csv` writes
+/// (with quoting added when needed).
+fn cell_text(c: Cell) -> string {
+    return match c {
+        Cell.IntCell(v) => str(v),
+        Cell.FloatCell(v) => format_float(v),
+        Cell.StrCell(v) => v,
+        Cell.NullCell => "",
+    }
+}
+fn cmp_int(a: int, b: int) -> int {
+    if a < b {
+        return -1
+    }
+    if a > b {
+        return 1
+    }
+    return 0
+}
+fn cmp_float(a: float, b: float) -> int {
+    if a < b {
+        return -1
+    }
+    if a > b {
+        return 1
+    }
+    return 0
+}
+fn cmp_string(a: string, b: string) -> int {
+    if a < b {
+        return -1
+    }
+    if a > b {
+        return 1
+    }
+    return 0
+}
+fn min_int(a: int, b: int) -> int {
+    if a < b {
+        return a
+    }
+    return b
+}
+// ---------------------------------------------------------------- columns: construction
+fn zeros_int(n: int) -> list<int> {
+    let mut out: list<int> = []
+    for _ in 0..n {
+        out.push(0)
+    }
+    return out
+}
+fn zeros_float(n: int) -> list<float> {
+    let mut out: list<float> = []
+    for _ in 0..n {
+        out.push(0.0)
+    }
+    return out
+}
+fn zeros_str(n: int) -> list<string> {
+    let mut out: list<string> = []
+    for _ in 0..n {
+        out.push("")
+    }
+    return out
+}
+fn falses(n: int) -> list<bool> {
+    let mut out: list<bool> = []
+    for _ in 0..n {
+        out.push(false)
+    }
+    return out
+}
+fn check_col_name(op: string, name: string) -> void {
+    if name == "" {
+        throw "dataframe.${op}: column name must not be empty"
+    }
+}
+fn make_column(name: string, kind: ColKind, ints: list<int>, floats: list<float>, strs: list<string>, nulls: list<bool>) -> Column {
+    let n = len(nulls)
+    if len(ints) != n || len(floats) != n || len(strs) != n {
+        throw "dataframe: internal column length mismatch for \"${name}\""
+    }
+    return Column(name: name, kind: kind, ints: ints, floats: floats, strs: strs, nulls: nulls)
+}
+/// An int column from plain values (no nulls).
+fn int_column(name: string, xs: list<int>) -> Column {
+    check_col_name("int_column", name)
+    let mut ivals: list<int> = []
+    for x in xs {
+        ivals.push(x)
+    }
+    return make_column(name, ColKind.IntKind, ivals, zeros_float(len(xs)), zeros_str(len(xs)), falses(len(xs)))
+}
+/// A float column from plain values (no nulls).
+fn float_column(name: string, xs: list<float>) -> Column {
+    check_col_name("float_column", name)
+    let mut fvals: list<float> = []
+    for x in xs {
+        fvals.push(x)
+    }
+    return make_column(name, ColKind.FloatKind, zeros_int(len(xs)), fvals, zeros_str(len(xs)), falses(len(xs)))
+}
+/// A string column from plain values (no nulls).
+fn string_column(name: string, xs: list<string>) -> Column {
+    check_col_name("string_column", name)
+    let mut svals: list<string> = []
+    for x in xs {
+        svals.push(x)
+    }
+    return make_column(name, ColKind.StrKind, zeros_int(len(xs)), zeros_float(len(xs)), svals, falses(len(xs)))
+}
+fn check_mask(op: string, n: int, nulls: list<bool>) -> void {
+    if len(nulls) != n {
+        throw "dataframe.${op}: null mask has ${len(nulls)} entries for ${n} values"
+    }
+}
+fn copy_bools(xs: list<bool>) -> list<bool> {
+    let mut out: list<bool> = []
+    for x in xs {
+        out.push(x)
+    }
+    return out
+}
+/// An int column with an explicit null mask (slot values under
+/// `true` are ignored placeholders).
+fn int_column_m(name: string, xs: list<int>, nulls: list<bool>) -> Column {
+    check_col_name("int_column_m", name)
+    check_mask("int_column_m", len(xs), nulls)
+    let mut ivals: list<int> = []
+    for x in xs {
+        ivals.push(x)
+    }
+    return make_column(name, ColKind.IntKind, ivals, zeros_float(len(xs)), zeros_str(len(xs)), copy_bools(nulls))
+}
+/// A float column with an explicit null mask.
+fn float_column_m(name: string, xs: list<float>, nulls: list<bool>) -> Column {
+    check_col_name("float_column_m", name)
+    check_mask("float_column_m", len(xs), nulls)
+    let mut fvals: list<float> = []
+    for x in xs {
+        fvals.push(x)
+    }
+    return make_column(name, ColKind.FloatKind, zeros_int(len(xs)), fvals, zeros_str(len(xs)), copy_bools(nulls))
+}
+/// A string column with an explicit null mask.
+fn string_column_m(name: string, xs: list<string>, nulls: list<bool>) -> Column {
+    check_col_name("string_column_m", name)
+    check_mask("string_column_m", len(xs), nulls)
+    let mut svals: list<string> = []
+    for x in xs {
+        svals.push(x)
+    }
+    return make_column(name, ColKind.StrKind, zeros_int(len(xs)), zeros_float(len(xs)), svals, copy_bools(nulls))
+}
+fn cell_tag(c: Cell) -> int {
+    return match c {
+        Cell.IntCell(_) => 1,
+        Cell.FloatCell(_) => 2,
+        Cell.StrCell(_) => 3,
+        Cell.NullCell => 0,
+    }
+}
+/// A column from cells, inferring the kind from the non-null cells:
+/// all int -> int; int/float mix -> float (ints promoted); any
+/// string (or no non-null cells, or no cells) -> string with
+/// non-string cells rendered by `cell_text`. Null cells become
+/// null slots in every case. (Transforms that must preserve a
+/// kind -- joins -- use the template builder internally instead.)
+fn column_from_cells(name: string, cells: list<Cell>) -> Column {
+    check_col_name("column_from_cells", name)
+    let n = len(cells)
+    let mut has_int = false
+    let mut has_float = false
+    let mut has_str = false
+    for c in cells {
+        let tag = cell_tag(c)
+        if tag == 1 {
+            has_int = true
+        } else if tag == 2 {
+            has_float = true
+        } else if tag == 3 {
+            has_str = true
+        }
+    }
+    let kind = if has_str || (!has_int && !has_float) {
+        ColKind.StrKind
+    } else if has_float {
+        ColKind.FloatKind
+    } else {
+        ColKind.IntKind
+    }
+    let mut ivals: list<int> = []
+    let mut fvals: list<float> = []
+    let mut svals: list<string> = []
+    let mut nvals: list<bool> = []
+    for i in 0..n {
+        let c = cells[i]
+        let isn = is_null(c)
+        nvals.push(isn)
+        if kind == ColKind.IntKind {
+            ivals.push(if isn { 0 } else { as_int(c) })
+            fvals.push(0.0)
+            svals.push("")
+        } else if kind == ColKind.FloatKind {
+            ivals.push(0)
+            fvals.push(if isn { 0.0 } else { as_float(c) })
+            svals.push("")
+        } else {
+            ivals.push(0)
+            fvals.push(0.0)
+            svals.push(cell_text(c))
+        }
+    }
+    return make_column(name, kind, ivals, fvals, svals, nvals)
+}
+fn column_from_template(template: Column, name: string, cells: list<Cell>) -> Column {
+    let n = len(cells)
+    let mut ivals: list<int> = []
+    let mut fvals: list<float> = []
+    let mut svals: list<string> = []
+    let mut nvals: list<bool> = []
+    for i in 0..n {
+        let c = cells[i]
+        let isn = is_null(c)
+        nvals.push(isn)
+        if template.kind == ColKind.IntKind {
+            ivals.push(if isn { 0 } else { as_int(c) })
+            fvals.push(0.0)
+            svals.push("")
+        } else if template.kind == ColKind.FloatKind {
+            ivals.push(0)
+            fvals.push(if isn { 0.0 } else { as_float(c) })
+            svals.push("")
+        } else {
+            ivals.push(0)
+            fvals.push(0.0)
+            svals.push(cell_text(c))
+        }
+    }
+    return make_column(name, template.kind, ivals, fvals, svals, nvals)
+}
+fn col_len(col: Column) -> int {
+    return len(col.nulls)
+}
+fn cell_at(col: Column, i: int) -> Cell {
+    if col.nulls[i] {
+        return Cell.NullCell
+    }
+    if col.kind == ColKind.IntKind {
+        return Cell.IntCell(col.ints[i])
+    }
+    if col.kind == ColKind.FloatKind {
+        return Cell.FloatCell(col.floats[i])
+    }
+    return Cell.StrCell(col.strs[i])
+}
+fn take_column(col: Column, idxs: list<int>) -> Column {
+    let mut cells: list<Cell> = []
+    for i in idxs {
+        cells.push(cell_at(col, i))
+    }
+    return column_from_template(col, col.name, cells)
+}
+// ---------------------------------------------------------------- frames: construction + access
+/// A frame from columns, validating: non-empty unique names and
+/// equal lengths (all columns must agree on the row count). A
+/// zero-column frame is allowed and has 0 rows by definition.
+fn new_frame(columns: list<Column>) -> Frame {
+    let mut seen: set<string> = set()
+    let mut nrows = -1
+    for col in columns {
+        if col.name == "" {
+            throw "dataframe.new_frame: column name must not be empty"
+        }
+        if seen.contains(col.name) {
+            throw "dataframe.new_frame: duplicate column \"${col.name}\""
+        }
+        seen.add(col.name)
+        let n = col_len(col)
+        if nrows < 0 {
+            nrows = n
+        } else if n != nrows {
+            throw "dataframe.new_frame: column \"${col.name}\" has ${n} rows, expected ${nrows}"
+        }
+    }
+    let mut cols: list<Column> = []
+    for col in columns {
+        cols.push(col)
+    }
+    return Frame(columns: cols)
+}
+fn find_index(df: Frame, op: string, name: string) -> int {
+    for i in 0..len(df.columns) {
+        if df.columns[i].name == name {
+            return i
+        }
+    }
+    throw "dataframe.${op}: no column \"${name}\" (columns: ${col_names(df).join(", ")})"
+}
+/// Number of rows (0 for a zero-column frame).
+fn nrows(df: Frame) -> int {
+    if len(df.columns) == 0 {
+        return 0
+    }
+    return col_len(df.columns[0])
+}
+/// Number of columns.
+fn ncols(df: Frame) -> int {
+    return len(df.columns)
+}
+/// Column names in order.
+fn col_names(df: Frame) -> list<string> {
+    let mut out: list<string> = []
+    for col in df.columns {
+        out.push(col.name)
+    }
+    return out
+}
+/// True when a column with this name exists.
+fn has_column(df: Frame, name: string) -> bool {
+    for col in df.columns {
+        if col.name == name {
+            return true
+        }
+    }
+    return false
+}
+/// The kind of a column. Throws when the column is missing.
+fn col_kind(df: Frame, name: string) -> ColKind {
+    return df.columns[find_index(df, "col_kind", name)].kind
+}
+fn check_row(op: string, df: Frame, row: int) -> void {
+    if row < 0 || row >= nrows(df) {
+        throw "dataframe.${op}: row ${row} out of range (frame has ${nrows(df)} rows)"
+    }
+}
+/// The cell at (row, column name). Throws for a missing column or
+/// an out-of-range row.
+fn cell(df: Frame, row: int, name: string) -> Cell {
+    check_row("cell", df, row)
+    return cell_at(df.columns[find_index(df, "cell", name)], row)
+}
+/// All cells of a column, in row order (nulls included).
+fn col_cells(df: Frame, name: string) -> list<Cell> {
+    let col = df.columns[find_index(df, "col_cells", name)]
+    let mut out: list<Cell> = []
+    for i in 0..col_len(col) {
+        out.push(cell_at(col, i))
+    }
+    return out
+}
+/// One row as a name -> cell map (the shape `filter` predicates
+/// receive). Throws for an out-of-range row.
+fn row_at(df: Frame, row: int) -> map<string, Cell> {
+    check_row("row_at", df, row)
+    let mut out: map<string, Cell> = {}
+    for col in df.columns {
+        out[col.name] = cell_at(col, row)
+    }
+    return out
+}
+fn nulls_present(op: string, name: string, col: Column, optname: string) -> void {
+    for m in col.nulls {
+        if m {
+            throw "dataframe.${op}: column \"${name}\" has nulls (use ${optname} for a null-aware read, or col_cells)"
+        }
+    }
+}
+/// Int values of an int column. Throws when the column is not int
+/// kind or contains nulls (the message points at `ints_opt`).
+fn ints(df: Frame, name: string) -> list<int> {
+    let col = df.columns[find_index(df, "ints", name)]
+    if col.kind != ColKind.IntKind {
+        throw "dataframe.ints: column \"${name}\" is ${kind_name(col.kind)}, not int"
+    }
+    nulls_present("ints", name, col, "ints_opt")
+    let mut out: list<int> = []
+    for v in col.ints {
+        out.push(v)
+    }
+    return out
+}
+/// Int values with nulls as `none`. Throws when not int kind.
+fn ints_opt(df: Frame, name: string) -> list<int?> {
+    let col = df.columns[find_index(df, "ints_opt", name)]
+    if col.kind != ColKind.IntKind {
+        throw "dataframe.ints_opt: column \"${name}\" is ${kind_name(col.kind)}, not int"
+    }
+    let mut out: list<int?> = []
+    for i in 0..col_len(col) {
+        if col.nulls[i] {
+            out.push(none)
+        } else {
+            out.push(col.ints[i])
+        }
+    }
+    return out
+}
+/// Float values of an int or float column (ints promoted).
+/// Throws for string columns or columns containing nulls.
+fn floats(df: Frame, name: string) -> list<float> {
+    let col = df.columns[find_index(df, "floats", name)]
+    if col.kind == ColKind.StrKind {
+        throw "dataframe.floats: column \"${name}\" is string, not numeric"
+    }
+    nulls_present("floats", name, col, "floats_opt")
+    let mut out: list<float> = []
+    for i in 0..col_len(col) {
+        if col.kind == ColKind.IntKind {
+            out.push(float(col.ints[i]))
+        } else {
+            out.push(col.floats[i])
+        }
+    }
+    return out
+}
+/// Float values (ints promoted) with nulls as `none`.
+fn floats_opt(df: Frame, name: string) -> list<float?> {
+    let col = df.columns[find_index(df, "floats_opt", name)]
+    if col.kind == ColKind.StrKind {
+        throw "dataframe.floats_opt: column \"${name}\" is string, not numeric"
+    }
+    let mut out: list<float?> = []
+    for i in 0..col_len(col) {
+        if col.nulls[i] {
+            out.push(none)
+        } else if col.kind == ColKind.IntKind {
+            out.push(float(col.ints[i]))
+        } else {
+            out.push(col.floats[i])
+        }
+    }
+    return out
+}
+/// String values of a string column. Throws when not string kind
+/// or when the column contains nulls.
+fn strings(df: Frame, name: string) -> list<string> {
+    let col = df.columns[find_index(df, "strings", name)]
+    if col.kind != ColKind.StrKind {
+        throw "dataframe.strings: column \"${name}\" is ${kind_name(col.kind)}, not string"
+    }
+    nulls_present("strings", name, col, "strings_opt")
+    let mut out: list<string> = []
+    for v in col.strs {
+        out.push(v)
+    }
+    return out
+}
+/// String values with nulls as `none`.
+fn strings_opt(df: Frame, name: string) -> list<string?> {
+    let col = df.columns[find_index(df, "strings_opt", name)]
+    if col.kind != ColKind.StrKind {
+        throw "dataframe.strings_opt: column \"${name}\" is ${kind_name(col.kind)}, not string"
+    }
+    let mut out: list<string?> = []
+    for i in 0..col_len(col) {
+        if col.nulls[i] {
+            out.push(none)
+        } else {
+            out.push(col.strs[i])
+        }
+    }
+    return out
+}
+fn frame_take(df: Frame, idxs: list<int>) -> Frame {
+    let mut cols: list<Column> = []
+    for col in df.columns {
+        cols.push(take_column(col, idxs))
+    }
+    return Frame(columns: cols)
+}
+fn row_indices(n: int) -> list<int> {
+    let mut out: list<int> = []
+    for i in 0..n {
+        out.push(i)
+    }
+    return out
+}
+/// Deep equality of shape, names, kinds and cells (floats compare
+/// with `==`, so NaN cells never compare equal -- including to
+/// themselves). Useful for round-trip checks.
+fn frames_equal(a: Frame, b: Frame) -> bool {
+    if len(a.columns) != len(b.columns) {
+        return false
+    }
+    for ci in 0..len(a.columns) {
+        let ca = a.columns[ci]
+        let cb = b.columns[ci]
+        if ca.name != cb.name || ca.kind != cb.kind || col_len(ca) != col_len(cb) {
+            return false
+        }
+        for i in 0..col_len(ca) {
+            if cell_at(ca, i) != cell_at(cb, i) {
+                return false
+            }
+        }
+    }
+    return true
+}
+// ---------------------------------------------------------------- CSV: reading (RFC 4180, comma)
+// Compact strict reader adapted from packages/csv/csv.vt (see the
+// header comment for why it is vendored here instead of imported).
+fn parse_records(text: string) -> Result<list<list<string>>, string> {
+    let cs = text.chars()
+    let n = len(cs)
+    let mut records: list<list<string>> = []
+    let mut rec: list<string> = []
+    let mut field = ""
+    let mut i = 0
+    let mut line = 1
+    let mut col = 1
+    // state: 0 = start of field, 1 = unquoted, 2 = quoted, 3 = just closed a quote
+    let mut state = 0
+    let mut quote_line = 0
+    let mut quote_col = 0
+    while i < n {
+        let c = cs[i]
+        if state == 2 {
+            if c == "\"" {
+                if i + 1 < n && cs[i + 1] == "\"" {
+                    field += "\""
+                    i += 2
+                    col += 2
+                    continue
+                }
+                state = 3
+            } else {
+                field += c
+                if c == "\n" {
+                    line += 1
+                    col = 0
+                }
+            }
+            i += 1
+            col += 1
+            continue
+        }
+        if c == "," {
+            rec.push(field)
+            field = ""
+            state = 0
+        } else if c == "\r" || c == "\n" {
+            rec.push(field)
+            records.push(rec)
+            rec = []
+            field = ""
+            state = 0
+            if c == "\r" && i + 1 < n && cs[i + 1] == "\n" {
+                i += 1
+            }
+            i += 1
+            line += 1
+            col = 1
+            continue
+        } else if c == "\"" {
+            if state == 0 {
+                state = 2
+                quote_line = line
+                quote_col = col
+            } else if state == 1 {
+                return err("line ${line}, column ${col}: quote in unquoted field")
+            } else {
+                return err("line ${line}, column ${col}: quote after closing quote")
+            }
+        } else {
+            if state == 3 {
+                return err("line ${line}, column ${col}: unexpected character after closing quote")
+            }
+            field += c
+            if state == 0 {
+                state = 1
+            }
+        }
+        i += 1
+        col += 1
+    }
+    if state == 2 {
+        return err("line ${quote_line}, column ${quote_col}: unterminated quoted field")
+    }
+    if state != 0 || len(rec) > 0 {
+        rec.push(field)
+        records.push(rec)
+    }
+    return ok(records)
+}
+fn is_digit_char(c: string) -> bool {
+    return c >= "0" && c <= "9"
+}
+/// Strict integer text: optional sign, then one or more ASCII
+/// digits, nothing else (fields are trimmed before this test).
+/// Deliberately stricter than `int(s)`, which would accept "1.5"
+/// by truncating -- inference must not.
+fn is_int_text(t: string) -> bool {
+    if len(t) == 0 {
+        return false
+    }
+    let cs = t.chars()
+    let mut i = 0
+    if cs[0] == "+" || cs[0] == "-" {
+        i = 1
+    }
+    if i >= len(cs) {
+        return false
+    }
+    while i < len(cs) {
+        if !is_digit_char(cs[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+/// Strict decimal text: optional sign, digits with an optional
+/// fractional part (or a leading '.' with digits), and an optional
+/// exponent -- nothing else. Rejects the spellings `float(s)`
+/// would otherwise accept: "inf", "NaN", underscores ("1_000")
+/// and hex. Validating here keeps inference predictable.
+fn is_float_text(t: string) -> bool {
+    if len(t) == 0 {
+        return false
+    }
+    let cs = t.chars()
+    let n = len(cs)
+    let mut i = 0
+    if cs[0] == "+" || cs[0] == "-" {
+        i = 1
+    }
+    let mut int_digits = 0
+    while i < n && is_digit_char(cs[i]) {
+        int_digits += 1
+        i += 1
+    }
+    let mut frac_digits = 0
+    if i < n && cs[i] == "." {
+        i += 1
+        while i < n && is_digit_char(cs[i]) {
+            frac_digits += 1
+            i += 1
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return false
+    }
+    if i < n && (cs[i] == "e" || cs[i] == "E") {
+        i += 1
+        if i < n && (cs[i] == "+" || cs[i] == "-") {
+            i += 1
+        }
+        let mut exp_digits = 0
+        while i < n && is_digit_char(cs[i]) {
+            exp_digits += 1
+            i += 1
+        }
+        if exp_digits == 0 {
+            return false
+        }
+    }
+    return i == n
+}
+fn try_parse_int(t: string) -> (bool, int) {
+    try {
+        return (true, int(t))
+    } catch e {
+        return (false, 0)
+    }
+}
+fn try_parse_float(t: string) -> (bool, float) {
+    try {
+        return (true, float(t))
+    } catch e {
+        return (false, 0.0)
+    }
+}
+/// Infers one column from raw CSV field texts. A field whose
+/// trimmed text is empty is null. Kinds: int when every non-null
+/// field is strict integer text that fits an `int`; else float
+/// when every non-null field is strict decimal text; else string
+/// (original field text preserved, untrimmed). An all-null or
+/// empty column is string kind. (Digit strings too large for
+/// `int` fall through to float when they parse as decimals.)
+fn infer_column(name: string, texts: list<string>) -> Column {
+    let mut any_nonnull = false
+    let mut all_int = true
+    let mut all_float = true
+    for t in texts {
+        let tt = t.trim()
+        if tt == "" {
+            continue
+        }
+        any_nonnull = true
+        if all_int {
+            if !is_int_text(tt) {
+                all_int = false
+            } else {
+                let (ok, _) = try_parse_int(tt)
+                if !ok {
+                    all_int = false
+                }
+            }
+        }
+        if all_float && !is_float_text(tt) {
+            all_float = false
+        }
+    }
+    let kind = if !any_nonnull {
+        ColKind.StrKind
+    } else if all_int {
+        ColKind.IntKind
+    } else if all_float {
+        ColKind.FloatKind
+    } else {
+        ColKind.StrKind
+    }
+    let mut ivals: list<int> = []
+    let mut fvals: list<float> = []
+    let mut svals: list<string> = []
+    let mut nvals: list<bool> = []
+    for t in texts {
+        let tt = t.trim()
+        let isn = tt == ""
+        nvals.push(isn)
+        if kind == ColKind.IntKind {
+            if isn {
+                ivals.push(0)
+            } else {
+                let (_, v) = try_parse_int(tt)
+                ivals.push(v)
+            }
+            fvals.push(0.0)
+            svals.push("")
+        } else if kind == ColKind.FloatKind {
+            ivals.push(0)
+            if isn {
+                fvals.push(0.0)
+            } else {
+                let (_, v) = try_parse_float(tt)
+                fvals.push(v)
+            }
+            svals.push("")
+        } else {
+            ivals.push(0)
+            fvals.push(0.0)
+            svals.push(if isn { "" } else { t })
+        }
+    }
+    return make_column(name, kind, ivals, fvals, svals, nvals)
+}
+/// Parses CSV text (comma delimiter, RFC 4180 quoting, CRLF or LF
+/// input) into a typed frame: the first record is the header, each
+/// column's kind is inferred from its non-null fields (see
+/// `infer_column`), and empty/blank fields are nulls. Errors
+/// (unterminated quotes, duplicate or empty header names, ragged
+/// rows) are returned as `Err` with line/column where the CSV
+/// reader provides it. Empty input is an error (no header row);
+/// header-only input gives a zero-row string frame.
+fn from_csv(text: string) -> Result<Frame, string> {
+    let mut records: list<list<string>> = []
+    match parse_records(text) {
+        Ok(r) => { records = r },
+        Err(e) => { return err("dataframe.from_csv: ${e}") },
+    }
+    if len(records) == 0 {
+        return err("dataframe.from_csv: empty input: expected a header row")
+    }
+    let header = records[0]
+    let mut seen: set<string> = set()
+    for (j, hname) in enumerate(header) {
+        if hname == "" {
+            return err("dataframe.from_csv: line 1, column ${j + 1}: empty column name in header (field ${j + 1})")
+        }
+        if seen.contains(hname) {
+            return err("dataframe.from_csv: line 1, column ${j + 1}: duplicate column name \"${hname}\"")
+        }
+        seen.add(hname)
+    }
+    for r in 1..len(records) {
+        let rec = records[r]
+        if len(rec) != len(header) {
+            return err("dataframe.from_csv: record ${r + 1} has ${len(rec)} fields, header has ${len(header)}")
+        }
+    }
+    let mut cols: list<Column> = []
+    for c in 0..len(header) {
+        let mut texts: list<string> = []
+        for r in 1..len(records) {
+            texts.push(records[r][c])
+        }
+        cols.push(infer_column(header[c], texts))
+    }
+    return ok(new_frame(cols))
+}
+// ---------------------------------------------------------------- CSV: writing
+fn needs_quotes(s: string) -> bool {
+    if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+        return true
+    }
+    return s.starts_with(" ") || s.ends_with(" ")
+}
+fn format_field(s: string) -> string {
+    if needs_quotes(s) {
+        return "\"" + s.replace("\"", "\"\"") + "\""
+    }
+    return s
+}
+fn format_record(fields: list<string>) -> string {
+    let mut parts: list<string> = []
+    for f in fields {
+        parts.push(format_field(f))
+    }
+    return parts.join(",")
+}
+/// Renders the frame as CSV text: header row plus one record per
+/// row, CRLF after every record (including the last), quoting only
+/// fields that need it. Nulls are empty fields; floats use
+/// `format_float` so a re-read keeps the float kind. A zero-column
+/// frame renders as "".
+fn to_csv(df: Frame) -> string {
+    if ncols(df) == 0 {
+        return ""
+    }
+    let mut out = format_record(col_names(df)) + "\r\n"
+    for r in 0..nrows(df) {
+        let mut fields: list<string> = []
+        for col in df.columns {
+            fields.push(cell_text(cell_at(col, r)))
+        }
+        out += format_record(fields) + "\r\n"
+    }
+    return out
+}
+// ---------------------------------------------------------------- transforms: select / filter / sort
+/// A frame with only the named columns, in the given order.
+/// Throws for a missing or repeated name.
+fn select(df: Frame, names: list<string>) -> Frame {
+    let mut seen: set<string> = set()
+    let mut cols: list<Column> = []
+    for name in names {
+        if seen.contains(name) {
+            throw "dataframe.select: repeated column \"${name}\""
+        }
+        seen.add(name)
+        cols.push(df.columns[find_index(df, "select", name)])
+    }
+    return Frame(columns: cols)
+}
+/// Rows kept where `pred(row)` is true; the predicate receives
+/// each row as a name -> cell map (see `row_at`). Row order is
+/// preserved.
+fn filter(df: Frame, pred: fn(map<string, Cell>) -> bool) -> Frame {
+    let mut idxs: list<int> = []
+    for i in 0..nrows(df) {
+        if pred(row_at(df, i)) {
+            idxs.push(i)
+        }
+    }
+    return frame_take(df, idxs)
+}
+fn cmp_nonnull(a: Cell, b: Cell) -> int {
+    return match a {
+        Cell.IntCell(x) => match b {
+            Cell.IntCell(y) => cmp_int(x, y),
+            Cell.FloatCell(y) => cmp_float(float(x), y),
+            _ => cmp_string(cell_text(a), cell_text(b)),
+        },
+        Cell.FloatCell(x) => match b {
+            Cell.IntCell(y) => cmp_float(x, float(y)),
+            Cell.FloatCell(y) => cmp_float(x, y),
+            _ => cmp_string(cell_text(a), cell_text(b)),
+        },
+        Cell.StrCell(x) => match b {
+            Cell.StrCell(y) => cmp_string(x, y),
+            _ => cmp_string(cell_text(a), cell_text(b)),
+        },
+        Cell.NullCell => 0,
+    }
+}
+fn cmp_cells(a: Cell, b: Cell, ascending: bool) -> int {
+    // nulls always sort last, in both directions
+    if is_null(a) && is_null(b) {
+        return 0
+    }
+    if is_null(a) {
+        return 1
+    }
+    if is_null(b) {
+        return -1
+    }
+    let c = cmp_nonnull(a, b)
+    if ascending {
+        return c
+    }
+    return -c
+}
+fn merge_sort_indices(idxs: list<int>, keys: list<Cell>, ascending: bool) -> list<int> {
+    let n = len(idxs)
+    let mut src: list<int> = []
+    for v in idxs {
+        src.push(v)
+    }
+    if n < 2 {
+        return src
+    }
+    let mut aux: list<int> = []
+    for v in src {
+        aux.push(v)
+    }
+    let mut width = 1
+    while width < n {
+        let mut lo = 0
+        while lo < n {
+            let mid = min_int(lo + width, n)
+            let hi = min_int(lo + 2 * width, n)
+            // merge src[lo:mid] and src[mid:hi] into aux[lo:hi]
+            let mut i = lo
+            let mut j = mid
+            let mut k = lo
+            while k < hi {
+                if i >= mid {
+                    aux[k] = src[j]
+                    j += 1
+                } else if j >= hi {
+                    aux[k] = src[i]
+                    i += 1
+                } else if cmp_cells(keys[src[i]], keys[src[j]], ascending) <= 0 {
+                    // <= keeps equal keys in their original order (stable)
+                    aux[k] = src[i]
+                    i += 1
+                } else {
+                    aux[k] = src[j]
+                    j += 1
+                }
+                k += 1
+            }
+            lo += 2 * width
+        }
+        // copy aux back into src for the next pass
+        for t in 0..n {
+            src[t] = aux[t]
+        }
+        width *= 2
+    }
+    let mut out: list<int> = []
+    for v in src {
+        out.push(v)
+    }
+    return out
+}
+/// Stable sort by a column: ints/floats numerically, strings
+/// lexicographically, nulls always last (either direction).
+/// Equal keys keep their original relative order. O(n log n).
+fn sort_by(df: Frame, name: string, ascending: bool) -> Frame {
+    let keys = col_cells(df, name)
+    let order = merge_sort_indices(row_indices(nrows(df)), keys, ascending)
+    return frame_take(df, order)
+}
+/// The first n rows (n clamped to the frame size). Throws for
+/// n < 0 (contract).
+fn head(df: Frame, n: int) -> Frame
+    requires n >= 0
+{
+    let mut idxs: list<int> = []
+    let m = min_int(n, nrows(df))
+    for i in 0..m {
+        idxs.push(i)
+    }
+    return frame_take(df, idxs)
+}
+/// The last n rows, in original order (n clamped). Throws for
+/// n < 0 (contract).
+fn tail(df: Frame, n: int) -> Frame
+    requires n >= 0
+{
+    let total = nrows(df)
+    let mut start = total - n
+    if start < 0 {
+        start = 0
+    }
+    let mut idxs: list<int> = []
+    for i in start..total {
+        idxs.push(i)
+    }
+    return frame_take(df, idxs)
+}
+/// Replaces one column by applying `f` to each of its cells
+/// (nulls included -- `f` receives `NullCell` and decides). The
+/// result column keeps the name and position; its kind is
+/// re-inferred from the results (see `column_from_cells`).
+fn map_values(df: Frame, name: string, f: fn(Cell) -> Cell) -> Frame {
+    let ci = find_index(df, "map_values", name)
+    let cells = col_cells(df, name)
+    let mut mapped: list<Cell> = []
+    for c in cells {
+        mapped.push(f(c))
+    }
+    let newcol = column_from_cells(df.columns[ci].name, mapped)
+    let mut cols: list<Column> = []
+    for col in df.columns {
+        cols.push(col)
+    }
+    cols[ci] = newcol
+    return Frame(columns: cols)
+}
+/// Appends a column (throwing on a duplicate name or a row-count
+/// mismatch; a zero-column frame adopts the column's row count).
+fn add_column(df: Frame, col: Column) -> Frame {
+    if col.name == "" {
+        throw "dataframe.add_column: column name must not be empty"
+    }
+    if has_column(df, col.name) {
+        throw "dataframe.add_column: duplicate column \"${col.name}\""
+    }
+    if ncols(df) > 0 && col_len(col) != nrows(df) {
+        throw "dataframe.add_column: column \"${col.name}\" has ${col_len(col)} rows, frame has ${nrows(df)}"
+    }
+    let mut cols: list<Column> = []
+    for c in df.columns {
+        cols.push(c)
+    }
+    cols.push(col)
+    return Frame(columns: cols)
+}
+// ---------------------------------------------------------------- describe / summarize
+fn quantile_sorted(s: list<float>, q: float) -> float {
+    let n = len(s)
+    if n == 1 {
+        return s[0]
+    }
+    let h = q * float(n - 1)
+    let lo = math.floor(h)
+    if lo >= n - 1 {
+        return s[n - 1]
+    }
+    let frac = h - float(lo)
+    return s[lo] * (1.0 - frac) + s[lo + 1] * frac
+}
+fn numeric_values(col: Column) -> list<float> {
+    let mut out: list<float> = []
+    for i in 0..col_len(col) {
+        if col.nulls[i] {
+            continue
+        }
+        if col.kind == ColKind.IntKind {
+            out.push(float(col.ints[i]))
+        } else {
+            out.push(col.floats[i])
+        }
+    }
+    return out
+}
+/// Summary statistics for one numeric column: count of non-null
+/// values, mean, sample std (NaN when count < 2), min, quartiles
+/// and median (linear interpolation), max. An all-null numeric
+/// column gives count 0 and NaN statistics. Throws for string
+/// columns and missing columns.
+fn summarize(df: Frame, name: string) -> Summary {
+    let col = df.columns[find_index(df, "summarize", name)]
+    if col.kind == ColKind.StrKind {
+        throw "dataframe.summarize: column \"${name}\" is string; summarize needs int/float"
+    }
+    let vals = numeric_values(col)
+    let count = len(vals)
+    if count == 0 {
+        let nan = nan_value()
+        return Summary(column: name, count: 0, mean: nan, std: nan, min: nan, q1: nan, median: nan, q3: nan, max: nan)
+    }
+    let s = sorted(vals)
+    let mut total = 0.0
+    for v in s {
+        total += v
+    }
+    let m = total / float(count)
+    let stdv = if count >= 2 {
+        let mut ss = 0.0
+        for v in s {
+            let d = v - m
+            ss += d * d
+        }
+        math.sqrt(ss / float(count - 1))
+    } else {
+        nan_value()
+    }
+    return Summary(
+        column: name, count: count, mean: m, std: stdv,
+        min: s[0], q1: quantile_sorted(s, 0.25), median: quantile_sorted(s, 0.5),
+        q3: quantile_sorted(s, 0.75), max: s[count - 1],
+    )
+}
+fn stat_slot(v: float) -> (float, bool) {
+    if is_nan(v) {
+        return (0.0, true)
+    }
+    return (v, false)
+}
+/// One row per numeric column (in column order) with columns
+/// column | count | mean | std | min | q1 | median | q3 | max.
+/// String columns are excluded. Undefined statistics (empty
+/// column, single-value std) are null cells, not NaN, so the
+/// result round-trips through CSV with its kinds intact.
+fn describe(df: Frame) -> Frame {
+    let mut names: list<string> = []
+    let mut counts: list<int> = []
+    let mut means: list<float> = []
+    let mut means_null: list<bool> = []
+    let mut stds: list<float> = []
+    let mut stds_null: list<bool> = []
+    let mut mins: list<float> = []
+    let mut mins_null: list<bool> = []
+    let mut q1s: list<float> = []
+    let mut q1s_null: list<bool> = []
+    let mut meds: list<float> = []
+    let mut meds_null: list<bool> = []
+    let mut q3s: list<float> = []
+    let mut q3s_null: list<bool> = []
+    let mut maxs: list<float> = []
+    let mut maxs_null: list<bool> = []
+    for col in df.columns {
+        if col.kind == ColKind.StrKind {
+            continue
+        }
+        let su = summarize(df, col.name)
+        names.push(su.column)
+        counts.push(su.count)
+        let (mv, mn) = stat_slot(su.mean)
+        means.push(mv)
+        means_null.push(mn)
+        let (sv, sn) = stat_slot(su.std)
+        stds.push(sv)
+        stds_null.push(sn)
+        let (lv, ln) = stat_slot(su.min)
+        mins.push(lv)
+        mins_null.push(ln)
+        let (qv, qn) = stat_slot(su.q1)
+        q1s.push(qv)
+        q1s_null.push(qn)
+        let (dv, dn) = stat_slot(su.median)
+        meds.push(dv)
+        meds_null.push(dn)
+        let (tv, tn) = stat_slot(su.q3)
+        q3s.push(tv)
+        q3s_null.push(tn)
+        let (xv, xn) = stat_slot(su.max)
+        maxs.push(xv)
+        maxs_null.push(xn)
+    }
+    return Frame(columns: [
+        make_column("column", ColKind.StrKind, zeros_int(len(names)), zeros_float(len(names)), names, falses(len(names))),
+        make_column("count", ColKind.IntKind, counts, zeros_float(len(names)), zeros_str(len(names)), falses(len(names))),
+        make_column("mean", ColKind.FloatKind, zeros_int(len(names)), means, zeros_str(len(names)), means_null),
+        make_column("std", ColKind.FloatKind, zeros_int(len(names)), stds, zeros_str(len(names)), stds_null),
+        make_column("min", ColKind.FloatKind, zeros_int(len(names)), mins, zeros_str(len(names)), mins_null),
+        make_column("q1", ColKind.FloatKind, zeros_int(len(names)), q1s, zeros_str(len(names)), q1s_null),
+        make_column("median", ColKind.FloatKind, zeros_int(len(names)), meds, zeros_str(len(names)), meds_null),
+        make_column("q3", ColKind.FloatKind, zeros_int(len(names)), q3s, zeros_str(len(names)), q3s_null),
+        make_column("max", ColKind.FloatKind, zeros_int(len(names)), maxs, zeros_str(len(names)), maxs_null),
+    ])
+}
+// ---------------------------------------------------------------- groupby aggregation
+fn check_agg_op(op: string, vcol: Column, val_name: string) -> void {
+    if op != "mean" && op != "sum" && op != "count" && op != "min" && op != "max" {
+        throw "dataframe.group_agg: unknown op \"${op}\" (expected mean, sum, count, min, max)"
+    }
+    if (op == "mean" || op == "sum") && vcol.kind == ColKind.StrKind {
+        throw "dataframe.group_agg: op \"${op}\" needs a numeric column, but \"${val_name}\" is string"
+    }
+}
+fn encode_key(c: Cell) -> string {
+    return match c {
+        Cell.IntCell(v) => "i:" + str(v),
+        Cell.FloatCell(v) => {
+            let w = if v == 0.0 { 0.0 } else { v }
+            "f:" + format_float(w)
+        },
+        Cell.StrCell(v) => "s:" + v,
+        Cell.NullCell => "n:",
+    }
+}
+/// Groups rows by `key_col` and aggregates `val_col` with `op`
+/// ("mean", "sum", "count", "min" or "max"). The result has two
+/// columns: the key column (kind preserved, groups in
+/// first-appearance order) and the value column (named after
+/// `val_col`, or `val_col_op` when grouping a column by itself).
+/// Rows with a null key are excluded; null values are ignored by
+/// mean/sum/min/max and not counted by count. A group with no
+/// non-null values yields a null result (count 0 for "count").
+/// Result kinds: mean -> float; sum/min/max keep the value kind
+/// (min/max also work on strings); count -> int. Mean/sum on a
+/// string column throw.
+fn group_agg(df: Frame, key_col: string, val_col: string, op: string) -> Frame {
+    let kcol = df.columns[find_index(df, "group_agg", key_col)]
+    let vcol = df.columns[find_index(df, "group_agg", val_col)]
+    check_agg_op(op, vcol, val_col)
+    let mut gindex: map<string, int> = {}
+    let mut gkeys: list<Cell> = []
+    let mut acc_f: list<float> = []
+    let mut acc_i: list<int> = []
+    let mut acc_s: list<string> = []
+    let mut gcount: list<int> = []
+    let mut ghas: list<bool> = []
+    for i in 0..nrows(df) {
+        let kc = cell_at(kcol, i)
+        if is_null(kc) {
+            continue
+        }
+        let enc = encode_key(kc)
+        let mut g = -1
+        if gindex.has(enc) {
+            g = gindex.get(enc).unwrap()
+        } else {
+            g = len(gkeys)
+            gindex[enc] = g
+            gkeys.push(kc)
+            acc_f.push(0.0)
+            acc_i.push(0)
+            acc_s.push("")
+            gcount.push(0)
+            ghas.push(false)
+        }
+        let vc = cell_at(vcol, i)
+        if is_null(vc) {
+            continue
+        }
+        gcount[g] = gcount[g] + 1
+        if op == "mean" {
+            acc_f[g] = acc_f[g] + as_float(vc)
+        } else if op == "sum" {
+            if vcol.kind == ColKind.IntKind {
+                acc_i[g] = acc_i[g] + as_int(vc)
+            } else {
+                acc_f[g] = acc_f[g] + as_float(vc)
+            }
+        } else if op == "min" || op == "max" {
+            if !ghas[g] {
+                if vcol.kind == ColKind.IntKind {
+                    acc_i[g] = as_int(vc)
+                } else if vcol.kind == ColKind.FloatKind {
+                    acc_f[g] = as_float(vc)
+                } else {
+                    acc_s[g] = as_string(vc)
+                }
+            } else if vcol.kind == ColKind.IntKind {
+                let v = as_int(vc)
+                if (op == "min" && v < acc_i[g]) || (op == "max" && v > acc_i[g]) {
+                    acc_i[g] = v
+                }
+            } else if vcol.kind == ColKind.FloatKind {
+                let v = as_float(vc)
+                if (op == "min" && v < acc_f[g]) || (op == "max" && v > acc_f[g]) {
+                    acc_f[g] = v
+                }
+            } else {
+                let v = as_string(vc)
+                if (op == "min" && v < acc_s[g]) || (op == "max" && v > acc_s[g]) {
+                    acc_s[g] = v
+                }
+            }
+        }
+        // count needs no accumulator beyond gcount
+        ghas[g] = true
+    }
+    let key_out = column_from_template(kcol, kcol.name, gkeys)
+    let val_name = if val_col == key_col {
+        val_col + "_" + op
+    } else {
+        val_col
+    }
+    let mut vcells: list<Cell> = []
+    for g in 0..len(gkeys) {
+        if op == "count" {
+            vcells.push(Cell.IntCell(gcount[g]))
+        } else if !ghas[g] {
+            vcells.push(Cell.NullCell)
+        } else if op == "mean" {
+            vcells.push(Cell.FloatCell(acc_f[g] / float(gcount[g])))
+        } else if op == "sum" {
+            if vcol.kind == ColKind.IntKind {
+                vcells.push(Cell.IntCell(acc_i[g]))
+            } else {
+                vcells.push(Cell.FloatCell(acc_f[g]))
+            }
+        } else if vcol.kind == ColKind.IntKind {
+            vcells.push(Cell.IntCell(acc_i[g]))
+        } else if vcol.kind == ColKind.FloatKind {
+            vcells.push(Cell.FloatCell(acc_f[g]))
+        } else {
+            vcells.push(Cell.StrCell(acc_s[g]))
+        }
+    }
+    let mut vtemplate = vcol
+    if op == "mean" {
+        vtemplate = float_column(val_name, [])
+    } else if op == "count" {
+        vtemplate = int_column(val_name, [])
+    }
+    let val_out = column_from_template(vtemplate, val_name, vcells)
+    return Frame(columns: [key_out, val_out])
+}
+// ---------------------------------------------------------------- joins
+fn join_frames(left: Frame, right: Frame, key: string, left_outer: bool, opname: string) -> Frame {
+    let li = find_index(left, opname, key)
+    let ri = find_index(right, opname, key)
+    let lkey = left.columns[li]
+    let rkey = right.columns[ri]
+    if lkey.kind != rkey.kind {
+        throw "dataframe.${opname}: key column \"${key}\" kind mismatch (left ${kind_name(lkey.kind)}, right ${kind_name(rkey.kind)})"
+    }
+    let mut left_idx: list<int> = []
+    let mut right_idx: list<int> = []
+    for i in 0..nrows(left) {
+        let kc = cell_at(lkey, i)
+        let mut matched = false
+        if !is_null(kc) {
+            for j in 0..nrows(right) {
+                let rc = cell_at(rkey, j)
+                if !is_null(rc) && rc == kc {
+                    matched = true
+                    left_idx.push(i)
+                    right_idx.push(j)
+                }
+            }
+        }
+        if !matched && left_outer {
+            left_idx.push(i)
+            right_idx.push(-1)
+        }
+    }
+    let mut out_cols: list<Column> = []
+    for lcol in left.columns {
+        let mut cells: list<Cell> = []
+        for i in left_idx {
+            cells.push(cell_at(lcol, i))
+        }
+        out_cols.push(column_from_template(lcol, lcol.name, cells))
+    }
+    let mut used_names: set<string> = set()
+    for c in out_cols {
+        used_names.add(c.name)
+    }
+    for (ci, rcol) in enumerate(right.columns) {
+        if ci == ri {
+            continue
+        }
+        let mut oname = rcol.name
+        if used_names.contains(oname) {
+            oname = rcol.name + "_r"
+            if used_names.contains(oname) || has_column(left, oname) {
+                throw "dataframe.${opname}: column \"${rcol.name}\" collides with an existing \"${oname}\" column"
+            }
+        }
+        used_names.add(oname)
+        let mut cells: list<Cell> = []
+        for j in right_idx {
+            if j < 0 {
+                cells.push(Cell.NullCell)
+            } else {
+                cells.push(cell_at(rcol, j))
+            }
+        }
+        out_cols.push(column_from_template(rcol, oname, cells))
+    }
+    return Frame(columns: out_cols)
+}
+/// Inner join on a shared key column (kinds must match). Only
+/// matching key pairs survive; null keys never match (nor do NaN
+/// float keys, since NaN != NaN); duplicate keys match
+/// cartesian-style (each left row paired with each matching right
+/// row, in right-row order). Right non-key columns colliding with
+/// left names are suffixed "_r". Output order: left rows in
+/// order, matches in right order; left columns first, then right
+/// columns (minus the right key). Matching is a nested scan --
+/// O(left_rows * right_rows) -- fine for modest in-memory frames.
+fn inner_join(left: Frame, right: Frame, key: string) -> Frame {
+    return join_frames(left, right, key, false, "inner_join")
+}
+/// Left join on a shared key column: like `inner_join`, plus one
+/// output row per unmatched left row with nulls in the right
+/// columns. See `inner_join` for matching and naming rules.
+fn left_join(left: Frame, right: Frame, key: string) -> Frame {
+    return join_frames(left, right, key, true, "left_join")
+}

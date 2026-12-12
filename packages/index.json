@@ -4,8 +4,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/agent"
+          "dir": "packages/agent",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -13,8 +13,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/cli"
+          "dir": "packages/cli",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -22,8 +22,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/csv"
+          "dir": "packages/csv",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -31,8 +31,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/eval"
+          "dir": "packages/eval",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -40,8 +40,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/fft"
+          "dir": "packages/fft",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -49,8 +49,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/linalg"
+          "dir": "packages/linalg",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -58,8 +58,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/llm"
+          "dir": "packages/llm",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -67,8 +67,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/log"
+          "dir": "packages/log",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -76,8 +76,17 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/mcp"
+          "dir": "packages/mcp",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "mltrain": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/mltrain",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -85,8 +94,17 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/ode"
+          "dir": "packages/ode",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "onnx": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/onnx",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -94,8 +112,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/optimize"
+          "dir": "packages/optimize",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -103,8 +121,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/router"
+          "dir": "packages/router",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -112,8 +130,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/sandbox"
+          "dir": "packages/sandbox",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -121,8 +139,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/schema"
+          "dir": "packages/schema",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -130,8 +148,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/science"
+          "dir": "packages/science",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -139,8 +157,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/tensor"
+          "dir": "packages/tensor",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -148,8 +166,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/testkit"
+          "dir": "packages/testkit",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     },
@@ -157,8 +175,8 @@
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
-          "vcs": "https://github.com/vantamaxx/vanta.git",
-          "dir": "packages/vector"
+          "dir": "packages/vector",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
     }

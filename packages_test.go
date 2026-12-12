@@ -23,7 +23,7 @@ import (
 // All of them pass on interp, VM and native; linalg also runs under --opt.
 // (packages/inference is documentation-only and intentionally unlisted;
 // packages/blas and packages/sqlite are not registered.)
-var officialPackages = []string{"agent", "cli", "csv", "eval", "fft", "linalg", "llm", "log", "mcp", "ode", "optimize", "router", "sandbox", "schema", "science", "tensor", "testkit", "vector"}
+var officialPackages = []string{"agent", "cli", "csv", "eval", "fft", "linalg", "llm", "log", "mcp", "mltrain", "ode", "onnx", "optimize", "router", "sandbox", "schema", "science", "tensor", "testkit", "vector"}
 
 var vantaTestSummary = regexp.MustCompile(`ok: (\d+) passed, (\d+) failed`)
 

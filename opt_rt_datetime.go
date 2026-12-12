@@ -157,8 +157,8 @@ static inline int64_t v_dt_day(VDateTime t) { return vdt_fields(t).day; }
 static inline int64_t v_dt_hour(VDateTime t) { return vdt_fields(t).hour; }
 static inline int64_t v_dt_minute(VDateTime t) { return vdt_fields(t).min; }
 static inline int64_t v_dt_second(VDateTime t) { return vdt_fields(t).sec; }
-static VDateTime v_dt_add_seconds(VDateTime t, double f) {
-    int64_t d = vdt_f2i(f * 1e9);
+static VDateTime v_dt_add_ns(VDateTime t, double dns) {
+    int64_t d = vdt_f2i(dns);
     int64_t dsec = d / 1000000000;
     int64_t nsec = t.nsec + d % 1000000000;
     if (nsec >= 1000000000) { dsec++; nsec -= 1000000000; }
@@ -166,6 +166,12 @@ static VDateTime v_dt_add_seconds(VDateTime t, double f) {
     t.sec += dsec;
     t.nsec = nsec;
     return t;
+}
+static VDateTime v_dt_add_seconds(VDateTime t, double f) { return v_dt_add_ns(t, f * 1e9); }
+static VDateTime v_dt_add_minutes(VDateTime t, double f) { return v_dt_add_ns(t, f * 6e10); }
+static VDateTime v_dt_add_hours(VDateTime t, double f) { return v_dt_add_ns(t, f * 3.6e12); }
+static inline double v_dt_diff_seconds(VDateTime a, VDateTime b) {
+    return (double)(a.sec - b.sec) + (double)(a.nsec - b.nsec) / 1e9;
 }
 static VDateTime v_dt_add_days(VDateTime t, int64_t n) {
     VDTFields f = vdt_fields(t);
@@ -387,6 +393,11 @@ static VStr v_dt_format(VDateTime t, VStr fmt) {
     vdt_format_to(&b, t, l.data, l.len);
     return vsb_str(&b);
 }
+static VStr v_dt_format_rfc3339(VDateTime t) {
+    VSb b = {0};
+    vdt_format_to(&b, t, "2006-01-02T15:04:05Z07:00", 25);
+    return vsb_str(&b);
+}
 static VStr v_dt_str(VDateTime t) {
     VSb b = {0};
     vdt_format_to(&b, t, "2006-01-02 15:04:05", 19);
@@ -429,10 +440,15 @@ static void vdt_quote(VSb* b, const char* s, int64_t n) {
 typedef struct { const char* p; int64_t n; } VDSl;
 static inline VDSl vdsl(const char* p, int64_t n) { VDSl s = {p, n}; return s; }
 static inline VDSl vdsl_from(VDSl s, int64_t i) { return vdsl(s.p + i, s.n - i); }
+// Error prefix for vdt_parse_fail: "datetime.parse: " normally, or
+// "datetime.parse_rfc3339: " while v_dt_parse_rfc3339 runs (parsing is
+// not re-entrant, so a plain global set/restore around the call works).
+static const char* vdt_parse_prefix = "datetime.parse: ";
 __attribute__((noinline, cold, noreturn))
 static void vdt_parse_fail(VStr layout, VStr value, VDSl lelem, VDSl velem, const char* msg, VDSl extra) {
     VSb b = {0};
-    vsb_cstr(&b, "datetime.parse: parsing time ");
+    vsb_cstr(&b, vdt_parse_prefix);
+    vsb_cstr(&b, "parsing time ");
     vdt_quote(&b, value.data, value.len);
     if (msg == NULL) {
         vsb_cstr(&b, " as ");
@@ -798,5 +814,12 @@ static VDateTime v_dt_parse(VStr str, VStr fmt) {
         return t;
     }
     return vdt_date(year, month, day, hour, min, sec, nsec, VDT_LOCAL, 0, empty);
+}
+static VDateTime v_dt_parse_rfc3339(VStr str) {
+    const char* prev = vdt_parse_prefix;
+    vdt_parse_prefix = "datetime.parse_rfc3339: ";
+    VDateTime t = v_dt_parse(str, v_str_lit("2006-01-02T15:04:05Z07:00", 25));
+    vdt_parse_prefix = prev;
+    return t;
 }
 `

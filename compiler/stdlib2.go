@@ -10,6 +10,9 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"io"
 	"math"
@@ -20,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Additional stdlib modules: crypto, url, proc (+ os path helpers).
@@ -44,6 +48,63 @@ func bytesOf(v Value) ([]byte, error) {
 	return nil, RtErr(Span{}, "expected string or bytes, got %s", typeNameOf(v))
 }
 
+// runeIndexOfByte converts a byte offset in s (as returned by
+// strings.Index / strings.LastIndex) to a rune index, matching Vanta's
+// rune-based string lengths and indexes.
+func runeIndexOfByte(s string, byteIdx int) int64 {
+	if byteIdx < 0 {
+		return -1
+	}
+	return int64(utf8.RuneCountInString(s[:byteIdx]))
+}
+
+// strFindRune, strRFindRune and strCountRune implement string.find /
+// rfind / count with Go's strings semantics (empty substring: find 0,
+// rfind runeLen, count runeLen+1), reporting rune indexes.
+func strFindRune(s, sub string) int64 {
+	return runeIndexOfByte(s, strings.Index(s, sub))
+}
+
+func strRFindRune(s, sub string) int64 {
+	return runeIndexOfByte(s, strings.LastIndex(s, sub))
+}
+
+func strCountRune(s, sub string) int64 {
+	if sub == "" {
+		return int64(utf8.RuneCountInString(s)) + 1
+	}
+	return int64(strings.Count(s, sub))
+}
+
+// pbkdf2SHA256 is PBKDF2 (RFC 2898) with HMAC-SHA256 as the PRF,
+// implemented directly on crypto/hmac (golang.org/x/crypto is not a
+// dependency of this module).
+func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
+	const hLen = 32 // SHA-256 output size
+	numBlocks := (keyLen + hLen - 1) / hLen
+	dk := make([]byte, 0, numBlocks*hLen)
+	for block := 1; block <= numBlocks; block++ {
+		mac := hmac.New(sha256.New, password)
+		mac.Write(salt)
+		var blk [4]byte
+		binary.BigEndian.PutUint32(blk[:], uint32(block))
+		mac.Write(blk[:])
+		u := mac.Sum(nil)
+		t := make([]byte, hLen)
+		copy(t, u)
+		for i := 1; i < iter; i++ {
+			mac = hmac.New(sha256.New, password)
+			mac.Write(u)
+			u = mac.Sum(nil)
+			for j := range t {
+				t[j] ^= u[j]
+			}
+		}
+		dk = append(dk, t...)
+	}
+	return dk[:keyLen]
+}
+
 func cryptoModule() map[string]Value {
 	members := map[string]Value{}
 	hash := func(name string, h func([]byte) []byte) Value {
@@ -61,6 +122,52 @@ func cryptoModule() map[string]Value {
 	members["sha256_hex"] = hash("sha256_hex", func(b []byte) []byte { s := sha256.Sum256(b); return s[:] })
 	members["sha1_hex"] = hash("sha1_hex", func(b []byte) []byte { s := sha1.Sum(b); return s[:] })
 	members["md5_hex"] = hash("md5_hex", func(b []byte) []byte { s := md5.Sum(b); return s[:] })
+	members["sha512_hex"] = hash("sha512_hex", func(b []byte) []byte { s := sha512.Sum512(b); return s[:] })
+	rawHash := func(name string, h func([]byte) []byte) Value {
+		return bi("crypto."+name, func(c *CallCtx, args []Value) (Value, error) {
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, err
+			}
+			b, err := bytesOf(args[0])
+			if err != nil {
+				return nil, err
+			}
+			out := h(b)
+			cp := make([]byte, len(out))
+			copy(cp, out)
+			return &VRawBuf{B: cp}, nil
+		})
+	}
+	members["sha256"] = rawHash("sha256", func(b []byte) []byte { s := sha256.Sum256(b); return s[:] })
+	members["sha512"] = rawHash("sha512", func(b []byte) []byte { s := sha512.Sum512(b); return s[:] })
+	members["pbkdf2"] = bi("crypto.pbkdf2", func(c *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("pbkdf2", args, 4); err != nil {
+			return nil, err
+		}
+		pw, err := bytesOf(args[0])
+		if err != nil {
+			return nil, err
+		}
+		salt, err := bytesOf(args[1])
+		if err != nil {
+			return nil, err
+		}
+		iter, err := needInt(args[2], "pbkdf2 iterations")
+		if err != nil {
+			return nil, err
+		}
+		keyLen, err := needInt(args[3], "pbkdf2 keylen")
+		if err != nil {
+			return nil, err
+		}
+		if iter <= 0 {
+			return nil, RtErr(Span{}, "pbkdf2: iterations must be positive")
+		}
+		if keyLen <= 0 {
+			return nil, RtErr(Span{}, "pbkdf2: keylen must be positive")
+		}
+		return &VRawBuf{B: pbkdf2SHA256(pw, salt, int(iter), int(keyLen))}, nil
+	})
 	members["hmac_sha256_hex"] = bi("crypto.hmac_sha256_hex", func(c *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("hmac_sha256_hex", args, 2); err != nil {
 			return nil, err
@@ -91,6 +198,67 @@ func cryptoModule() map[string]Value {
 		b := make([]byte, n)
 		if _, err := io.ReadFull(rand.Reader, b); err != nil {
 			return nil, RtErr(Span{}, "random_bytes: %v", err)
+		}
+		return &VRawBuf{B: b}, nil
+	})
+	return members
+}
+
+func encodingModule() map[string]Value {
+	members := map[string]Value{}
+	encode := func(name string, enc *base64.Encoding) Value {
+		return bi("encoding."+name, func(c *CallCtx, args []Value) (Value, error) {
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, err
+			}
+			b, err := bytesOf(args[0])
+			if err != nil {
+				return nil, err
+			}
+			return enc.EncodeToString(b), nil
+		})
+	}
+	decode := func(name string, enc *base64.Encoding) Value {
+		return bi("encoding."+name, func(c *CallCtx, args []Value) (Value, error) {
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, err
+			}
+			s, err := needString(args[0], name+" argument")
+			if err != nil {
+				return nil, err
+			}
+			b, err := enc.DecodeString(s)
+			if err != nil {
+				return nil, RtErr(Span{}, "encoding.%s: %v", name, err)
+			}
+			return &VRawBuf{B: b}, nil
+		})
+	}
+	members["base64_encode"] = encode("base64_encode", base64.StdEncoding)
+	members["base64_decode"] = decode("base64_decode", base64.StdEncoding)
+	members["base64_url_encode"] = encode("base64_url_encode", base64.URLEncoding)
+	members["base64_url_decode"] = decode("base64_url_decode", base64.URLEncoding)
+	members["hex_encode"] = bi("encoding.hex_encode", func(c *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("hex_encode", args, 1); err != nil {
+			return nil, err
+		}
+		b, err := bytesOf(args[0])
+		if err != nil {
+			return nil, err
+		}
+		return hex.EncodeToString(b), nil
+	})
+	members["hex_decode"] = bi("encoding.hex_decode", func(c *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("hex_decode", args, 1); err != nil {
+			return nil, err
+		}
+		s, err := needString(args[0], "hex_decode argument")
+		if err != nil {
+			return nil, err
+		}
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			return nil, RtErr(Span{}, "encoding.hex_decode: %v", err)
 		}
 		return &VRawBuf{B: b}, nil
 	})
@@ -342,6 +510,87 @@ func osPathMembers() map[string]Value {
 			return nil, RtErr(Span{}, "os.remove: %v", err)
 		}
 		return true, nil
+	})
+	members["stat"] = bi("os.stat", func(c *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("stat", args, 1); err != nil {
+			return nil, err
+		}
+		s, err := needString(args[0], "stat argument")
+		if err != nil {
+			return nil, err
+		}
+		if err := c.checkSandboxFSRead(s); err != nil {
+			return nil, err
+		}
+		st, err := os.Stat(s)
+		if err != nil {
+			return nil, RtErr(Span{}, "os.stat: %v", err)
+		}
+		d := newDict()
+		d.M["size"] = st.Size()
+		d.M["is_dir"] = st.IsDir()
+		d.M["is_file"] = st.Mode().IsRegular()
+		d.M["mtime"] = float64(st.ModTime().UnixNano()) / 1e9
+		return d, nil
+	})
+	members["rename"] = bi("os.rename", func(c *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("rename", args, 2); err != nil {
+			return nil, err
+		}
+		oldS, err := needString(args[0], "rename old path")
+		if err != nil {
+			return nil, err
+		}
+		newS, err := needString(args[1], "rename new path")
+		if err != nil {
+			return nil, err
+		}
+		if err := c.checkSandboxFSWritePath(oldS); err != nil {
+			return nil, err
+		}
+		if err := c.checkSandboxFSWritePath(newS); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(oldS, newS); err != nil {
+			return nil, RtErr(Span{}, "os.rename: %v", err)
+		}
+		return true, nil
+	})
+	members["walk"] = bi("os.walk", func(c *CallCtx, args []Value) (Value, error) {
+		if err := needArgs("walk", args, 1); err != nil {
+			return nil, err
+		}
+		s, err := needString(args[0], "walk argument")
+		if err != nil {
+			return nil, err
+		}
+		if err := c.checkSandboxFSRead(s); err != nil {
+			return nil, err
+		}
+		var paths []string
+		err = filepath.WalkDir(s, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, rerr := filepath.Rel(s, path)
+			if rerr != nil {
+				return rerr
+			}
+			if rel == "." {
+				return nil
+			}
+			paths = append(paths, filepath.ToSlash(rel))
+			return nil
+		})
+		if err != nil {
+			return nil, RtErr(Span{}, "os.walk: %v", err)
+		}
+		sort.Strings(paths)
+		out := &VList{}
+		for _, p := range paths {
+			out.Elems = append(out.Elems, p)
+		}
+		return out, nil
 	})
 	return members
 }

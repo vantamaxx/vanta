@@ -50,7 +50,7 @@ func (g *optCodegen) dataInit() *optDataState {
 	return g.data
 }
 
-var optDataModules = map[string]bool{"json": true, "strings": true, "datetime": true, "url": true, "crypto": true}
+var optDataModules = map[string]bool{"json": true, "strings": true, "datetime": true, "url": true, "crypto": true, "encoding": true}
 
 // optDataImport registers `import "json"` (etc.); false for other modules.
 func (g *optCodegen) optDataImport(alias, path string, span Span) bool {
@@ -105,6 +105,18 @@ func optTypeHasAny(t *VType) bool {
 
 // optDataTypeOf overrides the static type of json-producing expressions.
 func (g *optCodegen) optDataTypeOf(e Expr) *VType {
+	// os.stat produces a VJson map in --opt (like url.parse), even though
+	// os is not a data module; check before the g.data == nil bail-out.
+	if ce, ok := e.(*CallExpr); ok {
+		if fe, ok := ce.Fn.(*FieldExpr); ok && fe.Name == "stat" {
+			if ve, ok := fe.Obj.(*VarExpr); ok {
+				if v := g.lookupVar(ve.Name); v != nil && v.isMod == "os" {
+					g.dataInit()
+					return tJSON
+				}
+			}
+		}
+	}
 	if g.data == nil {
 		return nil
 	}
@@ -893,6 +905,48 @@ func (g *optCodegen) dataDatetimeMethod(fe *FieldExpr, ex *CallExpr, span Span) 
 			return c
 		}
 		return fmt.Sprintf("v_dt_add_days(%s, %s)", tmp, g.argInt(ex.Args[0], "add_days argument"))
+	case "add_minutes":
+		if c, bad := g.dataArity(ex, "add_minutes", 1, tmp); bad {
+			return c
+		}
+		return fmt.Sprintf("v_dt_add_minutes(%s, %s)", tmp, g.argNum(ex.Args[0], "add_minutes argument"))
+	case "add_hours":
+		if c, bad := g.dataArity(ex, "add_hours", 1, tmp); bad {
+			return c
+		}
+		return fmt.Sprintf("v_dt_add_hours(%s, %s)", tmp, g.argNum(ex.Args[0], "add_hours argument"))
+	case "sub_seconds":
+		if c, bad := g.dataArity(ex, "sub_seconds", 1, tmp); bad {
+			return c
+		}
+		return fmt.Sprintf("v_dt_add_seconds(%s, -(%s))", tmp, g.argNum(ex.Args[0], "sub_seconds argument"))
+	case "sub_minutes":
+		if c, bad := g.dataArity(ex, "sub_minutes", 1, tmp); bad {
+			return c
+		}
+		return fmt.Sprintf("v_dt_add_minutes(%s, -(%s))", tmp, g.argNum(ex.Args[0], "sub_minutes argument"))
+	case "sub_hours":
+		if c, bad := g.dataArity(ex, "sub_hours", 1, tmp); bad {
+			return c
+		}
+		return fmt.Sprintf("v_dt_add_hours(%s, -(%s))", tmp, g.argNum(ex.Args[0], "sub_hours argument"))
+	case "sub_days":
+		if c, bad := g.dataArity(ex, "sub_days", 1, tmp); bad {
+			return c
+		}
+		return fmt.Sprintf("v_dt_add_days(%s, -(%s))", tmp, g.argInt(ex.Args[0], "sub_days argument"))
+	case "diff_seconds":
+		if c, bad := g.dataArity(ex, "diff_seconds", 1, "0.0"); bad {
+			return c
+		}
+		if ot := g.typeOf(ex.Args[0]); ot.Kind != "datetime" {
+			g.dataEvalDiscard(g.genExpr(ex.Args[0]), ex.Args[0])
+			return g.dataRaise("diff_seconds argument must be a datetime, got "+optTypeName(ot), "0.0")
+		}
+		other := g.dataTmp("VDateTime", g.genExpr(ex.Args[0]))
+		return fmt.Sprintf("v_dt_diff_seconds(%s, %s)", tmp, other)
+	case "format_rfc3339":
+		return fmt.Sprintf("v_dt_format_rfc3339(%s)", tmp)
 	}
 	g.fail(span, "datetime has no method %q", fe.Name)
 	return ""
@@ -950,6 +1004,14 @@ func (g *optCodegen) dataModCall(mod, name string, ex *CallExpr, span Span) stri
 			sub := g.argStr(ex.Args[1], "", false)
 			fn := map[string]string{"contains": "v_str_contains", "starts_with": "v_str_starts_with", "ends_with": "v_str_ends_with"}[name]
 			return fmt.Sprintf("%s(%s, %s)", fn, s, sub)
+		case "find", "rfind", "count":
+			if c, bad := g.dataArity(ex, name, 2, "0LL"); bad {
+				return c
+			}
+			s := g.dataTmp("VStr", g.argStr(ex.Args[0], "", false))
+			sub := g.argStr(ex.Args[1], "", false)
+			fn := map[string]string{"find": "v_str_find", "rfind": "v_str_rfind", "count": "v_str_count"}[name]
+			return fmt.Sprintf("%s(%s, %s)", fn, s, sub)
 		case "replace":
 			if c, bad := g.dataArity(ex, "replace", 3, empty); bad {
 				return c
@@ -966,22 +1028,48 @@ func (g *optCodegen) dataModCall(mod, name string, ex *CallExpr, span Span) stri
 		}
 	case "crypto":
 		switch name {
-		case "sha256_hex", "sha1_hex", "md5_hex":
+		case "sha256_hex", "sha1_hex", "md5_hex", "sha512_hex":
 			if c, bad := g.dataArity(ex, name, 1, empty); bad {
 				return c
 			}
 			return fmt.Sprintf("v_crypto_%s(%s)", name, g.argBytes(ex.Args[0]))
+		case "sha256", "sha512":
+			if c, bad := g.dataArity(ex, name, 1, "v_raw_alloc(0)"); bad {
+				return c
+			}
+			return fmt.Sprintf("v_crypto_%s_raw(%s)", name, g.argBytes(ex.Args[0]))
 		case "hmac_sha256_hex":
 			if c, bad := g.dataArity(ex, name, 2, empty); bad {
 				return c
 			}
 			k := g.dataTmp("VBytes", g.argBytes(ex.Args[0]))
 			return fmt.Sprintf("v_crypto_hmac_sha256_hex(%s, %s)", k, g.argBytes(ex.Args[1]))
+		case "pbkdf2":
+			if c, bad := g.dataArity(ex, name, 4, "v_raw_alloc(0)"); bad {
+				return c
+			}
+			pw := g.dataTmp("VBytes", g.argBytes(ex.Args[0]))
+			salt := g.dataTmp("VBytes", g.argBytes(ex.Args[1]))
+			it := g.dataTmp("int64_t", g.argInt(ex.Args[2], "pbkdf2 iterations"))
+			return fmt.Sprintf("v_crypto_pbkdf2(%s, %s, %s, %s)", pw, salt, it, g.argInt(ex.Args[3], "pbkdf2 keylen"))
 		case "random_bytes":
 			if c, bad := g.dataArity(ex, name, 1, "v_raw_alloc(0)"); bad {
 				return c
 			}
 			return fmt.Sprintf("v_crypto_random_bytes(%s)", g.argInt(ex.Args[0], "random_bytes size"))
+		}
+	case "encoding":
+		switch name {
+		case "base64_encode", "base64_url_encode", "hex_encode":
+			if c, bad := g.dataArity(ex, name, 1, empty); bad {
+				return c
+			}
+			return fmt.Sprintf("v_enc_%s(%s)", name, g.argBytes(ex.Args[0]))
+		case "base64_decode", "base64_url_decode", "hex_decode":
+			if c, bad := g.dataArity(ex, name, 1, "v_raw_alloc(0)"); bad {
+				return c
+			}
+			return fmt.Sprintf("v_enc_%s(%s)", name, g.argStr(ex.Args[0], name+" argument", true))
 		}
 	case "url":
 		g.data.rt["json"] = true
@@ -1020,6 +1108,11 @@ func (g *optCodegen) dataModCall(mod, name string, ex *CallExpr, span Span) stri
 			}
 			s := g.dataTmp("VStr", g.argStr(ex.Args[0], "datetime.parse input", true))
 			return fmt.Sprintf("v_dt_parse(%s, %s)", s, g.argStr(ex.Args[1], "datetime.parse format", true))
+		case "parse_rfc3339":
+			if c, bad := g.dataArity(ex, "parse_rfc3339", 1, "(VDateTime){0}"); bad {
+				return c
+			}
+			return "v_dt_parse_rfc3339(" + g.argStr(ex.Args[0], "datetime.parse_rfc3339 input", true) + ")"
 		}
 	}
 	g.fail(span, "module %s has no member %q", mod, name)
@@ -1156,9 +1249,14 @@ func (g *optCodegen) optDataRuntime() string {
 		b.WriteString(optRTURL())
 		b.WriteString(optRTURLGlue)
 	}
-	if rt["crypto"] {
+	if rt["crypto"] || rt["encoding"] {
+		// The encoding runtime builds on VBytes / v_crypto_hex, so the
+		// crypto section is emitted for encoding-only programs too.
 		b.WriteString(optRTCrypto)
 		b.WriteString(optRTCryptoGlue)
+	}
+	if rt["encoding"] {
+		b.WriteString(optRTEncoding)
 	}
 	if rt["args"] {
 		b.WriteString(optRTArgs)
@@ -1217,6 +1315,41 @@ static VVec_str vj_str_list(VJson l) {
     VVec_str r = VVec_str_new();
     for (int64_t i = 0; i < l.u.a->len; i++) VVec_str_push(&r, v_json_to_str(l.u.a->data[i]));
     return r;
+}
+#include <sys/stat.h>
+#include <errno.h>
+// os.stat as a VJson map {size, is_dir, is_file, mtime}, matching the
+// interpreter's dict (mtime is Unix seconds as a float).
+static VJson v_os_stat_json(VStr p) {
+    char* tmp = (char*)malloc((size_t)p.len + 1);
+    if (!tmp) vrt_die("out of memory");
+    memcpy(tmp, p.data, (size_t)p.len); tmp[p.len] = 0;
+    struct stat st;
+    if (stat(tmp, &st) != 0) {
+        int e = errno;
+        char* buf = (char*)malloc((size_t)p.len + 160);
+        if (!buf) vrt_die("out of memory");
+        const char* rs = strerror(e);
+        char fb[128];
+        size_t rl = strlen(rs);
+        if (rl >= sizeof fb) rl = sizeof fb - 1;
+        memcpy(fb, rs, rl); fb[rl] = 0;
+        if (rl && fb[0] >= 'A' && fb[0] <= 'Z') fb[0] = (char)(fb[0] - 'A' + 'a');
+        snprintf(buf, (size_t)p.len + 160, "os.stat: stat %s: %s", tmp, fb);
+        vrt_rt_error(buf);
+    }
+#if defined(__APPLE__)
+    double mt = (double)st.st_mtimespec.tv_sec + (double)st.st_mtimespec.tv_nsec / 1e9;
+#else
+    double mt = (double)st.st_mtim.tv_sec + (double)st.st_mtim.tv_nsec / 1e9;
+#endif
+    VJObj* o = vj_obj_new(4);
+    vj_obj_put(o, v_str_lit("size", 4), vj_int((int64_t)st.st_size));
+    vj_obj_put(o, v_str_lit("is_dir", 6), vj_bool(S_ISDIR(st.st_mode) != 0));
+    vj_obj_put(o, v_str_lit("is_file", 7), vj_bool(S_ISREG(st.st_mode) != 0));
+    vj_obj_put(o, v_str_lit("mtime", 5), vj_float(mt));
+    free(tmp);
+    return vj_map(o);
 }
 `
 

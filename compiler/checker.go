@@ -613,6 +613,9 @@ func StdlibModuleType(name string) *VType {
 		m.Members["now"] = FnType(nil, dt)
 		m.Members["from_timestamp"] = FnType([]*VType{TAny}, dt)
 		m.Members["parse"] = FnType([]*VType{TString, TString}, dt)
+		m.Members["parse_rfc3339"] = FnType([]*VType{TString}, dt)
+		// diff_seconds is a method (a.diff_seconds(b)); a module-level
+		// twin would collide with it in docs/stdlib.json.
 	case "array":
 		arrOf := func(kind string) *VType { return &VType{Kind: "array", Name: kind} }
 		m.Members["i64"] = FnType([]*VType{ListOf(TAny)}, arrOf("i64"))
@@ -662,6 +665,9 @@ func StdlibModuleType(name string) *VType {
 		m.Members["contains"] = anyFn(TBool)
 		m.Members["starts_with"] = anyFn(TBool)
 		m.Members["ends_with"] = anyFn(TBool)
+		m.Members["find"] = anyFn(TInt)
+		m.Members["rfind"] = anyFn(TInt)
+		m.Members["count"] = anyFn(TInt)
 		m.Members["len"] = FnType([]*VType{TAny}, TInt)
 	case "json":
 		m.Members["parse"] = FnType([]*VType{TString}, TAny)
@@ -670,8 +676,19 @@ func StdlibModuleType(name string) *VType {
 		m.Members["sha256_hex"] = FnType([]*VType{TAny}, TString)
 		m.Members["sha1_hex"] = FnType([]*VType{TAny}, TString)
 		m.Members["md5_hex"] = FnType([]*VType{TAny}, TString)
+		m.Members["sha512_hex"] = FnType([]*VType{TAny}, TString)
+		m.Members["sha256"] = FnType([]*VType{TAny}, &VType{Kind: "rawbuf"})
+		m.Members["sha512"] = FnType([]*VType{TAny}, &VType{Kind: "rawbuf"})
 		m.Members["hmac_sha256_hex"] = FnType([]*VType{TAny, TAny}, TString)
+		m.Members["pbkdf2"] = FnType([]*VType{TAny, TAny, TInt, TInt}, &VType{Kind: "rawbuf"})
 		m.Members["random_bytes"] = FnType([]*VType{TInt}, &VType{Kind: "rawbuf"})
+	case "encoding":
+		m.Members["base64_encode"] = FnType([]*VType{TAny}, TString)
+		m.Members["base64_decode"] = FnType([]*VType{TString}, &VType{Kind: "rawbuf"})
+		m.Members["base64_url_encode"] = FnType([]*VType{TAny}, TString)
+		m.Members["base64_url_decode"] = FnType([]*VType{TString}, &VType{Kind: "rawbuf"})
+		m.Members["hex_encode"] = FnType([]*VType{TAny}, TString)
+		m.Members["hex_decode"] = FnType([]*VType{TString}, &VType{Kind: "rawbuf"})
 	case "url":
 		m.Members["parse"] = FnType([]*VType{TString}, MapOf(TString, TAny))
 		m.Members["encode_query"] = FnType([]*VType{MapOf(TString, TAny)}, TString)
@@ -713,6 +730,9 @@ func StdlibModuleType(name string) *VType {
 		m.Members["list_dir"] = FnType([]*VType{TString}, ListOf(TString))
 		m.Members["mkdir_all"] = FnType([]*VType{TString}, TBool)
 		m.Members["remove"] = FnType([]*VType{TString}, TBool)
+		m.Members["stat"] = FnType([]*VType{TString}, MapOf(TString, TAny))
+		m.Members["rename"] = FnType([]*VType{TString, TString}, TBool)
+		m.Members["walk"] = FnType([]*VType{TString}, ListOf(TString))
 		m.Members["args"] = ListOf(TString)
 		m.Members["cwd"] = FnType(nil, TString)
 		m.Members["exit"] = FnType([]*VType{TInt}, TVoid)
@@ -3365,6 +3385,12 @@ func (c *Checker) MethodTypeOn(rt *VType, name string) *VType {
 			return FnType([]*VType{TString}, TBool)
 		case "ends_with":
 			return FnType([]*VType{TString}, TBool)
+		case "find":
+			return FnType([]*VType{TString}, TInt)
+		case "rfind":
+			return FnType([]*VType{TString}, TInt)
+		case "count":
+			return FnType([]*VType{TString}, TInt)
 		case "replace":
 			return FnType([]*VType{TString, TString}, TString)
 		case "len":
@@ -3586,6 +3612,16 @@ func (c *Checker) MethodTypeOn(rt *VType, name string) *VType {
 			return FnType([]*VType{TAny}, rt)
 		case "add_days":
 			return FnType([]*VType{TInt}, rt)
+		case "add_minutes", "add_hours":
+			return FnType([]*VType{TAny}, rt)
+		case "sub_seconds", "sub_minutes", "sub_hours":
+			return FnType([]*VType{TAny}, rt)
+		case "sub_days":
+			return FnType([]*VType{TInt}, rt)
+		case "diff_seconds":
+			return FnType([]*VType{rt}, TFloat)
+		case "format_rfc3339":
+			return FnType(nil, TString)
 		}
 	case "option":
 		switch name {
@@ -3850,7 +3886,7 @@ func BuiltinMemberNames(kind string) []string {
 	case "chan":
 		return []string{"close"}
 	case "string":
-		return []string{"upper", "lower", "trim", "trim_left", "ltrim", "trim_right", "rtrim", "split", "join", "contains", "starts_with", "ends_with", "replace", "len", "chars", "repeat"}
+		return []string{"upper", "lower", "trim", "trim_left", "ltrim", "trim_right", "rtrim", "split", "join", "contains", "starts_with", "ends_with", "replace", "len", "chars", "repeat", "find", "rfind", "count"}
 	case "map":
 		return []string{"len", "keys", "values", "entries", "get", "has", "delete", "remove"}
 	case "option":
@@ -3884,7 +3920,7 @@ func BuiltinMemberNames(kind string) []string {
 	case "array":
 		return []string{"len", "get", "set", "push", "sum", "min", "max", "to_list", "split_at_mut"}
 	case "datetime":
-		return []string{"year", "month", "day", "hour", "minute", "second", "format", "timestamp", "weekday", "add_seconds", "add_days"}
+		return []string{"year", "month", "day", "hour", "minute", "second", "format", "timestamp", "weekday", "add_seconds", "add_minutes", "add_hours", "add_days", "sub_seconds", "sub_minutes", "sub_hours", "sub_days", "diff_seconds", "format_rfc3339"}
 	case "http-request":
 		return []string{"method", "path", "body", "headers"}
 	case "http-response":

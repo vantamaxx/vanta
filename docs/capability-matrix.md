@@ -35,9 +35,9 @@ for the checkable subset (see `agent_bundle_test.go`).
 | `net` (TCP listen/dial/accept/read/write) | ✅ | ✅ | ✅ | ✅ (POSIX sockets) | ❌ (`module "net" is not supported in --freestanding mode`) |
 | `http` client/server (plain HTTP) | ✅ | ✅ | ✅ | ✅ (serialized handlers; 64 MiB body cap) | ❌ (via `net` rejection) |
 | `https` client | ◐ (Go TLS; refused-path probed, successful handshake not probed offline) | ◐ (same) | ◐ (same) | ◐ (refused-path identical to Go backends; TLS via OpenSSL in C runtime — successful handshake **unverified**) | ❌ |
-| `crypto`, `url`, `datetime`, `strings`, `json` data modules | ✅ | ✅ | ✅ | ✅ | ❌ (clean module errors; probed for `json`) |
+| `crypto`, `url`, `datetime`, `strings`, `json`, `encoding` data modules | ✅ | ✅ | ✅ | ✅ | ❌ (clean module errors; probed for `json`/`encoding`) |
 | `proc` (`run`/`run_shell`) | ✅ | ✅ | ✅ | ✅ (`posix_spawn`) | ? (not probed; process spawning is not zero-libc) |
-| `os`/`io`/`time`/`random` | ✅ | ✅ | ✅ | ◐ (`random.choice`/`random.shuffle` ❌ in opt: `not yet supported in --opt (use --native)`; `rand`/`randint`/`seed` ✅) | ? |
+| `os`/`io`/`time`/`random` | ✅ | ✅ | ✅ | ◐ (`random.choice`/`random.shuffle` ❌ in opt: `not yet supported in --opt (use --native)`; `rand`/`randint`/`seed`, `os.stat`/`rename`/`walk` ✅) | ◐ (`os.stat`/`rename`/`walk` ❌ clean freestanding errors; rest ?) |
 | FFI: `extern fn` **with** Vanta body | ✅ | ✅ | ✅ (or `Ext_<name>` from `ffi.go`) | ✅ (body, unless `@cname`) | ? |
 | FFI: bodiless `extern fn` (calls C) | ❌ runtime (`needs a compiled backend`) | ❌ runtime (same) | ◐ builds; runtime ❌ without `Ext_<name>` in `ffi.go` | ✅ (verified `hypot` → libm) | ? |
 | `vanta bindgen` (header → `.vt`) | — (CLI tool, backend-independent; verified on a small C header) | — | — | — | — |
@@ -52,10 +52,15 @@ for the checkable subset (see `agent_bundle_test.go`).
   `pop`/`bool`; `random.choice`, `random.shuffle`. Default `vanta build`
   falls back opt→native for these (verified with `keys(m)`); explicit
   `--opt` fails. Methods (`m.keys()`, `xs.pop()`, …) work everywhere.
-- **`math.pow` checker bug:** the checker's `math` table declares `pow`
-  with one parameter, so checked runs reject `math.pow(x, y)` on **all**
-  backends (`expected 1 argument(s), got 2`); the runtime implements two
-  arguments (works under `run --no-check` on VM/interpreter). Use `**`.
+- **`math.pow`:** fixed — the checker now declares both parameters, so
+  `math.pow(x, y)` works on all backends (the `**` operator is equivalent).
+- **Stdlib completeness additions** (`os.stat`/`rename`/`walk`,
+  `crypto.sha512*`/`pbkdf2`, `string.find`/`rfind`/`count` and the
+  `strings` module forms, `datetime` add/sub minutes/hours, `diff_seconds`,
+  RFC 3339 parse/format, and the `encoding` module): ✅ on interp/VM/
+  native/opt, verified by `TestStdlib*` in `stdlib_completeness_test.go`;
+  see [stdlib-completeness.md](stdlib-completeness.md) for per-API notes
+  (incl. the few places where behavior is knowingly partial).
 - **`len(set)`:** works on `--native`/`--opt`, throws on interpreter/VM.
   Use `s.len()`.
 - **`simd.backend()`** returns `"go-runtime"` (interp/VM), `"native-go"`

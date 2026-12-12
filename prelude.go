@@ -15,6 +15,9 @@ import (
 	crand "crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -38,6 +41,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type VList struct {
@@ -2082,6 +2086,12 @@ func vCallMethod(recv any, name string, args ...any) any {
 			return strings.HasPrefix(r, vAsString(args[0]))
 		case "ends_with":
 			return strings.HasSuffix(r, vAsString(args[0]))
+		case "find":
+			return pStrFindRune(r, vAsString(args[0]))
+		case "rfind":
+			return pStrRFindRune(r, vAsString(args[0]))
+		case "count":
+			return pStrCountRune(r, vAsString(args[0]))
 		case "replace":
 			return strings.ReplaceAll(r, vAsString(args[0]), vAsString(args[1]))
 		case "len":
@@ -2450,6 +2460,26 @@ func vCallMethod(recv any, name string, args ...any) any {
 			return &VDatetime{T: r.T.Add(time.Duration(vAsFloat64(args[0]) * float64(time.Second)))}
 		case "add_days":
 			return &VDatetime{T: r.T.AddDate(0, 0, int(vAsInt64(args[0])))}
+		case "add_minutes":
+			return &VDatetime{T: r.T.Add(time.Duration(vAsFloat64(args[0]) * float64(time.Minute)))}
+		case "add_hours":
+			return &VDatetime{T: r.T.Add(time.Duration(vAsFloat64(args[0]) * float64(time.Hour)))}
+		case "sub_seconds":
+			return &VDatetime{T: r.T.Add(time.Duration(-vAsFloat64(args[0]) * float64(time.Second)))}
+		case "sub_minutes":
+			return &VDatetime{T: r.T.Add(time.Duration(-vAsFloat64(args[0]) * float64(time.Minute)))}
+		case "sub_hours":
+			return &VDatetime{T: r.T.Add(time.Duration(-vAsFloat64(args[0]) * float64(time.Hour)))}
+		case "sub_days":
+			return &VDatetime{T: r.T.AddDate(0, 0, int(-vAsInt64(args[0])))}
+		case "diff_seconds":
+			other, ok := args[0].(*VDatetime)
+			if !ok {
+				vThrowf("diff_seconds argument must be a datetime, got %s", vTypeName(args[0]))
+			}
+			return pDiffSeconds(r, other)
+		case "format_rfc3339":
+			return r.T.Format(time.RFC3339)
 		}
 	case *VBigInt:
 		switch name {
@@ -2759,6 +2789,36 @@ func pStringsJoin(l, sep any) any {
 }
 func pStringsContains(s, sub any) any {
 	return strings.Contains(vAsString(s), vAsString(sub))
+}
+
+// pStrFindRune / pStrRFindRune / pStrCountRune mirror the interpreter's
+// string.find / rfind / count: Go strings semantics, rune indexes.
+func pRuneIndexOfByte(s string, byteIdx int) int64 {
+	if byteIdx < 0 {
+		return -1
+	}
+	return int64(utf8.RuneCountInString(s[:byteIdx]))
+}
+func pStrFindRune(s, sub string) int64 {
+	return pRuneIndexOfByte(s, strings.Index(s, sub))
+}
+func pStrRFindRune(s, sub string) int64 {
+	return pRuneIndexOfByte(s, strings.LastIndex(s, sub))
+}
+func pStrCountRune(s, sub string) int64 {
+	if sub == "" {
+		return int64(utf8.RuneCountInString(s)) + 1
+	}
+	return int64(strings.Count(s, sub))
+}
+func pStringsFind(s, sub any) any {
+	return pStrFindRune(vAsString(s), vAsString(sub))
+}
+func pStringsRFind(s, sub any) any {
+	return pStrRFindRune(vAsString(s), vAsString(sub))
+}
+func pStringsCount(s, sub any) any {
+	return pStrCountRune(vAsString(s), vAsString(sub))
 }
 func pStringsStartsWith(s, p any) any {
 	return strings.HasPrefix(vAsString(s), vAsString(p))
@@ -3198,6 +3258,16 @@ func pDTParse(s, f any) any {
 		vThrowf("datetime.parse: %v", err)
 	}
 	return &VDatetime{T: tm}
+}
+func pDTParseRFC3339(s any) any {
+	tm, err := time.Parse(time.RFC3339, vAsString(s))
+	if err != nil {
+		vThrowf("datetime.parse_rfc3339: %v", err)
+	}
+	return &VDatetime{T: tm}
+}
+func pDiffSeconds(a, b *VDatetime) float64 {
+	return float64(a.T.Unix()-b.T.Unix()) + float64(a.T.Nanosecond()-b.T.Nanosecond())/1e9
 }
 
 type vFieldGetter interface {
@@ -3969,6 +4039,88 @@ func pCryptoHmacSha256Hex(k, m any) any {
 	mac.Write(pBytesOf(m))
 	return hex.EncodeToString(mac.Sum(nil))
 }
+func pCryptoSha512Hex(v any) any {
+	s := sha512.Sum512(pBytesOf(v))
+	return hex.EncodeToString(s[:])
+}
+func pCryptoSha256(v any) any {
+	s := sha256.Sum256(pBytesOf(v))
+	b := make([]byte, len(s))
+	copy(b, s[:])
+	return &VRawBuf{B: b}
+}
+func pCryptoSha512(v any) any {
+	s := sha512.Sum512(pBytesOf(v))
+	b := make([]byte, len(s))
+	copy(b, s[:])
+	return &VRawBuf{B: b}
+}
+func pPbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
+	const hLen = 32
+	numBlocks := (keyLen + hLen - 1) / hLen
+	dk := make([]byte, 0, numBlocks*hLen)
+	for block := 1; block <= numBlocks; block++ {
+		mac := hmac.New(sha256.New, password)
+		mac.Write(salt)
+		var blk [4]byte
+		binary.BigEndian.PutUint32(blk[:], uint32(block))
+		mac.Write(blk[:])
+		u := mac.Sum(nil)
+		t := make([]byte, hLen)
+		copy(t, u)
+		for i := 1; i < iter; i++ {
+			mac = hmac.New(sha256.New, password)
+			mac.Write(u)
+			u = mac.Sum(nil)
+			for j := range t {
+				t[j] ^= u[j]
+			}
+		}
+		dk = append(dk, t...)
+	}
+	return dk[:keyLen]
+}
+func pCryptoPbkdf2(pw, salt, iterV, keyLenV any) any {
+	iter := vAsInt64(iterV)
+	keyLen := vAsInt64(keyLenV)
+	if iter <= 0 {
+		vThrowf("pbkdf2: iterations must be positive")
+	}
+	if keyLen <= 0 {
+		vThrowf("pbkdf2: keylen must be positive")
+	}
+	return &VRawBuf{B: pPbkdf2SHA256(pBytesOf(pw), pBytesOf(salt), int(iter), int(keyLen))}
+}
+func pEncodingBase64Encode(v any) any {
+	return base64.StdEncoding.EncodeToString(pBytesOf(v))
+}
+func pEncodingBase64Decode(v any) any {
+	b, err := base64.StdEncoding.DecodeString(vAsString(v))
+	if err != nil {
+		vThrowf("encoding.base64_decode: %v", err)
+	}
+	return &VRawBuf{B: b}
+}
+func pEncodingBase64URLEncode(v any) any {
+	return base64.URLEncoding.EncodeToString(pBytesOf(v))
+}
+func pEncodingBase64URLDecode(v any) any {
+	b, err := base64.URLEncoding.DecodeString(vAsString(v))
+	if err != nil {
+		vThrowf("encoding.base64_url_decode: %v", err)
+	}
+	return &VRawBuf{B: b}
+}
+func pEncodingHexEncode(v any) any {
+	return hex.EncodeToString(pBytesOf(v))
+}
+func pEncodingHexDecode(v any) any {
+	b, err := hex.DecodeString(vAsString(v))
+	if err != nil {
+		vThrowf("encoding.hex_decode: %v", err)
+	}
+	return &VRawBuf{B: b}
+}
 func pRandomBytes(v any) any {
 	n := vAsInt64(v)
 	if n < 0 {
@@ -4118,6 +4270,52 @@ func pOSRemove(v any) any {
 		vThrowf("os.remove: %v", err)
 	}
 	return true
+}
+func pOSStat(v any) any {
+	st, err := os.Stat(vAsString(v))
+	if err != nil {
+		vThrowf("os.stat: %v", err)
+	}
+	d := vNewDict()
+	d.M["size"] = st.Size()
+	d.M["is_dir"] = st.IsDir()
+	d.M["is_file"] = st.Mode().IsRegular()
+	d.M["mtime"] = float64(st.ModTime().UnixNano()) / 1e9
+	return d
+}
+func pOSRename(o, n any) any {
+	pSandboxWriteCheck()
+	if err := os.Rename(vAsString(o), vAsString(n)); err != nil {
+		vThrowf("os.rename: %v", err)
+	}
+	return true
+}
+func pOSWalk(v any) any {
+	root := vAsString(v)
+	var paths []string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(root, path)
+		if rerr != nil {
+			return rerr
+		}
+		if rel == "." {
+			return nil
+		}
+		paths = append(paths, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		vThrowf("os.walk: %v", err)
+	}
+	sort.Strings(paths)
+	out := vNewList()
+	for _, p := range paths {
+		out.Elems = append(out.Elems, p)
+	}
+	return out
 }
 
 func pAssert(cond any, msg any) any {

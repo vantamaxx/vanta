@@ -70,6 +70,20 @@ func needNumFloat(v Value, what string) (float64, error) {
 	return 0, RtErr(Span{}, "%s must be a number, got %s", what, typeNameOf(v))
 }
 
+func needDatetime(v Value, what string) (*VDatetime, error) {
+	if dt, ok := v.(*VDatetime); ok {
+		return dt, nil
+	}
+	return nil, RtErr(Span{}, "%s must be a datetime, got %s", what, typeNameOf(v))
+}
+
+// diffSecondsFloat is (a - b) in seconds, decomposed as whole seconds
+// plus the nanosecond remainder so it agrees with the --opt C runtime
+// for every representable time (time.Time.Sub saturates near ±292 years).
+func diffSecondsFloat(a, b *VDatetime) float64 {
+	return float64(a.T.Unix()-b.T.Unix()) + float64(a.T.Nanosecond()-b.T.Nanosecond())/1e9
+}
+
 func builtinValues() map[string]Value {
 	m := map[string]Value{}
 
@@ -897,6 +911,7 @@ var StringMethods = map[string]bool{
 	"upper": true, "lower": true, "trim": true, "trim_left": true, "trim_right": true,
 	"ltrim": true, "rtrim": true, "split": true, "join": true, "contains": true,
 	"starts_with": true, "ends_with": true, "replace": true, "len": true, "chars": true, "repeat": true,
+	"find": true, "rfind": true, "count": true,
 }
 var MapMethods = map[string]bool{
 	"len": true, "keys": true, "values": true, "entries": true, "get": true, "has": true, "delete": true, "remove": true,
@@ -932,6 +947,8 @@ var arrayMethods = map[string]bool{
 var decimalMethods = map[string]bool{"to_int": true, "abs": true}
 var datetimeMethods = map[string]bool{
 	"format": true, "timestamp": true, "weekday": true, "add_seconds": true, "add_days": true,
+	"add_minutes": true, "add_hours": true, "sub_seconds": true, "sub_minutes": true,
+	"sub_hours": true, "sub_days": true, "diff_seconds": true, "format_rfc3339": true,
 }
 var listenerMethods = map[string]bool{"accept": true, "addr": true, "close": true}
 var connMethods = map[string]bool{"read": true, "read_line": true, "write": true, "close": true}
@@ -1205,6 +1222,33 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, err
 			}
 			return strings.HasSuffix(s, sub), true, nil
+		case "find":
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, true, err
+			}
+			sub, err := needString(args[0], "find argument")
+			if err != nil {
+				return nil, true, err
+			}
+			return strFindRune(s, sub), true, nil
+		case "rfind":
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, true, err
+			}
+			sub, err := needString(args[0], "rfind argument")
+			if err != nil {
+				return nil, true, err
+			}
+			return strRFindRune(s, sub), true, nil
+		case "count":
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, true, err
+			}
+			sub, err := needString(args[0], "count argument")
+			if err != nil {
+				return nil, true, err
+			}
+			return strCountRune(s, sub), true, nil
 		case "replace":
 			if err := needArgs(name, args, 2); err != nil {
 				return nil, true, err
@@ -1511,6 +1555,71 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, err
 			}
 			return &VDatetime{T: r.T.AddDate(0, 0, int(n))}, true, nil
+		case "add_minutes":
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, true, err
+			}
+			f, err := needNumFloat(args[0], "add_minutes argument")
+			if err != nil {
+				return nil, true, err
+			}
+			return &VDatetime{T: r.T.Add(time.Duration(f * float64(time.Minute)))}, true, nil
+		case "add_hours":
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, true, err
+			}
+			f, err := needNumFloat(args[0], "add_hours argument")
+			if err != nil {
+				return nil, true, err
+			}
+			return &VDatetime{T: r.T.Add(time.Duration(f * float64(time.Hour)))}, true, nil
+		case "sub_seconds":
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, true, err
+			}
+			f, err := needNumFloat(args[0], "sub_seconds argument")
+			if err != nil {
+				return nil, true, err
+			}
+			return &VDatetime{T: r.T.Add(time.Duration(-f * float64(time.Second)))}, true, nil
+		case "sub_minutes":
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, true, err
+			}
+			f, err := needNumFloat(args[0], "sub_minutes argument")
+			if err != nil {
+				return nil, true, err
+			}
+			return &VDatetime{T: r.T.Add(time.Duration(-f * float64(time.Minute)))}, true, nil
+		case "sub_hours":
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, true, err
+			}
+			f, err := needNumFloat(args[0], "sub_hours argument")
+			if err != nil {
+				return nil, true, err
+			}
+			return &VDatetime{T: r.T.Add(time.Duration(-f * float64(time.Hour)))}, true, nil
+		case "sub_days":
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, true, err
+			}
+			n, err := needInt(args[0], "sub_days argument")
+			if err != nil {
+				return nil, true, err
+			}
+			return &VDatetime{T: r.T.AddDate(0, 0, int(-n))}, true, nil
+		case "diff_seconds":
+			if err := needArgs(name, args, 1); err != nil {
+				return nil, true, err
+			}
+			other, err := needDatetime(args[0], "diff_seconds argument")
+			if err != nil {
+				return nil, true, err
+			}
+			return diffSecondsFloat(r, other), true, nil
+		case "format_rfc3339":
+			return r.T.Format(time.RFC3339), true, nil
 		}
 	case *VListener:
 		switch name {
@@ -2093,6 +2202,30 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			sub, _ := needString(args[1], "ends_with suffix")
 			return strings.HasSuffix(s, sub), nil
 		})
+		members["find"] = bi("strings.find", func(c *CallCtx, args []Value) (Value, error) {
+			if err := needArgs("find", args, 2); err != nil {
+				return nil, err
+			}
+			s, _ := needString(args[0], "find string")
+			sub, _ := needString(args[1], "find substring")
+			return strFindRune(s, sub), nil
+		})
+		members["rfind"] = bi("strings.rfind", func(c *CallCtx, args []Value) (Value, error) {
+			if err := needArgs("rfind", args, 2); err != nil {
+				return nil, err
+			}
+			s, _ := needString(args[0], "rfind string")
+			sub, _ := needString(args[1], "rfind substring")
+			return strRFindRune(s, sub), nil
+		})
+		members["count"] = bi("strings.count", func(c *CallCtx, args []Value) (Value, error) {
+			if err := needArgs("count", args, 2); err != nil {
+				return nil, err
+			}
+			s, _ := needString(args[0], "count string")
+			sub, _ := needString(args[1], "count substring")
+			return strCountRune(s, sub), nil
+		})
 		members["replace"] = bi("strings.replace", func(c *CallCtx, args []Value) (Value, error) {
 			if err := needArgs("replace", args, 3); err != nil {
 				return nil, err
@@ -2424,6 +2557,20 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			}
 			return &VDatetime{T: tm}, nil
 		})
+		members["parse_rfc3339"] = bi("datetime.parse_rfc3339", func(c *CallCtx, args []Value) (Value, error) {
+			if err := needArgs("parse_rfc3339", args, 1); err != nil {
+				return nil, err
+			}
+			str, err := needString(args[0], "datetime.parse_rfc3339 input")
+			if err != nil {
+				return nil, err
+			}
+			tm, err := time.Parse(time.RFC3339, str)
+			if err != nil {
+				return nil, RtErr(Span{}, "datetime.parse_rfc3339: %v", err)
+			}
+			return &VDatetime{T: tm}, nil
+		})
 	case "arena":
 		members["new"] = bi("arena.new", func(c *CallCtx, args []Value) (Value, error) {
 			if err := needArgs("new", args, 0); err != nil {
@@ -2433,6 +2580,10 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 		})
 	case "crypto":
 		for k, v := range cryptoModule() {
+			members[k] = v
+		}
+	case "encoding":
+		for k, v := range encodingModule() {
 			members[k] = v
 		}
 	case "url":

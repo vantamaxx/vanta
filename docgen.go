@@ -94,18 +94,16 @@ func backendsFor(qualified string) map[string]bool {
 	case "random.choice", "random.shuffle":
 		m["opt"] = false
 		m["freestanding"] = false
-	case "math.pow":
-		// Checker declares pow with 1 parameter: checked calls are
-		// rejected on every backend (runtime works under --no-check).
-		for _, b := range docgenBackends {
-			m[b] = false
-		}
+	case "os.stat", "os.rename", "os.walk":
+		// Filesystem syscalls in the C runtime; rejected freestanding.
+		m["freestanding"] = false
 	case "bigint", "decimal":
 		m["freestanding"] = false
 	}
 	if strings.HasPrefix(qualified, "json.") || strings.HasPrefix(qualified, "net.") ||
 		strings.HasPrefix(qualified, "http.") || strings.HasPrefix(qualified, "re.") ||
 		strings.HasPrefix(qualified, "crypto.") || strings.HasPrefix(qualified, "url.") ||
+		strings.HasPrefix(qualified, "encoding.") ||
 		strings.HasPrefix(qualified, "datetime.") || strings.HasPrefix(qualified, "strings.") {
 		m["freestanding"] = false
 	}
@@ -124,8 +122,6 @@ func notesFor(qualified, kind string) string {
 		return "Free form missing in --opt."
 	case "random.choice", "random.shuffle":
 		return "Unsupported in --opt (not yet supported in --opt (use --native)); plain vanta build falls back."
-	case "math.pow":
-		return "Checker declares 1 parameter and rejects checked calls on all backends; use the ** operator (2.0 ** 10.0)."
 	case "len":
 		return "Free len(set) throws on interp/VM but works on native/opt; use s.len() everywhere."
 	case "push":
@@ -158,9 +154,10 @@ func effectsFor(rec *stdlibRecord) []string {
 		eff = append(eff, "terminates-process")
 	case q == "input" || q == "io.readline":
 		eff = append(eff, "reads-stdin")
-	case q == "io.read_file" || q == "os.list_dir" || q == "os.exists" || q == "os.is_dir":
+	case q == "io.read_file" || q == "os.list_dir" || q == "os.exists" || q == "os.is_dir" ||
+		q == "os.stat" || q == "os.walk":
 		eff = append(eff, "reads-filesystem")
-	case q == "io.write_file" || q == "os.mkdir_all" || q == "os.remove":
+	case q == "io.write_file" || q == "os.mkdir_all" || q == "os.remove" || q == "os.rename":
 		eff = append(eff, "writes-filesystem")
 	case strings.HasPrefix(q, "net.") || strings.HasPrefix(q, "http."):
 		eff = append(eff, "network")

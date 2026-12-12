@@ -202,7 +202,7 @@
       "notes": "bigint and decimal are not supported in --freestanding mode."
     },
     {
-      "feature": "crypto, url, datetime, strings, json data modules",
+      "feature": "crypto, url, datetime, strings, json, encoding data modules",
       "support": {
         "freestanding": "unsupported",
         "interp": "supported",
@@ -257,13 +257,13 @@
     {
       "feature": "os/io/time/random",
       "support": {
-        "freestanding": "unverified",
+        "freestanding": "partial",
         "interp": "supported",
         "native": "supported",
         "opt": "partial",
         "vm": "supported"
       },
-      "notes": "Opt: random.choice/random.shuffle unsupported (use --native); rand/randint/seed supported."
+      "notes": "Opt: random.choice/random.shuffle unsupported (use --native); rand/randint/seed and os.stat/rename/walk supported. Freestanding: os.stat/rename/walk cleanly rejected; rest unverified."
     },
     {
       "feature": "par for (slot-write rule)",

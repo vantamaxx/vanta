@@ -634,6 +634,42 @@ static inline bool v_str_contains(VStr s, VStr sub) {
     return false;
 }
 
+// string.find / rfind / count: byte search (like Go's strings package)
+// reported as rune indexes, matching the interpreter's rune indexing.
+static inline int64_t v_str_runes_before(VStr s, int64_t byteIdx) {
+    int64_t n = 0;
+    for (int64_t i = 0; i < byteIdx; i++) {
+        if (((unsigned char)s.data[i] & 0xC0) != 0x80) n++;
+    }
+    return n;
+}
+static inline int64_t v_str_rune_len(VStr s) { return v_str_runes_before(s, s.len); }
+static inline int64_t v_str_find(VStr s, VStr sub) {
+    if (sub.len == 0) return 0;
+    if (sub.len > s.len) return -1;
+    for (int64_t i = 0; i <= s.len - sub.len; i++) {
+        if (memcmp(s.data + i, sub.data, (size_t)sub.len) == 0) return v_str_runes_before(s, i);
+    }
+    return -1;
+}
+static inline int64_t v_str_rfind(VStr s, VStr sub) {
+    if (sub.len == 0) return v_str_rune_len(s);
+    if (sub.len > s.len) return -1;
+    for (int64_t i = s.len - sub.len; i >= 0; i--) {
+        if (memcmp(s.data + i, sub.data, (size_t)sub.len) == 0) return v_str_runes_before(s, i);
+    }
+    return -1;
+}
+static inline int64_t v_str_count(VStr s, VStr sub) {
+    if (sub.len == 0) return v_str_rune_len(s) + 1;
+    if (sub.len > s.len) return 0;
+    int64_t n = 0;
+    for (int64_t i = 0; i <= s.len - sub.len; i++) {
+        if (memcmp(s.data + i, sub.data, (size_t)sub.len) == 0) { n++; i += sub.len - 1; }
+    }
+    return n;
+}
+
 static inline bool v_str_starts_with(VStr s, VStr sub) {
     return sub.len <= s.len && memcmp(s.data, sub.data, (size_t)sub.len) == 0;
 }
@@ -1003,6 +1039,10 @@ static inline VRawBuf v_raw_from_str(VStr s) {
     VRawBuf b = {(uint8_t*)malloc((size_t)(s.len > 0 ? s.len : 1)), s.len, NULL};
     if (s.len > 0) memcpy(b.data, s.data, (size_t)s.len);
     return b;
+}
+static inline VStr v_raw_to_str(VRawBuf b) {
+    v_check_raw_arena(b);
+    return v_str_lit((const char*)b.data, b.len);
 }
 static inline VRawBuf v_raw_slice(VRawBuf b, int64_t lo, int64_t hi, bool has_lo, bool has_hi) {
     v_check_raw_arena(b);
@@ -8870,6 +8910,12 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				return fmt.Sprintf("v_str_starts_with(%s, %s)", rc, g.genExpr(ex.Args[0]))
 			case "ends_with":
 				return fmt.Sprintf("v_str_ends_with(%s, %s)", rc, g.genExpr(ex.Args[0]))
+			case "find":
+				return fmt.Sprintf("v_str_find(%s, %s)", rc, g.genExpr(ex.Args[0]))
+			case "rfind":
+				return fmt.Sprintf("v_str_rfind(%s, %s)", rc, g.genExpr(ex.Args[0]))
+			case "count":
+				return fmt.Sprintf("v_str_count(%s, %s)", rc, g.genExpr(ex.Args[0]))
 			}
 		}
 		if rt.Kind == "arena" {
@@ -8931,6 +8977,8 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				if len(ex.Args) == 2 {
 					return fmt.Sprintf("v_raw_slice(%s, %s, %s, true, true)", rc, g.genExpr(ex.Args[0]), g.genExpr(ex.Args[1]))
 				}
+			case "to_string":
+				return fmt.Sprintf("v_raw_to_str(%s)", rc)
 			}
 		}
 		if rt.Kind == "generator" {
@@ -9801,6 +9849,27 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 				parts[i] = arg(i)
 			}
 			return fmt.Sprintf("vrt_os_join(%d, %s)", len(ex.Args), strings.Join(parts, ", "))
+		}
+		if name == "stat" {
+			if g.opts.Freestanding {
+				g.fail(span, "os.stat is not supported in --freestanding mode")
+			}
+			g.dataInit()
+			return fmt.Sprintf("v_os_stat_json(%s)", arg(0))
+		}
+		if name == "rename" {
+			if g.opts.Freestanding {
+				g.fail(span, "os.rename is not supported in --freestanding mode")
+			}
+			o := g.temp()
+			g.emit(fmt.Sprintf("    VStr %s = %s;", o, arg(0)))
+			return fmt.Sprintf("vrt_os_rename(%s, %s)", o, arg(1))
+		}
+		if name == "walk" {
+			if g.opts.Freestanding {
+				g.fail(span, "os.walk is not supported in --freestanding mode")
+			}
+			return fmt.Sprintf("vrt_os_walk(%s)", arg(0))
 		}
 	}
 	g.fail(span, "stdlib call %s.%s not yet supported in --opt (use --native)", mod, name)

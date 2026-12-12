@@ -823,6 +823,40 @@
       }
     },
     {
+      "name": "pbkdf2",
+      "qualified": "crypto.pbkdf2",
+      "kind": "module-function",
+      "module": "crypto",
+      "signature": "crypto.pbkdf2(any, any, int, int) -\u003e bytes",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "int"
+        },
+        {
+          "name": "arg4",
+          "type": "int"
+        }
+      ],
+      "return": "bytes",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
       "name": "random_bytes",
       "qualified": "crypto.random_bytes",
       "kind": "module-function",
@@ -869,6 +903,28 @@
       }
     },
     {
+      "name": "sha256",
+      "qualified": "crypto.sha256",
+      "kind": "module-function",
+      "module": "crypto",
+      "signature": "crypto.sha256(any) -\u003e bytes",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "bytes",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
       "name": "sha256_hex",
       "qualified": "crypto.sha256_hex",
       "kind": "module-function",
@@ -892,6 +948,50 @@
       }
     },
     {
+      "name": "sha512",
+      "qualified": "crypto.sha512",
+      "kind": "module-function",
+      "module": "crypto",
+      "signature": "crypto.sha512(any) -\u003e bytes",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "bytes",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sha512_hex",
+      "qualified": "crypto.sha512_hex",
+      "kind": "module-function",
+      "module": "crypto",
+      "signature": "crypto.sha512_hex(any) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
       "name": "add_days",
       "qualified": "datetime.add_days",
       "kind": "method",
@@ -901,6 +1001,50 @@
         {
           "name": "arg1",
           "type": "int"
+        }
+      ],
+      "return": "datetime",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "add_hours",
+      "qualified": "datetime.add_hours",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.add_hours(any) -\u003e datetime",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "datetime",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "add_minutes",
+      "qualified": "datetime.add_minutes",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.add_minutes(any) -\u003e datetime",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
         }
       ],
       "return": "datetime",
@@ -954,6 +1098,28 @@
       "notes": "field access (no callable signature in methodTypeOn)"
     },
     {
+      "name": "diff_seconds",
+      "qualified": "datetime.diff_seconds",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.diff_seconds(datetime) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "datetime"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
       "name": "format",
       "qualified": "datetime.format",
       "kind": "method",
@@ -968,6 +1134,23 @@
       "return": "string",
       "effects": [],
       "exampleRef": "datetime-module",
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "format_rfc3339",
+      "qualified": "datetime.format_rfc3339",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.format_rfc3339() -\u003e string",
+      "params": [],
+      "return": "string",
+      "effects": [],
       "backends": {
         "freestanding": false,
         "interp": true,
@@ -1100,6 +1283,28 @@
       }
     },
     {
+      "name": "parse_rfc3339",
+      "qualified": "datetime.parse_rfc3339",
+      "kind": "module-function",
+      "module": "datetime",
+      "signature": "datetime.parse_rfc3339(string) -\u003e datetime",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "datetime",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
       "name": "second",
       "qualified": "datetime.second",
       "kind": "field",
@@ -1116,6 +1321,94 @@
         "vm": true
       },
       "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
+      "name": "sub_days",
+      "qualified": "datetime.sub_days",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.sub_days(int) -\u003e datetime",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "return": "datetime",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sub_hours",
+      "qualified": "datetime.sub_hours",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.sub_hours(any) -\u003e datetime",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "datetime",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sub_minutes",
+      "qualified": "datetime.sub_minutes",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.sub_minutes(any) -\u003e datetime",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "datetime",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "sub_seconds",
+      "qualified": "datetime.sub_seconds",
+      "kind": "method",
+      "receiver": "datetime",
+      "signature": "datetime.sub_seconds(any) -\u003e datetime",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "datetime",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
     },
     {
       "name": "timestamp",
@@ -1243,6 +1536,138 @@
       "effects": [],
       "backends": {
         "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "base64_decode",
+      "qualified": "encoding.base64_decode",
+      "kind": "module-function",
+      "module": "encoding",
+      "signature": "encoding.base64_decode(string) -\u003e bytes",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bytes",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "base64_encode",
+      "qualified": "encoding.base64_encode",
+      "kind": "module-function",
+      "module": "encoding",
+      "signature": "encoding.base64_encode(any) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "base64_url_decode",
+      "qualified": "encoding.base64_url_decode",
+      "kind": "module-function",
+      "module": "encoding",
+      "signature": "encoding.base64_url_decode(string) -\u003e bytes",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bytes",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "base64_url_encode",
+      "qualified": "encoding.base64_url_encode",
+      "kind": "module-function",
+      "module": "encoding",
+      "signature": "encoding.base64_url_encode(any) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "hex_decode",
+      "qualified": "encoding.hex_decode",
+      "kind": "module-function",
+      "module": "encoding",
+      "signature": "encoding.hex_decode(string) -\u003e bytes",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "bytes",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "hex_encode",
+      "qualified": "encoding.hex_encode",
+      "kind": "module-function",
+      "module": "encoding",
+      "signature": "encoding.hex_encode(any) -\u003e string",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": false,
         "interp": true,
         "native": true,
         "opt": true,
@@ -3183,23 +3608,26 @@
       "qualified": "math.pow",
       "kind": "module-function",
       "module": "math",
-      "signature": "math.pow(any) -\u003e float",
+      "signature": "math.pow(any, any) -\u003e float",
       "params": [
         {
           "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
           "type": "any"
         }
       ],
       "return": "float",
       "effects": [],
       "backends": {
-        "freestanding": false,
-        "interp": false,
-        "native": false,
-        "opt": false,
-        "vm": false
-      },
-      "notes": "Checker declares 1 parameter and rejects checked calls on all backends; use the ** operator (2.0 ** 10.0)."
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
     },
     {
       "name": "round",
@@ -3872,6 +4300,82 @@
       ],
       "backends": {
         "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "rename",
+      "qualified": "os.rename",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.rename(string, string) -\u003e bool",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ],
+      "return": "bool",
+      "effects": [
+        "writes-filesystem"
+      ],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "stat",
+      "qualified": "os.stat",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.stat(string) -\u003e map\u003cstring, any\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "map\u003cstring, any\u003e",
+      "effects": [
+        "reads-filesystem"
+      ],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "walk",
+      "qualified": "os.walk",
+      "kind": "module-function",
+      "module": "os",
+      "signature": "os.walk(string) -\u003e list\u003cstring\u003e",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "list\u003cstring\u003e",
+      "effects": [
+        "reads-filesystem"
+      ],
+      "backends": {
+        "freestanding": false,
         "interp": true,
         "native": true,
         "opt": true,
@@ -6019,6 +6523,28 @@
       }
     },
     {
+      "name": "count",
+      "qualified": "string.count",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.count(string) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "int",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
       "name": "ends_with",
       "qualified": "string.ends_with",
       "kind": "method",
@@ -6031,6 +6557,28 @@
         }
       ],
       "return": "bool",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "find",
+      "qualified": "string.find",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.find(string) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "int",
       "effects": [],
       "backends": {
         "freestanding": true,
@@ -6152,6 +6700,28 @@
         }
       ],
       "return": "string",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "rfind",
+      "qualified": "string.rfind",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.rfind(string) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "return": "int",
       "effects": [],
       "backends": {
         "freestanding": true,
@@ -6325,6 +6895,38 @@
       }
     },
     {
+      "name": "count",
+      "qualified": "strings.count",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.count(any, any, any...) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "int",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
       "name": "ends_with",
       "qualified": "strings.ends_with",
       "kind": "module-function",
@@ -6346,6 +6948,38 @@
         }
       ],
       "return": "bool",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "find",
+      "qualified": "strings.find",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.find(any, any, any...) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "int",
       "variadic": true,
       "effects": [],
       "backends": {
@@ -6528,6 +7162,38 @@
         }
       ],
       "return": "string",
+      "variadic": true,
+      "effects": [],
+      "backends": {
+        "freestanding": false,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "rfind",
+      "qualified": "strings.rfind",
+      "kind": "module-function",
+      "module": "strings",
+      "signature": "strings.rfind(any, any, any...) -\u003e int",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        },
+        {
+          "name": "arg2",
+          "type": "any"
+        },
+        {
+          "name": "arg3",
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "return": "int",
       "variadic": true,
       "effects": [],
       "backends": {

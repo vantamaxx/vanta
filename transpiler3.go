@@ -824,8 +824,31 @@ func (t *transpiler) genStdlibCall(stdlib, name string, ex *CallExpr, span Span)
 		case "hmac_sha256_hex":
 			a, b := pair()
 			return "pCryptoHmacSha256Hex(" + a + ", " + b + ")"
+		case "sha512_hex":
+			return "pCryptoSha512Hex(" + raw(0) + ")"
+		case "sha256":
+			return "pCryptoSha256(" + raw(0) + ")"
+		case "sha512":
+			return "pCryptoSha512(" + raw(0) + ")"
+		case "pbkdf2":
+			return "pCryptoPbkdf2(" + raw(0) + ", " + raw(1) + ", " + raw(2) + ", " + raw(3) + ")"
 		case "random_bytes":
 			return "pRandomBytes(" + raw(0) + ")"
+		}
+	case "encoding":
+		switch name {
+		case "base64_encode":
+			return "pEncodingBase64Encode(" + raw(0) + ")"
+		case "base64_decode":
+			return "pEncodingBase64Decode(" + raw(0) + ")"
+		case "base64_url_encode":
+			return "pEncodingBase64URLEncode(" + raw(0) + ")"
+		case "base64_url_decode":
+			return "pEncodingBase64URLDecode(" + raw(0) + ")"
+		case "hex_encode":
+			return "pEncodingHexEncode(" + raw(0) + ")"
+		case "hex_decode":
+			return "pEncodingHexDecode(" + raw(0) + ")"
 		}
 	case "simd":
 		switch name {
@@ -972,6 +995,8 @@ func (t *transpiler) genStdlibCall(stdlib, name string, ex *CallExpr, span Span)
 		case "parse":
 			a, b := pair()
 			return "pDTParse(" + a + ", " + b + ")"
+		case "parse_rfc3339":
+			return "pDTParseRFC3339(" + raw(0) + ")"
 		}
 	case "math":
 		switch name {
@@ -1039,6 +1064,15 @@ func (t *transpiler) genStdlibCall(stdlib, name string, ex *CallExpr, span Span)
 		case "contains":
 			a, b := pair()
 			return "pStringsContains(" + a + ", " + b + ")"
+		case "find":
+			a, b := pair()
+			return "pStringsFind(" + a + ", " + b + ")"
+		case "rfind":
+			a, b := pair()
+			return "pStringsRFind(" + a + ", " + b + ")"
+		case "count":
+			a, b := pair()
+			return "pStringsCount(" + a + ", " + b + ")"
 		case "starts_with":
 			a, b := pair()
 			return "pStringsStartsWith(" + a + ", " + b + ")"
@@ -1084,6 +1118,13 @@ func (t *transpiler) genStdlibCall(stdlib, name string, ex *CallExpr, span Span)
 			return "pOSMkdirAll(" + raw(0) + ")"
 		case "remove":
 			return "pOSRemove(" + raw(0) + ")"
+		case "stat":
+			return "pOSStat(" + raw(0) + ")"
+		case "rename":
+			a, b := pair()
+			return "pOSRename(" + a + ", " + b + ")"
+		case "walk":
+			return "pOSWalk(" + raw(0) + ")"
 		case "getenv":
 			return "pOSGetenv(" + raw(0) + ")"
 		case "env":

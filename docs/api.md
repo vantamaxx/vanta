@@ -50,7 +50,10 @@ marked ⚠ without reading the note.
 - **string**: `upper()`, `lower()`, `trim()`, `trim_left()`/`ltrim()`,
   `trim_right()`/`rtrim()`, `split(sep)`, `contains(sub)`,
   `starts_with(p)`, `ends_with(p)`, `replace(old, new)`, `len()` (runes),
-  `chars()`, `repeat(n)`. ⚠ No string `slice`/`index`/`reverse` method —
+  `chars()`, `repeat(n)`, `find(sub) -> int` (rune index, `-1` if absent),
+  `rfind(sub) -> int` (last index), `count(sub) -> int` (non-overlapping;
+  `find("") == 0`, `rfind("") == len()` runes, `count("") == len() + 1`).
+  ⚠ No string `slice`/`index`/`reverse` method —
   use `s[a:b]` slices and `strings.reverse(s)`.
 - **map**: `len()`, `keys()` (sorted), `values()`, `entries()` ->
   `list<(k, v)>`, `get(k) -> V?`, `has(k) -> bool`, `delete(k)`/`remove(k)`.
@@ -68,7 +71,10 @@ marked ⚠ without reading the note.
   first), `replace(s, repl)`, `split(s)`.
 - **datetime**: `format(fmt) -> string` (strftime subset `%Y %m %d %H %M %S`),
   `timestamp() -> float` (seconds), `weekday() -> int` (0=Sunday, local time),
-  `add_seconds(n)`, `add_days(n)`.
+  `add_seconds(n)`, `add_minutes(n)`, `add_hours(n)` (n: number),
+  `add_days(n)` (n: int), `sub_seconds/sub_minutes/sub_hours(n)`,
+  `sub_days(n)`, `diff_seconds(other) -> float` (receiver − other, in
+  seconds), `format_rfc3339() -> string`.
 - **net listener**: `accept() -> conn`, `addr() -> string`, `close()`.
   **conn**: `read(n) -> string`, `read_line() -> string`, `write(s)`, `close()`.
   **http server**: `addr() -> string`, `close()`.
@@ -88,17 +94,17 @@ marked ⚠ without reading the note.
 
 ### math
 `sqrt(x) -> float`, `sin/cos/tan/exp/log/log10(x) -> float`,
-`floor/ceil/round(x) -> int` (checked), `abs(x)`, `atan2(y, x) -> float`,
-`max(...)`, `min(...)`, constants `pi`, `e`, `tau`.
-⚠ **`pow(x, y)`**: runtime takes 2 args, but the checker declares 1 and
-rejects checked calls on all backends (works under `--no-check` VM/interp).
-Use `x ** y` (`2.0 ** 10.0 == 1024.0`).
+`pow(x, y) -> float` (same as `x ** y`), `floor/ceil/round(x) -> int`
+(checked), `abs(x)`, `atan2(y, x) -> float`, `max(...)`, `min(...)`,
+constants `pi`, `e`, `tau`.
 
 ### strings
 `upper/lower/trim/trim_left/trim_right/reverse(s) -> string`,
 `repeat(s, n)`, `replace(s, old, new)`, `split(s, sep) -> list<string>`,
 `join(list, sep) -> string`, `contains(s, sub) -> bool`,
-`starts_with(s, p)`, `ends_with(s, p)`, `len(s) -> int` (runes).
+`starts_with(s, p)`, `ends_with(s, p)`, `len(s) -> int` (runes),
+`find(s, sub) -> int`, `rfind(s, sub) -> int`, `count(s, sub) -> int`
+(same semantics as the string methods).
 
 ### json
 `parse(s) -> any` (numbers integral in `|x|<2^53` become `int`),
@@ -109,7 +115,12 @@ Use `x ** y` (`2.0 ** 10.0 == 1024.0`).
 `cwd() -> string`, `args` (list), `exit(n)`,
 `join(...parts) -> string`, `dirname(p)`, `basename(p)`, `extname(p)`,
 `exists(p) -> bool`, `is_dir(p) -> bool`, `list_dir(p) -> list<string>` (sorted),
-`mkdir_all(p) -> bool`, `remove(p) -> bool` (recursive).
+`mkdir_all(p) -> bool`, `remove(p) -> bool` (recursive),
+`stat(p) -> map` with `size` (int bytes), `is_dir`, `is_file` (bools),
+`mtime` (float Unix seconds; missing path throws),
+`rename(old, new) -> bool` (throws on failure),
+`walk(dir) -> list<string>` (recursive paths relative to `dir`, files and
+directories, sorted; symlinks not followed; missing dir throws).
 
 ### io
 `readline() -> string`, `read_file(path) -> string`,
@@ -132,7 +143,9 @@ Use `x ** y` (`2.0 ** 10.0 == 1024.0`).
 
 ### datetime
 `now() -> datetime`, `from_timestamp(seconds: float) -> datetime`,
-`parse(s, fmt) -> datetime` (strftime fmt as for `format`). All local time.
+`parse(s, fmt) -> datetime` (strftime fmt as for `format`),
+`parse_rfc3339(s) -> datetime` (e.g. `"2024-01-02T03:04:05Z"` or with a
+`+02:00` offset; the zone from the string is kept). Others are local time.
 
 ### array · raw · arena
 `array.i64(list)`, `array.f64(list)`, `array.u8(list) -> array<T>`,
@@ -141,9 +154,20 @@ Use `x ** y` (`2.0 ** 10.0 == 1024.0`).
 `raw.ptr(buf, off) -> rawptr`. `arena.new() -> arena` with `.alloc(v)`, `.free()`.
 
 ### crypto · url · proc
-`crypto.sha256_hex/sha1_hex/md5_hex(x) -> string` (x: string/rawbuf/u8-array),
+`crypto.sha256_hex/sha1_hex/md5_hex/sha512_hex(x) -> string` (x: string/rawbuf/u8-array),
+`crypto.sha256(x) -> rawbuf`, `crypto.sha512(x) -> rawbuf` (raw digests),
 `crypto.hmac_sha256_hex(key, msg) -> string`,
+`crypto.pbkdf2(password, salt, iterations, keylen) -> rawbuf`
+(PBKDF2-HMAC-SHA256, RFC 2898; iterations/keylen must be positive),
 `crypto.random_bytes(n) -> rawbuf`.
+
+### encoding
+`base64_encode(x) -> string`, `base64_decode(s) -> rawbuf` (standard
+alphabet, padded; invalid input throws with the byte offset),
+`base64_url_encode(x) -> string`, `base64_url_decode(s) -> rawbuf`
+(URL-safe alphabet, padded), `hex_encode(x) -> string` (lowercase),
+`hex_decode(s) -> rawbuf`. Encoders accept string/rawbuf/u8-array;
+decoders return raw bytes (use `.to_string()` for text).
 `url.parse(s) -> map` with keys `scheme, hostname, host, port (int, 0 if none),
 path, query (map), fragment`; `url.encode_query(map) -> string`,
 `url.decode_query(s) -> map<string,string>` (first value per key).

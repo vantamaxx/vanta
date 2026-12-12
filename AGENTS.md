@@ -115,9 +115,8 @@ channel deadlock · `exit(n)`/`os.exit(n)` in a program propagates `n`.
 2. **Free-function gaps in `--opt`**: `keys(m)`, `values(m)`, `split(s, sep)`,
    `pop(xs)`, `bool(x)` fail under `--opt` with `undefined variable`.
    Use methods instead: `m.keys()`, `s.split(sep)`, `xs.pop()`.
-3. **`math.pow(x, y)` is broken by the checker** (declared with 1 parameter):
-   every checked backend rejects it, but the VM/interpreter runtime accepts
-   two arguments under `--no-check`. Use the `**` operator (`2.0 ** 10.0`).
+3. **`math.pow(x, y)` works on all backends** (checker fixed); the `**`
+   operator (`2.0 ** 10.0`) is equivalent.
 4. **`len(set)`** throws on interpreter/VM but works on `--native`/`--opt`;
    use `s.len()` everywhere.
 5. **`random.choice`/`random.shuffle` are unsupported in `--opt`**

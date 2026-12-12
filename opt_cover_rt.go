@@ -688,6 +688,8 @@ func (g *optCodegen) covCallPosWrap(code string, span Span) string {
 const optCovOSRuntimeC = `
 #include <sys/stat.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <errno.h>
 static VStr vrt_os_slice(VStr s, int64_t a, int64_t b) {
     VStr r; r.data = s.data + a; r.len = b - a; return r;
 }
@@ -726,6 +728,40 @@ static bool vrt_os_exists(VStr p) {
     free(tmp);
     return ok != 0;
 }
+// Lowercases strerror's first letter (Go syscall error strings are
+// lowercase) into buf: "<op> <path>: no such file or directory".
+static void vrt_os_err(char* buf, size_t bufsz, const char* op, const char* path, int e) {
+    const char* rs = strerror(e);
+    char fb[128];
+    size_t rl = strlen(rs);
+    if (rl >= sizeof fb) rl = sizeof fb - 1;
+    memcpy(fb, rs, rl); fb[rl] = 0;
+    if (rl && fb[0] >= 'A' && fb[0] <= 'Z') fb[0] = (char)(fb[0] - 'A' + 'a');
+    snprintf(buf, bufsz, "%s %s: %s", op, path, fb);
+}
+static bool vrt_os_rename(VStr o, VStr n) {
+    char* ot = (char*)malloc((size_t)o.len + 1);
+    char* nt = (char*)malloc((size_t)n.len + 1);
+    if (!ot || !nt) vrt_die("out of memory");
+    memcpy(ot, o.data, (size_t)o.len); ot[o.len] = 0;
+    memcpy(nt, n.data, (size_t)n.len); nt[n.len] = 0;
+    if (rename(ot, nt) != 0) {
+        int e = errno;
+        char* buf = (char*)malloc((size_t)o.len + (size_t)n.len + 160);
+        if (!buf) vrt_die("out of memory");
+        const char* rs = strerror(e);
+        char fb[128];
+        size_t rl = strlen(rs);
+        if (rl >= sizeof fb) rl = sizeof fb - 1;
+        memcpy(fb, rs, rl); fb[rl] = 0;
+        if (rl && fb[0] >= 'A' && fb[0] <= 'Z') fb[0] = (char)(fb[0] - 'A' + 'a');
+        snprintf(buf, (size_t)o.len + (size_t)n.len + 160, "os.rename: rename %s %s: %s", ot, nt, fb);
+        vrt_rt_error(buf);
+    }
+    free(ot);
+    free(nt);
+    return true;
+}
 static bool vrt_os_is_dir(VStr p) {
     char* tmp = (char*)malloc((size_t)p.len + 1);
     if (!tmp) vrt_die("out of memory");
@@ -739,5 +775,79 @@ static VStr vrt_os_cwd(void) {
     char buf[4096];
     if (!getcwd(buf, sizeof(buf))) vrt_die("cannot get cwd");
     return v_str_lit(buf, (int64_t)strlen(buf));
+}
+static int vrt_os_walk_cmp(const void* a, const void* b) {
+    const VStr* x = (const VStr*)a;
+    const VStr* y = (const VStr*)b;
+    int64_t m = x->len < y->len ? x->len : y->len;
+    int r = m > 0 ? memcmp(x->data, y->data, (size_t)m) : 0;
+    if (r != 0) return r;
+    return (x->len > y->len) - (x->len < y->len);
+}
+static void vrt_os_walk_into(const char* fsdir, VStr rel, VVec_str* out) {
+    DIR* d = opendir(fsdir);
+    if (!d) {
+        int e = errno;
+        char* buf = (char*)malloc(strlen(fsdir) + 160);
+        if (!buf) vrt_die("out of memory");
+        vrt_os_err(buf, strlen(fsdir) + 160, "os.walk: open", fsdir, e);
+        vrt_rt_error(buf);
+    }
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        const char* name = e->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        int64_t nlen = (int64_t)strlen(name);
+        VStr childrel;
+        {
+            int64_t tot = rel.len > 0 ? rel.len + 1 + nlen : nlen;
+            char* p = (char*)v_arena_alloc_raw(&v_str_arena, (size_t)tot + 1);
+            int64_t oi = 0;
+            if (rel.len > 0) { memcpy(p, rel.data, (size_t)rel.len); oi = rel.len; p[oi++] = '/'; }
+            memcpy(p + oi, name, (size_t)nlen);
+            p[tot] = '\0';
+            childrel = v_str_lit(p, tot);
+        }
+        VVec_str_push(out, childrel);
+        {
+            size_t fl = strlen(fsdir) + 1 + strlen(name) + 1;
+            char* full = (char*)malloc(fl);
+            if (!full) vrt_die("out of memory");
+            snprintf(full, fl, "%s/%s", fsdir, name);
+            struct stat st;
+            if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+                vrt_os_walk_into(full, childrel, out);
+            }
+            free(full);
+        }
+    }
+    closedir(d);
+}
+// Recursive relative paths under root (sorted). Like filepath.WalkDir:
+// the root itself is not listed, symlinks are not followed, and a
+// non-directory root yields an empty list. A missing root errors like
+// Go's WalkDir ("lstat <path>: ...").
+static VVec_str vrt_os_walk(VStr root) {
+    char* tmp = (char*)malloc((size_t)root.len + 1);
+    if (!tmp) vrt_die("out of memory");
+    memcpy(tmp, root.data, (size_t)root.len); tmp[root.len] = 0;
+    struct stat st;
+    if (lstat(tmp, &st) != 0) {
+        int e = errno;
+        char* buf = (char*)malloc((size_t)root.len + 160);
+        if (!buf) vrt_die("out of memory");
+        vrt_os_err(buf, (size_t)root.len + 160, "os.walk: lstat", tmp, e);
+        vrt_rt_error(buf);
+    }
+    VVec_str out = VVec_str_new();
+    if (S_ISDIR(st.st_mode)) {
+        VStr empty = v_str_lit("", 0);
+        // Trailing slashes on the root only affect fs joins, handled by
+        // the "%s/%s" join (a double slash is harmless to the OS).
+        vrt_os_walk_into(tmp, empty, &out);
+    }
+    if (out.len > 1) qsort(out.data, (size_t)out.len, sizeof(VStr), vrt_os_walk_cmp);
+    free(tmp);
+    return out;
 }
 `

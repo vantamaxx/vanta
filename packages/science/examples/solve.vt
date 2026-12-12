@@ -1,0 +1,20 @@
+// Least-squares line fit and a symmetric eigenproblem.
+// Run: vanta run examples/solve.vt   (from packages/science, or after `vanta get science`)
+import "science"
+let xs = [0.0, 1.0, 2.0, 3.0, 4.0]
+let ys = [1.1, 2.9, 5.2, 7.1, 8.8]
+let mut rows: list<list<float>> = []
+for x in xs {
+    rows.push([x, 1.0])
+}
+let a = science.from_rows(rows)
+match science.lstsq(a, science.vec(ys)) {
+    Ok(coef) => {
+        print("slope     = ${coef[0]}")
+        print("intercept = ${coef[1]}")
+    },
+    Err(e) => print("fit failed: ${e}"),
+}
+let m = science.from_rows([[2.0, 1.0], [1.0, 2.0]])
+let eig = science.eig_sym(m)
+print("eigenvalues = ${eig.values[0]}, ${eig.values[1]}")

@@ -1,0 +1,353 @@
+// optimize: gradient descent (batch), Adam, Nelder–Mead simplex and
+// golden-section search.
+//
+//   import "optimize"
+//   import "array"
+//
+//   fn sphere(x: array<f64>) -> float { return x[0] * x[0] + x[1] * x[1] }
+//   fn sphere_grad(x: array<f64>) -> array<f64> {
+//       return array.f64([2.0 * x[0], 2.0 * x[1]])
+//   }
+//   let r = optimize.adam(sphere, sphere_grad, array.f64([3.0, 4.0]), 0.05, 1000, 0.0)
+//   print(r.x[0], r.x[1])                     // ~0, ~0
+//
+// Objectives are callbacks `fn(array<f64>) -> float` and gradients
+// `fn(array<f64>) -> array<f64>` (length-checked on every call).
+// There is no minibatching, line search or constraints: gradient
+// descent needs a learning rate you have reasoned about, Adam uses
+// the standard beta1=0.9, beta2=0.999, eps=1e-8, Nelder–Mead is
+// unconstrained, and golden-section assumes a unimodal bracket.
+// Pure Vanta over `array<f64>`/`math`: runs on every backend.
+import "array"
+import "math"
+/// Optimisation outcome: best point found, its value, iterations run,
+/// and whether the stopping tolerance was met.
+struct OptResult {
+    x: array<f64>,
+    fx: float,
+    iters: int,
+    converged: bool,
+}
+/// One-dimensional minimisation outcome from `golden_section`.
+struct Min1D {
+    x: float,
+    fx: float,
+    iters: int,
+}
+fn fabs(x: float) -> float {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+fn check_point(op: string, x: array<f64>, f: fn(array<f64>) -> float, g: fn(array<f64>) -> array<f64>) -> void {
+    if len(x) == 0 {
+        throw "optimize.${op}: empty point"
+    }
+    let gv = g(x)
+    if len(gv) != len(x) {
+        throw "optimize.${op}: gradient returned length ${len(gv)}, expected ${len(x)}"
+    }
+    let _ = f
+}
+fn sup_diff(a: array<f64>, b: array<f64>) -> float {
+    let mut best = 0.0
+    for i in 0..len(a) {
+        let d = fabs(a[i] - b[i])
+        if d > best {
+            best = d
+        }
+    }
+    return best
+}
+/// Batch gradient descent with fixed learning rate `lr`:
+/// x <- x - lr * grad(x), for at most `max_iter` steps, stopping when
+/// the largest coordinate change is <= `tol`. Divergence is possible
+/// for too-large `lr` (or non-smooth objectives) — check `fx`.
+fn gradient_descent(f: fn(array<f64>) -> float, grad: fn(array<f64>) -> array<f64>, x0: array<f64>, lr: float, max_iter: int, tol: float) -> OptResult
+    requires lr > 0.0
+    requires max_iter >= 0
+    requires tol >= 0.0
+{
+    check_point("gradient_descent", x0, f, grad)
+    let mut x = copy(x0)
+    let mut iters = 0
+    let mut converged = false
+    while iters < max_iter {
+        let g = grad(x)
+        let mut step = array.f64([])
+        for i in 0..len(x) {
+            step.push(x[i] - lr * g[i])
+        }
+        let d = sup_diff(step, x)
+        x = step
+        iters += 1
+        if d <= tol {
+            converged = true
+            break
+        }
+    }
+    return OptResult(x: x, fx: f(x), iters: iters, converged: converged)
+}
+/// Adam (Kingma & Ba) with beta1=0.9, beta2=0.999, eps=1e-8 and fixed
+/// learning rate `lr`, for at most `max_iter` steps, stopping when the
+/// largest coordinate change is <= `tol` (tol=0 runs all iterations).
+/// Near a minimum Adam keeps jittering at scale ~lr, so judge success
+/// by `fx`/position, not only by `converged`.
+fn adam(f: fn(array<f64>) -> float, grad: fn(array<f64>) -> array<f64>, x0: array<f64>, lr: float, max_iter: int, tol: float) -> OptResult
+    requires lr > 0.0
+    requires max_iter >= 0
+    requires tol >= 0.0
+{
+    check_point("adam", x0, f, grad)
+    let n = len(x0)
+    let mut x = copy(x0)
+    let mut m = array.f64([])
+    let mut v = array.f64([])
+    for _ in 0..n {
+        m.push(0.0)
+        v.push(0.0)
+    }
+    let beta1 = 0.9
+    let beta2 = 0.999
+    let eps = 1e-08
+    let mut b1t = 1.0
+    let mut b2t = 1.0
+    let mut iters = 0
+    let mut converged = false
+    while iters < max_iter {
+        let g = grad(x)
+        b1t *= beta1
+        b2t *= beta2
+        let mut step = array.f64([])
+        for i in 0..n {
+            m[i] = beta1 * m[i] + (1.0 - beta1) * g[i]
+            v[i] = beta2 * v[i] + (1.0 - beta2) * g[i] * g[i]
+            let mhat = m[i] / (1.0 - b1t)
+            let vhat = v[i] / (1.0 - b2t)
+            step.push(x[i] - lr * mhat / (math.sqrt(vhat) + eps))
+        }
+        let d = sup_diff(step, x)
+        x = step
+        iters += 1
+        if d <= tol {
+            converged = true
+            break
+        }
+    }
+    return OptResult(x: x, fx: f(x), iters: iters, converged: converged)
+}
+/// Central-difference gradient of f at x with per-coordinate offset h:
+/// (f(x + h e_i) - f(x - h e_i)) / (2h). Throws unless h > 0.
+fn numerical_grad(f: fn(array<f64>) -> float, x: array<f64>, h: float) -> array<f64>
+    requires h > 0.0
+{
+    if len(x) == 0 {
+        throw "optimize.numerical_grad: empty point"
+    }
+    let mut out = array.f64([])
+    for i in 0..len(x) {
+        let mut xp = copy(x)
+        xp[i] = xp[i] + h
+        let mut xm = copy(x)
+        xm[i] = xm[i] - h
+        out.push((f(xp) - f(xm)) / (2.0 * h))
+    }
+    return out
+}
+fn order_by(vals: list<float>) -> list<int> {
+    let n = len(vals)
+    let mut idx: list<int> = []
+    for i in 0..n {
+        idx.push(i)
+    }
+    for i in 0..n {
+        let mut best = i
+        for j in i + 1..n {
+            if vals[idx[j]] < vals[idx[best]] {
+                best = j
+            }
+        }
+        if best != i {
+            let t = idx[i]
+            idx[i] = idx[best]
+            idx[best] = t
+        }
+    }
+    return idx
+}
+fn shifted_point(base: array<f64>, dir: array<f64>, a: float) -> array<f64> {
+    let mut out = array.f64([])
+    for i in 0..len(base) {
+        out.push(base[i] + a * dir[i])
+    }
+    return out
+}
+fn centroid_of(points: list<array<f64>>, count: int) -> array<f64> {
+    let n = len(points[0])
+    let mut c = array.f64([])
+    for _ in 0..n {
+        c.push(0.0)
+    }
+    for p_i in 0..count {
+        for j in 0..n {
+            c[j] = c[j] + points[p_i][j] / float(count)
+        }
+    }
+    return c
+}
+fn vec_sub(a: array<f64>, b: array<f64>) -> array<f64> {
+    let mut out = array.f64([])
+    for i in 0..len(a) {
+        out.push(a[i] - b[i])
+    }
+    return out
+}
+/// Derivative-free Nelder–Mead simplex minimisation (reflection 1,
+/// expansion 2, contraction 0.5, shrink 0.5). The initial simplex is
+/// x0 plus `step` along each coordinate axis (step may be negative to
+/// probe backwards). Stops when every vertex lies within `tol`
+/// (sup-norm) of the best vertex, or after `max_iter` iterations.
+/// Unconstrained: expect slow, sometimes premature convergence on
+/// curved valleys — `converged` reports the simplex-size test only.
+fn nelder_mead(f: fn(array<f64>) -> float, x0: array<f64>, step: float, max_iter: int, tol: float) -> OptResult
+    requires step != 0.0
+    requires max_iter >= 0
+    requires tol > 0.0
+{
+    if len(x0) == 0 {
+        throw "optimize.nelder_mead: empty point"
+    }
+    let n = len(x0)
+    let mut simplex: list<array<f64>> = []
+    simplex.push(copy(x0))
+    for i in 0..n {
+        let mut p = copy(x0)
+        p[i] = p[i] + step
+        simplex.push(p)
+    }
+    let mut vals: list<float> = []
+    for p in simplex {
+        vals.push(f(p))
+    }
+    let alpha = 1.0
+    let gamma = 2.0
+    let rho = 0.5
+    let sigma = 0.5
+    let mut iters = 0
+    let mut converged = false
+    while iters < max_iter {
+        // sort vertices best-first
+        let ord = order_by(vals)
+        let mut ss: list<array<f64>> = []
+        let mut sv: list<float> = []
+        for k in ord {
+            ss.push(simplex[k])
+            sv.push(vals[k])
+        }
+        simplex = ss
+        vals = sv
+        // convergence: simplex collapsed around the best vertex
+        let mut spread = 0.0
+        for i in 1..n + 1 {
+            let d = sup_diff(simplex[i], simplex[0])
+            if d > spread {
+                spread = d
+            }
+        }
+        if spread <= tol {
+            converged = true
+            break
+        }
+        iters += 1
+        let cen = centroid_of(simplex, n)
+        let worst = simplex[n]
+        let dir_r = vec_sub(cen, worst)
+        let xr = shifted_point(cen, dir_r, alpha)
+        let fr = f(xr)
+        if fr < vals[0] {
+            let xe = shifted_point(cen, dir_r, alpha * gamma)
+            let fe = f(xe)
+            if fe < fr {
+                simplex[n] = xe
+                vals[n] = fe
+            } else {
+                simplex[n] = xr
+                vals[n] = fr
+            }
+        } else if fr < vals[n - 1] {
+            simplex[n] = xr
+            vals[n] = fr
+        } else {
+            let mut accepted = false
+            if fr < vals[n] {
+                // outside contraction toward the reflected point
+                let xc = shifted_point(cen, vec_sub(xr, cen), rho)
+                let fc = f(xc)
+                if fc <= fr {
+                    simplex[n] = xc
+                    vals[n] = fc
+                    accepted = true
+                }
+            } else {
+                // inside contraction toward the worst vertex
+                let xc = shifted_point(cen, vec_sub(worst, cen), rho)
+                let fc = f(xc)
+                if fc < vals[n] {
+                    simplex[n] = xc
+                    vals[n] = fc
+                    accepted = true
+                }
+            }
+            if !accepted {
+                // shrink every vertex toward the best
+                for i in 1..n + 1 {
+                    let shrunk = shifted_point(simplex[0], vec_sub(simplex[i], simplex[0]), sigma)
+                    simplex[i] = shrunk
+                    vals[i] = f(shrunk)
+                }
+            }
+        }
+    }
+    let ord = order_by(vals)
+    let best = simplex[ord[0]]
+    return OptResult(x: best, fx: vals[ord[0]], iters: iters, converged: converged)
+}
+/// Golden-section search for a minimum of a unimodal f on [a, b]:
+/// shrinks the bracket until b - a <= tol and returns the midpoint.
+/// Throws unless a < b and tol > 0. Non-unimodal objectives converge
+/// to *a* local bracket minimum, not necessarily the global one.
+fn golden_section(f: fn(float) -> float, a: float, b: float, tol: float) -> Min1D
+    requires a < b
+    requires tol > 0.0
+{
+    let gr = (math.sqrt(5.0) - 1.0) / 2.0
+    let mut lo = a
+    let mut hi = b
+    let mut c = hi - gr * (hi - lo)
+    let mut d = lo + gr * (hi - lo)
+    let mut fc = f(c)
+    let mut fd = f(d)
+    let mut iters = 0
+    while hi - lo > tol {
+        if iters > 10000 {
+            throw "optimize.golden_section: iteration limit exceeded"
+        }
+        iters += 1
+        if fc < fd {
+            hi = d
+            d = c
+            fd = fc
+            c = hi - gr * (hi - lo)
+            fc = f(c)
+        } else {
+            lo = c
+            c = d
+            fc = fd
+            d = lo + gr * (hi - lo)
+            fd = f(d)
+        }
+    }
+    let x = (lo + hi) / 2.0
+    return Min1D(x: x, fx: f(x), iters: iters)
+}

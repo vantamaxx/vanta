@@ -1,0 +1,195 @@
+// fft: iterative radix-2 FFT/IFFT for power-of-two sizes, plus
+// convolution via FFT.
+//
+//   import "fft"
+//   import "array"
+//
+//   let s = fft.fft(array.f64([1.0, 2.0, 3.0, 4.0]))
+//   print(s.re[0], s.im[1])                 // 10 2
+//   let back = fft.ifft(s)
+//   print(back.re[2])                       // 3
+//   print(fft.convolve(array.f64([1.0, 2.0, 3.0]), array.f64([4.0, 5.0])))
+//                                           // [4, 13, 22, 15]
+//
+// Complex values travel as parallel `array<f64>` buffers in a
+// `Spectrum` (re[k] + im[k]i). Lengths must be powers of two attested by
+// `is_pow2`; other lengths throw. There is deliberately no Bluestein or
+// mixed-radix path: use `convolve` (which zero-pads) for arbitrary
+// lengths, and trim `fft` inputs yourself when you need other sizes.
+// Pure Vanta over `array<f64>`/`math`: runs on every backend.
+import "array"
+import "math"
+/// A complex spectrum: bin k is `re[k] + im[k] * i`.
+struct Spectrum { re: array<f64>, im: array<f64> }
+/// True when n is a positive power of two (1, 2, 4, 8, ...).
+fn is_pow2(n: int) -> bool {
+    if n <= 0 {
+        return false
+    }
+    let mut p = 1
+    while p < n {
+        p *= 2
+    }
+    return p == n
+}
+/// The smallest power of two >= n. Throws when n < 1.
+fn next_pow2(n: int) -> int {
+    if n < 1 {
+        throw "fft.next_pow2: n must be >= 1, got ${n}"
+    }
+    let mut p = 1
+    while p < n {
+        p *= 2
+    }
+    return p
+}
+fn log2_int(n: int) -> int {
+    let mut bits = 0
+    let mut p = 1
+    while p < n {
+        p *= 2
+        bits += 1
+    }
+    return bits
+}
+fn bit_reverse(i: int, bits: int) -> int {
+    let mut r = 0
+    let mut x = i
+    for _ in 0..bits {
+        r = r * 2 + x % 2
+        x = x / 2
+    }
+    return r
+}
+fn check_len(op: string, n: int) -> void {
+    if n == 0 {
+        throw "fft.${op}: empty input"
+    }
+    if !is_pow2(n) {
+        throw "fft.${op}: length ${n} is not a power of two"
+    }
+}
+fn transform(re0: array<f64>, im0: array<f64>, inverse: bool) -> Spectrum {
+    let n = len(re0)
+    // copy: arrays alias their caller, and the butterfly mutates in place
+    let mut re = copy(re0)
+    let mut im = copy(im0)
+    let bits = log2_int(n)
+    for i in 0..n {
+        let j = bit_reverse(i, bits)
+        if j > i {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    let mut len = 2
+    while len <= n {
+        let sign = if inverse {
+            1.0
+        } else {
+            -1.0
+        }
+        let ang = sign * 2.0 * math.pi / float(len)
+        let wlen_re = math.cos(ang)
+        let wlen_im = math.sin(ang)
+        let half = len / 2
+        let mut i = 0
+        while i < n {
+            let mut w_re = 1.0
+            let mut w_im = 0.0
+            for j in 0..half {
+                let u = i + j
+                let v = u + half
+                let v_re = re[v] * w_re - im[v] * w_im
+                let v_im = re[v] * w_im + im[v] * w_re
+                re[v] = re[u] - v_re
+                im[v] = im[u] - v_im
+                re[u] = re[u] + v_re
+                im[u] = im[u] + v_im
+                let nw_re = w_re * wlen_re - w_im * wlen_im
+                let nw_im = w_re * wlen_im + w_im * wlen_re
+                w_re = nw_re
+                w_im = nw_im
+            }
+            i += len
+        }
+        len *= 2
+    }
+    if inverse {
+        let nf = float(n)
+        for i in 0..n {
+            re[i] = re[i] / nf
+            im[i] = im[i] / nf
+        }
+    }
+    return Spectrum(re: re, im: im)
+}
+/// Forward FFT of a real signal (imaginary parts are zero).
+/// Throws unless len(xs) is a positive power of two.
+fn fft(xs: array<f64>) -> Spectrum {
+    check_len("fft", len(xs))
+    let mut zeros = array.f64([])
+    for _ in 0..len(xs) {
+        zeros.push(0.0)
+    }
+    return transform(xs, zeros, false)
+}
+/// Forward FFT of a complex signal given as parallel buffers.
+/// Throws unless both lengths agree and are a positive power of two.
+fn fft_complex(re: array<f64>, im: array<f64>) -> Spectrum {
+    if len(re) != len(im) {
+        throw "fft.fft_complex: re/im length mismatch ${len(re)} vs ${len(im)}"
+    }
+    check_len("fft_complex", len(re))
+    return transform(re, im, false)
+}
+/// Inverse FFT (scaled by 1/n), the inverse of `fft`/`fft_complex`.
+/// Throws unless the spectrum length is a positive power of two.
+fn ifft(spec: Spectrum) -> Spectrum {
+    if len(spec.re) != len(spec.im) {
+        throw "fft.ifft: re/im length mismatch ${len(spec.re)} vs ${len(spec.im)}"
+    }
+    check_len("ifft", len(spec.re))
+    return transform(spec.re, spec.im, true)
+}
+fn padded(xs: array<f64>, n: int) -> array<f64> {
+    let mut out = array.f64([])
+    for i in 0..n {
+        if i < len(xs) {
+            out.push(xs[i])
+        } else {
+            out.push(0.0)
+        }
+    }
+    return out
+}
+/// Linear (not circular) convolution of a and b via FFT:
+/// zero-pad to the next power of two >= len(a)+len(b)-1, transform,
+/// multiply pointwise, inverse-transform, and trim. An empty operand
+/// gives an empty result. Worst-case sizes follow the padded length,
+/// so very long inputs cost O(n log n) time and O(n) memory.
+fn convolve(a: array<f64>, b: array<f64>) -> array<f64> {
+    if len(a) == 0 || len(b) == 0 {
+        return array.f64([])
+    }
+    let out_len = len(a) + len(b) - 1
+    let n = next_pow2(out_len)
+    let fa = fft(padded(a, n))
+    let fb = fft(padded(b, n))
+    let mut pre = array.f64([])
+    let mut pim = array.f64([])
+    for i in 0..n {
+        pre.push(fa.re[i] * fb.re[i] - fa.im[i] * fb.im[i])
+        pim.push(fa.re[i] * fb.im[i] + fa.im[i] * fb.re[i])
+    }
+    let conv = ifft(Spectrum(re: pre, im: pim))
+    let mut out = array.f64([])
+    for i in 0..out_len {
+        out.push(conv.re[i])
+    }
+    return out
+}

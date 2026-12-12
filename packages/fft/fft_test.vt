@@ -1,0 +1,113 @@
+import "fft"
+import "array"
+// Expected values cross-checked against numpy 2.5.2 (python3):
+//   numpy.fft.fft([1,2,3,4])     = [10, -2+2j, -2, -2-2j]
+//   numpy.fft.fft([0,1,0,0])     = [1, -1j, -1, 1j]
+//   numpy.fft.fft([1,-1,1,-1])   = [0, 0, 4, 0]
+//   numpy.convolve([1,2,3],[4,5]) = [4, 13, 22, 15]
+//   numpy.convolve([1,0,-1],[1,1]) = [1, 1, -1, -1]
+fn close(a: float, b: float, tol: float) -> bool {
+    let d = a - b
+    return d <= tol && -d <= tol
+}
+fn arr_close(xs: array<f64>, want: array<f64>, tol: float) -> bool {
+    if len(xs) != len(want) {
+        return false
+    }
+    for i in 0..len(xs) {
+        if !close(xs[i], want[i], tol) {
+            return false
+        }
+    }
+    return true
+}
+fn test_pow2_helpers() {
+    assert(fft.is_pow2(1))
+    assert(fft.is_pow2(2))
+    assert(fft.is_pow2(8))
+    assert(!fft.is_pow2(0))
+    assert(!fft.is_pow2(3))
+    assert(!fft.is_pow2(-4))
+    assert_eq(fft.next_pow2(1), 1)
+    assert_eq(fft.next_pow2(5), 8)
+    assert_eq(fft.next_pow2(8), 8)
+    assert_eq(fft.next_pow2(9), 16)
+}
+fn test_fft_known_values() {
+    let s = fft.fft(array.f64([1.0, 2.0, 3.0, 4.0]))
+    assert(arr_close(s.re, array.f64([10.0, -2.0, -2.0, -2.0]), 1e-12))
+    assert(arr_close(s.im, array.f64([0.0, 2.0, 0.0, -2.0]), 1e-12))
+    let d = fft.fft(array.f64([0.0, 1.0, 0.0, 0.0]))
+    assert(arr_close(d.re, array.f64([1.0, 0.0, -1.0, 0.0]), 1e-12))
+    assert(arr_close(d.im, array.f64([0.0, -1.0, 0.0, 1.0]), 1e-12))
+    let alt = fft.fft(array.f64([1.0, -1.0, 1.0, -1.0]))
+    assert(arr_close(alt.re, array.f64([0.0, 0.0, 4.0, 0.0]), 1e-12))
+    assert(arr_close(alt.im, array.f64([0.0, 0.0, 0.0, 0.0]), 1e-12))
+}
+fn test_fft_complex_and_singleton() {
+    let one = fft.fft(array.f64([7.5]))
+    assert(close(one.re[0], 7.5, 1e-15))
+    assert(close(one.im[0], 0.0, 1e-15))
+    let c = fft.fft_complex(array.f64([1.0, 0.0]), array.f64([0.0, 1.0]))
+    // (1) and (i): X0 = 1+i, X1 = 1-i
+    assert(arr_close(c.re, array.f64([1.0, 1.0]), 1e-12))
+    assert(arr_close(c.im, array.f64([1.0, -1.0]), 1e-12))
+}
+fn test_round_trip() {
+    let xs = array.f64([1.0, -2.0, 3.0, 0.5, 0.0, -1.25, 2.0, 4.0])
+    let back = fft.ifft(fft.fft(xs))
+    assert(arr_close(back.re, xs, 1e-09))
+    for v in back.im {
+        assert(close(v, 0.0, 1e-09))
+    }
+    let big: list<float> = []
+    let mut bb = big
+    for i in 0..16 {
+        bb.push(float(i) * 0.25 - 1.0)
+    }
+    let xs16 = array.f64(bb)
+    let back16 = fft.ifft(fft.fft(xs16))
+    assert(arr_close(back16.re, xs16, 1e-09))
+}
+fn test_convolve() {
+    let c = fft.convolve(array.f64([1.0, 2.0, 3.0]), array.f64([4.0, 5.0]))
+    assert(arr_close(c, array.f64([4.0, 13.0, 22.0, 15.0]), 1e-09))
+    let c2 = fft.convolve(array.f64([1.0, 0.0, -1.0]), array.f64([1.0, 1.0]))
+    assert(arr_close(c2, array.f64([1.0, 1.0, -1.0, -1.0]), 1e-09))
+    let ident = fft.convolve(array.f64([2.0, -3.0]), array.f64([1.0]))
+    assert(arr_close(ident, array.f64([2.0, -3.0]), 1e-09))
+    assert_eq(len(fft.convolve(array.f64([]), array.f64([1.0]))), 0)
+}
+fn test_errors_throw() {
+    let mut caught = ""
+    try {
+        let _ = fft.fft(array.f64([1.0, 2.0, 3.0]))
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("not a power of two"))
+    let mut caught2 = ""
+    try {
+        let _ = fft.fft(array.f64([]))
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("empty"))
+    let mut caught3 = ""
+    try {
+        let _ = fft.next_pow2(0)
+    }
+    catch e {
+        caught3 = str(e)
+    }
+    assert(caught3.contains("must be >= 1"))
+}
+fn test_readme_example() {
+    let s = fft.fft(array.f64([1.0, 2.0, 3.0, 4.0]))
+    assert(close(s.re[0], 10.0, 1e-12))
+    assert(close(s.im[1], 2.0, 1e-12))
+    let back = fft.ifft(s)
+    assert(close(back.re[2], 3.0, 1e-12))
+}

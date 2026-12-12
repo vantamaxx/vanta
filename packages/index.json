@@ -36,6 +36,15 @@
         }
       }
     },
+    "fft": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/fft"
+        }
+      }
+    },
     "linalg": {
       "latest": "0.1.0",
       "versions": {
@@ -72,6 +81,24 @@
         }
       }
     },
+    "ode": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/ode"
+        }
+      }
+    },
+    "optimize": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/optimize"
+        }
+      }
+    },
     "router": {
       "latest": "0.1.0",
       "versions": {
@@ -96,6 +123,15 @@
         "0.1.0": {
           "vcs": "https://github.com/vantamaxx/vanta.git",
           "dir": "packages/schema"
+        }
+      }
+    },
+    "science": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "vcs": "https://github.com/vantamaxx/vanta.git",
+          "dir": "packages/science"
         }
       }
     },

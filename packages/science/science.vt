@@ -1,0 +1,782 @@
+// science: dense numerical linear algebra beyond the BLAS kernels.
+//
+//   import "science"
+//
+//   let a = science.from_rows([[2.0, 1.0], [1.0, 3.0]])
+//   print(science.solve(a, science.vec([5.0, 8.0])).unwrap())
+//                                           // [1.4, 2.2]
+//   let eig = science.eig_sym(science.from_rows([[2.0, 1.0], [1.0, 2.0]]))
+//   print(eig.values)                       // [3, 1]
+//
+// Vectors are plain `array<f64>` values; matrices are row-major
+// `Matrix` structs (the same conventions as the `linalg` package, so
+// code transfers freely). Every operation returns fresh storage.
+// Shape mismatches are contract violations (`requires`) or throws
+// naming the broken condition; singularity is reported as `Err` from
+// the solving entry points (and as the `singular` flag on the raw
+// factorisations).
+//
+// Beyond `linalg` (LU/solve/det/inverse) this package adds Householder
+// QR, least squares by normal equations (and by QR), Jacobi
+// eigenvalues for symmetric matrices, and a power-iteration
+// top-singular-pair routine. There is deliberately no full SVD, no
+// sparse support and no iterative eigensolver for general matrices:
+// see the README "Limits" section. Everything is dense, pure Vanta
+// over `array<f64>`/`math`, and runs on every backend; for
+// hardware BLAS kernels under `--opt` see the `blas` package.
+import "array"
+import "math"
+/// A dense row-major matrix: element (i, j) lives at data[i * cols + j].
+struct Matrix {
+    rows: int,
+    cols: int,
+    data: array<f64>,
+}
+/// LU factorisation with partial pivoting: P*A = L*U, packed as in
+/// `linalg` (`lu` holds unit-L below and U on/above the diagonal,
+/// `perm[i]` is the original row now at row i, `sign` is det(P)).
+struct LU {
+    lu: Matrix,
+    perm: array<i64>,
+    sign: float,
+    singular: bool,
+}
+/// Householder QR factorisation: A = Q*R with Q m x m orthogonal and
+/// R m x n upper-trapezoidal. `singular` marks a zero pivot column.
+struct QRFact {
+    q: Matrix,
+    r: Matrix,
+    singular: bool,
+}
+/// Symmetric eigendecomposition A*V = V*diag(values): `values` sorted
+/// descending, column j of `vectors` the matching unit eigenvector.
+struct SymEig { values: array<f64>, vectors: Matrix }
+/// Top singular pair by power iteration: A*v = sigma*u,
+/// A^T*u = sigma*v, with unit-norm u and v. This is the largest
+/// singular value only — not a full SVD (see README).
+struct TopSingular {
+    sigma: float,
+    u: array<f64>,
+    v: array<f64>,
+}
+fn fabs(x: float) -> float {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+// ---------------------------------------------------------------- vectors
+/// A vector from a list of floats.
+fn vec(xs: list<float>) -> array<f64> {
+    return array.f64(xs)
+}
+/// A vector of n zeros.
+fn vzeros(n: int) -> array<f64>
+    requires n >= 0
+{
+    let mut out = array.f64([])
+    for _ in 0..n {
+        out.push(0.0)
+    }
+    return out
+}
+/// A vector of n copies of x.
+fn vfill(n: int, x: float) -> array<f64>
+    requires n >= 0
+{
+    let mut out = array.f64([])
+    for _ in 0..n {
+        out.push(x)
+    }
+    return out
+}
+/// The dot product of a and b.
+fn dot(a: array<f64>, b: array<f64>) -> float
+    requires len(a) == len(b)
+{
+    let mut s = 0.0
+    for i in 0..len(a) {
+        s += a[i] * b[i]
+    }
+    return s
+}
+/// The Euclidean (L2) norm.
+fn norm(a: array<f64>) -> float
+    ensures result >= 0.0
+{
+    return math.sqrt(dot(a, a))
+}
+/// Element-wise a - b.
+fn vsub(a: array<f64>, b: array<f64>) -> array<f64>
+    requires len(a) == len(b)
+{
+    let mut out = array.f64([])
+    for i in 0..len(a) {
+        out.push(a[i] - b[i])
+    }
+    return out
+}
+/// True when the vectors have the same length and every element
+/// differs by at most tol.
+fn vapprox_eq(a: array<f64>, b: array<f64>, tol: float) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    for i in 0..len(a) {
+        if fabs(a[i] - b[i]) > tol {
+            return false
+        }
+    }
+    return true
+}
+// ---------------------------------------------------------------- matrices
+/// An r x c matrix of zeros.
+fn zeros(r: int, c: int) -> Matrix
+    requires r >= 0 && c >= 0
+    ensures result.rows == r && result.cols == c
+{
+    return Matrix(rows: r, cols: c, data: vzeros(r * c))
+}
+/// The n x n identity.
+fn identity(n: int) -> Matrix
+    requires n >= 0
+    ensures result.rows == n && result.cols == n
+{
+    let mut d = vzeros(n * n)
+    for i in 0..n {
+        d[i * n + i] = 1.0
+    }
+    return Matrix(rows: n, cols: n, data: d)
+}
+/// An r x c matrix from a row-major list of r * c floats.
+fn from_list(r: int, c: int, xs: list<float>) -> Matrix
+    requires r >= 0 && c >= 0
+    requires len(xs) == r * c
+{
+    return Matrix(rows: r, cols: c, data: array.f64(xs))
+}
+/// A matrix from a list of equally long rows.
+fn from_rows(rows: list<list<float>>) -> Matrix
+    requires len(rows) > 0
+{
+    let c = len(rows[0])
+    let mut d = array.f64([])
+    for r in rows {
+        if len(r) != c {
+            throw "science.from_rows: ragged rows (expected ${c} columns, got ${len(r)})"
+        }
+        for x in r {
+            d.push(x)
+        }
+    }
+    return Matrix(rows: len(rows), cols: c, data: d)
+}
+/// The n x n matrix with v on its diagonal.
+fn diag(v: array<f64>) -> Matrix {
+    let n = len(v)
+    let mut d = vzeros(n * n)
+    for i in 0..n {
+        d[i * n + i] = v[i]
+    }
+    return Matrix(rows: n, cols: n, data: d)
+}
+/// Element (i, j).
+fn get(m: Matrix, i: int, j: int) -> float
+    requires i >= 0 && i < m.rows
+    requires j >= 0 && j < m.cols
+{
+    return m.data[i * m.cols + j]
+}
+/// A copy of m with element (i, j) set to v.
+fn with(m: Matrix, i: int, j: int, v: float) -> Matrix
+    requires i >= 0 && i < m.rows
+    requires j >= 0 && j < m.cols
+{
+    let mut d = copy(m.data)
+    d[i * m.cols + j] = v
+    return Matrix(rows: m.rows, cols: m.cols, data: d)
+}
+/// Row i as a vector.
+fn row(m: Matrix, i: int) -> array<f64>
+    requires i >= 0 && i < m.rows
+{
+    let mut out = array.f64([])
+    for j in 0..m.cols {
+        out.push(m.data[i * m.cols + j])
+    }
+    return out
+}
+/// Column j as a vector.
+fn col(m: Matrix, j: int) -> array<f64>
+    requires j >= 0 && j < m.cols
+{
+    let mut out = array.f64([])
+    for i in 0..m.rows {
+        out.push(m.data[i * m.cols + j])
+    }
+    return out
+}
+/// The transpose of a.
+fn transpose(a: Matrix) -> Matrix
+    ensures result.rows == a.cols && result.cols == a.rows
+{
+    let r = a.rows
+    let c = a.cols
+    let mut out = vzeros(r * c)
+    for j in 0..c {
+        for i in 0..r {
+            out[j * r + i] = a.data[i * c + j]
+        }
+    }
+    return Matrix(rows: c, cols: r, data: out)
+}
+/// The matrix product a * b.
+fn matmul(a: Matrix, b: Matrix) -> Matrix
+    requires a.cols == b.rows
+    ensures result.rows == a.rows && result.cols == b.cols
+{
+    let mut out = vzeros(a.rows * b.cols)
+    for i in 0..a.rows {
+        for k in 0..a.cols {
+            let aik = a.data[i * a.cols + k]
+            if aik != 0.0 {
+                for j in 0..b.cols {
+                    out[i * b.cols + j] += aik * b.data[k * b.cols + j]
+                }
+            }
+        }
+    }
+    return Matrix(rows: a.rows, cols: b.cols, data: out)
+}
+/// The matrix-vector product a * x.
+fn matvec(a: Matrix, x: array<f64>) -> array<f64>
+    requires a.cols == len(x)
+    ensures len(result) == a.rows
+{
+    let mut out = vzeros(a.rows)
+    for i in 0..a.rows {
+        let mut s = 0.0
+        for j in 0..a.cols {
+            s += a.data[i * a.cols + j] * x[j]
+        }
+        out[i] = s
+    }
+    return out
+}
+/// The Frobenius norm (square root of the sum of squared elements).
+fn frobenius(a: Matrix) -> float
+    ensures result >= 0.0
+{
+    return math.sqrt(dot(a.data, a.data))
+}
+/// True when a and b have the same shape and every element differs by
+/// at most tol.
+fn approx_eq(a: Matrix, b: Matrix, tol: float) -> bool {
+    if a.rows != b.rows || a.cols != b.cols {
+        return false
+    }
+    for i in 0..len(a.data) {
+        if fabs(a.data[i] - b.data[i]) > tol {
+            return false
+        }
+    }
+    return true
+}
+fn max_abs_data(d: array<f64>) -> float {
+    let mut best = 0.0
+    for v in d {
+        let av = fabs(v)
+        if av > best {
+            best = av
+        }
+    }
+    return best
+}
+// ---------------------------------------------------------------- LU solve
+/// Factorises the square matrix a as P*A = L*U with partial pivoting.
+/// A pivot smaller than 1e-12 * (1 + max|a|) marks the factorisation
+/// `singular`.
+fn lu(a: Matrix) -> LU
+    requires a.rows == a.cols
+{
+    let n = a.rows
+    let mut m = copy(a.data)
+    let mut perm = array.i64([])
+    for i in 0..n {
+        perm.push(i)
+    }
+    let tol = 1e-12 * (1.0 + max_abs_data(a.data))
+    let mut sign = 1.0
+    let mut singular = false
+    for k in 0..n {
+        let mut p = k
+        let mut best = fabs(m[k * n + k])
+        for i in k + 1..n {
+            let v = fabs(m[i * n + k])
+            if v > best {
+                best = v
+                p = i
+            }
+        }
+        if best < tol {
+            singular = true
+            continue
+        }
+        if p != k {
+            for j in 0..n {
+                let t = m[k * n + j]
+                m[k * n + j] = m[p * n + j]
+                m[p * n + j] = t
+            }
+            let tp = perm[k]
+            perm[k] = perm[p]
+            perm[p] = tp
+            sign = -sign
+        }
+        let pivot = m[k * n + k]
+        for i in k + 1..n {
+            let f = m[i * n + k] / pivot
+            m[i * n + k] = f
+            if f != 0.0 {
+                for j in k + 1..n {
+                    m[i * n + j] -= f * m[k * n + j]
+                }
+            }
+        }
+    }
+    return LU(lu: Matrix(rows: n, cols: n, data: m), perm: perm, sign: sign, singular: singular)
+}
+/// Solves L*U*x = P*b for an existing factorisation.
+fn lu_solve(f: LU, b: array<f64>) -> array<f64>
+    requires !f.singular
+    requires f.lu.rows == len(b)
+    ensures len(result) == len(b)
+{
+    let n = f.lu.rows
+    let m = f.lu.data
+    let mut x = vzeros(n)
+    for i in 0..n {
+        let mut s = b[f.perm[i]]
+        for j in 0..i {
+            s -= m[i * n + j] * x[j]
+        }
+        x[i] = s
+    }
+    let mut i = n - 1
+    while i >= 0 {
+        let mut s = x[i]
+        for j in i + 1..n {
+            s -= m[i * n + j] * x[j]
+        }
+        x[i] = s / m[i * n + i]
+        i -= 1
+    }
+    return x
+}
+/// Solves a*x = b. Errors when a is singular.
+fn solve(a: Matrix, b: array<f64>) -> Result<array<f64>, string>
+    requires a.rows == a.cols
+    requires a.rows == len(b)
+{
+    let f = lu(a)
+    if f.singular {
+        return err("science.solve: matrix is singular")
+    }
+    return ok(lu_solve(f, b))
+}
+/// The determinant of the square matrix a (0 when singular).
+fn det(a: Matrix) -> float
+    requires a.rows == a.cols
+{
+    let f = lu(a)
+    if f.singular {
+        return 0.0
+    }
+    let n = a.rows
+    let mut d = f.sign
+    for i in 0..n {
+        d *= f.lu.data[i * n + i]
+    }
+    return d
+}
+/// The inverse of a. Errors when a is singular.
+fn inverse(a: Matrix) -> Result<Matrix, string>
+    requires a.rows == a.cols
+{
+    let f = lu(a)
+    if f.singular {
+        return err("science.inverse: matrix is singular")
+    }
+    let n = a.rows
+    let mut out = vzeros(n * n)
+    for j in 0..n {
+        let mut e = vzeros(n)
+        e[j] = 1.0
+        let x = lu_solve(f, e)
+        for i in 0..n {
+            out[i * n + j] = x[i]
+        }
+    }
+    return ok(Matrix(rows: n, cols: n, data: out))
+}
+// ---------------------------------------------------------------- least squares
+fn solve_normal(a: Matrix, b: array<f64>, ridge: float, op: string) -> Result<array<f64>, string> {
+    let at = transpose(a)
+    let ata = matmul(at, a)
+    let n = ata.rows
+    let mut reg = copy(ata.data)
+    if ridge != 0.0 {
+        for i in 0..n {
+            reg[i * n + i] += ridge
+        }
+    }
+    let ata_reg = Matrix(rows: n, cols: n, data: reg)
+    let atb = matvec(at, b)
+    let f = lu(ata_reg)
+    if f.singular {
+        return err("science.${op}: normal-equations matrix is singular (rank-deficient input?)")
+    }
+    return ok(lu_solve(f, atb))
+}
+/// Least squares min |A*x - b| via the normal equations
+/// (A^T*A)*x = A^T*b, for m >= n. Errors when A^T*A is singular.
+/// Normal equations square the condition number; for ill-conditioned
+/// problems prefer `qr_solve`.
+fn lstsq(a: Matrix, b: array<f64>) -> Result<array<f64>, string>
+    requires a.rows >= a.cols
+    requires a.rows == len(b)
+{
+    return solve_normal(a, b, 0.0, "lstsq")
+}
+/// Ridge-regularised least squares: solves (A^T*A + lambda*I)*x = A^T*b
+/// for the given lambda > 0. Errors when the system is still singular.
+fn lstsq_ridge(a: Matrix, b: array<f64>, lambda: float) -> Result<array<f64>, string>
+    requires a.rows >= a.cols
+    requires a.rows == len(b)
+    requires lambda > 0.0
+{
+    return solve_normal(a, b, lambda, "lstsq_ridge")
+}
+// ---------------------------------------------------------------- QR (Householder)
+/// Householder QR of an m x n matrix with m >= n: A = Q*R, Q m x m
+/// orthogonal, R m x n upper-trapezoidal. A zero pivot column sets
+/// `singular` (R then has a zero on the diagonal).
+fn qr(a: Matrix) -> QRFact
+    requires a.rows >= a.cols
+    requires a.rows >= 1 && a.cols >= 1
+{
+    let m = a.rows
+    let n = a.cols
+    let mut rdata = copy(a.data)
+    let mut qdata = identity(m).data
+    let mut singular = false
+    for k in 0..n {
+        // reflector for the column segment R[k..m, k]
+        let mut normx2 = 0.0
+        for i in k..m {
+            let v = rdata[i * n + k]
+            normx2 += v * v
+        }
+        let normx = math.sqrt(normx2)
+        if normx == 0.0 {
+            singular = true
+            continue
+        }
+        let x0 = rdata[k * n + k]
+        let alpha = if x0 >= 0.0 {
+            -normx
+        } else {
+            normx
+        }
+        let seg = m - k
+        let mut v = vzeros(seg)
+        for i in 0..seg {
+            v[i] = rdata[(k + i) * n + k]
+        }
+        v[0] = v[0] - alpha
+        let nv = math.sqrt(dot(v, v))
+        if nv == 0.0 {
+            continue
+        }
+        for i in 0..seg {
+            v[i] = v[i] / nv
+        }
+        // R := H * R on rows k..m, columns k..n-1 (H = I - 2 v v^T)
+        for j in k..n {
+            let mut w = 0.0
+            for i in 0..seg {
+                w += v[i] * rdata[(k + i) * n + j]
+            }
+            w *= 2.0
+            for i in 0..seg {
+                rdata[(k + i) * n + j] -= v[i] * w
+            }
+        }
+        // Q := Q * H on columns k..m-1 (accumulates H_0*H_1*... so
+        // that A = Q*R; left-multiplying would give Q transposed)
+        for i in 0..m {
+            let mut w = 0.0
+            for t in 0..seg {
+                w += qdata[i * m + (k + t)] * v[t]
+            }
+            w *= 2.0
+            for t in 0..seg {
+                qdata[i * m + (k + t)] -= v[t] * w
+            }
+        }
+    }
+    // clean the forced zeros below the diagonal (roundoff only)
+    for j in 0..n {
+        for i in j + 1..m {
+            rdata[i * n + j] = 0.0
+        }
+    }
+    return QRFact(q: Matrix(rows: m, cols: m, data: qdata), r: Matrix(rows: m, cols: n, data: rdata), singular: singular)
+}
+fn back_substitute(r: Matrix, c: array<f64>, n: int) -> array<f64> {
+    let cols = r.cols
+    let mut x = vzeros(n)
+    let mut i = n - 1
+    while i >= 0 {
+        let mut s = c[i]
+        for j in i + 1..n {
+            s -= r.data[i * cols + j] * x[j]
+        }
+        x[i] = s / r.data[i * cols + i]
+        i -= 1
+    }
+    return x
+}
+/// Solves A*x = b through the Householder QR factorisation. For a
+/// square nonsingular A this is the exact solution; for m > n it is
+/// the least-squares solution min |A*x - b|. Errors when A is
+/// rank-deficient. Requires m >= n.
+fn qr_solve(a: Matrix, b: array<f64>) -> Result<array<f64>, string>
+    requires a.rows >= a.cols
+    requires a.rows == len(b)
+    requires a.rows >= 1 && a.cols >= 1
+{
+    let f = qr(a)
+    if f.singular {
+        return err("science.qr_solve: matrix is singular (zero pivot column)")
+    }
+    let n = a.cols
+    for i in 0..n {
+        if f.r.data[i * n + i] == 0.0 {
+            return err("science.qr_solve: matrix is singular (zero diagonal in R)")
+        }
+    }
+    let qt = transpose(f.q)
+    let cfull = matvec(qt, b)
+    let mut c = vzeros(n)
+    for i in 0..n {
+        c[i] = cfull[i]
+    }
+    return ok(back_substitute(f.r, c, n))
+}
+// ---------------------------------------------------------------- symmetric eigen (Jacobi)
+fn eig_jacobi(a: Matrix) -> SymEig {
+    let n = a.rows
+    let mut m = copy(a.data)
+    let mut vdata = identity(n).data
+    let scale = frobenius(a)
+    let tol_off = 1e-13 * (scale + 1.0)
+    for _sweep in 0..100 {
+        // off-diagonal magnitude
+        let mut off2 = 0.0
+        for p in 0..n {
+            for q in p + 1..n {
+                let v = m[p * n + q]
+                off2 += v * v
+            }
+        }
+        if math.sqrt(off2) < tol_off {
+            break
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = m[p * n + q]
+                if apq == 0.0 {
+                    continue
+                }
+                let app = m[p * n + p]
+                let aqq = m[q * n + q]
+                let tau = (aqq - app) / (2.0 * apq)
+                let sign_tau = if tau >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+                let t = sign_tau / (fabs(tau) + math.sqrt(1.0 + tau * tau))
+                let c = 1.0 / math.sqrt(1.0 + t * t)
+                let s = t * c
+                m[p * n + p] = app - t * apq
+                m[q * n + q] = aqq + t * apq
+                m[p * n + q] = 0.0
+                m[q * n + p] = 0.0
+                for r in 0..n {
+                    if r != p && r != q {
+                        let arp = m[r * n + p]
+                        let arq = m[r * n + q]
+                        let nrp = c * arp - s * arq
+                        let nrq = s * arp + c * arq
+                        m[r * n + p] = nrp
+                        m[p * n + r] = nrp
+                        m[r * n + q] = nrq
+                        m[q * n + r] = nrq
+                    }
+                }
+                for r in 0..n {
+                    let vrp = vdata[r * n + p]
+                    let vrq = vdata[r * n + q]
+                    vdata[r * n + p] = c * vrp - s * vrq
+                    vdata[r * n + q] = s * vrp + c * vrq
+                }
+            }
+        }
+    }
+    let mut values = vzeros(n)
+    for i in 0..n {
+        values[i] = m[i * n + i]
+    }
+    // sort descending by value, permuting eigenvector columns to match
+    for i in 0..n {
+        let mut best = i
+        for j in i + 1..n {
+            if values[j] > values[best] {
+                best = j
+            }
+        }
+        if best != i {
+            let tv = values[i]
+            values[i] = values[best]
+            values[best] = tv
+            for r in 0..n {
+                let t = vdata[r * n + i]
+                vdata[r * n + i] = vdata[r * n + best]
+                vdata[r * n + best] = t
+            }
+        }
+    }
+    return SymEig(values: values, vectors: Matrix(rows: n, cols: n, data: vdata))
+}
+fn check_symmetric(op: string, a: Matrix) -> void {
+    let n = a.rows
+    let scale = 1.0 + max_abs_data(a.data)
+    for i in 0..n {
+        for j in i + 1..n {
+            let d = fabs(a.data[i * n + j] - a.data[j * n + i])
+            if d > 1e-09 * scale {
+                throw "science.${op}: matrix is not symmetric (asymmetry ${d} at (${i}, ${j}))"
+            }
+        }
+    }
+}
+/// Eigendecomposition of a symmetric matrix by cyclic Jacobi
+/// rotations. Returns eigenvalues sorted descending with matching
+/// orthonormal eigenvectors as columns of `vectors`. Throws when a
+/// is not square or not symmetric (within 1e-9 relative tolerance).
+fn eig_sym(a: Matrix) -> SymEig
+    requires a.rows == a.cols
+    requires a.rows >= 1
+{
+    check_symmetric("eig_sym", a)
+    return eig_jacobi(a)
+}
+/// Eigenvalues of a symmetric matrix, sorted descending. Same
+/// validation as `eig_sym`.
+fn eigvals_sym(a: Matrix) -> array<f64>
+    requires a.rows == a.cols
+    requires a.rows >= 1
+{
+    check_symmetric("eigvals_sym", a)
+    return eig_jacobi(a).values
+}
+// ---------------------------------------------------------------- top singular pair (power iteration)
+/// Largest singular value and pair (u, v) by power iteration on
+/// A^T*A, from the deterministic start vector of all ones. Sign
+/// convention: the largest-magnitude component of v is positive.
+/// A zero matrix returns sigma = 0 with u = e1, v = e1. This is the
+/// top pair only — there is no full SVD in this package.
+fn top_singular_pair(a: Matrix, max_iter: int, tol: float) -> TopSingular
+    requires a.rows >= 1 && a.cols >= 1
+    requires max_iter >= 1
+    requires tol > 0.0
+{
+    let n = a.cols
+    let at = transpose(a)
+    let ata = matmul(at, a)
+    let mut v = vfill(n, 1.0)
+    let nv0 = norm(v)
+    for i in 0..n {
+        v[i] = v[i] / nv0
+    }
+    let mut sigma = 0.0
+    let mut prev = 0.0
+    for _it in 0..max_iter {
+        let w = matvec(ata, v)
+        let nw = norm(w)
+        if nw == 0.0 {
+            let mut u0 = vzeros(a.rows)
+            u0[0] = 1.0
+            let mut v0 = vzeros(n)
+            v0[0] = 1.0
+            return TopSingular(sigma: 0.0, u: u0, v: v0)
+        }
+        for i in 0..n {
+            v[i] = w[i] / nw
+        }
+        let bv = matvec(ata, v)
+        let quad = dot(v, bv)
+        let quad_pos = if quad > 0.0 {
+            quad
+        } else {
+            0.0
+        }
+        sigma = math.sqrt(quad_pos)
+        if fabs(sigma - prev) <= tol * (1.0 + sigma) {
+            break
+        }
+        prev = sigma
+    }
+    let av = matvec(a, v)
+    let mut u = vzeros(a.rows)
+    if sigma > 0.0 {
+        for i in 0..a.rows {
+            u[i] = av[i] / sigma
+        }
+    } else {
+        u[0] = 1.0
+    }
+    // sign convention: largest-|component| of v positive
+    let mut idx = 0
+    let mut best = fabs(v[0])
+    for i in 1..n {
+        let av_i = fabs(v[i])
+        if av_i > best {
+            best = av_i
+            idx = i
+        }
+    }
+    if v[idx] < 0.0 {
+        for i in 0..n {
+            v[i] = -v[i]
+        }
+        for i in 0..a.rows {
+            u[i] = -u[i]
+        }
+    }
+    return TopSingular(sigma: sigma, u: u, v: v)
+}
+/// Multi-line rendering of m with each element printed by `str`.
+fn format(m: Matrix) -> string {
+    let mut lines: list<string> = []
+    for i in 0..m.rows {
+        let mut cells: list<string> = []
+        for j in 0..m.cols {
+            cells.push(str(m.data[i * m.cols + j]))
+        }
+        lines.push("[" + cells.join(", ") + "]")
+    }
+    return lines.join("\n")
+}

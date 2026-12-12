@@ -1,0 +1,12 @@
+// FFT round-trip and convolution demo.
+// Run: vanta run examples/demo.vt   (from packages/fft, or after `vanta get fft`)
+import "fft"
+import "array"
+let xs = array.f64([1.0, 2.0, 3.0, 4.0])
+let spec = fft.fft(xs)
+print("X0 =", spec.re[0], "+", spec.im[0], "i")
+print("X1 =", spec.re[1], "+", spec.im[1], "i")
+let back = fft.ifft(spec)
+print("round-trip x2 =", back.re[2])
+let conv = fft.convolve(array.f64([1.0, 2.0, 3.0]), array.f64([4.0, 5.0]))
+print("conv =", conv[0], conv[1], conv[2], conv[3])

@@ -160,6 +160,48 @@ algebra (LU, solve) use `linalg`.
 (0.0 for zero vectors, never NaN) and deterministic top-k search over
 a corpus (`topk`/`topk_indices`, ties broken by lower index).
 
+## science
+
+Dense numerical linear algebra beyond the BLAS kernels, over
+row-major `Matrix` values (same conventions as `linalg`): LU solve
+with partial pivoting (`solve`, `det`, `inverse`), least squares by
+normal equations (`lstsq`, `lstsq_ridge`), Householder QR (`qr`,
+`qr_solve` — exact for square systems, least-squares for `m > n`),
+Jacobi eigenvalues for symmetric matrices (`eig_sym`, values sorted
+descending; asymmetric input throws), and `top_singular_pair` — the
+largest singular value/pair by power iteration on `A^T A`, honestly
+named (there is no full SVD). Dense only, no sparse or iterative
+eigensolvers. `science` is pure Vanta and runs on every backend; the
+`blas` package wraps system CBLAS kernels under `--opt` for hot
+matmul/dot work and the two compose.
+
+## optimize
+
+Unconstrained minimisation over `array<f64>` points with callback
+objectives/gradients (length-checked): batch `gradient_descent`
+(fixed learning rate), `adam` (beta1 0.9, beta2 0.999, eps 1e-8),
+derivative-free `nelder_mead` simplex, 1-D `golden_section` on a
+unimodal bracket, and central-difference `numerical_grad`. Results
+report `{x, fx, iters, converged}`; there is no line search,
+minibatching, curvature or constraints.
+
+## ode
+
+Integration of systems `y' = f(t, y)` with a callback RHS
+(`fn(float, array<f64>) -> array<f64>`, length-checked): fixed-step
+`rk4`/`rk4_step`/`rk4_path`, and `integrate_adaptive` — RK45-style by
+step doubling (h vs h/2+h/2, Richardson-extrapolated accept,
+`{y, steps, rejected, evals}` counters). Forward only, explicit
+methods only (stiff problems need tiny steps).
+
+## fft
+
+Iterative radix-2 FFT/IFFT for power-of-two sizes over parallel
+`re`/`im` buffers (`fft`, `fft_complex`, `ifft`), plus linear
+`convolve` via FFT (zero-padded, then trimmed) and `next_pow2` /
+`is_pow2` helpers. Non-power-of-two lengths throw; there is no
+Bluestein fallback.
+
 ## inference (documentation only, not registered)
 
 There is no `import "inference"` module. `packages/inference/README.md`

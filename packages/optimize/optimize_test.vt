@@ -1,0 +1,131 @@
+import "optimize"
+import "array"
+// Analytic minima cross-checked with python3 (numpy/scipy):
+//   sphere x^2+y^2 from (3,4), GD lr=0.1: x_k = 0.8^k * (3,4);
+//     k=50 -> (4.28174308e-05, 5.70899077e-05)
+//   quad (x-1)^2 + 2(y+3)^2: minimum (1, -3), value 0
+//   Rosenbrock (1-x)^2 + 100(y-x^2)^2: minimum (1, 1), value 0
+//     (scipy.optimize.minimize Nelder-Mead agrees; Adam lr=0.05,
+//      1000 steps in python reaches (0.9999969, 0.9999938))
+//   (x-2)^2+1 on [0,5]: minimum x=2, value 1
+fn sphere(x: array<f64>) -> float {
+    return x[0] * x[0] + x[1] * x[1]
+}
+fn sphere_grad(x: array<f64>) -> array<f64> {
+    return array.f64([2.0 * x[0], 2.0 * x[1]])
+}
+fn quad(x: array<f64>) -> float {
+    let a = x[0] - 1.0
+    let b = x[1] + 3.0
+    return a * a + 2.0 * b * b
+}
+fn quad_grad(x: array<f64>) -> array<f64> {
+    return array.f64([2.0 * (x[0] - 1.0), 4.0 * (x[1] + 3.0)])
+}
+fn rosen(x: array<f64>) -> float {
+    let a = 1.0 - x[0]
+    let b = x[1] - x[0] * x[0]
+    return a * a + 100.0 * b * b
+}
+fn rosen_grad(x: array<f64>) -> array<f64> {
+    let b = x[1] - x[0] * x[0]
+    return array.f64([-2.0 * (1.0 - x[0]) - 400.0 * x[0] * b, 200.0 * b])
+}
+fn parabola(x: float) -> float {
+    let d = x - 2.0
+    return d * d + 1.0
+}
+fn close(a: float, b: float, tol: float) -> bool {
+    let d = a - b
+    return d <= tol && -d <= tol
+}
+fn test_gd_sphere_exact_trajectory() {
+    let r = optimize.gradient_descent(sphere, sphere_grad, array.f64([3.0, 4.0]), 0.1, 50, 0.0)
+    assert_eq(r.iters, 50)
+    assert(close(r.x[0], 4.28174308e-05, 1e-12))
+    assert(close(r.x[1], 5.70899077e-05, 1e-12))
+    assert(close(r.fx, sphere(r.x), 0.0))
+}
+fn test_gd_quad_converges() {
+    let r = optimize.gradient_descent(quad, quad_grad, array.f64([5.0, 5.0]), 0.05, 500, 1e-10)
+    assert(r.converged)
+    assert(close(r.x[0], 1.0, 1e-06))
+    assert(close(r.x[1], -3.0, 1e-06))
+    assert(r.fx < 1e-10)
+}
+fn test_adam_quad() {
+    let r = optimize.adam(quad, quad_grad, array.f64([5.0, 5.0]), 0.05, 1000, 0.0)
+    assert_eq(r.iters, 1000)
+    assert(close(r.x[0], 1.0, 0.0001))
+    assert(close(r.x[1], -3.0, 0.0001))
+    assert(r.fx < 1e-08)
+}
+fn test_adam_rosenbrock() {
+    let r = optimize.adam(rosen, rosen_grad, array.f64([-1.0, 1.0]), 0.05, 1000, 0.0)
+    assert(close(r.x[0], 1.0, 0.001))
+    assert(close(r.x[1], 1.0, 0.001))
+    assert(r.fx < 1e-06)
+}
+fn test_nelder_mead_quad() {
+    let r = optimize.nelder_mead(quad, array.f64([5.0, 5.0]), 1.0, 2000, 1e-08)
+    assert(close(r.x[0], 1.0, 0.001))
+    assert(close(r.x[1], -3.0, 0.001))
+    assert(r.fx < 1e-06)
+}
+fn test_nelder_mead_rosenbrock() {
+    let r = optimize.nelder_mead(rosen, array.f64([-1.0, 1.0]), 0.5, 5000, 1e-08)
+    assert(close(r.x[0], 1.0, 0.01))
+    assert(close(r.x[1], 1.0, 0.01))
+    assert(r.fx < 1e-06)
+}
+fn test_golden_section() {
+    let r = optimize.golden_section(parabola, 0.0, 5.0, 1e-10)
+    // f is flat to machine precision within ~1e-8 of the minimiser, so
+    // the bracket cannot localise x tighter than that (sqrt(eps) scale)
+    assert(close(r.x, 2.0, 1e-07))
+    assert(close(r.fx, 1.0, 1e-12))
+    assert(r.iters > 0)
+}
+fn test_numerical_grad() {
+    let g = optimize.numerical_grad(sphere, array.f64([3.0, 4.0]), 1e-05)
+    assert(close(g[0], 6.0, 1e-06))
+    assert(close(g[1], 8.0, 1e-06))
+    // Rosenbrock gradient at (-1, 1) is exactly (-4, 0)
+    let gr = optimize.numerical_grad(rosen, array.f64([-1.0, 1.0]), 1e-05)
+    assert(close(gr[0], -4.0, 0.0001))
+    assert(close(gr[1], 0.0, 0.0001))
+}
+fn bad_grad(x: array<f64>) -> array<f64> {
+    return array.f64([1.0])
+}
+fn test_errors_throw() {
+    let mut caught = ""
+    try {
+        let _ = optimize.gradient_descent(sphere, bad_grad, array.f64([1.0, 2.0]), 0.1, 5, 0.0)
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("gradient returned length"))
+    let mut caught2 = ""
+    try {
+        let _ = optimize.golden_section(parabola, 5.0, 0.0, 1e-08)
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("a < b"))
+    let mut caught3 = ""
+    try {
+        let _ = optimize.nelder_mead(quad, array.f64([0.0, 0.0]), 0.0, 10, 1e-08)
+    }
+    catch e {
+        caught3 = str(e)
+    }
+    assert(caught3.contains("step != 0.0"))
+}
+fn test_readme_example() {
+    let r = optimize.adam(sphere, sphere_grad, array.f64([3.0, 4.0]), 0.05, 1000, 0.0)
+    assert(close(r.x[0], 0.0, 0.001))
+    assert(close(r.x[1], 0.0, 0.001))
+}

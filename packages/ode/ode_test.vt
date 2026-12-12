@@ -1,0 +1,104 @@
+import "ode"
+import "array"
+// Analytic expectations (python3/math):
+//   exp decay y'=-y, y(0)=1:        y(1) = e^-1 = 0.36787944117144233
+//   oscillator [y, v]=[x, x'], y(0)=[1,0]: y(1)=cos(1)=0.5403023058681398,
+//                                          v(1)=-sin(1)=-0.8414709848078965
+//                                          y(2pi)=1, v(2pi)=0
+//   logistic y'=y(1-y/10), y(0)=1:  y(1)=2.319693166840739,
+//                                          y(3)=6.905678577030156
+// Python RK4 reference errors: exp h=0.1 -> 3.3e-07, osc h=0.05 -> 4e-08,
+// logistic h=0.05 -> 7.3e-08; test bounds below leave ~10x headroom.
+fn decay(t: float, y: array<f64>) -> array<f64> {
+    return array.f64([-y[0]])
+}
+fn oscillator(t: float, y: array<f64>) -> array<f64> {
+    return array.f64([y[1], -y[0]])
+}
+fn logistic(t: float, y: array<f64>) -> array<f64> {
+    return array.f64([y[0] * (1.0 - y[0] / 10.0)])
+}
+fn close(a: float, b: float, tol: float) -> bool {
+    let d = a - b
+    return d <= tol && -d <= tol
+}
+fn test_rk4_exp_decay() {
+    let y = ode.rk4(decay, 0.0, array.f64([1.0]), 1.0, 0.1)
+    assert(close(y[0], 0.36787944117144233, 1e-06))
+    // halving h shrinks the error (4th-order method)
+    let y2 = ode.rk4(decay, 0.0, array.f64([1.0]), 1.0, 0.05)
+    assert(close(y2[0], 0.36787944117144233, 1e-07))
+}
+fn test_rk4_oscillator() {
+    let y = ode.rk4(oscillator, 0.0, array.f64([1.0, 0.0]), 1.0, 0.05)
+    assert(close(y[0], 0.5403023058681398, 1e-06))
+    assert(close(y[1], -0.8414709848078965, 1e-06))
+}
+fn test_rk4_logistic() {
+    let y1 = ode.rk4(logistic, 0.0, array.f64([1.0]), 1.0, 0.05)
+    assert(close(y1[0], 2.319693166840739, 1e-06))
+    let y3 = ode.rk4(logistic, 0.0, array.f64([1.0]), 3.0, 0.05)
+    assert(close(y3[0], 6.905678577030156, 1e-06))
+}
+fn test_rk4_path_and_zero_span() {
+    let path = ode.rk4_path(oscillator, 0.0, array.f64([1.0, 0.0]), 1.0, 0.25)
+    assert_eq(len(path), 5)
+    assert(close(path[0].t, 0.0, 1e-15))
+    assert(close(path[4].t, 1.0, 1e-12))
+    assert(close(path[4].y[0], 0.5403023058681398, 0.0001))
+    for i in 1..len(path) {
+        assert(path[i].t > path[i - 1].t)
+    }
+    let same = ode.rk4(decay, 2.0, array.f64([3.0]), 2.0, 0.1)
+    assert(close(same[0], 3.0, 0.0))
+    let ada = ode.integrate_adaptive(decay, 2.0, array.f64([3.0]), 2.0, 0.1, 1e-08)
+    assert(close(ada.y[0], 3.0, 0.0))
+    assert_eq(ada.steps, 0)
+    assert_eq(ada.evals, 0)
+}
+fn test_adaptive_accuracy() {
+    let r = ode.integrate_adaptive(decay, 0.0, array.f64([1.0]), 1.0, 0.1, 1e-10)
+    assert(close(r.y[0], 0.36787944117144233, 1e-08))
+    assert(r.steps >= 1)
+    assert(r.evals > 0)
+    assert_eq(r.evals, 12 * (r.steps + r.rejected))
+    let osc = ode.integrate_adaptive(oscillator, 0.0, array.f64([1.0, 0.0]), 6.283185307179586, 0.1, 1e-08)
+    assert(close(osc.y[0], 1.0, 1e-05))
+    assert(close(osc.y[1], 0.0, 1e-05))
+    assert(osc.steps < 500)
+}
+fn test_errors_throw() {
+    let mut caught = ""
+    try {
+        let _ = ode.rk4(decay, 0.0, array.f64([1.0]), 1.0, 0.0)
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("step size"))
+    let mut caught2 = ""
+    try {
+        let _ = ode.rk4(decay, 1.0, array.f64([1.0]), 0.0, 0.1)
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("backward"))
+}
+fn wrong_len(t: float, y: array<f64>) -> array<f64> {
+    return array.f64([1.0, 2.0])
+}
+fn test_wrong_rhs_length_throws() {
+    let mut caught = ""
+    try {
+        let _ = ode.rk4(wrong_len, 0.0, array.f64([1.0]), 1.0, 0.5)
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("RHS returned length"))
+}
+fn test_readme_example() {
+    let y1 = ode.rk4(decay, 0.0, array.f64([1.0]), 1.0, 0.01)
+    assert(close(y1[0], 0.36787944117144233, 1e-08))
+}

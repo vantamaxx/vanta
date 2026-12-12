@@ -1,0 +1,18 @@
+// Rosenbrock minimisation with Adam and Nelder-Mead (minimum at (1, 1)).
+// Run: vanta run examples/rosenbrock.vt   (from packages/optimize, or after `vanta get optimize`)
+import "optimize"
+import "array"
+fn rosen(x: array<f64>) -> float {
+    let a = 1.0 - x[0]
+    let b = x[1] - x[0] * x[0]
+    return a * a + 100.0 * b * b
+}
+fn rosen_grad(x: array<f64>) -> array<f64> {
+    let b = x[1] - x[0] * x[0]
+    return array.f64([-2.0 * (1.0 - x[0]) - 400.0 * x[0] * b, 200.0 * b])
+}
+let start = array.f64([-1.0, 1.0])
+let ra = optimize.adam(rosen, rosen_grad, start, 0.05, 1000, 0.0)
+print("adam       x =", ra.x[0], ra.x[1], " f =", ra.fx)
+let rn = optimize.nelder_mead(rosen, start, 0.5, 5000, 1e-08)
+print("nelder     x =", rn.x[0], rn.x[1], " f =", rn.fx, " iters =", rn.iters)

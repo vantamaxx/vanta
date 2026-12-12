@@ -1,0 +1,194 @@
+// ode: fixed-step RK4 and adaptive (step-doubling) integration of
+// systems y' = f(t, y).
+//
+//   import "ode"
+//   import "array"
+//
+//   fn decay(t: float, y: array<f64>) -> array<f64> {
+//       return array.f64([-y[0]])
+//   }
+//   let y1 = ode.rk4(decay, 0.0, array.f64([1.0]), 1.0, 0.01)
+//   print(y1[0])                                // ~0.3678794412 (e^-1)
+//
+// The right-hand side is a callback `fn(float, array<f64>) ->
+// array<f64>`; it must return a vector with the same length as y
+// (checked on every call) and should be pure. Forward integration
+// only (t1 >= t0). The adaptive integrator is RK45-style by step
+// doubling — one RK4 step of size h against two of size h/2, with
+// Richardson extrapolation — not a Dormand–Prince pair, and it
+// counts every RHS evaluation it makes. Pure Vanta: runs everywhere.
+import "array"
+/// One trajectory sample: time t and state y.
+struct Sample { t: float, y: array<f64> }
+/// Result of adaptive integration: final state plus work counters
+/// (`steps` accepted, `rejected` refused, `evals` RHS calls).
+struct AdaptiveResult {
+    y: array<f64>,
+    steps: int,
+    rejected: int,
+    evals: int,
+}
+fn fabs(x: float) -> float {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+fn eval_rhs(f: fn(float, array<f64>) -> array<f64>, t: float, y: array<f64>) -> array<f64> {
+    let dy = f(t, y)
+    if len(dy) != len(y) {
+        throw "ode: RHS returned length ${len(dy)}, expected ${len(y)}"
+    }
+    return dy
+}
+fn shifted(y: array<f64>, k: array<f64>, a: float) -> array<f64> {
+    let mut out = array.f64([])
+    for i in 0..len(y) {
+        out.push(y[i] + a * k[i])
+    }
+    return out
+}
+/// One classical RK4 step of size h from (t, y). The callback RHS is
+/// evaluated 4 times. Throws if the RHS returns the wrong length.
+fn rk4_step(f: fn(float, array<f64>) -> array<f64>, t: float, y: array<f64>, h: float) -> array<f64> {
+    let k1 = eval_rhs(f, t, y)
+    let k2 = eval_rhs(f, t + h / 2.0, shifted(y, k1, h / 2.0))
+    let k3 = eval_rhs(f, t + h / 2.0, shifted(y, k2, h / 2.0))
+    let k4 = eval_rhs(f, t + h, shifted(y, k3, h))
+    let mut out = array.f64([])
+    for i in 0..len(y) {
+        out.push(y[i] + h * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]) / 6.0)
+    }
+    return out
+}
+fn check_span(op: string, y0: array<f64>, t0: float, t1: float, h: float) -> void {
+    if len(y0) == 0 {
+        throw "ode.${op}: empty state vector"
+    }
+    if !(h > 0.0) {
+        throw "ode.${op}: step size must be > 0, got ${h}"
+    }
+    if t1 < t0 {
+        throw "ode.${op}: backward integration is not supported (t1 ${t1} < t0 ${t0})"
+    }
+}
+/// Fixed-step RK4 from (t0, y0) to t1 with step h (the final step is
+/// shortened to land exactly on t1). Returns the final state.
+fn rk4(f: fn(float, array<f64>) -> array<f64>, t0: float, y0: array<f64>, t1: float, h: float) -> array<f64> {
+    check_span("rk4", y0, t0, t1, h)
+    let mut y = copy(y0)
+    let mut t = t0
+    while t < t1 {
+        let mut hh = h
+        if t + hh > t1 {
+            hh = t1 - t
+        }
+        y = rk4_step(f, t, y, hh)
+        t = t + hh
+    }
+    return y
+}
+/// Fixed-step RK4 returning the whole trajectory: the initial sample
+/// plus one sample after every step (the last step lands on t1).
+fn rk4_path(f: fn(float, array<f64>) -> array<f64>, t0: float, y0: array<f64>, t1: float, h: float) -> list<Sample> {
+    check_span("rk4_path", y0, t0, t1, h)
+    let mut path: list<Sample> = []
+    let mut y = copy(y0)
+    let mut t = t0
+    path.push(Sample(t: t, y: copy(y)))
+    while t < t1 {
+        let mut hh = h
+        if t + hh > t1 {
+            hh = t1 - t
+        }
+        y = rk4_step(f, t, y, hh)
+        t = t + hh
+        path.push(Sample(t: t, y: copy(y)))
+    }
+    return path
+}
+fn clamp_factor(x: float) -> float {
+    if x < 0.2 {
+        return 0.2
+    }
+    if x > 5.0 {
+        return 5.0
+    }
+    return x
+}
+/// Adaptive RK4 by step doubling: each attempted step compares one
+/// step of size h against two of size h/2, estimates the error as
+/// |y2 - y1| / 15 against `tol + tol*|y2|` (atol = rtol = tol), and
+/// accepts with Richardson extrapolation when the estimate passes.
+/// The step-size controller is the standard 0.9 * err^(-1/5) rule
+/// clamped to [0.2, 5]. `evals` counts every RHS call made.
+fn integrate_adaptive(f: fn(float, array<f64>) -> array<f64>, t0: float, y0: array<f64>, t1: float, h0: float, tol: float) -> AdaptiveResult
+    requires h0 > 0.0
+    requires tol > 0.0
+    requires t1 >= t0
+{
+    check_span("integrate_adaptive", y0, t0, t1, h0)
+    let mut y = copy(y0)
+    if t1 == t0 {
+        return AdaptiveResult(y: y, steps: 0, rejected: 0, evals: 0)
+    }
+    let mut t = t0
+    let mut h = h0
+    let mut steps = 0
+    let mut rejected = 0
+    let mut evals = 0
+    while t < t1 {
+        if steps + rejected > 10000000 {
+            throw "ode.integrate_adaptive: step limit exceeded near t=${t}"
+        }
+        let mut hh = h
+        if t + hh > t1 {
+            hh = t1 - t
+        }
+        let y1 = rk4_step(f, t, y, hh)
+        evals += 4
+        let yh = rk4_step(f, t, y, hh / 2.0)
+        evals += 4
+        let y2 = rk4_step(f, t + hh / 2.0, yh, hh / 2.0)
+        evals += 4
+        let mut err_ratio = 0.0
+        for i in 0..len(y) {
+            let diff = fabs(y2[i] - y1[i]) / 15.0
+            let scale = tol + tol * fabs(y2[i])
+            let r = diff / scale
+            if r > err_ratio {
+                err_ratio = r
+            }
+        }
+        if err_ratio <= 1.0 {
+            // accept (Richardson-extrapolated state)
+            let mut acc = array.f64([])
+            for i in 0..len(y) {
+                acc.push(y2[i] + (y2[i] - y1[i]) / 15.0)
+            }
+            y = acc
+            t = t + hh
+            steps += 1
+            if err_ratio == 0.0 {
+                h = hh * 5.0
+            } else {
+                h = hh * clamp_factor(0.9 * (1.0 / err_ratio) ** 0.2)
+            }
+        } else {
+            rejected += 1
+            let fac = 0.9 * (1.0 / err_ratio) ** 0.2
+            let mut fac2 = fac
+            if fac2 < 0.1 {
+                fac2 = 0.1
+            }
+            if fac2 > 0.9 {
+                fac2 = 0.9
+            }
+            h = hh * fac2
+            if h <= 1e-14 * (1.0 + fabs(t)) {
+                throw "ode.integrate_adaptive: step size underflow near t=${t} (tol ${tol} unreachable?)"
+            }
+        }
+    }
+    return AdaptiveResult(y: y, steps: steps, rejected: rejected, evals: evals)
+}

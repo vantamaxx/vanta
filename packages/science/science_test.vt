@@ -1,0 +1,168 @@
+import "science"
+// Expected values cross-checked against numpy 2.5.2 (python3):
+//   solve([[2,1,-1],[-3,-1,2],[-2,1,2]], [8,-11,-3]) = [2, 3, -1]
+//   inv([[4,7],[2,6]]) = [[0.6,-0.7],[-0.2,0.4]]
+//   lstsq line fit (xs 0..4, ys [1.1,2.9,5.2,7.1,8.8]): slope 1.96, intercept 1.1
+//   lstsq([[1,1],[1,-1],[2,1],[1,2]], [3,0.9,5.1,4.2])
+//        = [1.990909090909091, 1.0909090909090913]
+//   eigh([[2,1],[1,2]]) = [1, 3]; eigh(tridiag2) = [2-sqrt2, 2, 2+sqrt2]
+//   svd([[3,1],[1,3]]) top sigma = 4; svd([[1,2],[3,4],[5,6]]) top = 9.52551809156511
+// Eigenvector / singular-vector signs are convention-dependent, so
+// those tests assert residuals and orthonormality, not raw entries.
+fn close(a: float, b: float, tol: float) -> bool {
+    let d = a - b
+    return d <= tol && -d <= tol
+}
+fn test_solve_and_det() {
+    let a = science.from_rows([[2.0, 1.0, -1.0], [-3.0, -1.0, 2.0], [-2.0, 1.0, 2.0]])
+    let b = science.vec([8.0, -11.0, -3.0])
+    let x = science.solve(a, b).unwrap()
+    assert(science.vapprox_eq(x, science.vec([2.0, 3.0, -1.0]), 1e-09))
+    assert(close(science.det(a), -1.0, 1e-09))
+    // pivoting: zero in the top-left corner forces a row swap
+    let s = science.from_rows([[0.0, 1.0], [1.0, 0.0]])
+    let y = science.solve(s, science.vec([3.0, 4.0])).unwrap()
+    assert(science.vapprox_eq(y, science.vec([4.0, 3.0]), 1e-12))
+    assert(close(science.det(s), -1.0, 1e-12))
+}
+fn test_singular_and_inverse() {
+    let a = science.from_rows([[1.0, 2.0], [2.0, 4.0]])
+    let r = science.solve(a, science.vec([1.0, 2.0]))
+    assert(r.is_err())
+    assert(science.lu(a).singular)
+    assert(close(science.det(a), 0.0, 1e-12))
+    let m = science.from_rows([[4.0, 7.0], [2.0, 6.0]])
+    let inv = science.inverse(m).unwrap()
+    assert(science.approx_eq(inv, science.from_rows([[0.6, -0.7], [-0.2, 0.4]]), 1e-12))
+    assert(science.approx_eq(science.matmul(m, inv), science.identity(2), 1e-12))
+}
+fn test_lstsq_normal_equations() {
+    let mut rows: list<list<float>> = []
+    let ys: list<float> = [1.1, 2.9, 5.2, 7.1, 8.8]
+    for i in 0..5 {
+        rows.push([float(i), 1.0])
+    }
+    let a = science.from_rows(rows)
+    let coef = science.lstsq(a, science.vec(ys)).unwrap()
+    assert(close(coef[0], 1.96, 1e-09))
+    assert(close(coef[1], 1.1, 1e-09))
+    // overdetermined 4x2 from the header comment
+    let a2 = science.from_rows([[1.0, 1.0], [1.0, -1.0], [2.0, 1.0], [1.0, 2.0]])
+    let x2 = science.lstsq(a2, science.vec([3.0, 0.9, 5.1, 4.2])).unwrap()
+    assert(close(x2[0], 1.990909090909091, 1e-09))
+    assert(close(x2[1], 1.0909090909090913, 1e-09))
+    // ridge shrinks toward zero relative to the plain solution
+    let xr = science.lstsq_ridge(a2, science.vec([3.0, 0.9, 5.1, 4.2]), 1.0).unwrap()
+    assert(!science.vapprox_eq(xr, x2, 1e-06))
+    // rank-deficient design (duplicated column) is singular
+    let bad = science.from_rows([[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])
+    assert(science.lstsq(bad, science.vec([1.0, 2.0, 3.0])).is_err())
+}
+fn test_qr_reconstruction_and_solve() {
+    let a = science.from_rows([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    let f = science.qr(a)
+    assert(!f.singular)
+    assert(science.approx_eq(science.matmul(f.q, f.r), a, 1e-12))
+    let qtq = science.matmul(science.transpose(f.q), f.q)
+    assert(science.approx_eq(qtq, science.identity(3), 1e-12))
+    // R upper-trapezoidal: below-diagonal entries vanish
+    assert(close(science.get(f.r, 1, 0), 0.0, 1e-12))
+    assert(close(science.get(f.r, 2, 0), 0.0, 1e-12))
+    assert(close(science.get(f.r, 2, 1), 0.0, 1e-12))
+    // consistent least squares: b = A*[1,2]
+    let x = science.qr_solve(a, science.vec([5.0, 11.0, 17.0])).unwrap()
+    assert(science.vapprox_eq(x, science.vec([1.0, 2.0]), 1e-10))
+    // square solve through QR matches the LU answer
+    let sq = science.from_rows([[2.0, 1.0, -1.0], [-3.0, -1.0, 2.0], [-2.0, 1.0, 2.0]])
+    let xq = science.qr_solve(sq, science.vec([8.0, -11.0, -3.0])).unwrap()
+    assert(science.vapprox_eq(xq, science.vec([2.0, 3.0, -1.0]), 1e-09))
+    // inconsistent system: QR least squares agrees with normal equations
+    let a2 = science.from_rows([[1.0, 1.0], [1.0, -1.0], [2.0, 1.0], [1.0, 2.0]])
+    let b2 = science.vec([3.0, 0.9, 5.1, 4.2])
+    let xqr = science.qr_solve(a2, b2).unwrap()
+    let xne = science.lstsq(a2, b2).unwrap()
+    assert(science.vapprox_eq(xqr, xne, 1e-09))
+}
+fn test_eig_sym() {
+    // [[2,1],[1,2]]: eigenvalues 3, 1 (numpy eigh ascending [1,3])
+    let a = science.from_rows([[2.0, 1.0], [1.0, 2.0]])
+    let e = science.eig_sym(a)
+    assert(close(e.values[0], 3.0, 1e-12))
+    assert(close(e.values[1], 1.0, 1e-12))
+    assert(science.approx_eq(science.matmul(science.transpose(e.vectors), e.vectors), science.identity(2), 1e-12))
+    for j in 0..2 {
+        let v = science.col(e.vectors, j)
+        let av = science.matvec(a, v)
+        let mut lv = science.vzeros(2)
+        for i in 0..2 {
+            lv[i] = e.values[j] * v[i]
+        }
+        assert(science.norm(science.vsub(av, lv)) < 1e-10)
+    }
+    // tridiagonal 3x3: eigenvalues 2+sqrt(2), 2, 2-sqrt(2)
+    let t = science.from_rows([[2.0, 1.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 2.0]])
+    let vals = science.eigvals_sym(t)
+    assert(close(vals[0], 3.414213562373095, 1e-10))
+    assert(close(vals[1], 2.0, 1e-12))
+    assert(close(vals[2], 0.585786437626905, 1e-10))
+    let et = science.eig_sym(t)
+    assert(science.approx_eq(science.matmul(science.transpose(et.vectors), et.vectors), science.identity(3), 1e-10))
+}
+fn test_eig_rejects_asymmetric() {
+    let mut caught = ""
+    try {
+        let _ = science.eig_sym(science.from_rows([[1.0, 2.0], [0.0, 1.0]]))
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("not symmetric"))
+}
+fn test_top_singular_pair() {
+    let a = science.from_rows([[3.0, 1.0], [1.0, 3.0]])
+    let top = science.top_singular_pair(a, 200, 1e-13)
+    assert(close(top.sigma, 4.0, 1e-09))
+    assert(close(science.norm(top.u), 1.0, 1e-12))
+    assert(close(science.norm(top.v), 1.0, 1e-12))
+    let av = science.matvec(a, top.v)
+    let atu = science.matvec(science.transpose(a), top.u)
+    for i in 0..2 {
+        assert(close(av[i], top.sigma * top.u[i], 1e-09))
+        assert(close(atu[i], top.sigma * top.v[i], 1e-09))
+    }
+    let b = science.from_rows([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    let topb = science.top_singular_pair(b, 500, 1e-13)
+    assert(close(topb.sigma, 9.52551809156511, 1e-08))
+    assert(close(science.norm(topb.u), 1.0, 1e-10))
+    assert(close(science.norm(topb.v), 1.0, 1e-10))
+    // zero matrix: sigma 0, no NaNs
+    let z = science.top_singular_pair(science.zeros(2, 3), 10, 1e-12)
+    assert(close(z.sigma, 0.0, 1e-15))
+}
+fn test_errors_throw() {
+    let mut caught = ""
+    try {
+        let _ = science.matmul(science.zeros(2, 3), science.zeros(2, 2))
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("a.cols == b.rows"))
+    let mut caught2 = ""
+    try {
+        let _ = science.qr(science.zeros(2, 3))
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("a.rows >= a.cols"))
+}
+fn test_readme_example() {
+    let a = science.from_rows([[2.0, 1.0], [1.0, 3.0]])
+    let x = science.solve(a, science.vec([5.0, 8.0])).unwrap()
+    assert(close(x[0], 1.4, 1e-12))
+    assert(close(x[1], 2.2, 1e-12))
+    let eig = science.eig_sym(science.from_rows([[2.0, 1.0], [1.0, 2.0]]))
+    assert(close(eig.values[0], 3.0, 1e-12))
+    assert(close(eig.values[1], 1.0, 1e-12))
+}

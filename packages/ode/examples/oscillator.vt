@@ -1,0 +1,12 @@
+// Harmonic oscillator with adaptive RK4: energy should stay near 0.5.
+// Run: vanta run examples/oscillator.vt   (from packages/ode, or after `vanta get ode`)
+import "ode"
+import "array"
+fn oscillator(t: float, y: array<f64>) -> array<f64> {
+    return array.f64([y[1], -y[0]])
+}
+let r = ode.integrate_adaptive(oscillator, 0.0, array.f64([1.0, 0.0]), 6.283185307179586, 0.1, 1e-09)
+let energy = 0.5 * (r.y[0] * r.y[0] + r.y[1] * r.y[1])
+print("y(2pi) =", r.y[0], " v(2pi) =", r.y[1])
+print("steps =", r.steps, " rejected =", r.rejected, " evals =", r.evals)
+print("energy =", energy)

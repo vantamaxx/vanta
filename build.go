@@ -245,6 +245,7 @@ func buildBackendFuncSandbox(name string, sb *SandboxConfig) func([]string, io.W
 // or the JSON fallback object under --json.
 func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 	strictContracts := false
+	reproducible := false
 	selected := mode.backend
 	noFallback := mode.noFallback
 	jsonFlag := mode.json
@@ -274,7 +275,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			writeJSONReport(stderr, rep)
 			return exitUsage
 		}
-		fmt.Fprintf(stderr, "%s\n\nUsage: vanta build [--backend=<opt|native|bytecode>] [--no-fallback] [--json] <file.vt> [-o <prog>]\n", msg)
+		fmt.Fprintf(stderr, "%s\n\nUsage: vanta build [--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--target=<triple|goos/goarch>] [--reproducible] <file.vt> [-o <prog>]\n", msg)
 		return exitUsage
 	}
 	setSelected := func(v string) bool {
@@ -305,6 +306,13 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			continue
 		case "--strict-contracts", "--strict":
 			strictContracts = true
+			continue
+		case "--reproducible":
+			// An --opt convenience flag (see opt_target.go). Consumed
+			// here and re-added only for the opt backend below, so the
+			// native/bytecode fallbacks never see a flag they would
+			// mistake for the input file.
+			reproducible = true
 			continue
 		}
 		if a == "--backend" && i+1 >= len(args) {
@@ -355,12 +363,20 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 		// fallback to the native/bytecode backends).
 		selected = "opt"
 	}
+	// --reproducible is forwarded only to the opt backend (native and
+	// bytecode builds ignore it; see docs/reproducible-builds.md).
+	backendArgs := func(name string) []string {
+		if name == "opt" && reproducible {
+			return append(append([]string{}, rest...), "--reproducible")
+		}
+		return rest
+	}
 	// Explicit backend: exactly one attempt, no fallback chain.
 	if selected != "" {
 		sub := buildBackendFuncSandbox(selected, sb)
 		if jsonFlag {
 			var ob, oe bytes.Buffer
-			out := sub(rest, &ob, &oe)
+			out := sub(backendArgs(selected), &ob, &oe)
 			rep := newJSONReport("build", out.rc == 0)
 			rep.Backend = selected
 			if out.rc == 0 {
@@ -374,7 +390,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			writeJSONReport(stderr, rep)
 			return out.rc
 		}
-		return sub(rest, stdout, stderr).rc
+		return sub(backendArgs(selected), stdout, stderr).rc
 	}
 	// Default: the --opt backend, falling back to --native and finally
 	// to the self-contained bytecode binary when neither compiled
@@ -399,15 +415,25 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 		fmt.Fprint(stderr, "vanta build: missing file\n\nUsage: vanta build <file.vt> [-o <prog>]\n")
 		return exitUsage
 	}
-	hasTarget := false
-	for _, a := range rest {
+	// --target routing: a Go-style <goos>/<goarch> target is a native
+	// (Go toolchain) cross build; a clang triple (<arch>-...-<os>-...)
+	// is an --opt cross build with no meaningful fallback (the other
+	// backends cannot produce that target), so --opt is the whole chain.
+	buildTarget := ""
+	for i, a := range rest {
 		if strings.HasPrefix(a, "--target=") {
-			hasTarget = true
+			buildTarget = strings.TrimPrefix(a, "--target=")
+		} else if a == "--target" && i+1 < len(rest) {
+			buildTarget = rest[i+1]
 		}
 	}
 	chain := []string{"opt", "native", "bytecode"}
-	if hasTarget {
-		chain = []string{"native", "bytecode"}
+	if buildTarget != "" {
+		if strings.Contains(buildTarget, "/") {
+			chain = []string{"native", "bytecode"}
+		} else {
+			chain = []string{"opt"}
+		}
 	}
 	if noFallback {
 		chain = chain[:1]
@@ -419,7 +445,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 		if last {
 			if jsonFlag {
 				var ob, oe bytes.Buffer
-				out := sub(rest, &ob, &oe)
+				out := sub(backendArgs(name), &ob, &oe)
 				rep := newJSONReport("build", out.rc == 0)
 				rep.Backend = name
 				if out.rc == 0 {
@@ -439,10 +465,10 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 				writeJSONReport(stderr, rep)
 				return out.rc
 			}
-			return sub(rest, stdout, stderr).rc
+			return sub(backendArgs(name), stdout, stderr).rc
 		}
 		var ob, oe bytes.Buffer
-		out := sub(rest, &ob, &oe)
+		out := sub(backendArgs(name), &ob, &oe)
 		if out.rc == 0 {
 			if jsonFlag {
 				rep := newJSONReport("build", true)
@@ -603,8 +629,24 @@ func cmdBuildNativeModeSandbox(args []string, stdout, stderr io.Writer, sb *Sand
 			target = strings.TrimPrefix(a, "--target=")
 			continue
 		}
+		if a == "--target" && i+1 < len(args) {
+			target = args[i+1]
+			i++
+			continue
+		}
+		if a == "--reproducible" {
+			continue // --opt-only flag; ignored by the Go toolchain build
+		}
 		if file == "" {
 			file = a
+		}
+	}
+	if target != "" {
+		parts := strings.SplitN(target, "/", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(target, " \t") || strings.Contains(parts[1], "/") {
+			msg := fmt.Sprintf("vanta build --native: unsupported --target %q: want <goos>/<goarch> (e.g. windows/amd64, linux/arm64); use --opt --target=<clang-triple> for clang triples", target)
+			fmt.Fprintln(stderr, msg)
+			return buildOutcome{rc: exitUnsupported, kind: errKindUnsupported, diags: []jsonDiagnostic{{Code: "VANTA090", Severity: "error", Message: msg}}}
 		}
 	}
 	if file == "" {
@@ -739,6 +781,27 @@ func cmdBuildOptModeSandbox(args []string, stdout, stderr io.Writer, sb *Sandbox
 			opts.Freestanding = true
 			continue
 		}
+		if a == "--reproducible" {
+			opts.Reproducible = true
+			continue
+		}
+		if strings.HasPrefix(a, "--target=") {
+			opts.Target = strings.TrimPrefix(a, "--target=")
+			if opts.Target == "" {
+				fmt.Fprint(stderr, "vanta build --opt: --target requires a value (e.g. --target=x86_64-unknown-linux-gnu)\n\nUsage: vanta build --opt [--target=<triple>] [--reproducible] <file.vanta> [-o <out>]\n")
+				return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --opt: --target requires a value")}}
+			}
+			continue
+		}
+		if a == "--target" {
+			if i+1 >= len(args) || args[i+1] == "" {
+				fmt.Fprint(stderr, "vanta build --opt: --target requires a value (e.g. --target=x86_64-unknown-linux-gnu)\n\nUsage: vanta build --opt [--target=<triple>] [--reproducible] <file.vanta> [-o <out>]\n")
+				return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --opt: --target requires a value")}}
+			}
+			opts.Target = args[i+1]
+			i++
+			continue
+		}
 		if a == "-o" && i+1 < len(args) {
 			out = args[i+1]
 			i++
@@ -749,7 +812,7 @@ func cmdBuildOptModeSandbox(args []string, stdout, stderr io.Writer, sb *Sandbox
 		}
 	}
 	if file == "" {
-		fmt.Fprint(stderr, "vanta build --opt: missing file\n\nUsage: vanta build --opt [--debug|--lib|--python|--freestanding] <file.vanta> [-o <out>]\n")
+		fmt.Fprint(stderr, "vanta build --opt: missing file\n\nUsage: vanta build --opt [--debug|--lib|--python|--freestanding] [--target=<triple>] [--reproducible] <file.vanta> [-o <out>]\n")
 		return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --opt: missing file")}}
 	}
 	data, err := os.ReadFile(file)
@@ -758,6 +821,14 @@ func cmdBuildOptModeSandbox(args []string, stdout, stderr io.Writer, sb *Sandbox
 		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: []jsonDiagnostic{ioDiag(err.Error())}}
 	}
 	if opts.Python {
+		if opts.Target != "" {
+			fmt.Fprint(stderr, "vanta build --python: --target is not supported: Python extension builds are dynamic (hosted libc + libpython ABI of the host interpreter)\n\nUsage: vanta build --opt --lib --python <file.vt> [-o <module>]\n")
+			return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --python: --target is not supported")}}
+		}
+		if opts.Reproducible {
+			fmt.Fprint(stderr, "vanta build --python: --reproducible is not supported for Python extension builds\n\nUsage: vanta build --opt --lib --python <file.vt> [-o <module>]\n")
+			return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --python: --reproducible is not supported")}}
+		}
 		if opts.Freestanding {
 			fmt.Fprint(stderr, "vanta build --python: --freestanding is not supported: Python extension builds are dynamic (hosted libc + libpython ABI)\n\nUsage: vanta build --opt --lib --python <file.vt> [-o <module>]\n")
 			return buildOutcome{rc: exitUsage, diags: []jsonDiagnostic{usageDiag("vanta build --python: --freestanding is not supported")}}
@@ -796,6 +867,12 @@ func cmdBuildOptModeSandbox(args []string, stdout, stderr io.Writer, sb *Sandbox
 		mode = "opt/LLVM C-ABI library + .h"
 	} else if opts.Debug {
 		mode = "opt/LLVM + DWARF debug"
+	}
+	if opts.Target != "" {
+		mode += ", target=" + opts.Target
+	}
+	if opts.Reproducible {
+		mode += ", reproducible"
 	}
 	fmt.Fprintf(stdout, "built %s (%s, %s)\n", out, file, mode)
 	return buildOutcome{rc: exitOK}

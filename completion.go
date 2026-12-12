@@ -46,7 +46,7 @@ _vanta_completions() {
             COMPREPLY=( $(compgen -W "--fast --interp --opt --no-check --sandbox --allow-net --allow-proc --allow-write --allow-ffi --mem-limit --time-limit -e --eval" -- "${cur}") $(compgen -f -X '!*.@(vt|vanta)' -- "${cur}") )
             ;;
         build)
-            COMPREPLY=( $(compgen -W "--native --opt --debug --lib --freestanding --sandbox --allow-net --allow-proc --allow-write --allow-ffi --mem-limit --time-limit -o --target=" -- "${cur}") $(compgen -f -X '!*.@(vt|vanta)' -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--native --opt --debug --lib --freestanding --reproducible --sandbox --allow-net --allow-proc --allow-write --allow-ffi --mem-limit --time-limit -o --target=" -- "${cur}") $(compgen -f -X '!*.@(vt|vanta)' -- "${cur}") )
             ;;
         test)
             COMPREPLY=( $(compgen -W "--interp --native" -- "${cur}") $(compgen -f -- "${cur}") )

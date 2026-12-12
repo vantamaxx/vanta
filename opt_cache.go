@@ -110,7 +110,9 @@ func optDepHash(mainFile string) string {
 //     generated header (lib/freestanding), compiler path + first line of
 //     `cc --version`, vanta version + commit, GOOS/GOARCH, artifact kind
 //     (exe / lib-static / lib-shared / freestanding-obj), debug/lib/
-//     freestanding/TSan flags, working directory (debug builds only, their
+//     freestanding/TSan flags, the --target triple and reproducible /
+//     SOURCE_DATE_EPOCH configuration (opt_target.go), working
+//     directory (debug builds only, their
 //     DWARF comp_dir depends on it), effective FFI + OpenSSL cflags/ldflags,
 //     and the contents of any local files those flags reference (linked
 //     .a/.o/.so, headers under non-system -I dirs). A toolchain or Vanta
@@ -232,7 +234,24 @@ func optCacheKey(cSrc, hdrSrc string, opts optBuildOpts, kind, cc, ccVersion str
 	optCacheWriteField(h, ccVersion)
 	optCacheWriteField(h, runtime.GOOS+"/"+runtime.GOARCH)
 	optCacheWriteField(h, kind)
-	optCacheWriteField(h, optNativeArchFlag(runtime.GOARCH))
+	// Cross-compilation target and reproducible-build configuration
+	// change the artifact bytes (clang --target, prefix maps, epoch,
+	// stripping, dropped -march=native), so they are key components.
+	repro, _ := optReproEffective(opts)
+	epoch := strings.TrimSpace(opts.SourceDateEpoch)
+	if epoch == "" {
+		epoch = strings.TrimSpace(os.Getenv("SOURCE_DATE_EPOCH"))
+	}
+	optCacheWriteField(h, "target="+opts.Target)
+	fmt.Fprintf(h, "repro=%v epoch=%s\x00", repro.enabled, epoch)
+	// -march=native/-mcpu=native is only passed for non-debug host
+	// executable builds without --target/--reproducible; the key must
+	// reflect whether it will actually be used.
+	nativeArch := ""
+	if kind == "exe" && !opts.Debug && opts.Target == "" && !repro.enabled {
+		nativeArch = optNativeArchFlag(runtime.GOARCH)
+	}
+	optCacheWriteField(h, nativeArch)
 	fmt.Fprintf(h, "debug=%v lib=%v freestanding=%v tsan=%v\x00",
 		opts.Debug, opts.Lib, opts.Freestanding, os.Getenv("VANTA_OPT_TSAN") != "")
 	// Sandbox config changes the artifact (rlimits helper in the C source

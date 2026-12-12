@@ -136,10 +136,15 @@ Usage:
   vanta fix [--dry-run|--apply] [--json] [--expect-sha256 <hash>] <file.vt>
                               structured automatic repairs (dry-run default;
                               --apply writes hash-guarded, rechecked patches)
-  vanta build [--strict] [--opt|--native|--bytecode|--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--debug|--lib|--freestanding] <file.vanta> -o <out>
+  vanta build [--strict] [--opt|--native|--bytecode|--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--debug|--lib|--freestanding] [--target=<triple|goos/goarch>] [--reproducible] <file.vanta> -o <out>
                               (default: tries --opt, then --native, then bytecode;
                                --opt results are cached under $VANTA_CACHE_DIR or
-                               <cache>/vanta/optcache — VANTA_NO_CACHE=1 disables)
+                               <cache>/vanta/optcache — VANTA_NO_CACHE=1 disables;
+                               --opt --target=<clang-triple> cross-compiles (clang
+                               required), --native --target=<goos/goarch> crosses
+                               via Go; --opt --reproducible / SOURCE_DATE_EPOCH
+                               gives byte-identical artifacts — see
+                               docs/reproducible-builds.md)
   vanta build --opt --lib --python <file.vt> -o <module>
                               build a CPython extension module (see docs/python-interop.md)
   vanta profile [--trace out.json] <file.vanta>   profile function hotspots (+ Chrome Trace)

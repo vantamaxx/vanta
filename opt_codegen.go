@@ -2894,6 +2894,17 @@ type optBuildOpts struct {
 	// into the artifact cache key; computed in compileOptArtifact when
 	// empty.
 	DepHash string
+	// Target is an optional clang --target triple (e.g.
+	// "x86_64-unknown-linux-gnu"); compileOptArtifact canonicalizes and
+	// validates it (see opt_target.go). Empty means a host build.
+	Target string
+	// Reproducible requests byte-identical artifacts across build
+	// directories/hosts (same compiler): path prefix maps, -Wdate-time,
+	// SOURCE_DATE_EPOCH handling, no -march=native, stripped links.
+	Reproducible bool
+	// SourceDateEpoch, when non-empty, overrides the SOURCE_DATE_EPOCH
+	// environment variable for reproducible builds.
+	SourceDateEpoch string
 }
 
 const optFreestandingHeader = `#include <stdint.h>
@@ -10147,7 +10158,22 @@ func optProbeOpenSSLUncached(cc string) optOpenSSL {
 
 // compileOptArtifact builds an executable, C-ABI static/shared library (+ .h header),
 // or zero-libc freestanding object file (+ .h header) via Clang/LLVM.
+// opts.Target cross-compiles via clang --target (opt_target.go);
+// opts.Reproducible / SOURCE_DATE_EPOCH make the output reproducible.
 func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
+	// Validate the cross target and the reproducible epoch first, so
+	// unsupported configurations fail with a clear structured error
+	// (VANTA090 / exit 3) instead of a raw clang failure.
+	canonicalTarget, terr := validateOptTarget(opts.Target)
+	if terr != nil {
+		return wrapBackendError(errKindUnsupported, terr)
+	}
+	opts.Target = canonicalTarget
+	isCross := optIsCrossTarget(canonicalTarget)
+	repro, rerr := optReproEffective(opts)
+	if rerr != nil {
+		return wrapBackendError(errKindUnsupported, fmt.Errorf("vanta --opt: %s", rerr.Error()))
+	}
 	prog, err := ParseSource(src, file)
 	if err != nil {
 		return err
@@ -10160,12 +10186,21 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	if err != nil {
 		return err
 	}
+	if repro.enabled {
+		// Strip absolute source paths from the generated C's embedded
+		// "file:line:col" strings (clang prefix maps cannot rewrite
+		// string literals) before the cache key and compilation.
+		cSrc, hdrSrc = optNormalizeReproPaths(cSrc, hdrSrc, file)
+	}
 	cc, err := exec.LookPath("clang")
 	if err != nil {
 		cc, err = exec.LookPath("cc")
 		if err != nil {
 			return fmt.Errorf("vanta --opt: neither `clang` nor `cc` found in PATH")
 		}
+	}
+	if canonicalTarget != "" && !optIsClangDriver(cc) {
+		return wrapBackendError(errKindUnsupported, fmt.Errorf("vanta --opt: --target=%s requires a clang driver (found %q); gcc/cc do not accept clang-style --target triples — install clang, or omit --target for a host build", canonicalTarget, cc))
 	}
 	// Content-addressed artifact cache (opt_cache.go): keyed on the
 	// generated C, compiler identity/version, and effective flags. On a
@@ -10176,7 +10211,10 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	// lib/freestanding builds keep the runtime's "TLS unavailable" error.
 	// Resolved before the cache key so the flags are part of the key.
 	ccCFlags, ccLDFlags := ffiCFlags, ffiLDFlags
-	if kind == "exe" && strings.Contains(cSrc, "static VHttpResp* vrt_http_do") {
+	// The OpenSSL probe links a host executable, so it is only valid
+	// for host builds; cross builds keep the runtime's TLS-unavailable
+	// path unless the user supplies cross flags via FFI annotations.
+	if kind == "exe" && !isCross && strings.Contains(cSrc, "static VHttpResp* vrt_http_do") {
 		if ssl := optProbeOpenSSL(cc); ssl.have {
 			ccCFlags = append(append([]string{}, ffiCFlags...), ssl.cflags...)
 			ccLDFlags = append(append([]string{}, ffiLDFlags...), ssl.ldflags...)
@@ -10229,6 +10267,29 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		keep := outPath + ".c"
 		os.WriteFile(keep, []byte(cSrc), 0644)
 	}
+	// Cross builds probe the target first (compile-only, so a missing
+	// cross sysroot or target support is a clear VANTA090, exit 3).
+	if isCross {
+		if perr := optProbeCrossTarget(cc, canonicalTarget, opts.Freestanding); perr != nil {
+			return wrapBackendError(errKindUnsupported, perr)
+		}
+	}
+	// Flags applied to every compile below: --target plus reproducible
+	// prefix maps (temp build dir, working dir, source dir).
+	prefixDirs := []string{dir, filepath.Dir(file)}
+	if wd, werr := os.Getwd(); werr == nil {
+		prefixDirs = append(prefixDirs, wd)
+	}
+	prefix := optPrefixFlags(canonicalTarget, repro, prefixDirs)
+	withPrefix := func(args []string) []string {
+		return append(append([]string{}, prefix...), args...)
+	}
+	// Reproducible non-debug links are stripped (objects/archives are
+	// never stripped: their symbol tables are the point).
+	stripFlag := []string{}
+	if repro.enabled && !opts.Debug {
+		stripFlag = []string{"-s"}
+	}
 	// On a cache miss with the cache enabled, the compiler builds into a
 	// staging file (extension preserved for lib kind detection); finish
 	// stores it in the cache and installs it to outPath atomically. With
@@ -10260,7 +10321,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		if opts.Debug {
 			args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffreestanding", "-fno-builtin", "-ffp-contract=off", "-c", "-o", buildOut, cFile}
 		}
-		out, cerr := exec.Command(cc, optCCArgs(args, ffiCFlags, nil, false)...).CombinedOutput()
+		out, cerr := optCmd(repro, cc, optCCArgs(withPrefix(args), ffiCFlags, nil, false)...).CombinedOutput()
 		if cerr != nil {
 			return wrapBackendError(errKindToolchain, fmt.Errorf("freestanding C compilation failed:\n%s", string(out)))
 		}
@@ -10273,7 +10334,8 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			if opts.Debug {
 				args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-shared", "-fPIC", "-ffp-contract=off", "-pthread", "-o", buildOut, cFile, "-lm"}
 			}
-			out, cerr := exec.Command(cc, optCCArgs(args, ffiCFlags, ffiLDFlags, true)...).CombinedOutput()
+			args = append(withPrefix(args), stripFlag...)
+			out, cerr := optCmd(repro, cc, optCCArgs(args, ffiCFlags, ffiLDFlags, true)...).CombinedOutput()
 			if cerr != nil {
 				return wrapBackendError(errKindToolchain, fmt.Errorf("shared library compilation failed:\n%s", string(out)))
 			}
@@ -10283,15 +10345,31 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 			if opts.Debug {
 				args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-fPIC", "-ffp-contract=off", "-c", "-o", objFile, cFile}
 			}
-			out, cerr := exec.Command(cc, optCCArgs(args, ffiCFlags, nil, false)...).CombinedOutput()
+			out, cerr := optCmd(repro, cc, optCCArgs(withPrefix(args), ffiCFlags, nil, false)...).CombinedOutput()
 			if cerr != nil {
 				return wrapBackendError(errKindToolchain, fmt.Errorf("static library compilation failed:\n%s", string(out)))
 			}
-			arBin, aerr := exec.LookPath("ar")
-			if aerr != nil {
-				return wrapBackendError(errKindToolchain, fmt.Errorf("vanta build --opt --lib: `ar` not found in PATH"))
+			// Cross/reproducible archives prefer llvm-ar (deterministic
+			// zero timestamps/uids, target-neutral archive format);
+			// ZERO_AR_DATE=1 zeroes member timestamps on BSD ar.
+			arBin := ""
+			if isCross || repro.enabled {
+				if p, aerr := exec.LookPath("llvm-ar"); aerr == nil {
+					arBin = p
+				}
 			}
-			out2, cerr2 := exec.Command(arBin, "rcs", buildOut, objFile).CombinedOutput()
+			if arBin == "" {
+				p, aerr := exec.LookPath("ar")
+				if aerr != nil {
+					return wrapBackendError(errKindToolchain, fmt.Errorf("vanta build --opt --lib: `ar` not found in PATH"))
+				}
+				arBin = p
+			}
+			arCmd := exec.Command(arBin, "rcs", buildOut, objFile)
+			if isCross || repro.enabled {
+				arCmd.Env = append(os.Environ(), append([]string{"ZERO_AR_DATE=1"}, repro.env()...)...)
+			}
+			out2, cerr2 := arCmd.CombinedOutput()
 			if cerr2 != nil {
 				return wrapBackendError(errKindToolchain, fmt.Errorf("ar archive failed:\n%s", string(out2)))
 			}
@@ -10316,6 +10394,10 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	var args []string
 	if opts.Debug {
 		args = []string{"-g", "-O0", "-std=c11", "-fwrapv", "-ffp-contract=off", "-pthread", "-o", buildOut, cFile, "-lm"}
+	} else if isCross || repro.enabled {
+		// -march=native/-mcpu=native would bake in this host's CPU (and
+		// is meaningless for a foreign target): generic code only.
+		args = []string{"-O3", "-std=c11", "-fwrapv", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", buildOut, cFile, "-lm"}
 	} else {
 		args = []string{"-O3", "-std=c11", "-fwrapv", optNativeArchFlag(runtime.GOARCH), "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", buildOut, cFile, "-lm"}
 	}
@@ -10326,11 +10408,15 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 	sanArgs := optSanitizerArgs(buildOut, cFile)
 	if sanArgs != nil {
 		args = sanArgs
+	} else if len(stripFlag) > 0 {
+		args = append(args, stripFlag...)
 	}
-	cmd := exec.Command(cc, optCCArgs(args, ccCFlags, ccLDFlags, true)...)
+	args = withPrefix(args)
+	cmd := optCmd(repro, cc, optCCArgs(args, ccCFlags, ccLDFlags, true)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		// Retry without native arch flag for portable compilers
+		// Retry without native arch flag for portable compilers (the
+		// --target/reproducible prefix flags are kept in both attempts).
 		var fallback []string
 		if sanArgs != nil {
 			fallback = sanArgs
@@ -10339,7 +10425,10 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		} else {
 			fallback = []string{"-O3", "-std=c11", "-fwrapv", "-ffp-contract=off", "-DNDEBUG", "-pthread", "-o", buildOut, cFile, "-lm"}
 		}
-		cmd2 := exec.Command(cc, optCCArgs(fallback, ccCFlags, ccLDFlags, true)...)
+		if sanArgs == nil && len(stripFlag) > 0 {
+			fallback = append(fallback, stripFlag...)
+		}
+		cmd2 := optCmd(repro, cc, optCCArgs(withPrefix(fallback), ccCFlags, ccLDFlags, true)...)
 		out2, err2 := cmd2.CombinedOutput()
 		if err2 != nil {
 			return wrapBackendError(errKindToolchain, fmt.Errorf("C compilation failed:\n%s\n%s", string(out), string(out2)))

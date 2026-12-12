@@ -640,7 +640,7 @@ func StdlibModuleType(name string) *VType {
 		m.Members["ceil"] = FnType([]*VType{TAny}, TInt)
 		m.Members["round"] = FnType([]*VType{TAny}, TInt)
 		m.Members["abs"] = FnType([]*VType{TAny}, TAny)
-		m.Members["pow"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["pow"] = FnType([]*VType{TAny, TAny}, TFloat)
 		m.Members["sin"] = FnType([]*VType{TAny}, TFloat)
 		m.Members["cos"] = FnType([]*VType{TAny}, TFloat)
 		m.Members["tan"] = FnType([]*VType{TAny}, TFloat)

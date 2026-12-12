@@ -43,7 +43,7 @@ func DeserializeProgram(data []byte) (*Program, error) {
 	if err := dec.Decode(&p); err != nil {
 		return nil, err
 	}
-	p.rebuildIndexes()
+	p.RebuildIndexes()
 	return &p, nil
 }
 
@@ -636,7 +636,7 @@ func cmdBuildNativeModeSandbox(args []string, stdout, stderr io.Writer, sb *Sand
 		}
 		return buildOutcome{rc: exitCompile, kind: errKindCompile, diags: diagsFromCheckerErrs(errs, srcText, file)}
 	}
-	if sb.active() && !sb.AllowFFI {
+	if sb.Active() && !sb.AllowFFI {
 		if name := sandboxExternName(prog); name != "" {
 			msg := fmt.Sprintf("%s: extern fn %q (rebuild with --allow-ffi to permit)", sandboxErrFFI, name)
 			fmt.Fprintf(stderr, "vanta build --native: %s\n", msg)
@@ -672,7 +672,7 @@ func cmdBuildNativeModeSandbox(args []string, stdout, stderr io.Writer, sb *Sand
 	if keepNative {
 		fmt.Fprintf(stdout, "native source: %s\n", goFile)
 	}
-	if sb.active() {
+	if sb.Active() {
 		os.WriteFile(filepath.Join(dir, "vanta_sandbox_limits_unix.go"), []byte(nativeSandboxLimitsUnix), 0644)
 		os.WriteFile(filepath.Join(dir, "vanta_sandbox_limits_windows.go"), []byte(nativeSandboxLimitsWindows), 0644)
 		os.WriteFile(filepath.Join(dir, "vanta_sandbox_watchdog.go"), []byte(nativeSandboxWatchdog), 0644)

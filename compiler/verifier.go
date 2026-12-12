@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -543,7 +543,7 @@ func (v *staticVerifier) resolveTopFn(name string) *FnDecl {
 }
 
 func (v *staticVerifier) isBuiltin(name string) bool {
-	if _, ok := builtinCheckSigs[name]; !ok {
+	if _, ok := BuiltinCheckSigs[name]; !ok {
 		return false
 	}
 	_, user := v.topFns[name]
@@ -922,7 +922,7 @@ func (v *staticVerifier) returnPath(rv aval, env *vEnv) {
 			}
 			if row[i] == -1 {
 				detail := fmt.Sprintf("static contract violation in %s: ensures '%s' is false for this return path",
-					ctx.decl.Name, contractExprText(ens))
+					ctx.decl.Name, ContractExprText(ens))
 				key := ensClauseKey{decl: ctx.decl, idx: i}
 				if _, ok := v.ensViol[key]; !ok {
 					v.ensViol[key] = detail
@@ -1047,8 +1047,8 @@ func (v *staticVerifier) recognizeCounter(d *WhileStmt) *counterPat {
 	steps := 0
 	var stepVal int64
 	bad := false
-	w := &astWalker{}
-	w.visitS = func(s Stmt) bool {
+	w := &AstWalker{}
+	w.VisitS = func(s Stmt) bool {
 		switch st := s.(type) {
 		case *LetStmt:
 			if st.Name == counter.Name || boundVars[st.Name] {
@@ -1075,7 +1075,7 @@ func (v *staticVerifier) recognizeCounter(d *WhileStmt) *counterPat {
 		}
 		return !bad
 	}
-	w.visitE = func(e Expr) bool {
+	w.VisitE = func(e Expr) bool {
 		switch ex := e.(type) {
 		case *AssignExpr:
 			root := placeRootName(ex.Target)
@@ -1135,11 +1135,11 @@ func (v *staticVerifier) recognizeCounter(d *WhileStmt) *counterPat {
 		}
 		return !bad
 	}
-	w.stmts(d.Body)
+	w.Stmts(d.Body)
 	if bad || steps != 1 {
 		return nil
 	}
-	return &counterPat{Var: counter.Name, Step: stepVal, Guard: contractExprText(d.Cond),
+	return &counterPat{Var: counter.Name, Step: stepVal, Guard: ContractExprText(d.Cond),
 		GuardOp: guardOp, Counter: counter, Bound: bound}
 }
 
@@ -1185,8 +1185,8 @@ func (v *staticVerifier) recognizeNeqCounter(d *WhileStmt) (*VarExpr, Expr, int6
 		})
 		return found
 	}
-	w := &astWalker{}
-	w.visitS = func(s Stmt) bool {
+	w := &AstWalker{}
+	w.VisitS = func(s Stmt) bool {
 		switch st := s.(type) {
 		case *LetStmt:
 			if st.Name == counter.Name || boundVars[st.Name] {
@@ -1213,7 +1213,7 @@ func (v *staticVerifier) recognizeNeqCounter(d *WhileStmt) (*VarExpr, Expr, int6
 		}
 		return !bad
 	}
-	w.visitE = func(e Expr) bool {
+	w.VisitE = func(e Expr) bool {
 		switch ex := e.(type) {
 		case *AssignExpr:
 			root := placeRootName(ex.Target)
@@ -1265,7 +1265,7 @@ func (v *staticVerifier) recognizeNeqCounter(d *WhileStmt) (*VarExpr, Expr, int6
 		}
 		return !bad
 	}
-	w.stmts(d.Body)
+	w.Stmts(d.Body)
 	if bad || steps != 1 || (stepVal != 1 && stepVal != -1) {
 		return nil, nil, 0, false
 	}
@@ -2459,7 +2459,7 @@ func (v *staticVerifier) index(ix *IndexExpr, env *vEnv, _ bool) {
 		if v.boundsExplain[ix] == nil {
 			objText := objName
 			if objText == "" {
-				objText = contractExprText(ix.Obj)
+				objText = ContractExprText(ix.Obj)
 			}
 			info := &proofExplainInfo{
 				interval: env.bounds(idx), hasInterval: true,
@@ -3071,7 +3071,7 @@ func (v *staticVerifier) checkRequires(ce *CallExpr, decl *FnDecl, args []aval, 
 		}
 		if st == -1 {
 			detail := fmt.Sprintf("static contract violation calling %s: requires '%s' fails",
-				decl.Name, contractExprText(req))
+				decl.Name, ContractExprText(req))
 			if _, ok := v.reqViol[key]; !ok {
 				v.reqViol[key] = detail
 			}
@@ -3271,7 +3271,7 @@ func (v *staticVerifier) mutatedParams(decl *FnDecl) map[string]bool {
 	if decl == nil {
 		return out
 	}
-	(&astWalker{intoFns: true, visitE: func(e Expr) bool {
+	(&AstWalker{IntoFns: true, VisitE: func(e Expr) bool {
 		switch y := e.(type) {
 		case *AssignExpr:
 			if ve, ok := y.Target.(*VarExpr); ok {
@@ -3285,7 +3285,7 @@ func (v *staticVerifier) mutatedParams(decl *FnDecl) map[string]bool {
 			}
 		}
 		return true
-	}}).stmts(decl.Body)
+	}}).Stmts(decl.Body)
 	return out
 }
 

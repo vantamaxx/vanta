@@ -211,49 +211,6 @@ Examples:
   vanta repl
 `
 
-func ParseFile(path string) ([]Stmt, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return ParseSource(string(data), path)
-}
-
-func formatErr(err error) string {
-	if ve, ok := err.(*VantaError); ok {
-		base := formatErrInner(ve)
-		if len(ve.Trace) > 0 {
-			return base + "\nstack:\n  " + strings.Join(ve.Trace, "\n  ")
-		}
-		return base
-	}
-	return err.Error()
-}
-
-func formatErrInner(ve *VantaError) string {
-	if ve.Msg != "" {
-		if ve.Span.File != "" || ve.Span.Line > 0 {
-			return fmt.Sprintf("%s: %s", ve.Span.String(), ve.Msg)
-		}
-		return ve.Msg
-	}
-	if ve.Span.File != "" || ve.Span.Line > 0 {
-		return fmt.Sprintf("%s: thrown: %s", ve.Span.String(), vantaStr(ve.Val))
-	}
-	return fmt.Sprintf("thrown: %s", vantaStr(ve.Val))
-}
-
-func fileDirOf(path string) string {
-	if path == "" || path == "<stdin>" || path == "<repl>" {
-		return ""
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return filepath.Dir(path)
-	}
-	return filepath.Dir(abs)
-}
-
 func runSource(src, file string, fast bool, check bool, stdin io.Reader, stdout, stderr io.Writer, progArgs []string) int {
 	return runSourceMode(src, file, fast, check, stdin, stdout, stderr, progArgs, cliMode{}, "")
 }
@@ -891,7 +848,7 @@ func replSeeds(it *Interpreter) map[string]*VType {
 			}
 		}
 	}
-	collect(it.Globals.snapshot())
+	collect(it.Globals.Snapshot())
 	return seeds
 }
 
@@ -916,7 +873,7 @@ func evalREPLChunk(it *Interpreter, src string, stdout, stderr io.Writer) {
 				case *VantaError:
 					runErr = e
 				case ctlExit:
-					runErr = &exitError{code: e.Code}
+					runErr = &exitError{Code: e.Code}
 				case ctlReturn:
 					runErr = rtErr(Span{}, "'return' outside a function")
 				default:
@@ -924,7 +881,7 @@ func evalREPLChunk(it *Interpreter, src string, stdout, stderr io.Writer) {
 				}
 			}
 		}()
-		result = it.execStmts(prog, it.Globals)
+		result = it.ExecStmts(prog, it.Globals)
 	}()
 	if runErr != nil {
 		if ee, ok := runErr.(*exitError); ok {

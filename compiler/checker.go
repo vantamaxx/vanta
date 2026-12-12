@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -16,10 +16,10 @@ import (
 // compiler_shim.go).
 
 type ifaceInfo struct {
-	methods map[string]*VType // name -> fn type (including self param)
+	Methods map[string]*VType // name -> fn type (including self param)
 }
 
-// compatibleT is compatible() plus interface conformance (needs checker state).
+// compatibleT is Compatible() plus interface conformance (needs checker state).
 func (c *Checker) compatibleT(expected, actual *VType) bool {
 	if expected == nil || actual == nil {
 		return true
@@ -29,30 +29,30 @@ func (c *Checker) compatibleT(expected, actual *VType) bool {
 			return expected.Name == actual.Name
 		}
 		if actual.Kind == "struct" {
-			return c.conformsTo(actual, expected.Name)
+			return c.ConformsTo(actual, expected.Name)
 		}
 		if actual.Kind == "any" || actual.Kind == "typevar" {
 			return true
 		}
 		return false
 	}
-	return compatible(expected, actual)
+	return Compatible(expected, actual)
 }
 
-func (c *Checker) conformsTo(actual *VType, ifaceName string) bool {
-	iface, ok := c.ifaces[ifaceName]
+func (c *Checker) ConformsTo(actual *VType, ifaceName string) bool {
+	iface, ok := c.Ifaces[ifaceName]
 	if !ok {
 		return true
 	}
 	if actual.StructAny {
 		return true
 	}
-	info := c.structs[actual.Name]
+	info := c.Structs[actual.Name]
 	if info == nil {
 		return true
 	}
-	for name, isig := range iface.methods {
-		msig, ok := info.methods[name]
+	for name, isig := range iface.Methods {
+		msig, ok := info.Methods[name]
 		if !ok {
 			return false
 		}
@@ -76,7 +76,7 @@ type activeBorrow struct {
 // refRoot is one variable that a value may hold a reference into.
 type refRoot struct {
 	sym      *sym
-	name     string
+	Name     string
 	mutable  bool
 	field    string // non-empty for a direct field borrow (`&p.x` / `&mut p.x`)
 	reborrow bool   // reference derived through a reference-typed variable (not into its own storage)
@@ -106,21 +106,21 @@ func (sf *spawnFrame) capturesScope(sc *scope) bool {
 }
 
 type sym struct {
-	typ           *VType
+	Typ           *VType
 	mutable       bool
 	isConst       bool
-	builtin       bool
+	Builtin       bool
 	isParam       bool
-	fnDepth       int
+	FnDepth       int
 	arenaID       int         // >0: value derived from arena with this id
 	isArena       bool        // this variable IS an arena handle
 	isChan        bool        // used as a channel operand (`ch <- v` or `<-ch`)
 	inferredEmpty bool        // unannotated `let x = []` whose elem type may be refined by .push()
 	inferredList  bool        // unannotated `let x = []` refined via .push() (widen on mixed push)
 	initExpr      Expr        // initializer expression for an unannotated `let x = []`
-	name          string      // declared name
-	declPos       Span        // span of the declaring name token (0 when untracked; semantic edits)
-	scope         *scope      // declaring scope
+	Name          string      // declared name
+	DeclPos       Span        // span of the declaring name token (0 when untracked; semantic edits)
+	Scope         *scope      // declaring scope
 	refs          []refRoot   // variables this value may hold references into
 	bind          string      // "" for let/param bindings; "for", "pattern" or "catch" otherwise
 	noMove        bool        // loop variable standing for an element of the iterated collection
@@ -139,14 +139,14 @@ type scope struct {
 	vars    map[string]*sym
 	borrows map[*sym][]activeBorrow
 	parent  *scope
-	fnDepth int      // function nesting depth of the scope
+	FnDepth int      // function nesting depth of the scope
 	owner   *Checker // checker that created the root scope (semantic-edit registries)
 }
 
 func newScope(parent *scope) *scope {
 	s := &scope{vars: map[string]*sym{}, parent: parent}
 	if parent != nil {
-		s.fnDepth = parent.fnDepth
+		s.FnDepth = parent.FnDepth
 		s.owner = parent.owner
 	}
 	return s
@@ -244,47 +244,53 @@ func (s *scope) lookup(name string) (*sym, bool) {
 	return nil, false
 }
 func (s *scope) define(name string, sy *sym) {
-	sy.name = name
-	sy.scope = s
-	if sy.fnDepth == 0 {
-		sy.fnDepth = s.fnDepth
+	sy.Name = name
+	sy.Scope = s
+	if sy.FnDepth == 0 {
+		sy.FnDepth = s.FnDepth
 	}
 	s.vars[name] = sy
 	if s.owner != nil {
-		s.owner.allSyms = append(s.owner.allSyms, sy)
+		s.owner.AllSyms = append(s.owner.AllSyms, sy)
 	}
 }
 
 type structInfo struct {
-	name       string
-	generics   []string
-	fields     map[string]*VType
-	fieldOrder []string
-	methods    map[string]*VType // name -> fn type (including self param)
+	Name       string
+	Generics   []string
+	Fields     map[string]*VType
+	FieldOrder []string
+	Methods    map[string]*VType // name -> fn type (including self param)
 }
 
 type enumInfo struct {
-	name         string
-	generics     []string
-	variants     map[string][]*VType
-	variantOrder []string
-	methods      map[string]*VType
+	Name         string
+	Generics     []string
+	Variants     map[string][]*VType
+	VariantOrder []string
+	Methods      map[string]*VType
 }
+
+// Exported aliases for driver/semantic-edit access (see compiler_shim.go).
+type Sym = sym
+type Scope = scope
+type StructInfo = structInfo
+type EnumInfo = enumInfo
 
 type Checker struct {
 	errors     []string
-	structs    map[string]*structInfo
-	enums      map[string]*enumInfo
-	ifaces     map[string]*ifaceInfo
+	Structs    map[string]*structInfo
+	Enums      map[string]*enumInfo
+	Ifaces     map[string]*ifaceInfo
 	fileDir    string
 	file       string
 	visited    map[string]bool // module files already checked (cycle guard)
 	loopDepth  int
-	fnDepth    int
+	FnDepth    int
 	retStack   []*VType   // declared/expect return types; nil entry = infer
 	retInfer   [][]*VType // explicit return types seen, parallel to retStack
 	yieldInfer [][]*VType // yielded element types seen, parallel to retStack
-	generics   []string   // current generic params in scope (fn-local)
+	Generics   []string   // current generic params in scope (fn-local)
 	// module exports collected when checking an imported file
 	lastExports map[string]*VType
 	// recorded types (filled when non-nil; used by the native transpiler)
@@ -296,8 +302,8 @@ type Checker struct {
 	unsafeDepth   int
 	arenaSeq      int
 	freedArenas   map[int]bool
-	drops         map[string]bool // struct name -> has drop method
-	constInts     map[string]int64
+	Drops         map[string]bool // struct name -> has drop method
+	consTInts     map[string]int64
 	constVals     map[string]Value
 	constFns      map[string]*FnDecl
 	// reference-escape analysis: variables each expression may reference
@@ -327,7 +333,7 @@ type Checker struct {
 	callMoves   map[*CallExpr]bool            // calls that take ownership of their arguments (no reborrow)
 	fnInfos     map[*FnDecl]*fnInfo           // every declared function/method
 	fnByName    map[string]*FnDecl            // declared functions by name
-	methodDecls map[string]map[string]*FnDecl // struct name -> method name -> declaration
+	MethodDecls map[string]map[string]*FnDecl // struct name -> method name -> declaration
 	mutParams   map[*FnDecl][]bool            // per declaration: which parameters it mutates in place
 	keptParams  map[*FnDecl][]bool            // per declaration: which parameters it keeps (stores) beyond the call
 	mutDirty    bool
@@ -356,7 +362,7 @@ type Checker struct {
 	// be present, uses of narrowed variables (-> the variable's option type),
 	// and names some function or closure assigns from outside its body
 	narrowed       map[*sym]*VType
-	narrowUses     map[Expr]*VType
+	NarrowUses     map[Expr]*VType
 	capAssigned    map[string]bool
 	keepOption     Expr               // receiver of an option method: not narrowed
 	optCalls       map[*CallExpr]bool // o?.m() calls on an option receiver
@@ -390,16 +396,16 @@ type Checker struct {
 	// resolved to. Speculative re-checks may overwrite resolved entries
 	// with a same-declaration symbol from a later pass; consumers group by
 	// declPos, which is stable across passes.
-	resolved map[Expr]*sym
-	allSyms  []*sym
+	Resolved map[Expr]*sym
+	AllSyms  []*sym
 }
 
 // recordResolved notes that expression e resolved to symbol sy.
 func (c *Checker) recordResolved(e Expr, sy *sym) {
-	if c.resolved == nil {
-		c.resolved = map[Expr]*sym{}
+	if c.Resolved == nil {
+		c.Resolved = map[Expr]*sym{}
 	}
-	c.resolved[e] = sy
+	c.Resolved[e] = sy
 }
 
 func appendUniqueStr(dst []string, v string) []string {
@@ -445,14 +451,14 @@ type loopFrame struct {
 // plus the checker itself (for struct/method registries and resolveType).
 func CheckAndCollect(prog []Stmt, file string) ([]string, map[Expr]*VType, map[Pattern]*VType, map[Expr]int, *Checker) {
 	c := &Checker{
-		structs: map[string]*structInfo{}, enums: map[string]*enumInfo{}, ifaces: map[string]*ifaceInfo{},
+		Structs: map[string]*structInfo{}, Enums: map[string]*enumInfo{}, Ifaces: map[string]*ifaceInfo{},
 		file:        file,
 		visited:     map[string]bool{},
 		types:       map[Expr]*VType{},
 		patTypes:    map[Pattern]*VType{},
 		taints:      map[Expr]int{},
 		freedArenas: map[int]bool{},
-		drops:       map[string]bool{},
+		Drops:       map[string]bool{},
 	}
 	c.taintsEnabled = true
 	if file != "" && file != "<repl>" && file != "<stdin>" {
@@ -481,12 +487,12 @@ func CheckProgram(prog []Stmt, file string) []string {
 // where earlier chunks already defined names in the environment).
 func CheckProgramSeeded(prog []Stmt, file string, seeds map[string]*VType) []string {
 	c := &Checker{
-		structs: map[string]*structInfo{}, enums: map[string]*enumInfo{}, ifaces: map[string]*ifaceInfo{},
+		Structs: map[string]*structInfo{}, Enums: map[string]*enumInfo{}, Ifaces: map[string]*ifaceInfo{},
 		file:        file,
 		visited:     map[string]bool{},
 		taints:      map[Expr]int{},
 		freedArenas: map[int]bool{},
-		drops:       map[string]bool{},
+		Drops:       map[string]bool{},
 	}
 	if file != "" && file != "<repl>" && file != "<stdin>" {
 		abs, err := filepath.Abs(file)
@@ -497,10 +503,10 @@ func CheckProgramSeeded(prog []Stmt, file string, seeds map[string]*VType) []str
 	}
 	global := c.builtinScope()
 	for name, t := range seeds {
-		if _, isBuiltin := builtinCheckSigs[name]; isBuiltin {
+		if _, isBuiltin := BuiltinCheckSigs[name]; isBuiltin {
 			continue
 		}
-		global.define(name, &sym{typ: t, mutable: true})
+		global.define(name, &sym{Typ: t, mutable: true})
 	}
 	global.owner = c
 	c.checkStmts(prog, global, true)
@@ -515,8 +521,8 @@ func (c *Checker) errAt(span Span, format string, args ...interface{}) {
 
 func (c *Checker) builtinScope() *scope {
 	s := newScope(nil)
-	for name, ft := range builtinCheckSigs {
-		s.define(name, &sym{typ: ft, builtin: true})
+	for name, ft := range BuiltinCheckSigs {
+		s.define(name, &sym{Typ: ft, Builtin: true})
 	}
 	for _, n := range []string{"__range", "__range_incl", "__vanta_str", "__make_chan", "some", "Some", "ok", "Ok", "err", "Err"} {
 		if _, ok := s.vars[n]; !ok {
@@ -524,252 +530,247 @@ func (c *Checker) builtinScope() *scope {
 		}
 	}
 	// range helpers precise
-	s.define("__range", &sym{typ: fnType([]*VType{tInt, tInt}, listOf(tInt)), builtin: true})
-	s.define("__range_incl", &sym{typ: fnType([]*VType{tInt, tInt}, listOf(tInt)), builtin: true})
-	s.define("__vanta_str", &sym{typ: fnType([]*VType{tAny}, tString), builtin: true})
-	s.define("__make_chan", &sym{typ: fnType([]*VType{tInt}, chanOf(tAny)), builtin: true})
+	s.define("__range", &sym{Typ: FnType([]*VType{TInt, TInt}, ListOf(TInt)), Builtin: true})
+	s.define("__range_incl", &sym{Typ: FnType([]*VType{TInt, TInt}, ListOf(TInt)), Builtin: true})
+	s.define("__vanta_str", &sym{Typ: FnType([]*VType{TAny}, TString), Builtin: true})
+	s.define("__make_chan", &sym{Typ: FnType([]*VType{TInt}, ChanOf(TAny)), Builtin: true})
 	return s
 }
 
-var builtinCheckSigs map[string]*VType
+var BuiltinCheckSigs map[string]*VType
 
 func init() {
-	builtinCheckSigs = map[string]*VType{
-		"print":        {Kind: "fn", Params: []*VType{tAny}, Variadic: true, Ret: tVoid},
-		"eprint":       {Kind: "fn", Params: []*VType{tAny}, Variadic: true, Ret: tVoid},
-		"dbg":          fnType([]*VType{tAny}, tAny),
-		"copy":         fnType([]*VType{tAny}, tAny),
-		"len":          fnType([]*VType{tAny}, tInt),
-		"str":          fnType([]*VType{tAny}, tString),
-		"int":          fnType([]*VType{tAny}, tInt),
-		"bigint":       fnType([]*VType{tAny}, &VType{Kind: "bigint"}),
-		"decimal":      fnType([]*VType{tAny}, &VType{Kind: "decimal"}),
-		"int8":         fnType([]*VType{tAny}, tInt),
-		"int16":        fnType([]*VType{tAny}, tInt),
-		"int32":        fnType([]*VType{tAny}, tInt),
-		"int64":        fnType([]*VType{tAny}, tInt),
-		"uint8":        fnType([]*VType{tAny}, tInt),
-		"uint16":       fnType([]*VType{tAny}, tInt),
-		"uint32":       fnType([]*VType{tAny}, tInt),
-		"uint64":       fnType([]*VType{tAny}, tInt),
-		"wrapping_add": fnType([]*VType{tInt, tInt}, tInt),
-		"wrapping_sub": fnType([]*VType{tInt, tInt}, tInt),
-		"wrapping_mul": fnType([]*VType{tInt, tInt}, tInt),
-		"float":        fnType([]*VType{tAny}, tFloat),
-		"cptr":         fnType([]*VType{tInt}, &VType{Kind: "cptr"}),
-		"bool":         fnType([]*VType{tAny}, tBool),
-		"type":         fnType([]*VType{tAny}, tString),
-		"abs":          fnType([]*VType{tAny}, tAny),
-		"min":          {Kind: "fn", Params: []*VType{tAny}, Variadic: true, Ret: tAny},
-		"max":          {Kind: "fn", Params: []*VType{tAny}, Variadic: true, Ret: tAny},
-		"sum":          fnType([]*VType{listOf(tAny)}, tAny),
-		"set":          {Kind: "fn", Params: []*VType{tAny}, Variadic: true, Ret: &VType{Kind: "set", Elem: tAny}},
-		"range":        fnType([]*VType{tInt, tInt}, listOf(tInt)),
-		"map":          fnType([]*VType{tAny, tAny}, listOf(tAny)),
-		"filter":       fnType([]*VType{tAny, tAny}, tAny),
-		"reduce":       fnType([]*VType{tAny, tAny, tAny}, tAny),
-		"sorted":       fnType([]*VType{tAny}, tAny),
-		"keys":         fnType([]*VType{tAny}, listOf(tAny)),
-		"values":       fnType([]*VType{tAny}, listOf(tAny)),
-		"enumerate":    fnType([]*VType{tAny}, listOf(tupleOf([]*VType{tInt, tAny}))),
-		"zip":          fnType([]*VType{tAny, tAny}, listOf(tupleOf([]*VType{tAny, tAny}))),
-		"contains":     fnType([]*VType{tAny, tAny}, tBool),
-		"push":         fnType([]*VType{tAny, tAny}, tAny),
-		"pop":          fnType([]*VType{tAny}, tAny),
-		"join":         fnType([]*VType{tAny, tAny}, tString),
-		"split":        fnType([]*VType{tAny, tAny}, listOf(tString)),
-		"exit":         fnType([]*VType{tInt}, tVoid),
-		"assert":       {Kind: "fn", Params: []*VType{tAny, tAny}, Variadic: true, Ret: tVoid},
-		"assert_eq":    {Kind: "fn", Params: []*VType{tAny, tAny, tAny}, Variadic: true, Ret: tVoid},
-		"assert_ne":    {Kind: "fn", Params: []*VType{tAny, tAny, tAny}, Variadic: true, Ret: tVoid},
-		"input":        fnType([]*VType{tString}, tString),
-		"args":         &VType{Kind: "list", Elem: tString},
-		"memo_stats":   fnType([]*VType{tAny}, mapOf(tString, tInt)),
-		"memo_clear":   fnType([]*VType{tAny}, tVoid),
+	BuiltinCheckSigs = map[string]*VType{
+		"print":        {Kind: "fn", Params: []*VType{TAny}, Variadic: true, Ret: TVoid},
+		"eprint":       {Kind: "fn", Params: []*VType{TAny}, Variadic: true, Ret: TVoid},
+		"dbg":          FnType([]*VType{TAny}, TAny),
+		"copy":         FnType([]*VType{TAny}, TAny),
+		"len":          FnType([]*VType{TAny}, TInt),
+		"str":          FnType([]*VType{TAny}, TString),
+		"int":          FnType([]*VType{TAny}, TInt),
+		"bigint":       FnType([]*VType{TAny}, &VType{Kind: "bigint"}),
+		"decimal":      FnType([]*VType{TAny}, &VType{Kind: "decimal"}),
+		"int8":         FnType([]*VType{TAny}, TInt),
+		"int16":        FnType([]*VType{TAny}, TInt),
+		"int32":        FnType([]*VType{TAny}, TInt),
+		"int64":        FnType([]*VType{TAny}, TInt),
+		"uint8":        FnType([]*VType{TAny}, TInt),
+		"uint16":       FnType([]*VType{TAny}, TInt),
+		"uint32":       FnType([]*VType{TAny}, TInt),
+		"uint64":       FnType([]*VType{TAny}, TInt),
+		"wrapping_add": FnType([]*VType{TInt, TInt}, TInt),
+		"wrapping_sub": FnType([]*VType{TInt, TInt}, TInt),
+		"wrapping_mul": FnType([]*VType{TInt, TInt}, TInt),
+		"float":        FnType([]*VType{TAny}, TFloat),
+		"cptr":         FnType([]*VType{TInt}, &VType{Kind: "cptr"}),
+		"bool":         FnType([]*VType{TAny}, TBool),
+		"type":         FnType([]*VType{TAny}, TString),
+		"abs":          FnType([]*VType{TAny}, TAny),
+		"min":          {Kind: "fn", Params: []*VType{TAny}, Variadic: true, Ret: TAny},
+		"max":          {Kind: "fn", Params: []*VType{TAny}, Variadic: true, Ret: TAny},
+		"sum":          FnType([]*VType{ListOf(TAny)}, TAny),
+		"set":          {Kind: "fn", Params: []*VType{TAny}, Variadic: true, Ret: &VType{Kind: "set", Elem: TAny}},
+		"range":        FnType([]*VType{TInt, TInt}, ListOf(TInt)),
+		"map":          FnType([]*VType{TAny, TAny}, ListOf(TAny)),
+		"filter":       FnType([]*VType{TAny, TAny}, TAny),
+		"reduce":       FnType([]*VType{TAny, TAny, TAny}, TAny),
+		"sorted":       FnType([]*VType{TAny}, TAny),
+		"keys":         FnType([]*VType{TAny}, ListOf(TAny)),
+		"values":       FnType([]*VType{TAny}, ListOf(TAny)),
+		"enumerate":    FnType([]*VType{TAny}, ListOf(TupleOf([]*VType{TInt, TAny}))),
+		"zip":          FnType([]*VType{TAny, TAny}, ListOf(TupleOf([]*VType{TAny, TAny}))),
+		"contains":     FnType([]*VType{TAny, TAny}, TBool),
+		"push":         FnType([]*VType{TAny, TAny}, TAny),
+		"pop":          FnType([]*VType{TAny}, TAny),
+		"join":         FnType([]*VType{TAny, TAny}, TString),
+		"split":        FnType([]*VType{TAny, TAny}, ListOf(TString)),
+		"exit":         FnType([]*VType{TInt}, TVoid),
+		"assert":       {Kind: "fn", Params: []*VType{TAny, TAny}, Variadic: true, Ret: TVoid},
+		"assert_eq":    {Kind: "fn", Params: []*VType{TAny, TAny, TAny}, Variadic: true, Ret: TVoid},
+		"assert_ne":    {Kind: "fn", Params: []*VType{TAny, TAny, TAny}, Variadic: true, Ret: TVoid},
+		"input":        FnType([]*VType{TString}, TString),
+		"args":         &VType{Kind: "list", Elem: TString},
+		"memo_stats":   FnType([]*VType{TAny}, MapOf(TString, TInt)),
+		"memo_clear":   FnType([]*VType{TAny}, TVoid),
 	}
 }
 
 // stdlib module member signatures for the checker
-func stdlibModuleType(name string) *VType {
+func StdlibModuleType(name string) *VType {
 	anyFn := func(ret *VType) *VType {
-		return &VType{Kind: "fn", Params: []*VType{tAny, tAny, tAny}, Variadic: true, Ret: ret}
+		return &VType{Kind: "fn", Params: []*VType{TAny, TAny, TAny}, Variadic: true, Ret: ret}
 	}
 	m := &VType{Kind: "module", Name: name, Members: map[string]*VType{}}
 	switch name {
 	case "re":
-		m.Members["compile"] = fnType([]*VType{tString}, &VType{Kind: "regex"})
-		m.Members["match"] = fnType([]*VType{tString, tString}, tBool)
-		m.Members["find"] = fnType([]*VType{tString, tString}, optionOf(tString))
-		m.Members["find_all"] = fnType([]*VType{tString, tString}, listOf(tString))
-		m.Members["replace"] = fnType([]*VType{tString, tString, tString}, tString)
+		m.Members["compile"] = FnType([]*VType{TString}, &VType{Kind: "regex"})
+		m.Members["match"] = FnType([]*VType{TString, TString}, TBool)
+		m.Members["find"] = FnType([]*VType{TString, TString}, OptionOf(TString))
+		m.Members["find_all"] = FnType([]*VType{TString, TString}, ListOf(TString))
+		m.Members["replace"] = FnType([]*VType{TString, TString, TString}, TString)
 	case "datetime":
 		dt := &VType{Kind: "datetime"}
-		m.Members["now"] = fnType(nil, dt)
-		m.Members["from_timestamp"] = fnType([]*VType{tAny}, dt)
-		m.Members["parse"] = fnType([]*VType{tString, tString}, dt)
+		m.Members["now"] = FnType(nil, dt)
+		m.Members["from_timestamp"] = FnType([]*VType{TAny}, dt)
+		m.Members["parse"] = FnType([]*VType{TString, TString}, dt)
 	case "array":
 		arrOf := func(kind string) *VType { return &VType{Kind: "array", Name: kind} }
-		m.Members["i64"] = fnType([]*VType{listOf(tAny)}, arrOf("i64"))
-		m.Members["f64"] = fnType([]*VType{listOf(tAny)}, arrOf("f64"))
-		m.Members["u8"] = fnType([]*VType{listOf(tAny)}, arrOf("u8"))
-		m.Members["zeros"] = fnType([]*VType{tInt}, arrOf("i64"))
+		m.Members["i64"] = FnType([]*VType{ListOf(TAny)}, arrOf("i64"))
+		m.Members["f64"] = FnType([]*VType{ListOf(TAny)}, arrOf("f64"))
+		m.Members["u8"] = FnType([]*VType{ListOf(TAny)}, arrOf("u8"))
+		m.Members["zeros"] = FnType([]*VType{TInt}, arrOf("i64"))
 	case "arena":
-		m.Members["new"] = fnType(nil, &VType{Kind: "arena"})
+		m.Members["new"] = FnType(nil, &VType{Kind: "arena"})
 	case "raw":
 		rawbuf := &VType{Kind: "rawbuf"}
-		m.Members["alloc"] = fnType([]*VType{tInt}, rawbuf)
-		m.Members["from_string"] = fnType([]*VType{tString}, rawbuf)
-		m.Members["ptr"] = fnType([]*VType{rawbuf, tInt}, &VType{Kind: "rawptr"})
+		m.Members["alloc"] = FnType([]*VType{TInt}, rawbuf)
+		m.Members["from_string"] = FnType([]*VType{TString}, rawbuf)
+		m.Members["ptr"] = FnType([]*VType{rawbuf, TInt}, &VType{Kind: "rawptr"})
 	case "net":
-		m.Members["listen"] = fnType([]*VType{tString}, &VType{Kind: "listener"})
-		m.Members["dial"] = fnType([]*VType{tString}, &VType{Kind: "conn"})
+		m.Members["listen"] = FnType([]*VType{TString}, &VType{Kind: "listener"})
+		m.Members["dial"] = FnType([]*VType{TString}, &VType{Kind: "conn"})
 	case "http":
-		m.Members["listen"] = fnType([]*VType{tString, tAny}, &VType{Kind: "http-server"})
-		m.Members["get"] = fnType([]*VType{tString}, &VType{Kind: "http-response"})
-		m.Members["post"] = &VType{Kind: "fn", Params: []*VType{tString, tString, tAny}, Variadic: true, Ret: &VType{Kind: "http-response"}}
-		m.Members["response"] = &VType{Kind: "fn", Params: []*VType{tAny, tAny, tAny}, Variadic: true, Ret: &VType{Kind: "http-response"}}
+		m.Members["listen"] = FnType([]*VType{TString, TAny}, &VType{Kind: "http-server"})
+		m.Members["get"] = FnType([]*VType{TString}, &VType{Kind: "http-response"})
+		m.Members["post"] = &VType{Kind: "fn", Params: []*VType{TString, TString, TAny}, Variadic: true, Ret: &VType{Kind: "http-response"}}
+		m.Members["response"] = &VType{Kind: "fn", Params: []*VType{TAny, TAny, TAny}, Variadic: true, Ret: &VType{Kind: "http-response"}}
 	case "math":
-		m.Members["sqrt"] = fnType([]*VType{tAny}, tFloat)
-		m.Members["floor"] = fnType([]*VType{tAny}, tInt)
-		m.Members["ceil"] = fnType([]*VType{tAny}, tInt)
-		m.Members["round"] = fnType([]*VType{tAny}, tInt)
-		m.Members["abs"] = fnType([]*VType{tAny}, tAny)
-		m.Members["pow"] = fnType([]*VType{tAny}, tFloat)
-		m.Members["sin"] = fnType([]*VType{tAny}, tFloat)
-		m.Members["cos"] = fnType([]*VType{tAny}, tFloat)
-		m.Members["tan"] = fnType([]*VType{tAny}, tFloat)
-		m.Members["exp"] = fnType([]*VType{tAny}, tFloat)
-		m.Members["log"] = fnType([]*VType{tAny}, tFloat)
-		m.Members["log10"] = fnType([]*VType{tAny}, tFloat)
-		m.Members["pi"] = tFloat
-		m.Members["e"] = tFloat
-		m.Members["tau"] = tFloat
-		m.Members["max"] = anyFn(tAny)
-		m.Members["min"] = anyFn(tAny)
-		m.Members["atan2"] = fnType([]*VType{tAny, tAny}, tFloat)
+		m.Members["sqrt"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["floor"] = FnType([]*VType{TAny}, TInt)
+		m.Members["ceil"] = FnType([]*VType{TAny}, TInt)
+		m.Members["round"] = FnType([]*VType{TAny}, TInt)
+		m.Members["abs"] = FnType([]*VType{TAny}, TAny)
+		m.Members["pow"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["sin"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["cos"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["tan"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["exp"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["log"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["log10"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["pi"] = TFloat
+		m.Members["e"] = TFloat
+		m.Members["tau"] = TFloat
+		m.Members["max"] = anyFn(TAny)
+		m.Members["min"] = anyFn(TAny)
+		m.Members["atan2"] = FnType([]*VType{TAny, TAny}, TFloat)
 	case "strings":
 		for _, n := range []string{"upper", "lower", "trim", "trim_left", "trim_right", "reverse", "repeat", "replace"} {
-			m.Members[n] = anyFn(tString)
+			m.Members[n] = anyFn(TString)
 		}
-		m.Members["split"] = anyFn(listOf(tString))
-		m.Members["join"] = anyFn(tString)
-		m.Members["contains"] = anyFn(tBool)
-		m.Members["starts_with"] = anyFn(tBool)
-		m.Members["ends_with"] = anyFn(tBool)
-		m.Members["len"] = fnType([]*VType{tAny}, tInt)
+		m.Members["split"] = anyFn(ListOf(TString))
+		m.Members["join"] = anyFn(TString)
+		m.Members["contains"] = anyFn(TBool)
+		m.Members["starts_with"] = anyFn(TBool)
+		m.Members["ends_with"] = anyFn(TBool)
+		m.Members["len"] = FnType([]*VType{TAny}, TInt)
 	case "json":
-		m.Members["parse"] = fnType([]*VType{tString}, tAny)
-		m.Members["stringify"] = fnType([]*VType{tAny}, tString)
+		m.Members["parse"] = FnType([]*VType{TString}, TAny)
+		m.Members["stringify"] = FnType([]*VType{TAny}, TString)
 	case "crypto":
-		m.Members["sha256_hex"] = fnType([]*VType{tAny}, tString)
-		m.Members["sha1_hex"] = fnType([]*VType{tAny}, tString)
-		m.Members["md5_hex"] = fnType([]*VType{tAny}, tString)
-		m.Members["hmac_sha256_hex"] = fnType([]*VType{tAny, tAny}, tString)
-		m.Members["random_bytes"] = fnType([]*VType{tInt}, &VType{Kind: "rawbuf"})
+		m.Members["sha256_hex"] = FnType([]*VType{TAny}, TString)
+		m.Members["sha1_hex"] = FnType([]*VType{TAny}, TString)
+		m.Members["md5_hex"] = FnType([]*VType{TAny}, TString)
+		m.Members["hmac_sha256_hex"] = FnType([]*VType{TAny, TAny}, TString)
+		m.Members["random_bytes"] = FnType([]*VType{TInt}, &VType{Kind: "rawbuf"})
 	case "url":
-		m.Members["parse"] = fnType([]*VType{tString}, mapOf(tString, tAny))
-		m.Members["encode_query"] = fnType([]*VType{mapOf(tString, tAny)}, tString)
-		m.Members["decode_query"] = fnType([]*VType{tString}, mapOf(tString, tAny))
+		m.Members["parse"] = FnType([]*VType{TString}, MapOf(TString, TAny))
+		m.Members["encode_query"] = FnType([]*VType{MapOf(TString, TAny)}, TString)
+		m.Members["decode_query"] = FnType([]*VType{TString}, MapOf(TString, TAny))
 	case "proc":
-		m.Members["run"] = fnType([]*VType{listOf(tString)}, mapOf(tString, tAny))
-		m.Members["run_shell"] = fnType([]*VType{tString}, mapOf(tString, tAny))
+		m.Members["run"] = FnType([]*VType{ListOf(TString)}, MapOf(TString, TAny))
+		m.Members["run_shell"] = FnType([]*VType{TString}, MapOf(TString, TAny))
 	case "simd":
 		f64Arr := &VType{Kind: "array", Name: "f64"}
 		i64Arr := &VType{Kind: "array", Name: "i64"}
-		m.Members["f64x4"] = fnType([]*VType{tFloat, tFloat, tFloat, tFloat}, f64Arr)
-		m.Members["i64x4"] = fnType([]*VType{tInt, tInt, tInt, tInt}, i64Arr)
-		m.Members["dot"] = fnType([]*VType{tAny, tAny}, tFloat)
-		m.Members["sum"] = fnType([]*VType{tAny}, tFloat)
-		m.Members["add"] = fnType([]*VType{tAny, tAny}, f64Arr)
-		m.Members["sub"] = fnType([]*VType{tAny, tAny}, f64Arr)
-		m.Members["mul"] = fnType([]*VType{tAny, tAny}, f64Arr)
-		m.Members["scale"] = fnType([]*VType{tAny, tFloat}, f64Arr)
-		m.Members["fma"] = fnType([]*VType{tAny, tAny, tAny}, f64Arr)
-		m.Members["dot_i64"] = fnType([]*VType{tAny, tAny}, tInt)
-		m.Members["add_i64"] = fnType([]*VType{tAny, tAny}, i64Arr)
-		m.Members["div"] = fnType([]*VType{tAny, tAny}, f64Arr)
-		m.Members["sqrt"] = fnType([]*VType{tAny}, f64Arr)
-		m.Members["relu"] = fnType([]*VType{tAny}, f64Arr)
-		m.Members["exp"] = fnType([]*VType{tAny}, f64Arr)
-		m.Members["min"] = fnType([]*VType{tAny, tAny}, f64Arr)
-		m.Members["max"] = fnType([]*VType{tAny, tAny}, f64Arr)
-		m.Members["matmul"] = fnType([]*VType{tAny, tAny, tInt, tInt, tInt}, f64Arr)
-		m.Members["backend"] = fnType(nil, tString)
-		m.Members["gpu_available"] = fnType(nil, tBool)
+		m.Members["f64x4"] = FnType([]*VType{TFloat, TFloat, TFloat, TFloat}, f64Arr)
+		m.Members["i64x4"] = FnType([]*VType{TInt, TInt, TInt, TInt}, i64Arr)
+		m.Members["dot"] = FnType([]*VType{TAny, TAny}, TFloat)
+		m.Members["sum"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["add"] = FnType([]*VType{TAny, TAny}, f64Arr)
+		m.Members["sub"] = FnType([]*VType{TAny, TAny}, f64Arr)
+		m.Members["mul"] = FnType([]*VType{TAny, TAny}, f64Arr)
+		m.Members["scale"] = FnType([]*VType{TAny, TFloat}, f64Arr)
+		m.Members["fma"] = FnType([]*VType{TAny, TAny, TAny}, f64Arr)
+		m.Members["dot_i64"] = FnType([]*VType{TAny, TAny}, TInt)
+		m.Members["add_i64"] = FnType([]*VType{TAny, TAny}, i64Arr)
+		m.Members["div"] = FnType([]*VType{TAny, TAny}, f64Arr)
+		m.Members["sqrt"] = FnType([]*VType{TAny}, f64Arr)
+		m.Members["relu"] = FnType([]*VType{TAny}, f64Arr)
+		m.Members["exp"] = FnType([]*VType{TAny}, f64Arr)
+		m.Members["min"] = FnType([]*VType{TAny, TAny}, f64Arr)
+		m.Members["max"] = FnType([]*VType{TAny, TAny}, f64Arr)
+		m.Members["matmul"] = FnType([]*VType{TAny, TAny, TInt, TInt, TInt}, f64Arr)
+		m.Members["backend"] = FnType(nil, TString)
+		m.Members["gpu_available"] = FnType(nil, TBool)
 	case "os":
-		m.Members["getenv"] = fnType([]*VType{tString}, tString)
-		m.Members["join"] = &VType{Kind: "fn", Params: []*VType{tString}, Variadic: true, Ret: tString}
-		m.Members["dirname"] = fnType([]*VType{tString}, tString)
-		m.Members["basename"] = fnType([]*VType{tString}, tString)
-		m.Members["extname"] = fnType([]*VType{tString}, tString)
-		m.Members["exists"] = fnType([]*VType{tString}, tBool)
-		m.Members["is_dir"] = fnType([]*VType{tString}, tBool)
-		m.Members["list_dir"] = fnType([]*VType{tString}, listOf(tString))
-		m.Members["mkdir_all"] = fnType([]*VType{tString}, tBool)
-		m.Members["remove"] = fnType([]*VType{tString}, tBool)
-		m.Members["args"] = listOf(tString)
-		m.Members["cwd"] = fnType(nil, tString)
-		m.Members["exit"] = fnType([]*VType{tInt}, tVoid)
-		m.Members["env"] = fnType(nil, mapOf(tString, tString))
+		m.Members["getenv"] = FnType([]*VType{TString}, TString)
+		m.Members["join"] = &VType{Kind: "fn", Params: []*VType{TString}, Variadic: true, Ret: TString}
+		m.Members["dirname"] = FnType([]*VType{TString}, TString)
+		m.Members["basename"] = FnType([]*VType{TString}, TString)
+		m.Members["extname"] = FnType([]*VType{TString}, TString)
+		m.Members["exists"] = FnType([]*VType{TString}, TBool)
+		m.Members["is_dir"] = FnType([]*VType{TString}, TBool)
+		m.Members["list_dir"] = FnType([]*VType{TString}, ListOf(TString))
+		m.Members["mkdir_all"] = FnType([]*VType{TString}, TBool)
+		m.Members["remove"] = FnType([]*VType{TString}, TBool)
+		m.Members["args"] = ListOf(TString)
+		m.Members["cwd"] = FnType(nil, TString)
+		m.Members["exit"] = FnType([]*VType{TInt}, TVoid)
+		m.Members["env"] = FnType(nil, MapOf(TString, TString))
 	case "io":
-		m.Members["readline"] = fnType(nil, tString)
-		m.Members["read_file"] = fnType([]*VType{tString}, tString)
-		m.Members["write_file"] = fnType([]*VType{tString, tString}, tVoid)
-		m.Members["print"] = &VType{Kind: "fn", Params: []*VType{tAny}, Variadic: true, Ret: tVoid}
+		m.Members["readline"] = FnType(nil, TString)
+		m.Members["read_file"] = FnType([]*VType{TString}, TString)
+		m.Members["write_file"] = FnType([]*VType{TString, TString}, TVoid)
+		m.Members["print"] = &VType{Kind: "fn", Params: []*VType{TAny}, Variadic: true, Ret: TVoid}
 		m.Members["eprint"] = m.Members["print"]
 	case "time":
-		m.Members["now"] = fnType(nil, tFloat)
-		m.Members["sleep"] = fnType([]*VType{tFloat}, tVoid)
-		m.Members["time"] = fnType(nil, tFloat)
+		m.Members["now"] = FnType(nil, TFloat)
+		m.Members["sleep"] = FnType([]*VType{TFloat}, TVoid)
+		m.Members["time"] = FnType(nil, TFloat)
 	case "random":
-		m.Members["rand"] = fnType(nil, tFloat)
-		m.Members["randint"] = fnType([]*VType{tInt, tInt}, tInt)
-		m.Members["seed"] = fnType([]*VType{tInt}, tVoid)
-		m.Members["choice"] = fnType([]*VType{tAny}, tAny)
-		m.Members["shuffle"] = fnType([]*VType{tAny}, tVoid)
+		m.Members["rand"] = FnType(nil, TFloat)
+		m.Members["randint"] = FnType([]*VType{TInt, TInt}, TInt)
+		m.Members["seed"] = FnType([]*VType{TInt}, TVoid)
+		m.Members["choice"] = FnType([]*VType{TAny}, TAny)
+		m.Members["shuffle"] = FnType([]*VType{TAny}, TVoid)
 	}
 	return m
 }
 
-var stdlibNames = map[string]bool{
-	"math": true, "strings": true, "json": true, "os": true, "io": true, "time": true, "random": true,
-	"re": true, "datetime": true, "net": true, "http": true, "array": true, "raw": true, "arena": true, "crypto": true, "url": true, "proc": true, "simd": true,
-}
-
-func (c *Checker) resolveType(te *TypeExpr) *VType {
+func (c *Checker) ResolveType(te *TypeExpr) *VType {
 	if te == nil {
-		return tAny
+		return TAny
 	}
 	if te.Qual != "" {
 		c.checkQualifiedType(te)
 	}
 	switch te.Kind {
 	case TypList:
-		return listOf(c.resolveType(te.Args[0]))
+		return ListOf(c.ResolveType(te.Args[0]))
 	case TypMap:
-		return mapOf(c.resolveType(te.Args[0]), c.resolveType(te.Args[1]))
+		return MapOf(c.ResolveType(te.Args[0]), c.ResolveType(te.Args[1]))
 	case TypOption:
-		return optionOf(c.resolveType(te.Args[0]))
+		return OptionOf(c.ResolveType(te.Args[0]))
 	case TypChan:
-		return chanOf(c.resolveType(te.Args[0]))
+		return ChanOf(c.ResolveType(te.Args[0]))
 	case TypTuple:
 		var ps []*VType
 		for _, a := range te.Args {
-			ps = append(ps, c.resolveType(a))
+			ps = append(ps, c.ResolveType(a))
 		}
-		return tupleOf(ps)
+		return TupleOf(ps)
 	case TypRef:
-		return refOf(c.resolveType(te.Args[0]), te.Mutable)
+		return RefOf(c.ResolveType(te.Args[0]), te.Mutable)
 	case TypFn:
-		var ret *VType = tVoid
+		var ret *VType = TVoid
 		if len(te.Args) > 0 && te.Args[0] != nil {
-			ret = c.resolveType(te.Args[0])
+			ret = c.ResolveType(te.Args[0])
 		}
 		var ps []*VType
 		for i := 1; i < len(te.Args); i++ {
-			ps = append(ps, c.resolveType(te.Args[i]))
+			ps = append(ps, c.ResolveType(te.Args[i]))
 		}
-		return fnType(ps, ret)
+		return FnType(ps, ret)
 	case TypFixedArray:
 		n := te.Len
 		if te.LenExpr != nil {
@@ -779,8 +780,8 @@ func (c *Checker) resolveType(te *TypeExpr) *VType {
 			if c.constFns == nil {
 				c.constFns = map[string]*FnDecl{}
 			}
-			if v, ok := evalConstExpr(te.LenExpr, c.constVals, c.constFns); ok {
-				if iv, ok2 := toInt(v); ok2 {
+			if v, ok := EvalConstExpr(te.LenExpr, c.constVals, c.constFns); ok {
+				if iv, ok2 := ToInt(v); ok2 {
 					n = int(iv)
 					te.Len = n
 				} else {
@@ -791,10 +792,10 @@ func (c *Checker) resolveType(te *TypeExpr) *VType {
 			}
 		}
 		if te.LenName != "" {
-			if c.constInts == nil {
-				c.constInts = map[string]int64{}
+			if c.consTInts == nil {
+				c.consTInts = map[string]int64{}
 			}
-			if v, ok := c.constInts[te.LenName]; ok {
+			if v, ok := c.consTInts[te.LenName]; ok {
 				n = int(v)
 			} else {
 				c.errAt(te.Pos, "unknown fixed array length '%s'", te.LenName)
@@ -816,29 +817,29 @@ func (c *Checker) resolveType(te *TypeExpr) *VType {
 				}
 			}
 		}
-		return &VType{Kind: "fixedarray", Elem: c.resolveType(te.Args[0]), Name: kind, Len: n}
+		return &VType{Kind: "fixedarray", Elem: c.ResolveType(te.Args[0]), Name: kind, Len: n}
 	case TypNamed:
 		if vt := c.resolveFFIType(te); vt != nil {
 			return vt
 		}
 		switch te.Name {
 		case "int", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64":
-			return tInt
+			return TInt
 		case "float":
-			return tFloat
+			return TFloat
 		case "bool":
-			return tBool
+			return TBool
 		case "string":
-			return tString
+			return TString
 		case "void":
-			return tVoid
+			return TVoid
 		case "any":
-			return tAny
+			return TAny
 		case "error":
-			return tError
+			return TError
 		case "fiber":
 			if len(te.Args) == 1 {
-				return &VType{Kind: "fiber", Elem: c.resolveType(te.Args[0])}
+				return &VType{Kind: "fiber", Elem: c.ResolveType(te.Args[0])}
 			}
 			return &VType{Kind: "fiber"}
 		case "bigint":
@@ -859,98 +860,98 @@ func (c *Checker) resolveType(te *TypeExpr) *VType {
 			return &VType{Kind: "array", Name: kind}
 		case "set":
 			if len(te.Args) == 1 {
-				return &VType{Kind: "set", Elem: c.resolveType(te.Args[0])}
+				return &VType{Kind: "set", Elem: c.ResolveType(te.Args[0])}
 			}
-			return &VType{Kind: "set", Elem: tAny}
+			return &VType{Kind: "set", Elem: TAny}
 		case "Result":
 			if len(te.Args) == 2 {
-				return resultOf(c.resolveType(te.Args[0]), c.resolveType(te.Args[1]))
+				return ResultOf(c.ResolveType(te.Args[0]), c.ResolveType(te.Args[1]))
 			}
-			return &VType{Kind: "result", Elem: tAny, Val: tAny}
+			return &VType{Kind: "result", Elem: TAny, Val: TAny}
 		case "List":
 			if len(te.Args) == 1 {
-				return listOf(c.resolveType(te.Args[0]))
+				return ListOf(c.ResolveType(te.Args[0]))
 			}
-			return listOf(tAny)
+			return ListOf(TAny)
 		case "Map":
 			if len(te.Args) == 2 {
-				return mapOf(c.resolveType(te.Args[0]), c.resolveType(te.Args[1]))
+				return MapOf(c.ResolveType(te.Args[0]), c.ResolveType(te.Args[1]))
 			}
-			return mapOf(tAny, tAny)
+			return MapOf(TAny, TAny)
 		case "Option":
 			if len(te.Args) == 1 {
-				return optionOf(c.resolveType(te.Args[0]))
+				return OptionOf(c.ResolveType(te.Args[0]))
 			}
-			return optionOf(tAny)
+			return OptionOf(TAny)
 		case "generator", "Generator":
 			if len(te.Args) == 1 {
-				return &VType{Kind: "generator", Elem: c.resolveType(te.Args[0])}
+				return &VType{Kind: "generator", Elem: c.ResolveType(te.Args[0])}
 			}
-			return &VType{Kind: "generator", Elem: tAny}
+			return &VType{Kind: "generator", Elem: TAny}
 		}
-		for _, g := range c.generics {
+		for _, g := range c.Generics {
 			if g == te.Name {
 				return &VType{Kind: "typevar", Name: te.Name}
 			}
 		}
-		if info, ok := c.structs[te.Name]; ok {
-			vt := &VType{Kind: "struct", Name: te.Name, FieldOrder: info.fieldOrder}
+		if info, ok := c.Structs[te.Name]; ok {
+			vt := &VType{Kind: "struct", Name: te.Name, FieldOrder: info.FieldOrder}
 			for _, a := range te.Args {
-				vt.TypeArgs = append(vt.TypeArgs, c.resolveType(a))
+				vt.TypeArgs = append(vt.TypeArgs, c.ResolveType(a))
 			}
-			if len(info.generics) > 0 && len(vt.TypeArgs) > 0 {
+			if len(info.Generics) > 0 && len(vt.TypeArgs) > 0 {
 				m := map[string]*VType{}
-				for i, g := range info.generics {
+				for i, g := range info.Generics {
 					if i < len(vt.TypeArgs) {
 						m[g] = vt.TypeArgs[i]
 					}
 				}
-				sf := make(map[string]*VType, len(info.fields))
-				for k, ft := range info.fields {
-					sf[k] = substTypeVars(ft, m)
+				sf := make(map[string]*VType, len(info.Fields))
+				for k, ft := range info.Fields {
+					sf[k] = SubstTypeVars(ft, m)
 				}
 				vt.StructFields = sf
 			} else {
-				vt.StructFields = info.fields
+				vt.StructFields = info.Fields
 			}
 			return vt
 		}
-		if _, ok := c.enums[te.Name]; ok {
+		if _, ok := c.Enums[te.Name]; ok {
 			vt := &VType{Kind: "enum", Name: te.Name}
 			for _, a := range te.Args {
-				vt.TypeArgs = append(vt.TypeArgs, c.resolveType(a))
+				vt.TypeArgs = append(vt.TypeArgs, c.ResolveType(a))
 			}
 			return vt
 		}
-		if _, isIface := c.ifaces[te.Name]; isIface {
+		if _, isIface := c.Ifaces[te.Name]; isIface {
 			return &VType{Kind: "iface", Name: te.Name}
 		}
 		if len(te.Name) > 0 && te.Name[0] >= 'A' && te.Name[0] <= 'Z' {
 			// unknown struct type: be permissive structurally, flag once
 			vt := &VType{Kind: "struct", Name: te.Name, StructAny: true}
 			for _, a := range te.Args {
-				vt.TypeArgs = append(vt.TypeArgs, c.resolveType(a))
+				vt.TypeArgs = append(vt.TypeArgs, c.ResolveType(a))
 			}
 			return vt
 		}
 		c.errAt(te.Pos, "unknown type '%s'", te.Name)
-		return tAny
+		return TAny
 	}
-	return tAny
+	return TAny
 }
 
 // substTypeVars replaces typevar T with m[T] if present.
-func substTypeVars(t *VType, m map[string]*VType) *VType {
+func SubstTypeVars(t *VType, m map[string]*VType) *VType {
 	if t == nil {
-		return tAny
+		return TAny
 	}
 	if t.Kind == "typevar" {
 		if r, ok := m[t.Name]; ok {
 			return r
 		}
-		return tAny
+		return TAny
 	}
-	return substTypeVarsDeep(t, m)
+	return SubstTypeVarsDeep(t, m)
 }
 
 // preRegisterstructs/fns in a stmt list into scope s (for forward refs)
@@ -968,82 +969,82 @@ func (c *Checker) preRegister(stmts []Stmt, s *scope) {
 		case *LinkDirectiveStmt:
 			c.recordLinkDirective(d)
 		case *StructDecl:
-			info := &structInfo{name: d.Name, generics: d.Generics, fields: map[string]*VType{}, methods: map[string]*VType{}}
-			saved := c.generics
-			c.generics = append([]string{}, d.Generics...)
+			info := &structInfo{Name: d.Name, Generics: d.Generics, Fields: map[string]*VType{}, Methods: map[string]*VType{}}
+			saved := c.Generics
+			c.Generics = append([]string{}, d.Generics...)
 			for _, f := range d.Fields {
-				info.fields[f.Name] = c.resolveType(f.Type)
-				info.fieldOrder = append(info.fieldOrder, f.Name)
+				info.Fields[f.Name] = c.ResolveType(f.Type)
+				info.FieldOrder = append(info.FieldOrder, f.Name)
 			}
-			c.generics = saved
-			c.structs[d.Name] = info
-			s.define(d.Name, &sym{typ: &VType{Kind: "structtype", Name: d.Name}, declPos: d.NamePos})
+			c.Generics = saved
+			c.Structs[d.Name] = info
+			s.define(d.Name, &sym{Typ: &VType{Kind: "structtype", Name: d.Name}, DeclPos: d.NamePos})
 		case *EnumDecl:
-			if c.enums == nil {
-				c.enums = map[string]*enumInfo{}
+			if c.Enums == nil {
+				c.Enums = map[string]*enumInfo{}
 			}
-			info := &enumInfo{name: d.Name, generics: d.Generics, variants: map[string][]*VType{}, methods: map[string]*VType{}}
+			info := &enumInfo{Name: d.Name, Generics: d.Generics, Variants: map[string][]*VType{}, Methods: map[string]*VType{}}
 			// registered before its variants are resolved, so a recursive
 			// variant (Node(list<Tree<T>>)) refers to this enum
-			c.enums[d.Name] = info
-			saved := c.generics
-			c.generics = append([]string{}, d.Generics...)
+			c.Enums[d.Name] = info
+			saved := c.Generics
+			c.Generics = append([]string{}, d.Generics...)
 			for _, v := range d.Variants {
 				var fts []*VType
 				for _, ft := range v.Fields {
-					fts = append(fts, c.resolveType(ft))
+					fts = append(fts, c.ResolveType(ft))
 				}
-				info.variants[v.Name] = fts
-				info.variantOrder = append(info.variantOrder, v.Name)
+				info.Variants[v.Name] = fts
+				info.VariantOrder = append(info.VariantOrder, v.Name)
 			}
-			c.generics = saved
-			c.enums[d.Name] = info
-			s.define(d.Name, &sym{typ: &VType{Kind: "enumtype", Name: d.Name}, declPos: d.NamePos})
+			c.Generics = saved
+			c.Enums[d.Name] = info
+			s.define(d.Name, &sym{Typ: &VType{Kind: "enumtype", Name: d.Name}, DeclPos: d.NamePos})
 		case *InterfaceDecl:
-			info := &ifaceInfo{methods: map[string]*VType{}}
+			info := &ifaceInfo{Methods: map[string]*VType{}}
 			for _, m := range d.Methods {
-				info.methods[m.Name] = c.fnSigOfDecl(m, "")
+				info.Methods[m.Name] = c.FnSigOfDecl(m, "")
 			}
-			if c.ifaces == nil {
-				c.ifaces = map[string]*ifaceInfo{}
+			if c.Ifaces == nil {
+				c.Ifaces = map[string]*ifaceInfo{}
 			}
-			c.ifaces[d.Name] = info
-			s.define(d.Name, &sym{typ: &VType{Kind: "iface", Name: d.Name}, declPos: d.NamePos})
+			c.Ifaces[d.Name] = info
+			s.define(d.Name, &sym{Typ: &VType{Kind: "iface", Name: d.Name}, DeclPos: d.NamePos})
 		case *ImplDecl:
-			if einfo, isEnum := c.enums[d.TypeName]; isEnum {
-				savedG := c.generics
-				c.generics = append(append([]string{}, d.Generics...), savedG...)
+			if einfo, isEnum := c.Enums[d.TypeName]; isEnum {
+				savedG := c.Generics
+				c.Generics = append(append([]string{}, d.Generics...), savedG...)
 				for _, m := range d.Methods {
-					einfo.methods[m.Name] = c.fnSigOfDecl(m, d.TypeName)
+					einfo.Methods[m.Name] = c.FnSigOfDecl(m, d.TypeName)
 				}
-				c.generics = savedG
+				c.Generics = savedG
 				continue
 			}
-			info := c.structs[d.TypeName]
+			info := c.Structs[d.TypeName]
 			if info == nil {
-				info = &structInfo{name: d.TypeName, fields: map[string]*VType{}, methods: map[string]*VType{}}
-				c.structs[d.TypeName] = info
+				info = &structInfo{Name: d.TypeName, Fields: map[string]*VType{}, Methods: map[string]*VType{}}
+				c.Structs[d.TypeName] = info
 			}
-			savedG := c.generics
-			c.generics = append(append([]string{}, d.Generics...), savedG...)
+			savedG := c.Generics
+			c.Generics = append(append([]string{}, d.Generics...), savedG...)
 			for _, m := range d.Methods {
-				info.methods[m.Name] = c.fnSigOfDecl(m, d.TypeName)
-				c.registerFn(m, info.methods[m.Name], d.TypeName)
+				info.Methods[m.Name] = c.FnSigOfDecl(m, d.TypeName)
+				c.registerFn(m, info.Methods[m.Name], d.TypeName)
 				c.noteFnScope(m, s)
 				if m.Name == "drop" {
-					if c.drops == nil {
-						c.drops = map[string]bool{}
+					if c.Drops == nil {
+						c.Drops = map[string]bool{}
 					}
-					c.drops[d.TypeName] = true
+					c.Drops[d.TypeName] = true
 				}
 			}
-			c.generics = savedG
+			c.Generics = savedG
 		case *FnDecl:
-			sig := c.fnSigOfDecl(d, "")
+			sig := c.FnSigOfDecl(d, "")
 			if d.RetType == nil && !d.Extern && !ContainsYield(d.Body) && !bodyProducesValue(d.Body) {
 				sig.NoValue = true // no `return <value>` and no trailing expression
 			}
-			s.define(d.Name, &sym{typ: sig, decl: d, fnScope: s, declPos: d.NamePos})
+			s.define(d.Name, &sym{Typ: sig, decl: d, fnScope: s, DeclPos: d.NamePos})
 			c.registerFn(d, sig, "")
 			c.noteFnScope(d, s)
 			if d.Const {
@@ -1056,9 +1057,9 @@ func (c *Checker) preRegister(stmts []Stmt, s *scope) {
 	}
 }
 
-func (c *Checker) fnSigOfDecl(d *FnDecl, recvType string) *VType {
-	saved := c.generics
-	c.generics = append(append([]string{}, saved...), d.Generics...)
+func (c *Checker) FnSigOfDecl(d *FnDecl, recvType string) *VType {
+	saved := c.Generics
+	c.Generics = append(append([]string{}, saved...), d.Generics...)
 	if d.Extern {
 		c.externSig++
 		defer func() { c.externSig-- }()
@@ -1066,20 +1067,20 @@ func (c *Checker) fnSigOfDecl(d *FnDecl, recvType string) *VType {
 	var params []*VType
 	for _, prm := range d.Params {
 		if prm.Type != nil {
-			params = append(params, c.resolveType(prm.Type))
+			params = append(params, c.ResolveType(prm.Type))
 		} else {
-			params = append(params, tAny)
+			params = append(params, TAny)
 		}
 	}
-	ret := tVoid
+	ret := TVoid
 	if d.RetType != nil {
-		ret = c.resolveType(d.RetType)
+		ret = c.ResolveType(d.RetType)
 	} else if ContainsYield(d.Body) {
-		ret = &VType{Kind: "generator", Elem: tAny}
+		ret = &VType{Kind: "generator", Elem: TAny}
 	} else {
-		ret = tAny // unknown until body checked; refined by caller if needed
+		ret = TAny // unknown until body checked; refined by caller if needed
 	}
-	c.generics = saved
+	c.Generics = saved
 	return &VType{Kind: "fn", Params: params, Ret: ret, UserFn: true}
 }
 
@@ -1320,7 +1321,7 @@ func (c *Checker) checkStmtSeq(stmts []Stmt, s *scope, allowNLL bool, wantVal bo
 	if allowNLL && len(stmts) > 1 {
 		lastIdx, pinned = computeBlockLastUses(stmts)
 	}
-	var last *VType = tVoid
+	var last *VType = TVoid
 	var restores []func()
 	defer func() {
 		for j := len(restores) - 1; j >= 0; j-- {
@@ -1395,7 +1396,7 @@ func (c *Checker) checkPermissions(d *PermissionsStmt) {
 				c.errAt(dir.Pos, "permissions: %s requires at least one path string", dir.Capability)
 			}
 			for _, p := range dir.Paths {
-				if msg := validatePermissionPath(dir.Capability, p); msg != "" {
+				if msg := ValidatePermissionPath(dir.Capability, p); msg != "" {
 					c.errAt(dir.Pos, "%s", msg)
 				}
 			}
@@ -1440,9 +1441,9 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		}
 		return et
 	case *LetStmt:
-		var vt *VType = tAny
+		var vt *VType = TAny
 		if d.Type != nil {
-			vt = c.resolveType(d.Type)
+			vt = c.ResolveType(d.Type)
 		}
 		if d.Value != nil {
 			prevAllow := c.allowAnyIf
@@ -1474,25 +1475,25 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			if c.constFns == nil {
 				c.constFns = map[string]*FnDecl{}
 			}
-			if cv, ok := evalConstExpr(d.Value, c.constVals, c.constFns); ok {
+			if cv, ok := EvalConstExpr(d.Value, c.constVals, c.constFns); ok {
 				c.constVals[d.Name] = cv
 			}
 			if il, ok := d.Value.(*IntLit); ok {
-				if c.constInts == nil {
-					c.constInts = map[string]int64{}
+				if c.consTInts == nil {
+					c.consTInts = map[string]int64{}
 				}
-				c.constInts[d.Name] = il.Val
+				c.consTInts[d.Name] = il.Val
 			}
 			if ue, ok := d.Value.(*UnaryExpr); ok && ue.Op == "-" {
 				if il, ok2 := ue.Expr.(*IntLit); ok2 {
-					if c.constInts == nil {
-						c.constInts = map[string]int64{}
+					if c.consTInts == nil {
+						c.consTInts = map[string]int64{}
 					}
-					c.constInts[d.Name] = -il.Val
+					c.consTInts[d.Name] = -il.Val
 				}
 			}
 		}
-		sy := &sym{typ: vt, mutable: d.Mutable, isConst: d.Const, fnDepth: c.fnDepth, declPos: d.NamePos}
+		sy := &sym{Typ: vt, mutable: d.Mutable, isConst: d.Const, FnDepth: c.FnDepth, DeclPos: d.NamePos}
 		if fe, isFn := d.Value.(*FnExpr); isFn {
 			sy.fnExpr = fe
 			sy.fnScope = s
@@ -1529,7 +1530,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 				}
 			}
 		}
-		return tVoid
+		return TVoid
 	case *LetTupleStmt:
 		vt := c.checkExpr(d.Value, s)
 		if vt.Kind == "tuple" && len(vt.Params) != len(d.Names) {
@@ -1539,15 +1540,15 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			if name == "_" {
 				continue
 			}
-			var et *VType = tAny
+			var et *VType = TAny
 			if vt.Kind == "tuple" && i < len(vt.Params) {
 				et = vt.Params[i]
 			} else if vt.Kind == "list" && vt.Elem != nil {
 				et = vt.Elem
 			}
-			nsy := &sym{typ: et, mutable: d.Mutable, fnDepth: c.fnDepth}
+			nsy := &sym{Typ: et, mutable: d.Mutable, FnDepth: c.FnDepth}
 			if i < len(d.NamePos) {
-				nsy.declPos = d.NamePos[i]
+				nsy.DeclPos = d.NamePos[i]
 			}
 			if c.mayHoldRef(et, true) {
 				nsy.refs = c.refsOf(d.Value)
@@ -1559,12 +1560,12 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			c.bindRoots(nsy, shiftDown(c.aliasOf(d.Value)), d.GetSpan())
 		}
 		c.markMovedExpr(d.Value, s)
-		return tVoid
+		return TVoid
 	case *FnDecl:
 		// signature already pre-registered (top) or register now
 		if _, ok := s.lookup(d.Name); !ok {
-			sig := c.fnSigOfDecl(d, "")
-			s.define(d.Name, &sym{typ: sig, decl: d, fnScope: s, declPos: d.NamePos})
+			sig := c.FnSigOfDecl(d, "")
+			s.define(d.Name, &sym{Typ: sig, decl: d, fnScope: s, DeclPos: d.NamePos})
 			c.registerFn(d, sig, "")
 			c.noteFnScope(d, s)
 		}
@@ -1573,7 +1574,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			for n := range c.constFns {
 				names[n] = true
 			}
-			if msg := validateConstBody(d.Body, names); msg != "" {
+			if msg := ValidateConstBody(d.Body, names); msg != "" {
 				c.errAt(d.GetSpan(), "%s", msg)
 			}
 		}
@@ -1587,24 +1588,24 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 				c.externSig--
 			}
 			if d.RetType == nil && ContainsYield(d.Body) {
-				if sy, ok := s.lookup(d.Name); ok && sy.typ != nil && sy.typ.Kind == "fn" {
-					sy.typ = &VType{Kind: "fn", Params: sy.typ.Params, Ret: retT, UserFn: sy.typ.UserFn}
-					c.registerFn(d, sy.typ, "")
+				if sy, ok := s.lookup(d.Name); ok && sy.Typ != nil && sy.Typ.Kind == "fn" {
+					sy.Typ = &VType{Kind: "fn", Params: sy.Typ.Params, Ret: retT, UserFn: sy.Typ.UserFn}
+					c.registerFn(d, sy.Typ, "")
 				}
 			}
 			c.checkFnContracts(d, retT, s)
 		}
-		return tVoid
+		return TVoid
 	case *StructDecl:
-		return tVoid // handled in preRegister
+		return TVoid // handled in preRegister
 	case *EnumDecl:
-		return tVoid // handled in preRegister
+		return TVoid // handled in preRegister
 	case *InterfaceDecl:
-		return tVoid // handled in preRegister
+		return TVoid // handled in preRegister
 	case *ImplDecl:
 		// methods checked in preRegister types; bodies here
 		for _, m := range d.Methods {
-			if _, isEnum := c.enums[d.TypeName]; isEnum && len(m.Params) > 0 && m.Params[0].Name == "self" && m.Params[0].Type == nil {
+			if _, isEnum := c.Enums[d.TypeName]; isEnum && len(m.Params) > 0 && m.Params[0].Name == "self" && m.Params[0].Type == nil {
 				m.Params[0].Type = &TypeExpr{Kind: TypNamed, Name: d.TypeName, Pos: m.Params[0].Pos}
 			}
 			c.pendingFx = m
@@ -1616,19 +1617,19 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			}
 			retT := c.checkFnBody(c.typedSelfParams(d, m), m.RetType, gens, m.Body, s, m.GetSpan())
 			if m.RetType == nil && ContainsYield(m.Body) {
-				if einfo, isEnum := c.enums[d.TypeName]; isEnum {
-					if sig := einfo.methods[m.Name]; sig != nil {
+				if einfo, isEnum := c.Enums[d.TypeName]; isEnum {
+					if sig := einfo.Methods[m.Name]; sig != nil {
 						sig.Ret = retT
 					}
-				} else if sinfo := c.structs[d.TypeName]; sinfo != nil {
-					if sig := sinfo.methods[m.Name]; sig != nil {
+				} else if sinfo := c.Structs[d.TypeName]; sinfo != nil {
+					if sig := sinfo.Methods[m.Name]; sig != nil {
 						sig.Ret = retT
 					}
 				}
 			}
 			c.checkFnContracts(m, retT, s)
 		}
-		return tVoid
+		return TVoid
 	case *ImportStmt:
 		alias := d.Alias
 		if alias == "" {
@@ -1638,19 +1639,19 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		if _, already := s.vars[alias]; !already {
 			c.checkImport(d, s)
 		}
-		return tVoid
+		return TVoid
 	case *LinkDirectiveStmt:
 		c.recordLinkDirective(d)
-		return tVoid
+		return TVoid
 	case *PermissionsStmt:
 		c.checkPermissions(d)
-		return tVoid
+		return TVoid
 	case *ReturnStmt:
-		if c.fnDepth == 0 {
+		if c.FnDepth == 0 {
 			c.errAt(d.GetSpan(), "'return' outside a function")
-			return tVoid
+			return TVoid
 		}
-		var vt *VType = tVoid
+		var vt *VType = TVoid
 		if d.Value != nil {
 			vt = c.checkExpr(d.Value, s)
 		}
@@ -1685,7 +1686,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 				c.noteDynBoundary(d.Value, vt, exp)
 			}
 		}
-		return tVoid
+		return TVoid
 	case *WhileStmt:
 		ct := c.checkExpr(d.Cond, s)
 		if ct.Kind != "bool" && ct.Kind != "any" && ct.Kind != "typevar" {
@@ -1702,21 +1703,21 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		c.exitLoop(lf)
 		c.freedArenas = unionFreed(snapW, c.freedArenas)
 		c.loopDepth--
-		return tVoid
+		return TVoid
 	case *ForStmt:
 		it := c.checkExpr(d.Iter, s)
-		var elemT *VType = tAny
+		var elemT *VType = TAny
 		switch it.Kind {
 		case "list":
 			elemT = it.Elem
 		case "map":
 			elemT = it.Key
 		case "string":
-			elemT = tString
+			elemT = TString
 		case "generator", "chan":
 			elemT = it.Elem
 		case "any", "typevar":
-			elemT = tAny
+			elemT = TAny
 		default:
 			if et, ok := iterElemExtra(it); ok {
 				elemT = et
@@ -1725,7 +1726,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			}
 		}
 		bs := newScope(s)
-		lv := &sym{typ: elemT, fnDepth: c.fnDepth, bind: "for", declPos: d.VarPos}
+		lv := &sym{Typ: elemT, FnDepth: c.FnDepth, bind: "for", DeclPos: d.VarPos}
 		if c.mayHoldRef(elemT, true) {
 			lv.refs = c.refsOf(d.Iter)
 		}
@@ -1750,7 +1751,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		snapFor := c.snapFreed()
 		lf := c.enterLoop(s)
 		if d.Parallel {
-			c.parFrames = append(c.parFrames, &parFrame{scope: bs, loopVar: lv, isRange: isRange})
+			c.parFrames = append(c.parFrames, &parFrame{Scope: bs, loopVar: lv, isRange: isRange})
 		}
 		c.aliasFor(lv, d.Iter, d.GetSpan())
 		c.checkBlockBodyVoid(d.Body, bs)
@@ -1766,7 +1767,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		c.exitLoop(lf)
 		c.freedArenas = unionFreed(snapFor, c.freedArenas)
 		c.loopDepth--
-		return tVoid
+		return TVoid
 	case *BreakStmt:
 		if c.loopDepth == 0 {
 			c.errAt(d.GetSpan(), "'break' outside a loop")
@@ -1774,7 +1775,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		if n := len(c.loops); n > 0 {
 			c.loops[n-1].breakMoved = unionMoved(c.loops[n-1].breakMoved, c.moved)
 		}
-		return tVoid
+		return TVoid
 	case *ContinueStmt:
 		if c.loopDepth == 0 {
 			c.errAt(d.GetSpan(), "'continue' outside a loop")
@@ -1782,14 +1783,14 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		if n := len(c.loops); n > 0 {
 			c.loops[n-1].contMoved = unionMoved(c.loops[n-1].contMoved, c.moved)
 		}
-		return tVoid
+		return TVoid
 	case *UnsafeStmt:
 		c.unsafeDepth++
 		c.checkBlockBodyVoid(d.Body, s)
 		c.unsafeDepth--
-		return tVoid
+		return TVoid
 	case *YieldStmt:
-		if c.fnDepth == 0 {
+		if c.FnDepth == 0 {
 			c.errAt(d.GetSpan(), "'yield' outside a function")
 		}
 		yt := c.checkExpr(d.Value, s)
@@ -1798,32 +1799,32 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 			c.yieldInfer[top] = append(c.yieldInfer[top], yt)
 		}
 		c.markMovedExpr(d.Value, s)
-		return tVoid
+		return TVoid
 	case *DeferStmt:
 		if _, isCall := d.Expr.(*CallExpr); !isCall {
 			c.errAt(d.GetSpan(), "defer requires a call expression")
 		}
 		c.checkExpr(d.Expr, s)
-		return tVoid
+		return TVoid
 	case *ThrowStmt:
 		c.checkExpr(d.Value, s)
-		return tVoid
+		return TVoid
 	case *TryStmt:
 		c.checkBlockBodyVoid(d.Body, s)
 		if d.CatchBody != nil {
 			cs := newScope(s)
-			cs.define(d.CatchVar, &sym{typ: tAny, bind: "catch", declPos: d.CatchPos})
+			cs.define(d.CatchVar, &sym{Typ: TAny, bind: "catch", DeclPos: d.CatchPos})
 			c.checkBlockBodyVoid(d.CatchBody, cs)
 		}
 		if d.Finally != nil {
 			c.checkBlockBodyVoid(d.Finally, s)
 		}
-		return tVoid
+		return TVoid
 	case *BlockStmt:
 		c.checkBlockBodyVoid(d.Stmts, s)
-		return tVoid
+		return TVoid
 	}
-	return tAny
+	return TAny
 }
 
 func (c *Checker) checkImport(d *ImportStmt, s *scope) {
@@ -1835,31 +1836,31 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 			alias = "mod"
 		}
 	}
-	if stdlibNames[d.Path] {
-		s.define(alias, &sym{typ: c.stdlibModule(d.Path), declPos: d.AliasPos})
+	if StdlibNames[d.Path] {
+		s.define(alias, &sym{Typ: c.stdlibModule(d.Path), DeclPos: d.AliasPos})
 		c.noteModuleTypes(alias, d.Path, nil)
 		return
 	}
 	// file module
-	fpath := resolveImportPath(d.Path, c.fileDir)
+	fpath := ResolveImportPath(d.Path, c.fileDir)
 	abs, _ := filepath.Abs(fpath)
 	if abs != "" && !c.visited[abs] {
 		data, err := os.ReadFile(fpath)
 		if err == nil {
 			if prog, perr := ParseSource(string(data), fpath); perr == nil {
 				// check in isolated checker; collect exports
-				sub := &Checker{structs: map[string]*structInfo{}, enums: map[string]*enumInfo{}, ifaces: map[string]*ifaceInfo{}, file: fpath, visited: c.visited, taints: map[Expr]int{}, freedArenas: map[int]bool{}, drops: map[string]bool{}}
+				sub := &Checker{Structs: map[string]*structInfo{}, Enums: map[string]*enumInfo{}, Ifaces: map[string]*ifaceInfo{}, file: fpath, visited: c.visited, taints: map[Expr]int{}, freedArenas: map[int]bool{}, Drops: map[string]bool{}}
 				sub.fileDir = filepath.Dir(abs)
 				sub.visited[abs] = true
 				// share struct/enum registry so cross-module types resolve
-				for k, v := range c.structs {
-					sub.structs[k] = v
+				for k, v := range c.Structs {
+					sub.Structs[k] = v
 				}
-				for k, v := range c.enums {
-					sub.enums[k] = v
+				for k, v := range c.Enums {
+					sub.Enums[k] = v
 				}
 				c.ensureFnTables()
-				sub.fnInfos, sub.methodDecls = c.fnInfos, c.methodDecls
+				sub.fnInfos, sub.MethodDecls = c.fnInfos, c.MethodDecls
 				sub.fnScope = c.fnScope
 				sub.mergeExternTypes(c)
 				scope := sub.builtinScope()
@@ -1869,10 +1870,10 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 					switch dd := st.(type) {
 					case *FnDecl:
 						if sig, ok2 := scope.vars[dd.Name]; ok2 {
-							exports[dd.Name] = sig.typ
+							exports[dd.Name] = sig.Typ
 						}
 					case *LetStmt:
-						exports[dd.Name] = tAny
+						exports[dd.Name] = TAny
 					case *StructDecl:
 						exports[dd.Name] = &VType{Kind: "structtype", Name: dd.Name}
 					case *EnumDecl:
@@ -1882,20 +1883,20 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 				}
 				// merge module struct/enum definitions back so the importing
 				// file resolves field/method types precisely
-				for k, v := range sub.structs {
-					c.structs[k] = v
+				for k, v := range sub.Structs {
+					c.Structs[k] = v
 				}
-				for k, v := range sub.enums {
-					if c.enums == nil {
-						c.enums = map[string]*enumInfo{}
+				for k, v := range sub.Enums {
+					if c.Enums == nil {
+						c.Enums = map[string]*enumInfo{}
 					}
-					c.enums[k] = v
+					c.Enums[k] = v
 				}
-				for k, v := range sub.drops {
-					if c.drops == nil {
-						c.drops = map[string]bool{}
+				for k, v := range sub.Drops {
+					if c.Drops == nil {
+						c.Drops = map[string]bool{}
 					}
-					c.drops[k] = v
+					c.Drops[k] = v
 				}
 				c.mergeExternTypes(sub)
 				sub.checkTopLevelInitOrder(prog)
@@ -1904,45 +1905,40 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 				c.mutDirty = true
 				c.errors = append(c.errors, sub.errors...)
 				mt := &VType{Kind: "module", Name: alias, Members: exports}
-				s.define(alias, &sym{typ: mt, declPos: d.AliasPos})
+				s.define(alias, &sym{Typ: mt, DeclPos: d.AliasPos})
 				c.noteModuleTypes(alias, d.Path, exports)
 				c.noteModScope(mt, scope)
 				return
 			} else {
 				c.errAt(d.GetSpan(), "import %s: %v", d.Path, perr)
-				s.define(alias, &sym{typ: tAny, declPos: d.AliasPos})
+				s.define(alias, &sym{Typ: TAny, DeclPos: d.AliasPos})
 				return
 			}
 		}
 	}
 	// already visited (cycle) or unreadable: permissive module
-	s.define(alias, &sym{typ: &VType{Kind: "module", Name: alias, Members: map[string]*VType{}}, declPos: d.AliasPos})
-}
-
-func contractExprText(e Expr) string {
-	p := &printer{}
-	return p.Expr(e, 0)
+	s.define(alias, &sym{Typ: &VType{Kind: "module", Name: alias, Members: map[string]*VType{}}, DeclPos: d.AliasPos})
 }
 
 func (c *Checker) checkFnContracts(d *FnDecl, retT *VType, outer *scope) {
 	if len(d.Requires) == 0 && len(d.Ensures) == 0 {
 		return
 	}
-	savedGen := c.generics
+	savedGen := c.Generics
 	if len(d.Generics) > 0 {
-		c.generics = append([]string{}, d.Generics...)
+		c.Generics = append([]string{}, d.Generics...)
 	}
-	defer func() { c.generics = savedGen }()
+	defer func() { c.Generics = savedGen }()
 	ps := newScope(outer)
 	for _, g := range d.Generics {
-		ps.define(g, &sym{typ: &VType{Kind: "typevar", Name: g}})
+		ps.define(g, &sym{Typ: &VType{Kind: "typevar", Name: g}})
 	}
 	for _, prm := range d.Params {
-		var pt *VType = tAny
+		var pt *VType = TAny
 		if prm.Type != nil {
-			pt = c.resolveType(prm.Type)
+			pt = c.ResolveType(prm.Type)
 		}
-		ps.define(prm.Name, &sym{typ: pt, declPos: prm.Pos})
+		ps.define(prm.Name, &sym{Typ: pt, DeclPos: prm.Pos})
 	}
 	for _, req := range d.Requires {
 		rt := c.checkExpr(req, ps)
@@ -1954,9 +1950,9 @@ func (c *Checker) checkFnContracts(d *FnDecl, retT *VType, outer *scope) {
 		es := newScope(ps)
 		rt := retT
 		if rt == nil {
-			rt = tAny
+			rt = TAny
 		}
-		es.define("result", &sym{typ: rt})
+		es.define("result", &sym{Typ: rt})
 		for _, ens := range d.Ensures {
 			et := c.checkExpr(ens, es)
 			if et.Kind != "bool" && et.Kind != "any" && et.Kind != "typevar" {
@@ -1967,21 +1963,21 @@ func (c *Checker) checkFnContracts(d *FnDecl, retT *VType, outer *scope) {
 }
 
 func (c *Checker) checkFnBody(params []Param, retType *TypeExpr, generics []string, body []Stmt, outer *scope, span Span) *VType {
-	savedGenerics := c.generics
+	savedGenerics := c.Generics
 	if len(generics) > 0 {
-		c.generics = append([]string{}, generics...)
+		c.Generics = append([]string{}, generics...)
 	}
 	s := newScope(outer)
-	s.fnDepth = c.fnDepth + 1
+	s.FnDepth = c.FnDepth + 1
 	for _, g := range generics {
-		s.define(g, &sym{typ: &VType{Kind: "typevar", Name: g}})
+		s.define(g, &sym{Typ: &VType{Kind: "typevar", Name: g}})
 	}
 	for _, prm := range params {
-		var pt *VType = tAny
+		var pt *VType = TAny
 		if prm.Type != nil {
-			pt = c.resolveType(prm.Type)
+			pt = c.ResolveType(prm.Type)
 		}
-		psy := &sym{typ: pt, mutable: true, isParam: true, fnDepth: c.fnDepth + 1, declPos: prm.Pos}
+		psy := &sym{Typ: pt, mutable: true, isParam: true, FnDepth: c.FnDepth + 1, DeclPos: prm.Pos}
 		if pt.Kind == "arena" {
 			c.arenaSeq++
 			psy.isArena = true
@@ -1992,9 +1988,9 @@ func (c *Checker) checkFnBody(params []Param, retType *TypeExpr, generics []stri
 	aframe := c.aliasEnterBody(s, params, retType != nil)
 	var declared *VType
 	if retType != nil {
-		declared = c.resolveType(retType)
+		declared = c.ResolveType(retType)
 	}
-	c.fnDepth++
+	c.FnDepth++
 	popFx := c.enterFnBody(c.pendingFx)
 	defer popFx()
 	savedLoop := c.loopDepth
@@ -2020,14 +2016,14 @@ func (c *Checker) checkFnBody(params []Param, retType *TypeExpr, generics []stri
 	c.yieldInfer = c.yieldInfer[:len(c.yieldInfer)-1]
 	c.retStack = c.retStack[:len(c.retStack)-1]
 	c.loopDepth = savedLoop
-	c.fnDepth--
-	c.generics = savedGenerics
+	c.FnDepth--
+	c.Generics = savedGenerics
 	if declared == nil && ContainsYield(body) {
-		var elem *VType = tAny
+		var elem *VType = TAny
 		if len(yields) > 0 {
 			elem = yields[0]
 			for _, yt := range yields[1:] {
-				elem = unify(elem, yt)
+				elem = Unify(elem, yt)
 			}
 		}
 		return &VType{Kind: "generator", Elem: elem}
@@ -2051,7 +2047,7 @@ func (c *Checker) checkFnBody(params []Param, retType *TypeExpr, generics []stri
 	if len(inferred) > 0 {
 		r := inferred[0]
 		for _, t := range inferred[1:] {
-			r = unify(r, t)
+			r = Unify(r, t)
 		}
 		return r
 	}
@@ -2060,7 +2056,7 @@ func (c *Checker) checkFnBody(params []Param, retType *TypeExpr, generics []stri
 			return last
 		}
 	}
-	return tVoid
+	return TVoid
 }
 
 // ---------- Expressions ----------
@@ -2337,7 +2333,7 @@ func (c *Checker) assignLetArena(sy *sym, d *LetStmt, s *scope) {
 	if ce, ok := d.Value.(*CallExpr); ok {
 		if fe, ok2 := ce.Fn.(*FieldExpr); ok2 && fe.Name == "new" {
 			if ve, ok3 := fe.Obj.(*VarExpr); ok3 {
-				if vs, ok4 := s.lookup(ve.Name); ok4 && vs.typ != nil && vs.typ.Kind == "module" && vs.typ.Name == "arena" {
+				if vs, ok4 := s.lookup(ve.Name); ok4 && vs.Typ != nil && vs.Typ.Kind == "module" && vs.Typ.Name == "arena" {
 					c.arenaSeq++
 					sy.isArena = true
 					sy.arenaID = c.arenaSeq
@@ -2350,7 +2346,7 @@ func (c *Checker) assignLetArena(sy *sym, d *LetStmt, s *scope) {
 }
 
 func (c *Checker) isDropType(t *VType) bool {
-	return t != nil && t.Kind == "struct" && c.drops[t.Name]
+	return t != nil && t.Kind == "struct" && c.Drops[t.Name]
 }
 
 // markMovedExpr marks drop-typed variables moved out by an expression in a
@@ -2362,16 +2358,16 @@ func (c *Checker) markMovedExpr(e Expr, s *scope) {
 	c.markMoved([]Expr{e}, s)
 }
 
-func rootVarOf(e Expr) *VarExpr {
+func RootVarOf(e Expr) *VarExpr {
 	switch ex := e.(type) {
 	case *VarExpr:
 		return ex
 	case *FieldExpr:
-		return rootVarOf(ex.Obj)
+		return RootVarOf(ex.Obj)
 	case *IndexExpr:
-		return rootVarOf(ex.Obj)
+		return RootVarOf(ex.Obj)
 	case *SliceExpr:
-		return rootVarOf(ex.Obj)
+		return RootVarOf(ex.Obj)
 	}
 	return nil
 }
@@ -2382,7 +2378,7 @@ func (c *Checker) checkArenaCall(ex *CallExpr, s *scope) {
 	if c.unsafeDepth == 0 {
 		if fe, ok := ex.Fn.(*FieldExpr); ok {
 			if ve, ok2 := fe.Obj.(*VarExpr); ok2 {
-				if sy, ok3 := s.lookup(ve.Name); ok3 && sy.typ != nil && sy.typ.Kind == "module" && sy.typ.Name == "raw" && fe.Name == "ptr" {
+				if sy, ok3 := s.lookup(ve.Name); ok3 && sy.Typ != nil && sy.Typ.Kind == "module" && sy.Typ.Name == "raw" && fe.Name == "ptr" {
 					c.errAt(ex.GetSpan(), "'raw.ptr' requires an unsafe block")
 				}
 			}
@@ -2439,7 +2435,7 @@ func (c *Checker) checkArenaCall(ex *CallExpr, s *scope) {
 		case "print", "eprint", "str", "__vanta_str", "len", "type":
 			return
 		}
-		if sy, found := s.lookup(ve.Name); found && !sy.builtin {
+		if sy, found := s.lookup(ve.Name); found && !sy.Builtin {
 			// user function: arguments move
 		} else if found {
 			// other builtins (map/filter/...) consume callbacks, not
@@ -2456,24 +2452,24 @@ func (c *Checker) checkArenaCall(ex *CallExpr, s *scope) {
 func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 	switch ex := e.(type) {
 	case *IntLit:
-		return tInt
+		return TInt
 	case *FloatLit:
-		return tFloat
+		return TFloat
 	case *StringLit:
-		return tString
+		return TString
 	case *BoolLit:
-		return tBool
+		return TBool
 	case *NilLit:
-		return tNone
+		return TNone
 	case *ListLit:
-		var elem *VType = tAny
+		var elem *VType = TAny
 		ets := make([]*VType, len(ex.Elems))
 		for i, el := range ex.Elems {
 			ets[i] = c.checkExpr(el, s)
 			if i == 0 {
 				elem = ets[0]
 			} else {
-				elem = unify(elem, ets[i])
+				elem = Unify(elem, ets[i])
 			}
 		}
 		c.checkArgAliasing(ex.Elems, false, "list", s)
@@ -2482,51 +2478,51 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			// destination (`let xs: list<int> = [1, "a"]`) can still be checked
 			c.noteMixed(ex, ets)
 		}
-		return listOf(elem)
+		return ListOf(elem)
 	case *TupleLit:
 		elems := make([]*VType, len(ex.Elems))
 		for i, el := range ex.Elems {
 			elems[i] = c.checkExpr(el, s)
 		}
 		c.checkArgAliasing(ex.Elems, false, "tuple", s)
-		return tupleOf(elems)
+		return TupleOf(elems)
 	case *TryPropExpr:
 		et := c.checkExpr(ex.Expr, s)
-		if c.fnDepth == 0 {
+		if c.FnDepth == 0 {
 			c.errAt(ex.GetSpan(), "operator '?' can only be used inside a function")
-			return tAny
+			return TAny
 		}
 		switch et.Kind {
 		case "result":
 			if et.Elem != nil {
 				return et.Elem
 			}
-			return tAny
+			return TAny
 		case "option":
 			ex.OnOption = true
 			if et.Elem != nil {
 				return et.Elem
 			}
-			return tAny
+			return TAny
 		case "any", "typevar":
-			return tAny
+			return TAny
 		default:
 			c.errAt(ex.GetSpan(), "operator '?' requires Result or Option, got %s", et)
-			return tAny
+			return TAny
 		}
 	case *DictLit:
-		var kt, vt *VType = tAny, tAny
+		var kt, vt *VType = TAny, TAny
 		for i, k := range ex.Keys {
 			kty := c.checkExpr(k, s)
 			vty := c.checkExpr(ex.Values[i], s)
 			if i == 0 {
 				kt, vt = kty, vty
 			} else {
-				kt = unify(kt, kty)
-				vt = unify(vt, vty)
+				kt = Unify(kt, kty)
+				vt = Unify(vt, vty)
 			}
 		}
-		return mapOf(kt, vt)
+		return MapOf(kt, vt)
 	case *VarExpr:
 		if sy, ok := s.lookup(ex.Name); ok {
 			c.recordResolved(ex, sy)
@@ -2547,7 +2543,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			// a closure that reads a reference-holding outer variable captures those references
 			if len(sy.refs) > 0 {
 				for _, f := range c.capStack {
-					if sy.fnDepth < f.depth {
+					if sy.FnDepth < f.depth {
 						f.refs = mergeRefs(f.refs, sy.refs)
 					}
 				}
@@ -2559,27 +2555,27 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			c.aliasUse(ex, sy)
 			c.recordExprFnTargets(ex, c.targetsOfSym(sy))
 			// generic type param referenced as value: treat as any
-			if sy.typ.Kind == "typevar" {
-				return tAny
+			if sy.Typ.Kind == "typevar" {
+				return TAny
 			}
 			if nt := c.narrowedType(ex, sy); nt != nil {
 				return nt
 			}
-			return sy.typ
+			return sy.Typ
 		}
 		// struct/enum type names pre-registered too; check registries
-		if _, ok := c.structs[ex.Name]; ok {
+		if _, ok := c.Structs[ex.Name]; ok {
 			return &VType{Kind: "structtype", Name: ex.Name}
 		}
-		if _, ok := c.enums[ex.Name]; ok {
+		if _, ok := c.Enums[ex.Name]; ok {
 			return &VType{Kind: "enumtype", Name: ex.Name}
 		}
-		if hint := didYouMeanScope(ex.Name, s); hint != "" {
+		if hint := DidYouMeanScope(ex.Name, s); hint != "" {
 			c.errAt(ex.GetSpan(), "undefined variable '%s' (did you mean '%s'?)", ex.Name, hint)
 		} else {
 			c.errAt(ex.GetSpan(), "undefined variable '%s'", ex.Name)
 		}
-		return tAny
+		return TAny
 	case *BinaryExpr:
 		return c.checkBinary(ex, s)
 	case *UnaryExpr:
@@ -2588,17 +2584,17 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			if ve, ok := ex.Expr.(*VarExpr); ok {
 				sy, found := s.lookup(ve.Name)
 				if !found {
-					if hint := didYouMeanScope(ve.Name, s); hint != "" {
+					if hint := DidYouMeanScope(ve.Name, s); hint != "" {
 						c.errAt(ex.GetSpan(), "undefined variable '%s' (did you mean '%s'?)", ve.Name, hint)
 					} else {
 						c.errAt(ex.GetSpan(), "undefined variable '%s'", ve.Name)
 					}
-					return refOf(tAny, isMut)
+					return RefOf(TAny, isMut)
 				}
 				if c.isMoved(sy) {
 					c.errAt(ex.GetSpan(), "cannot borrow moved value '%s'", ve.Name)
 				}
-				if isMut && !sy.mutable && !(sy.typ != nil && sy.typ.Kind == "ref" && sy.typ.Mutable) {
+				if isMut && !sy.mutable && !(sy.Typ != nil && sy.Typ.Kind == "ref" && sy.Typ.Mutable) {
 					c.errAt(ex.GetSpan(), "cannot borrow immutable variable '%s' as mutable (declare with 'let mut %s')", ve.Name, ve.Name)
 				}
 				hasShared, hasMut := s.activeBorrows(sy)
@@ -2609,23 +2605,23 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 				}
 				c.recordResolved(ve, sy)
 				if c.types != nil {
-					c.types[ve] = sy.typ
+					c.types[ve] = sy.Typ
 				}
 				if c.exprT == nil {
 					c.exprT = map[Expr]*VType{}
 				}
-				c.exprT[ve] = sy.typ
+				c.exprT[ve] = sy.Typ
 				if isMut {
 					c.noteMutation(ve, s, ex.GetSpan(), mutBorrowVar, "")
 				}
-				return refOf(sy.typ, isMut)
+				return RefOf(sy.Typ, isMut)
 			}
 			// borrow of a field/element place: the conflict is on the root variable
 			if root, _, deref := placeRoot(ex.Expr); root != nil && isMut {
 				if rsy, found := s.lookup(root.Name); found && isValueSym(rsy) {
 					// (an existing &mut borrow is reported when the place is evaluated below)
 					bf := ""
-					if !deref && (rsy.typ == nil || rsy.typ.Kind != "ref") {
+					if !deref && (rsy.Typ == nil || rsy.Typ.Kind != "ref") {
 						bf = placeFieldPath(ex.Expr)
 					}
 					if tok := c.elemTokFor(ex.Expr, rsy); tok != "" {
@@ -2643,7 +2639,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			if isMut {
 				c.noteMutation(ex.Expr, s, ex.GetSpan(), mutBorrow, "")
 			}
-			return refOf(et, isMut)
+			return RefOf(et, isMut)
 		}
 		et := c.checkExpr(ex.Expr, s)
 		switch ex.Op {
@@ -2652,10 +2648,10 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 				return et.Elem
 			}
 			if et.Kind == "any" || et.Kind == "typevar" {
-				return tAny
+				return TAny
 			}
 			c.errAt(ex.GetSpan(), "cannot dereference non-reference type %s", et)
-			return tAny
+			return TAny
 		case "-":
 			if et.Kind == "int" || et.Kind == "float" || et.Kind == "bigint" || et.Kind == "decimal" {
 				return et
@@ -2663,23 +2659,23 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			if nonNumericKind(et) {
 				c.errAt(ex.GetSpan(), "cannot negate %s", et)
 			}
-			return tAny
+			return TAny
 		case "!":
-			return tBool
+			return TBool
 		case "~":
 			if et.Kind == "int" || et.Kind == "any" || et.Kind == "typevar" {
-				return tInt
+				return TInt
 			}
 			c.errAt(ex.GetSpan(), "operator ~ requires an int operand, got %s", et)
-			return tInt
+			return TInt
 		}
-		return tAny
+		return TAny
 	case *CallExpr:
 		t := c.checkCall(ex, s)
 		if fe, ok := ex.Fn.(*FieldExpr); ok && fe.Optional && c.optCalls[ex] {
 			// o?.m(): none when o is none
 			if t != nil && t.Kind != "any" && t.Kind != "typevar" && t.Kind != "void" {
-				return optionOf(t)
+				return OptionOf(t)
 			}
 		}
 		return t
@@ -2696,26 +2692,26 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		case "array":
 			switch ot.Name {
 			case "f64":
-				return tFloat
+				return TFloat
 			default:
-				return tInt
+				return TInt
 			}
 		case "rawptr":
-			return tInt
+			return TInt
 		case "rawbuf":
-			return tInt
+			return TInt
 		case "list":
 			return ot.Elem
 		case "map":
 			return ot.Val
 		case "string":
-			return tString
+			return TString
 		case "any", "typevar":
-			return tAny
+			return TAny
 		case "option":
 			return ot.Elem
 		}
-		return tAny
+		return TAny
 	case *SliceExpr:
 		ot := c.checkExpr(ex.Obj, s)
 		if ex.Lo != nil {
@@ -2727,7 +2723,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		if ot.Kind == "list" || ot.Kind == "string" {
 			return ot
 		}
-		return tAny
+		return TAny
 	case *FieldExpr:
 		return c.checkField(ex, s)
 	case *AssignExpr:
@@ -2748,7 +2744,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		thenMoved := c.moved
 		c.freedArenas = snapF
 		c.moved = movedBefore
-		var et *VType = tVoid
+		var et *VType = TVoid
 		hasElse := ex.Else != nil
 		if hasElse {
 			c.moved = unionMoved(movedBefore, nil)
@@ -2775,9 +2771,9 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			if elseDiv && !thenDiv {
 				return tt
 			}
-			u := unify(tt, et)
+			u := Unify(tt, et)
 			if u.Kind == "any" {
-				u = widenIfNone(tt, et)
+				u = WidenIfNone(tt, et)
 			}
 			if wantVal && !c.allowAnyIf && !thenDiv && !elseDiv &&
 				tt.Kind != "any" && et.Kind != "any" && tt.Kind != "void" && et.Kind != "void" &&
@@ -2810,7 +2806,7 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 			shared: map[*sym]bool{},
 		}
 		c.spawnFrames = append(c.spawnFrames, sf)
-		c.fnDepth++
+		c.FnDepth++
 		savedLoop := c.loopDepth
 		c.loopDepth = 0
 		savedLoops := c.loops
@@ -2826,13 +2822,13 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		c.retStack = c.retStack[:len(c.retStack)-1]
 		c.loops = savedLoops
 		c.loopDepth = savedLoop
-		c.fnDepth--
+		c.FnDepth--
 		c.spawnFrames = c.spawnFrames[:len(c.spawnFrames)-1]
 		for sy := range sf.moved {
 			c.setMoved(sy, ex.GetSpan())
 		}
 		c.openFiberBorrows(sf, ex, s)
-		return &VType{Kind: "fiber", Elem: spawnResultType(ex.Body, spawnRets, last)}
+		return &VType{Kind: "fiber", Elem: SpawnResultType(ex.Body, spawnRets, last)}
 	case *RecvExpr:
 		if root, _, _ := placeRoot(ex.Ch); root != nil {
 			if csy, found := s.lookup(root.Name); found && isValueSym(csy) {
@@ -2843,33 +2839,33 @@ func (c *Checker) checkExprInner(e Expr, s *scope) *VType {
 		if ct.Kind == "chan" {
 			return ct.Elem
 		}
-		return tAny
+		return TAny
 	}
-	return tAny
+	return TAny
 }
 
 func (c *Checker) checkFnExpr(ex *FnExpr, s *scope) *VType {
 	hints := c.fnParamHints
 	c.fnParamHints = nil
 	inner := newScope(s)
-	inner.fnDepth = c.fnDepth + 1
+	inner.FnDepth = c.FnDepth + 1
 	var paramTypes []*VType
 	for _, g := range ex.Generics {
-		inner.define(g, &sym{typ: &VType{Kind: "typevar", Name: g}})
+		inner.define(g, &sym{Typ: &VType{Kind: "typevar", Name: g}})
 	}
-	savedGen := c.generics
+	savedGen := c.Generics
 	if len(ex.Generics) > 0 {
-		c.generics = append([]string{}, ex.Generics...)
+		c.Generics = append([]string{}, ex.Generics...)
 	}
 	for i, prm := range ex.Params {
-		var pt *VType = tAny
+		var pt *VType = TAny
 		if prm.Type != nil {
-			pt = c.resolveType(prm.Type)
+			pt = c.ResolveType(prm.Type)
 		} else if i < len(hints) && hints[i] != nil && hints[i].Kind != "any" && hints[i].Kind != "typevar" {
 			pt = hints[i]
 		}
 		paramTypes = append(paramTypes, pt)
-		psy := &sym{typ: pt, mutable: true, isParam: true, fnDepth: c.fnDepth + 1, declPos: prm.Pos}
+		psy := &sym{Typ: pt, mutable: true, isParam: true, FnDepth: c.FnDepth + 1, DeclPos: prm.Pos}
 		if pt.Kind == "arena" {
 			c.arenaSeq++
 			psy.isArena = true
@@ -2880,10 +2876,10 @@ func (c *Checker) checkFnExpr(ex *FnExpr, s *scope) *VType {
 	aframe := c.aliasEnterBody(inner, ex.Params, ex.RetType != nil)
 	var declared *VType
 	if ex.RetType != nil {
-		declared = c.resolveType(ex.RetType)
+		declared = c.ResolveType(ex.RetType)
 	}
-	c.generics = savedGen
-	c.fnDepth++
+	c.Generics = savedGen
+	c.FnDepth++
 	savedLoop := c.loopDepth
 	c.loopDepth = 0
 	savedFreedFn := c.freedArenas
@@ -2892,7 +2888,7 @@ func (c *Checker) checkFnExpr(ex *FnExpr, s *scope) *VType {
 	savedLoops := c.loops
 	c.loops = nil
 	popFx := c.enterFnBody(ex)
-	frame := &capFrame{depth: c.fnDepth}
+	frame := &capFrame{depth: c.FnDepth}
 	c.capStack = append(c.capStack, frame)
 	c.retStack = append(c.retStack, declared)
 	c.retInfer = append(c.retInfer, nil)
@@ -2915,38 +2911,38 @@ func (c *Checker) checkFnExpr(ex *FnExpr, s *scope) *VType {
 	c.yieldInfer = c.yieldInfer[:len(c.yieldInfer)-1]
 	c.retStack = c.retStack[:len(c.retStack)-1]
 	c.loopDepth = savedLoop
-	c.fnDepth--
+	c.FnDepth--
 	ret := declared
 	if ret == nil {
 		if ContainsYield(ex.Body) {
-			var elem *VType = tAny
+			var elem *VType = TAny
 			if len(yields) > 0 {
 				elem = yields[0]
 				for _, yt := range yields[1:] {
-					elem = unify(elem, yt)
+					elem = Unify(elem, yt)
 				}
 			}
 			ret = &VType{Kind: "generator", Elem: elem}
 		} else if len(inferred) > 0 {
 			ret = inferred[0]
 			for _, t := range inferred[1:] {
-				ret = unify(ret, t)
+				ret = Unify(ret, t)
 			}
 		} else if len(ex.Body) > 0 {
 			if _, isExpr := ex.Body[len(ex.Body)-1].(*ExprStmt); isExpr {
 				ret = last
 			} else {
-				ret = tVoid
+				ret = TVoid
 			}
 		} else {
-			ret = tVoid
+			ret = TVoid
 		}
 	}
-	ft := fnType(paramTypes, ret)
+	ft := FnType(paramTypes, ret)
 	ft.UserFn = true
 	c.recordExprFnTargets(ex, []*sbTarget{c.targetOfFnExpr(ex, s)})
 	if ex.Name != "" {
-		s.define(ex.Name, &sym{typ: ft, fnExpr: ex, fnScope: s, declPos: ex.NamePos})
+		s.define(ex.Name, &sym{Typ: ft, fnExpr: ex, fnScope: s, DeclPos: ex.NamePos})
 	}
 	return ft
 }
@@ -2967,7 +2963,7 @@ func (c *Checker) checkBinary(ex *BinaryExpr, s *scope) *VType {
 			c.errAt(ex.GetSpan(), "cannot send %s on chan<%s>", vt, ct.Elem)
 		}
 		c.markMovedExpr(ex.Right, s)
-		return tVoid
+		return TVoid
 	}
 	if ex.Op == "??" {
 		lt := c.checkExpr(ex.Left, s)
@@ -2976,8 +2972,8 @@ func (c *Checker) checkBinary(ex *BinaryExpr, s *scope) *VType {
 			if c.compatibleT(lt.Elem, rt) {
 				return lt.Elem
 			}
-			u := unify(lt.Elem, rt)
-			if u.Kind == "any" && isConcrete(lt.Elem) && isConcrete(rt) {
+			u := Unify(lt.Elem, rt)
+			if u.Kind == "any" && IsConcrete(lt.Elem) && IsConcrete(rt) {
 				c.noteMixed(ex, []*VType{lt.Elem, rt})
 			}
 			return u
@@ -2985,7 +2981,7 @@ func (c *Checker) checkBinary(ex *BinaryExpr, s *scope) *VType {
 		if lt.Kind == "none" {
 			return rt
 		}
-		return unify(lt, rt)
+		return Unify(lt, rt)
 	}
 	lt := c.checkExpr(ex.Left, s)
 	var rt *VType
@@ -3011,80 +3007,80 @@ func (c *Checker) checkBinary(ex *BinaryExpr, s *scope) *VType {
 		c.errAt(ex.GetSpan(), "%s", msg)
 		switch ex.Op {
 		case "<", "<=", ">", ">=":
-			return tBool
+			return TBool
 		}
-		return tAny
+		return TAny
 	}
 	if lt.Kind == "bigint" || rt.Kind == "bigint" || lt.Kind == "decimal" || rt.Kind == "decimal" {
 		switch ex.Op {
 		case "+", "-", "*", "/", "%", "**":
 			if lt.Kind == "float" || rt.Kind == "float" {
-				return tFloat
+				return TFloat
 			}
 			if lt.Kind == "decimal" || rt.Kind == "decimal" {
 				return &VType{Kind: "decimal"}
 			}
 			return &VType{Kind: "bigint"}
 		case "==", "!=", "<", "<=", ">", ">=":
-			return tBool
+			return TBool
 		}
 	}
 	switch ex.Op {
 	case "+":
 		if lt.Kind == "string" && rt.Kind == "string" {
-			return tString
+			return TString
 		}
 		if lt.Kind == "list" && rt.Kind == "list" {
-			return listOf(unify(lt.Elem, rt.Elem))
+			return ListOf(Unify(lt.Elem, rt.Elem))
 		}
-		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
+		if IsNumKind(lt.Kind) && IsNumKind(rt.Kind) {
 			if lt.Kind == "float" || rt.Kind == "float" {
-				return tFloat
+				return TFloat
 			}
-			return tInt
+			return TInt
 		}
 		if lt.Kind == "string" || rt.Kind == "string" {
 			c.errAt(ex.GetSpan(), "operator + requires two numbers or two strings, got %s and %s", lt, rt)
-			return tAny
+			return TAny
 		}
-		return tAny
+		return TAny
 	case "-", "*":
-		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
+		if IsNumKind(lt.Kind) && IsNumKind(rt.Kind) {
 			if lt.Kind == "float" || rt.Kind == "float" {
-				return tFloat
+				return TFloat
 			}
-			return tInt
+			return TInt
 		}
 		if lt.Kind == "any" || rt.Kind == "any" || lt.Kind == "typevar" || rt.Kind == "typevar" {
-			return tAny
+			return TAny
 		}
-		return tAny
+		return TAny
 	case "/":
-		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
+		if IsNumKind(lt.Kind) && IsNumKind(rt.Kind) {
 			if lt.Kind == "float" || rt.Kind == "float" {
-				return tFloat
+				return TFloat
 			}
-			return tInt
+			return TInt
 		}
-		return tAny
+		return TAny
 	case "%":
 		if lt.Kind == "int" && rt.Kind == "int" {
-			return tInt
+			return TInt
 		}
-		if isNumKind(lt.Kind) && isNumKind(rt.Kind) {
-			return tFloat
+		if IsNumKind(lt.Kind) && IsNumKind(rt.Kind) {
+			return TFloat
 		}
-		return tAny
+		return TAny
 	case "**":
 		if lt.Kind == "float" || rt.Kind == "float" {
-			return tFloat
+			return TFloat
 		}
 		if lt.Kind == "int" && rt.Kind == "int" {
-			return tInt
+			return TInt
 		}
-		return tAny
+		return TAny
 	case "==", "!=", "<", "<=", ">", ">=":
-		return tBool
+		return TBool
 	case "&&", "||":
 		if lt.Kind != "bool" && lt.Kind != "any" && lt.Kind != "typevar" {
 			c.errAt(ex.GetSpan(), "operator %s requires bool operands, got %s", ex.Op, lt)
@@ -3092,9 +3088,9 @@ func (c *Checker) checkBinary(ex *BinaryExpr, s *scope) *VType {
 		if rt.Kind != "bool" && rt.Kind != "any" && rt.Kind != "typevar" {
 			c.errAt(ex.GetSpan(), "operator %s requires bool operands, got %s", ex.Op, rt)
 		}
-		return tBool
+		return TBool
 	case "in":
-		return tBool
+		return TBool
 	case "&", "|", "^", "<<", ">>":
 		if lt.Kind != "int" && lt.Kind != "any" && lt.Kind != "typevar" {
 			c.errAt(ex.GetSpan(), "operator %s requires int operands, got %s", ex.Op, lt)
@@ -3102,9 +3098,9 @@ func (c *Checker) checkBinary(ex *BinaryExpr, s *scope) *VType {
 		if rt.Kind != "int" && rt.Kind != "any" && rt.Kind != "typevar" {
 			c.errAt(ex.GetSpan(), "operator %s requires int operands, got %s", ex.Op, rt)
 		}
-		return tInt
+		return TInt
 	}
-	return tAny
+	return TAny
 }
 
 func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
@@ -3125,13 +3121,13 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 				c.errAt(ex.GetSpan(), "arena value assigned to non-arena variable")
 			}
 		case *FieldExpr:
-			if rv := rootVarOf(tgt); rv != nil {
+			if rv := RootVarOf(tgt); rv != nil {
 				if sy, ok := s.lookup(rv.Name); !ok || sy.arenaID != rt {
 					c.errAt(ex.GetSpan(), "arena value stored into non-arena container")
 				}
 			}
 		case *IndexExpr:
-			if rv := rootVarOf(tgt); rv != nil {
+			if rv := RootVarOf(tgt); rv != nil {
 				if sy, ok := s.lookup(rv.Name); !ok || sy.arenaID != rt {
 					c.errAt(ex.GetSpan(), "arena value stored into non-arena container")
 				}
@@ -3142,7 +3138,7 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 	case *VarExpr:
 		sy, ok := s.lookup(tgt.Name)
 		if !ok {
-			if hint := didYouMeanScope(tgt.Name, s); hint != "" {
+			if hint := DidYouMeanScope(tgt.Name, s); hint != "" {
 				c.errAt(ex.GetSpan(), "assignment to undefined variable '%s' (did you mean '%s'?)", tgt.Name, hint)
 			} else {
 				c.errAt(ex.GetSpan(), "assignment to undefined variable '%s'", tgt.Name)
@@ -3150,7 +3146,7 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 			return vt
 		}
 		c.recordResolved(tgt, sy)
-		if sy.builtin {
+		if sy.Builtin {
 			c.errAt(ex.GetSpan(), "cannot assign to builtin '%s'", tgt.Name)
 			return vt
 		}
@@ -3164,35 +3160,35 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 		}
 		c.noteMutation(tgt, s, ex.GetSpan(), mutAssignVar, "")
 		if fts := c.fnTargetsOf(ex.Value, s); len(fts) > 0 || len(sy.fnTargets) > 0 {
-			if sy.scope == s {
+			if sy.Scope == s {
 				sy.fnTargets = fts
 			} else {
 				sy.fnTargets = mergeFnTargets(sy.fnTargets, fts)
 			}
 		}
 		if ex.Op != "=" {
-			if sy.typ != nil && sy.typ.Kind == "fixedarray" {
+			if sy.Typ != nil && sy.Typ.Kind == "fixedarray" {
 				c.errAt(ex.GetSpan(), "compound assignment on a fixed-size array variable is not supported")
 			}
-			c.checkCompoundAssign(ex, sy.typ, vt, "'"+tgt.Name+"'")
-			return sy.typ
+			c.checkCompoundAssign(ex, sy.Typ, vt, "'"+tgt.Name+"'")
+			return sy.Typ
 		}
-		if rt := c.refinedType(ex.Value, vt); !c.compatibleT(sy.typ, rt) {
-			c.errAt(ex.GetSpan(), "type mismatch: cannot assign %s to '%s' (%s)", rt, tgt.Name, sy.typ)
+		if rt := c.refinedType(ex.Value, vt); !c.compatibleT(sy.Typ, rt) {
+			c.errAt(ex.GetSpan(), "type mismatch: cannot assign %s to '%s' (%s)", rt, tgt.Name, sy.Typ)
 		}
 		// reference tracking: the variable now holds what the value references
 		if roots := c.refsOf(ex.Value); len(roots) > 0 || len(sy.refs) > 0 {
 			c.checkRefEscape(sy, roots, ex.GetSpan())
-			if sy.scope != nil {
+			if sy.Scope != nil {
 				// an unconditional rebind in the declaring scope ends the old borrows
-				replace := sy.scope == s
+				replace := sy.Scope == s
 				if replace {
-					sy.scope.releaseBorrows(sy)
+					sy.Scope.releaseBorrows(sy)
 				}
-				c.bindRefs(sy, roots, sy.scope, ex.GetSpan(), replace)
+				c.bindRefs(sy, roots, sy.Scope, ex.GetSpan(), replace)
 			}
 		}
-		return sy.typ
+		return sy.Typ
 	case *UnaryExpr:
 		if tgt.Op == "*" {
 			rt := c.checkExpr(tgt.Expr, s)
@@ -3248,18 +3244,18 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 			}
 			return ot.Val
 		}
-		return tAny
+		return TAny
 	case *FieldExpr:
 		prevSym, prevPath := c.fieldReadSym, c.fieldReadPath
 		if c.fieldReadSym == nil {
 			if fp := placeFieldPath(tgt); fp != "" {
 				if root, _, deref := placeRoot(tgt); root != nil && !deref {
-					if rsy, ok := s.lookup(root.Name); ok && (rsy.typ == nil || rsy.typ.Kind != "ref") && rsy.typ != nil && rsy.typ.Kind == "struct" {
+					if rsy, ok := s.lookup(root.Name); ok && (rsy.Typ == nil || rsy.Typ.Kind != "ref") && rsy.Typ != nil && rsy.Typ.Kind == "struct" {
 						topField := fp
 						if dot := strings.IndexByte(fp, '.'); dot >= 0 {
 							topField = fp[:dot]
 						}
-						if rsy.typ.StructFields != nil && rsy.typ.StructFields[topField] != nil {
+						if rsy.Typ.StructFields != nil && rsy.Typ.StructFields[topField] != nil {
 							c.fieldReadSym, c.fieldReadPath = rsy, fp
 						}
 					}
@@ -3287,29 +3283,29 @@ func (c *Checker) checkAssign(ex *AssignExpr, s *scope) *VType {
 				return ft
 			}
 		}
-		return tAny
+		return TAny
 	}
 	c.errAt(ex.GetSpan(), "invalid assignment target")
 	return vt
 }
 
-// methodTypeOn returns the fn type for a method/builtin field on receiver type rt, or nil.
-func (c *Checker) methodTypeOn(rt *VType, name string) *VType {
+// MethodTypeOn returns the fn type for a method/builtin field on receiver type rt, or nil.
+func (c *Checker) MethodTypeOn(rt *VType, name string) *VType {
 	switch rt.Kind {
 	case "struct":
-		if info := c.structs[rt.Name]; info != nil {
-			if mt, ok := info.methods[name]; ok {
+		if info := c.Structs[rt.Name]; info != nil {
+			if mt, ok := info.Methods[name]; ok {
 				// substitute type args from receiver
 				m := map[string]*VType{}
-				for i, g := range info.generics {
+				for i, g := range info.Generics {
 					if i < len(rt.TypeArgs) {
 						m[g] = rt.TypeArgs[i]
 					}
 				}
-				nt := fnType(append([]*VType{}, mt.Params...), substTypeVars(mt.Ret, m))
+				nt := FnType(append([]*VType{}, mt.Params...), SubstTypeVars(mt.Ret, m))
 				nt.UserFn = mt.UserFn
 				for i, p := range nt.Params {
-					nt.Params[i] = substTypeVars(p, m)
+					nt.Params[i] = SubstTypeVars(p, m)
 				}
 				return nt
 			}
@@ -3319,299 +3315,299 @@ func (c *Checker) methodTypeOn(rt *VType, name string) *VType {
 		elem := rt.Elem
 		switch name {
 		case "push", "append":
-			return fnType([]*VType{elem}, rt)
+			return FnType([]*VType{elem}, rt)
 		case "pop":
-			return fnType(nil, elem)
+			return FnType(nil, elem)
 		case "len":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "map":
-			return fnType([]*VType{tAny}, listOf(tAny))
+			return FnType([]*VType{TAny}, ListOf(TAny))
 		case "filter":
-			return fnType([]*VType{tAny}, rt)
+			return FnType([]*VType{TAny}, rt)
 		case "reduce":
-			return fnType([]*VType{tAny, tAny}, tAny)
+			return FnType([]*VType{TAny, TAny}, TAny)
 		case "sum":
-			return fnType(nil, elem)
+			return FnType(nil, elem)
 		case "join":
-			return fnType([]*VType{tString}, tString)
+			return FnType([]*VType{TString}, TString)
 		case "contains":
-			return fnType([]*VType{elem}, tBool)
+			return FnType([]*VType{elem}, TBool)
 		case "index":
-			return fnType([]*VType{elem}, tInt)
+			return FnType([]*VType{elem}, TInt)
 		case "slice":
-			return fnType([]*VType{tInt, tInt}, rt)
+			return FnType([]*VType{TInt, TInt}, rt)
 		case "split_at_mut":
-			return fnType([]*VType{tInt}, tupleOf([]*VType{rt, rt}))
+			return FnType([]*VType{TInt}, TupleOf([]*VType{rt, rt}))
 		case "reverse":
-			return fnType(nil, rt)
+			return FnType(nil, rt)
 		case "sort", "sorted":
-			return fnType(nil, rt)
+			return FnType(nil, rt)
 		case "first":
-			return fnType(nil, elem)
+			return FnType(nil, elem)
 		case "last":
-			return fnType(nil, elem)
+			return FnType(nil, elem)
 		}
 	case "string":
 		switch name {
 		case "upper":
-			return fnType(nil, tString)
+			return FnType(nil, TString)
 		case "lower":
-			return fnType(nil, tString)
+			return FnType(nil, TString)
 		case "trim", "trim_left", "ltrim", "trim_right", "rtrim":
-			return fnType(nil, tString)
+			return FnType(nil, TString)
 		case "split":
-			return fnType([]*VType{tString}, listOf(tString))
+			return FnType([]*VType{TString}, ListOf(TString))
 		case "join":
-			return fnType([]*VType{tAny}, tString)
+			return FnType([]*VType{TAny}, TString)
 		case "contains":
-			return fnType([]*VType{tString}, tBool)
+			return FnType([]*VType{TString}, TBool)
 		case "starts_with":
-			return fnType([]*VType{tString}, tBool)
+			return FnType([]*VType{TString}, TBool)
 		case "ends_with":
-			return fnType([]*VType{tString}, tBool)
+			return FnType([]*VType{TString}, TBool)
 		case "replace":
-			return fnType([]*VType{tString, tString}, tString)
+			return FnType([]*VType{TString, TString}, TString)
 		case "len":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "chars":
-			return fnType(nil, listOf(tString))
+			return FnType(nil, ListOf(TString))
 		case "repeat":
-			return fnType([]*VType{tInt}, tString)
+			return FnType([]*VType{TInt}, TString)
 		}
 	case "map":
 		switch name {
 		case "len":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "keys":
-			return fnType(nil, listOf(rt.Key))
+			return FnType(nil, ListOf(rt.Key))
 		case "values":
-			return fnType(nil, listOf(rt.Val))
+			return FnType(nil, ListOf(rt.Val))
 		case "entries":
-			return fnType(nil, listOf(tupleOf([]*VType{rt.Key, rt.Val})))
+			return FnType(nil, ListOf(TupleOf([]*VType{rt.Key, rt.Val})))
 		case "get":
-			return fnType([]*VType{rt.Key}, optionOf(rt.Val))
+			return FnType([]*VType{rt.Key}, OptionOf(rt.Val))
 		case "has":
-			return fnType([]*VType{rt.Key}, tBool)
+			return FnType([]*VType{rt.Key}, TBool)
 		case "delete", "remove":
-			return fnType([]*VType{rt.Key}, tBool)
+			return FnType([]*VType{rt.Key}, TBool)
 		}
 	case "fiber":
 		switch name {
 		case "join", "await", "wait":
 			if rt.Elem != nil && rt.Elem.Kind == "void" {
-				return fnType(nil, tNone) // the body produces no value
+				return FnType(nil, TNone) // the body produces no value
 			}
 			if rt.Elem != nil {
-				return fnType(nil, rt.Elem)
+				return FnType(nil, rt.Elem)
 			}
-			return fnType(nil, tAny)
+			return FnType(nil, TAny)
 		case "done":
-			return fnType(nil, tBool)
+			return FnType(nil, TBool)
 		}
 	case "chan":
 		switch name {
 		case "close":
-			return fnType(nil, tVoid)
+			return FnType(nil, TVoid)
 		}
 	case "listener":
 		switch name {
 		case "accept":
-			return fnType(nil, &VType{Kind: "conn"})
+			return FnType(nil, &VType{Kind: "conn"})
 		case "addr":
-			return fnType(nil, tString)
+			return FnType(nil, TString)
 		case "close":
-			return fnType(nil, tVoid)
+			return FnType(nil, TVoid)
 		}
 	case "conn":
 		switch name {
 		case "read":
-			return fnType([]*VType{tInt}, tString)
+			return FnType([]*VType{TInt}, TString)
 		case "read_line":
-			return fnType(nil, tString)
+			return FnType(nil, TString)
 		case "write":
-			return fnType([]*VType{tString}, tInt)
+			return FnType([]*VType{TString}, TInt)
 		case "close":
-			return fnType(nil, tVoid)
+			return FnType(nil, TVoid)
 		}
 	case "http-server":
 		switch name {
 		case "addr":
-			return fnType(nil, tString)
+			return FnType(nil, TString)
 		case "close":
-			return fnType(nil, tVoid)
+			return FnType(nil, TVoid)
 		}
 	case "generator":
 		switch name {
 		case "next":
-			return fnType(nil, optionOf(rt.Elem))
+			return FnType(nil, OptionOf(rt.Elem))
 		case "close":
-			return fnType(nil, tVoid)
+			return FnType(nil, TVoid)
 		}
 	case "bigint":
 		switch name {
 		case "to_int":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "abs":
-			return fnType(nil, rt)
+			return FnType(nil, rt)
 		}
 	case "decimal":
 		switch name {
 		case "to_int":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "abs":
-			return fnType(nil, rt)
+			return FnType(nil, rt)
 		}
 	case "arena":
 		switch name {
 		case "alloc":
-			return fnType([]*VType{tAny}, tAny)
+			return FnType([]*VType{TAny}, TAny)
 		case "free":
-			return fnType(nil, tVoid)
+			return FnType(nil, TVoid)
 		}
 	case "rawptr":
 		switch name {
 		case "get_u8", "get_u32":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "get_f64":
-			return fnType(nil, tFloat)
+			return FnType(nil, TFloat)
 		case "set_u8", "set_u32":
-			return fnType([]*VType{tInt}, tInt)
+			return FnType([]*VType{TInt}, TInt)
 		case "set_f64":
-			return fnType([]*VType{tFloat}, tFloat)
+			return FnType([]*VType{TFloat}, TFloat)
 		case "add":
-			return fnType([]*VType{tInt}, rt)
+			return FnType([]*VType{TInt}, rt)
 		case "offset":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "base":
-			return fnType(nil, &VType{Kind: "rawbuf"})
+			return FnType(nil, &VType{Kind: "rawbuf"})
 		case "remaining":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		}
 	case "rawbuf":
 		switch name {
 		case "len":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "get":
-			return fnType([]*VType{tInt}, tInt)
+			return FnType([]*VType{TInt}, TInt)
 		case "set":
-			return fnType([]*VType{tInt, tInt}, tInt)
+			return FnType([]*VType{TInt, TInt}, TInt)
 		case "u16_at", "u32_at", "u64_at":
-			return fnType([]*VType{tInt}, tInt)
+			return FnType([]*VType{TInt}, TInt)
 		case "f64_at":
-			return fnType([]*VType{tInt}, tFloat)
+			return FnType([]*VType{TInt}, TFloat)
 		case "put_u16", "put_u32", "put_u64":
-			return fnType([]*VType{tInt, tInt}, tInt)
+			return FnType([]*VType{TInt, TInt}, TInt)
 		case "put_f64":
-			return fnType([]*VType{tInt, tFloat}, tFloat)
+			return FnType([]*VType{TInt, TFloat}, TFloat)
 		case "slice":
-			return fnType([]*VType{tInt, tInt}, rt)
+			return FnType([]*VType{TInt, TInt}, rt)
 		case "split_at_mut":
-			return fnType([]*VType{tInt}, tupleOf([]*VType{rt, rt}))
+			return FnType([]*VType{TInt}, TupleOf([]*VType{rt, rt}))
 		case "to_string":
-			return fnType(nil, tString)
+			return FnType(nil, TString)
 		case "append_str":
-			return fnType([]*VType{tString}, rt)
+			return FnType([]*VType{TString}, rt)
 		}
 	case "fixedarray":
 		switch name {
 		case "len":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "get":
-			return fnType([]*VType{tInt}, rt.Elem)
+			return FnType([]*VType{TInt}, rt.Elem)
 		case "set":
-			return fnType([]*VType{tInt, rt.Elem}, rt.Elem)
+			return FnType([]*VType{TInt, rt.Elem}, rt.Elem)
 		case "sum", "min", "max":
-			return fnType(nil, rt.Elem)
+			return FnType(nil, rt.Elem)
 		case "to_list":
-			return fnType(nil, listOf(rt.Elem))
+			return FnType(nil, ListOf(rt.Elem))
 		}
 	case "array":
-		var elemT *VType = tInt
+		var elemT *VType = TInt
 		if rt.Name == "f64" {
-			elemT = tFloat
+			elemT = TFloat
 		}
 		switch name {
 		case "len":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "get":
-			return fnType([]*VType{tInt}, elemT)
+			return FnType([]*VType{TInt}, elemT)
 		case "set":
-			return fnType([]*VType{tInt, elemT}, elemT)
+			return FnType([]*VType{TInt, elemT}, elemT)
 		case "push":
-			return fnType([]*VType{elemT}, rt)
+			return FnType([]*VType{elemT}, rt)
 		case "sum", "min", "max":
-			return fnType(nil, elemT)
+			return FnType(nil, elemT)
 		case "to_list":
-			return fnType(nil, listOf(elemT))
+			return FnType(nil, ListOf(elemT))
 		case "split_at_mut":
-			return fnType([]*VType{tInt}, tupleOf([]*VType{rt, rt}))
+			return FnType([]*VType{TInt}, TupleOf([]*VType{rt, rt}))
 		}
 	case "set":
 		switch name {
 		case "add":
-			return fnType([]*VType{rt.Elem}, rt)
+			return FnType([]*VType{rt.Elem}, rt)
 		case "remove", "has", "contains":
-			return fnType([]*VType{rt.Elem}, tBool)
+			return FnType([]*VType{rt.Elem}, TBool)
 		case "len":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "is_empty":
-			return fnType(nil, tBool)
+			return FnType(nil, TBool)
 		case "clear":
-			return fnType(nil, rt)
+			return FnType(nil, rt)
 		case "union", "intersect", "difference":
-			return fnType([]*VType{rt}, rt)
+			return FnType([]*VType{rt}, rt)
 		case "to_list":
-			return fnType(nil, listOf(rt.Elem))
+			return FnType(nil, ListOf(rt.Elem))
 		}
 	case "regex":
 		switch name {
 		case "match":
-			return fnType([]*VType{tString}, tBool)
+			return FnType([]*VType{TString}, TBool)
 		case "find":
-			return fnType([]*VType{tString}, optionOf(tString))
+			return FnType([]*VType{TString}, OptionOf(TString))
 		case "find_all":
-			return fnType([]*VType{tString}, listOf(tString))
+			return FnType([]*VType{TString}, ListOf(TString))
 		case "groups":
-			return fnType([]*VType{tString}, optionOf(listOf(tString)))
+			return FnType([]*VType{TString}, OptionOf(ListOf(TString)))
 		case "replace":
-			return fnType([]*VType{tString, tString}, tString)
+			return FnType([]*VType{TString, TString}, TString)
 		case "split":
-			return fnType([]*VType{tString}, listOf(tString))
+			return FnType([]*VType{TString}, ListOf(TString))
 		}
 	case "datetime":
 		switch name {
 		case "format":
-			return fnType([]*VType{tString}, tString)
+			return FnType([]*VType{TString}, TString)
 		case "timestamp":
-			return fnType(nil, tFloat)
+			return FnType(nil, TFloat)
 		case "weekday":
-			return fnType(nil, tInt)
+			return FnType(nil, TInt)
 		case "add_seconds":
-			return fnType([]*VType{tAny}, rt)
+			return FnType([]*VType{TAny}, rt)
 		case "add_days":
-			return fnType([]*VType{tInt}, rt)
+			return FnType([]*VType{TInt}, rt)
 		}
 	case "option":
 		switch name {
 		case "unwrap":
-			return fnType(nil, rt.Elem)
+			return FnType(nil, rt.Elem)
 		case "unwrap_or":
-			return fnType([]*VType{rt.Elem}, rt.Elem)
+			return FnType([]*VType{rt.Elem}, rt.Elem)
 		case "is_some":
-			return fnType(nil, tBool)
+			return FnType(nil, TBool)
 		case "is_none":
-			return fnType(nil, tBool)
+			return FnType(nil, TBool)
 		case "map":
-			return fnType([]*VType{tAny}, tAny)
+			return FnType([]*VType{TAny}, TAny)
 		}
 	case "result":
 		switch name {
 		case "unwrap":
-			return fnType(nil, rt.Elem)
+			return FnType(nil, rt.Elem)
 		case "is_ok":
-			return fnType(nil, tBool)
+			return FnType(nil, TBool)
 		case "is_err":
-			return fnType(nil, tBool)
+			return FnType(nil, TBool)
 		}
 	}
 	return nil
@@ -3622,12 +3618,12 @@ func (c *Checker) checkField(ex *FieldExpr, s *scope) *VType {
 	if c.fieldReadSym == nil && !ex.Optional {
 		if fp := placeFieldPath(ex); fp != "" {
 			if root, _, deref := placeRoot(ex); root != nil && !deref {
-				if rsy, ok := s.lookup(root.Name); ok && (rsy.typ == nil || rsy.typ.Kind != "ref") && rsy.typ != nil && rsy.typ.Kind == "struct" {
+				if rsy, ok := s.lookup(root.Name); ok && (rsy.Typ == nil || rsy.Typ.Kind != "ref") && rsy.Typ != nil && rsy.Typ.Kind == "struct" {
 					topField := fp
 					if dot := strings.IndexByte(fp, '.'); dot >= 0 {
 						topField = fp[:dot]
 					}
-					if rsy.typ.StructFields != nil && rsy.typ.StructFields[topField] != nil {
+					if rsy.Typ.StructFields != nil && rsy.Typ.StructFields[topField] != nil {
 						c.fieldReadSym, c.fieldReadPath = rsy, fp
 					}
 				}
@@ -3642,16 +3638,16 @@ func (c *Checker) checkField(ex *FieldExpr, s *scope) *VType {
 		if ot.Kind == "option" {
 			inner := c.fieldTypeOn(ot.Elem, ex.Name, ex.GetSpan())
 			if inner == nil {
-				return tAny
+				return TAny
 			}
 			// o?.f is none when o is none: a field of type T reads as T?
 			if inner.Kind != "fn" && inner.Kind != "any" && inner.Kind != "typevar" && inner.Kind != "void" {
-				return optionOf(inner)
+				return OptionOf(inner)
 			}
 			return inner
 		}
 		if ot.Kind == "any" {
-			return tAny
+			return TAny
 		}
 		// ?. on non-option: still allowed, type = field type
 		return c.fieldTypeOn(ot, ex.Name, ex.GetSpan())
@@ -3662,7 +3658,7 @@ func (c *Checker) checkField(ex *FieldExpr, s *scope) *VType {
 
 func (c *Checker) fieldTypeOn(ot *VType, name string, span Span) *VType {
 	if ot == nil {
-		return tAny
+		return TAny
 	}
 	if ot.Kind == "ref" {
 		ot = ot.Elem
@@ -3675,84 +3671,84 @@ func (c *Checker) fieldTypeOn(ot *VType, name string, span Span) *VType {
 			}
 		}
 		c.unknownModuleMember(ot, name, span)
-		return tAny
+		return TAny
 	case "tuple":
 		var idx int
-		if _, err := fmt.Sscanf(name, "%d", &idx); err == nil && itoa(idx) == name {
+		if _, err := fmt.Sscanf(name, "%d", &idx); err == nil && Itoa(idx) == name {
 			if idx < 0 || idx >= len(ot.Params) {
 				c.errAt(span, "tuple index %d out of range (tuple has %d elements)", idx, len(ot.Params))
-				return tAny
+				return TAny
 			}
 			return ot.Params[idx]
 		}
 		c.errAt(span, "tuple has no field '%s' (use .0, .1, ...)", name)
-		return tAny
+		return TAny
 	case "enumtype":
-		if info := c.enums[ot.Name]; info != nil {
-			fts, ok := info.variants[name]
+		if info := c.Enums[ot.Name]; info != nil {
+			fts, ok := info.Variants[name]
 			if !ok {
-				if hint := didYouMean(name, info.variantOrder); hint != "" {
+				if hint := DidYouMean(name, info.VariantOrder); hint != "" {
 					c.errAt(span, "enum %s has no variant '%s' (did you mean '%s'?)", ot.Name, name, hint)
 				} else {
 					c.errAt(span, "enum %s has no variant '%s'", ot.Name, name)
 				}
-				return tAny
+				return TAny
 			}
 			enumT := &VType{Kind: "enum", Name: ot.Name}
-			if len(info.generics) > 0 {
-				for _, g := range info.generics {
+			if len(info.Generics) > 0 {
+				for _, g := range info.Generics {
 					enumT.TypeArgs = append(enumT.TypeArgs, &VType{Kind: "typevar", Name: g})
 				}
 			}
 			if len(fts) == 0 {
 				return enumT
 			}
-			return fnType(fts, enumT)
+			return FnType(fts, enumT)
 		}
-		return tAny
+		return TAny
 	case "enum":
-		if info := c.enums[ot.Name]; info != nil {
-			if mt, ok := info.methods[name]; ok {
-				if len(info.generics) > 0 && len(ot.TypeArgs) > 0 {
+		if info := c.Enums[ot.Name]; info != nil {
+			if mt, ok := info.Methods[name]; ok {
+				if len(info.Generics) > 0 && len(ot.TypeArgs) > 0 {
 					m := map[string]*VType{}
-					for i, g := range info.generics {
+					for i, g := range info.Generics {
 						if i < len(ot.TypeArgs) {
 							m[g] = ot.TypeArgs[i]
 						}
 					}
-					nt := fnType(append([]*VType{}, mt.Params...), substTypeVars(mt.Ret, m))
+					nt := FnType(append([]*VType{}, mt.Params...), SubstTypeVars(mt.Ret, m))
 					nt.UserFn = mt.UserFn
 					for i, p := range nt.Params {
-						nt.Params[i] = substTypeVars(p, m)
+						nt.Params[i] = SubstTypeVars(p, m)
 					}
 					return nt
 				}
 				return mt
 			}
 			var cands []string
-			for mn := range info.methods {
+			for mn := range info.Methods {
 				cands = append(cands, mn)
 			}
-			if hint := didYouMean(name, cands); hint != "" {
+			if hint := DidYouMean(name, cands); hint != "" {
 				c.errAt(span, "enum %s has no method '%s' (did you mean '%s'?)", ot.Name, name, hint)
 			} else {
 				c.errAt(span, "enum %s has no method '%s'", ot.Name, name)
 			}
 		}
-		return tAny
+		return TAny
 	case "struct":
 		if ot.StructAny {
-			return tAny
+			return TAny
 		}
-		if mt := c.methodTypeOn(ot, name); mt != nil {
+		if mt := c.MethodTypeOn(ot, name); mt != nil {
 			return mt
 		}
 		if ot.StructFields != nil {
 			if ft, ok := ot.StructFields[name]; ok {
 				if len(ot.TypeArgs) > 0 {
-					if info := c.structs[ot.Name]; info != nil {
+					if info := c.Structs[ot.Name]; info != nil {
 						m := map[string]*VType{}
-						for i, g := range info.generics {
+						for i, g := range info.Generics {
 							if i < len(ot.TypeArgs) {
 								m[g] = ot.TypeArgs[i]
 							}
@@ -3760,10 +3756,10 @@ func (c *Checker) fieldTypeOn(ot *VType, name string, span Span) *VType {
 						// substitute the declared field type: StructFields may
 						// already be in terms of another instantiation's
 						// parameters (Pair<B, A> inside impl Pair<A, B>)
-						if dt, ok2 := info.fields[name]; ok2 {
+						if dt, ok2 := info.Fields[name]; ok2 {
 							ft = dt
 						}
-						return substTypeVars(ft, m)
+						return SubstTypeVars(ft, m)
 					}
 				}
 				return ft
@@ -3773,81 +3769,81 @@ func (c *Checker) fieldTypeOn(ot *VType, name string, span Span) *VType {
 		for fn := range ot.StructFields {
 			cands = append(cands, fn)
 		}
-		if info := c.structs[ot.Name]; info != nil {
-			for mn := range info.methods {
+		if info := c.Structs[ot.Name]; info != nil {
+			for mn := range info.Methods {
 				cands = append(cands, mn)
 			}
 		}
-		if hint := didYouMean(name, cands); hint != "" {
+		if hint := DidYouMean(name, cands); hint != "" {
 			c.errAt(span, "struct %s has no field or method '%s' (did you mean '%s'?)", ot.Name, name, hint)
 		} else {
 			c.errAt(span, "struct %s has no field or method '%s'", ot.Name, name)
 		}
-		return tAny
+		return TAny
 	case "datetime":
 		switch name {
 		case "year", "month", "day", "hour", "minute", "second":
-			return tInt
+			return TInt
 		}
-		if mt := c.methodTypeOn(ot, name); mt != nil {
+		if mt := c.MethodTypeOn(ot, name); mt != nil {
 			return mt
 		}
 		c.errBuiltinMember(ot, name, span)
-		return tAny
+		return TAny
 	case "generator":
 		if name == "next" {
-			return fnType(nil, optionOf(ot.Elem))
+			return FnType(nil, OptionOf(ot.Elem))
 		}
-		if mt := c.methodTypeOn(ot, name); mt != nil {
+		if mt := c.MethodTypeOn(ot, name); mt != nil {
 			return mt
 		}
 		c.errBuiltinMember(ot, name, span)
-		return tAny
+		return TAny
 	case "http-request":
 		switch name {
 		case "method", "path", "body":
-			return tString
+			return TString
 		case "headers":
-			return mapOf(tString, tString)
+			return MapOf(TString, TString)
 		}
 		c.errBuiltinMember(ot, name, span)
-		return tAny
+		return TAny
 	case "http-response":
 		switch name {
 		case "status":
-			return tInt
+			return TInt
 		case "body":
-			return tString
+			return TString
 		case "headers":
-			return mapOf(tString, tString)
+			return MapOf(TString, TString)
 		}
 		c.errBuiltinMember(ot, name, span)
-		return tAny
+		return TAny
 	case "option":
-		if mt := c.methodTypeOn(ot, name); mt != nil {
+		if mt := c.MethodTypeOn(ot, name); mt != nil {
 			return mt
 		}
 		c.errAt(span, "cannot access '%s' on optional type %s (use '?.' or unwrap first)", name, ot)
-		return tAny
+		return TAny
 	case "list", "string", "map", "fiber", "chan", "result", "set", "regex", "listener", "conn", "http-server", "bigint", "decimal", "array", "rawbuf", "fixedarray", "rawptr", "arena":
-		if mt := c.methodTypeOn(ot, name); mt != nil {
+		if mt := c.MethodTypeOn(ot, name); mt != nil {
 			return mt
 		}
 		c.errBuiltinMember(ot, name, span)
-		return tAny
+		return TAny
 	case "cptr":
-		if mt := cptrMethodType(name); mt != nil {
+		if mt := CptrMethodType(name); mt != nil {
 			return mt
 		}
 		c.errAt(span, "%s has no method '%s' (C pointers have is_null() and addr())", ot, name)
-		return tAny
+		return TAny
 	case "any", "typevar":
-		return tAny
+		return TAny
 	}
-	return tAny
+	return TAny
 }
 
-func builtinMemberNames(kind string) []string {
+func BuiltinMemberNames(kind string) []string {
 	switch kind {
 	case "list":
 		return []string{"push", "append", "pop", "len", "map", "filter", "reduce", "sum", "join", "contains", "index", "slice", "split_at_mut", "reverse", "sort", "sorted", "first", "last"}
@@ -3898,7 +3894,7 @@ func builtinMemberNames(kind string) []string {
 }
 
 func (c *Checker) errBuiltinMember(ot *VType, name string, span Span) {
-	if hint := didYouMean(name, builtinMemberNames(ot.Kind)); hint != "" {
+	if hint := DidYouMean(name, BuiltinMemberNames(ot.Kind)); hint != "" {
 		c.errAt(span, "%s has no method '%s' (did you mean '%s'?)", ot, name, hint)
 		return
 	}
@@ -3909,8 +3905,8 @@ func (c *Checker) checkCall(ex *CallExpr, s *scope) *VType {
 	c.noteFiberJoin(ex, s)
 	// Special: struct construction  Name(...)
 	if ve, ok := ex.Fn.(*VarExpr); ok {
-		if info, isStruct := c.structs[ve.Name]; isStruct {
-			if sy, inScope := s.lookup(ve.Name); inScope && sy.typ != nil && sy.typ.Kind == "structtype" {
+		if info, isStruct := c.Structs[ve.Name]; isStruct {
+			if sy, inScope := s.lookup(ve.Name); inScope && sy.Typ != nil && sy.Typ.Kind == "structtype" {
 				c.recordResolved(ve, sy) // semantic edits: construction-site reference
 			}
 			if _, inScope := s.lookup(ve.Name); !inScope {
@@ -3918,7 +3914,7 @@ func (c *Checker) checkCall(ex *CallExpr, s *scope) *VType {
 			}
 			if _, shadowed := s.lookup(ve.Name); shadowed {
 				// unless the binding is the structtype marker, fall through to normal call
-				if sy, _ := s.lookup(ve.Name); sy != nil && sy.typ.Kind != "structtype" {
+				if sy, _ := s.lookup(ve.Name); sy != nil && sy.Typ.Kind != "structtype" {
 					// user function shadows struct name — normal path
 					goto normalCall
 				}
@@ -3927,33 +3923,33 @@ func (c *Checker) checkCall(ex *CallExpr, s *scope) *VType {
 		}
 		if ve.Name == "some" || ve.Name == "Some" {
 			// only if not shadowed by user
-			if sy, found := s.lookup(ve.Name); !found || sy.builtin {
-				var at *VType = tAny
+			if sy, found := s.lookup(ve.Name); !found || sy.Builtin {
+				var at *VType = TAny
 				if len(ex.Args) > 0 {
 					at = c.checkExpr(ex.Args[0], s)
 				}
 				c.setCallMoves(ex)
-				return optionOf(at)
+				return OptionOf(at)
 			}
 		}
 		if ve.Name == "ok" || ve.Name == "Ok" {
-			if sy, found := s.lookup(ve.Name); !found || sy.builtin {
-				var at *VType = tAny
+			if sy, found := s.lookup(ve.Name); !found || sy.Builtin {
+				var at *VType = TAny
 				if len(ex.Args) > 0 {
 					at = c.checkExpr(ex.Args[0], s)
 				}
 				c.setCallMoves(ex)
-				return resultOf(at, tAny)
+				return ResultOf(at, TAny)
 			}
 		}
 		if ve.Name == "err" || ve.Name == "Err" {
-			if sy, found := s.lookup(ve.Name); !found || sy.builtin {
-				var at *VType = tAny
+			if sy, found := s.lookup(ve.Name); !found || sy.Builtin {
+				var at *VType = TAny
 				if len(ex.Args) > 0 {
 					at = c.checkExpr(ex.Args[0], s)
 				}
 				c.setCallMoves(ex)
-				return resultOf(tAny, at)
+				return ResultOf(TAny, at)
 			}
 		}
 	}
@@ -3983,20 +3979,20 @@ normalCall:
 		if unwrappedRecv.Kind == "ref" {
 			unwrappedRecv = unwrappedRecv.Elem
 		}
-		if builtinMutates(unwrappedRecv, fe.Name) {
+		if BuiltinMutates(unwrappedRecv, fe.Name) {
 			c.checkPlaceMutation(fe.Obj, s, ex.GetSpan(), "call mutating method '"+fe.Name+"' on")
 			c.noteMutation(fe.Obj, s, ex.GetSpan(), mutMethod, fe.Name)
 		} else if (unwrappedRecv.Kind == "any" || unwrappedRecv.Kind == "typevar") && c.userMethodMutates(fe.Name) {
 			// the receiver's type is not known here, but a struct declares a
-			// self-modifying method of this name: treat the call as one
+			// self-modifying method of this Name: treat the call as one
 			c.noteMutation(fe.Obj, s, ex.GetSpan(), mutMethod, fe.Name)
 		}
 		if unwrappedRecv.Kind == "struct" && !unwrappedRecv.StructAny {
-			methodDecl = c.methodDecls[unwrappedRecv.Name][fe.Name]
+			methodDecl = c.MethodDecls[unwrappedRecv.Name][fe.Name]
 		}
 		if methodDecl != nil {
 			c.noteFnUse(methodDecl, fe.Name, nil, s, ex.GetSpan())
-			if fe.Name != "drop" && c.paramMutated(methodDecl, 0) {
+			if fe.Name != "drop" && c.ParamMutated(methodDecl, 0) {
 				// a user method that modifies `self` follows the rules of the
 				// built-in mutating methods
 				if recvType.Kind == "ref" && !recvType.Mutable {
@@ -4011,16 +4007,16 @@ normalCall:
 			c.noteOptionMethod(fe, unwrappedRecv)
 		}
 		calleeT = c.fieldTypeOn(recvType, fe.Name, fe.GetSpan())
-		// methodTypeOn includes self as first param for struct/enum methods; drop it for arg checking
+		// MethodTypeOn includes self as first param for struct/enum methods; drop it for arg checking
 		if (unwrappedRecv.Kind == "struct" || unwrappedRecv.Kind == "enum") && calleeT != nil && calleeT.Kind == "fn" && len(calleeT.Params) > 0 {
 			// first param is self (types line up since fnSigOfDecl keeps self param)
-			nt := fnType(calleeT.Params[1:], calleeT.Ret)
+			nt := FnType(calleeT.Params[1:], calleeT.Ret)
 			nt.UserFn = calleeT.UserFn
 			calleeT = nt
 		}
 		// struct construction via field, e.g. util.Vec(x: 1, y: 2)
 		if calleeT != nil && calleeT.Kind == "structtype" {
-			if info := c.structs[calleeT.Name]; info != nil {
+			if info := c.Structs[calleeT.Name]; info != nil {
 				return c.checkStructConstruction(ex, info, s)
 			}
 		}
@@ -4075,9 +4071,9 @@ normalCall:
 			return seq.Elem
 		case "array":
 			if seq.Name == "f64" {
-				return tFloat
+				return TFloat
 			}
-			return tInt
+			return TInt
 		}
 		return nil
 	}
@@ -4096,7 +4092,7 @@ normalCall:
 			}
 		}
 	} else if ve, ok := ex.Fn.(*VarExpr); ok {
-		if sy, found := s.lookup(ve.Name); found && sy.builtin && (ve.Name == "map" || ve.Name == "filter" || ve.Name == "reduce") && len(ex.Args) >= 2 {
+		if sy, found := s.lookup(ve.Name); found && sy.Builtin && (ve.Name == "map" || ve.Name == "filter" || ve.Name == "reduce") && len(ex.Args) >= 2 {
 			checkWithHints(0, nil)
 			if elemT := elemOfSeq(argTypes[0]); elemT != nil {
 				switch ve.Name {
@@ -4107,7 +4103,7 @@ normalCall:
 						checkWithHints(2, nil)
 						checkWithHints(1, []*VType{argTypes[2], elemT})
 					} else {
-						checkWithHints(1, []*VType{tAny, elemT})
+						checkWithHints(1, []*VType{TAny, elemT})
 					}
 				}
 			}
@@ -4116,7 +4112,7 @@ normalCall:
 	// A generic function taking a callback (fn apply<T, U>(xs: list<T>,
 	// f: fn(T) -> U)): bind the type parameters from the other arguments
 	// first, then type an untyped lambda (x => x * 2) with them.
-	if calleeT != nil && calleeT.Kind == "fn" && !calleeT.Variadic && len(calleeT.Params) == len(ex.Args) && hasTypeVar(calleeT) {
+	if calleeT != nil && calleeT.Kind == "fn" && !calleeT.Variadic && len(calleeT.Params) == len(ex.Args) && HasTypeVar(calleeT) {
 		hasLambda := false
 		for _, a := range ex.Args {
 			if _, isFn := a.(*FnExpr); isFn {
@@ -4130,7 +4126,7 @@ normalCall:
 					continue
 				}
 				checkWithHints(i, nil)
-				bindTypeVars(calleeT.Params[i], c.refinedType(a, argTypes[i]), binds)
+				BindTypeVars(calleeT.Params[i], c.refinedType(a, argTypes[i]), binds)
 			}
 			for i, a := range ex.Args {
 				fx, isFn := a.(*FnExpr)
@@ -4141,8 +4137,8 @@ normalCall:
 				hints := make([]*VType, len(pt.Params))
 				known := true
 				for j, p := range pt.Params {
-					hints[j] = substTypeVarsDeep(p, binds)
-					if hasTypeVar(hints[j]) || !isConcrete(hints[j]) {
+					hints[j] = SubstTypeVarsDeep(p, binds)
+					if HasTypeVar(hints[j]) || !IsConcrete(hints[j]) {
 						known = false
 					}
 				}
@@ -4164,7 +4160,7 @@ normalCall:
 			switch fe.Name {
 			case "map":
 				if argTypes[0].Kind == "fn" && argTypes[0].Ret != nil && argTypes[0].Ret.Kind != "void" && argTypes[0].Ret.Kind != "any" {
-					calleeT = fnType(calleeT.Params, listOf(argTypes[0].Ret))
+					calleeT = FnType(calleeT.Params, ListOf(argTypes[0].Ret))
 				}
 			case "reduce":
 				if len(argTypes) >= 2 {
@@ -4173,13 +4169,13 @@ normalCall:
 						rt = argTypes[0].Ret
 					}
 					if rt != nil && rt.Kind != "void" {
-						calleeT = fnType(calleeT.Params, rt)
+						calleeT = FnType(calleeT.Params, rt)
 					}
 				}
 			}
 		} else if ur != nil && ur.Kind == "option" && fe.Name == "map" && len(argTypes) >= 1 {
 			if argTypes[0].Kind == "fn" && argTypes[0].Ret != nil && argTypes[0].Ret.Kind != "void" && argTypes[0].Ret.Kind != "any" {
-				calleeT = fnType(calleeT.Params, optionOf(argTypes[0].Ret))
+				calleeT = FnType(calleeT.Params, OptionOf(argTypes[0].Ret))
 			}
 		}
 	}
@@ -4198,7 +4194,7 @@ normalCall:
 	// arguments passed in a parameter position the callee mutates in place
 	if calleeDecl, off := c.calleeDecl(ex, s); calleeDecl != nil {
 		for i, a := range ex.Args {
-			if c.paramMutated(calleeDecl, i+off) {
+			if c.ParamMutated(calleeDecl, i+off) {
 				c.noteMutation(a, s, a.GetSpan(), mutArg, calleeDecl.Name)
 			}
 		}
@@ -4206,45 +4202,45 @@ normalCall:
 	// Usage-based element type inference for unannotated `let xs = []` via `xs.push(v)` / `xs.append(v)`
 	if fe, ok := ex.Fn.(*FieldExpr); ok && (fe.Name == "push" || fe.Name == "append") && len(argTypes) == 1 {
 		if ve, ok2 := fe.Obj.(*VarExpr); ok2 {
-			if sy, ok3 := s.lookup(ve.Name); ok3 && sy.inferredList && sy.typ != nil && sy.typ.Kind == "list" {
+			if sy, ok3 := s.lookup(ve.Name); ok3 && sy.inferredList && sy.Typ != nil && sy.Typ.Kind == "list" {
 				at := argTypes[0]
 				if at != nil && at.Kind != "any" && at.Kind != "none" {
 					if sy.inferredEmpty {
-						sy.typ.Elem = at
+						sy.Typ.Elem = at
 						sy.inferredEmpty = false
-					} else if !c.compatibleT(sy.typ.Elem, at) {
-						sy.typ.Elem = unify(sy.typ.Elem, at)
+					} else if !c.compatibleT(sy.Typ.Elem, at) {
+						sy.Typ.Elem = Unify(sy.Typ.Elem, at)
 					}
 					if sy.initExpr != nil && c.types != nil {
-						c.types[sy.initExpr] = sy.typ
+						c.types[sy.initExpr] = sy.Typ
 					}
-					calleeT = fnType([]*VType{sy.typ.Elem}, sy.typ)
+					calleeT = FnType([]*VType{sy.Typ.Elem}, sy.Typ)
 				}
 			}
 		}
 	}
 	// builtin special-cases by name (when callee is plain var and builtin)
 	if ve, ok := ex.Fn.(*VarExpr); ok {
-		if sy, found := s.lookup(ve.Name); found && sy.builtin {
+		if sy, found := s.lookup(ve.Name); found && sy.Builtin {
 			return c.checkBuiltinCall(ve.Name, argTypes, ex, s)
 		}
 	}
 	if calleeT == nil {
-		return tAny
+		return TAny
 	}
 	if calleeT.Kind == "structtype" {
-		return tAny // field-access construction handled earlier; unknown struct
+		return TAny // field-access construction handled earlier; unknown struct
 	}
 	if calleeT.Kind != "fn" && calleeT.Kind != "any" && calleeT.Kind != "typevar" {
 		c.errAt(ex.GetSpan(), "cannot call value of type %s", calleeT)
-		return tAny
+		return TAny
 	}
 	if calleeT.Kind == "fn" {
 		// a source-declared function's parameter list is exact, even when empty
 		if !calleeT.Variadic && (len(calleeT.Params) > 0 || (calleeT.UserFn && len(argTypes) > 0)) {
 			if len(argTypes) != len(calleeT.Params) {
 				// methods on slices etc have params possibly 0; only enforce when params known non-variadic
-				// (builtin sigs with tAny params of length 1 are enforced too — desired)
+				// (builtin sigs with TAny params of length 1 are enforced too — desired)
 				c.errAt(ex.GetSpan(), "expected %d argument(s), got %d", len(calleeT.Params), len(argTypes))
 			} else {
 				for i, at := range argTypes {
@@ -4261,22 +4257,22 @@ normalCall:
 		_ = isMethod
 		// generic call: bind type parameters from the arguments, require the
 		// bindings to agree, and substitute them into the return type
-		if !calleeT.Variadic && len(argTypes) == len(calleeT.Params) && hasTypeVar(calleeT) {
+		if !calleeT.Variadic && len(argTypes) == len(calleeT.Params) && HasTypeVar(calleeT) {
 			binds := map[string]*VType{}
 			for i, at := range argTypes {
 				at = c.refinedType(ex.Args[i], at)
-				if tv, a, b := bindTypeVars(calleeT.Params[i], at, binds); tv != "" {
+				if tv, a, b := BindTypeVars(calleeT.Params[i], at, binds); tv != "" {
 					c.errAt(ex.Args[i].GetSpan(), "conflicting types for generic parameter %s: %s and %s", tv, a, b)
-					return tAny
+					return TAny
 				}
 			}
 			if len(binds) > 0 {
-				conc := substTypeVarsDeep(calleeT.Ret, binds)
+				conc := SubstTypeVarsDeep(calleeT.Ret, binds)
 				c.noteRefined(ex, conc)
 				if calleeT.Ret != nil && calleeT.Ret.Kind == "enum" {
 					return conc
 				}
-				if calleeT.Ret != nil && hasTypeVar(calleeT.Ret) && !hasTypeVar(conc) && isConcrete(conc) {
+				if calleeT.Ret != nil && HasTypeVar(calleeT.Ret) && !HasTypeVar(conc) && IsConcrete(conc) {
 					// the result is fully determined by the arguments: give
 					// it its concrete type (T -> int, Pair<A, B> ->
 					// Pair<int, string> with typed fields and methods)
@@ -4288,14 +4284,14 @@ normalCall:
 			}
 		}
 		if calleeT.NoValue {
-			c.noteRefined(ex, tVoid)
+			c.noteRefined(ex, TVoid)
 		}
 		return calleeT.Ret
 	}
-	return tAny
+	return TAny
 }
 
-func unknownType() *VType { return tAny }
+func unknownType() *VType { return TAny }
 
 func (c *Checker) checkStructConstruction(ex *CallExpr, info *structInfo, s *scope) *VType {
 	// generic type args from named/positional args: map typevars by field declared types
@@ -4313,40 +4309,40 @@ func (c *Checker) checkStructConstruction(ex *CallExpr, info *structInfo, s *sco
 			fname = ex.ArgNames[i]
 		}
 		if fname != "" {
-			if _, ok := info.fields[fname]; !ok {
-				if hint := didYouMean(fname, info.fieldOrder); hint != "" {
-					c.errAt(a.GetSpan(), "struct %s has no field '%s' (did you mean '%s'?)", info.name, fname, hint)
+			if _, ok := info.Fields[fname]; !ok {
+				if hint := DidYouMean(fname, info.FieldOrder); hint != "" {
+					c.errAt(a.GetSpan(), "struct %s has no field '%s' (did you mean '%s'?)", info.Name, fname, hint)
 				} else {
-					c.errAt(a.GetSpan(), "struct %s has no field '%s'", info.name, fname)
+					c.errAt(a.GetSpan(), "struct %s has no field '%s'", info.Name, fname)
 				}
 				continue
 			}
 			if filled[fname] {
-				c.errAt(a.GetSpan(), "duplicate field '%s' in %s construction", fname, info.name)
+				c.errAt(a.GetSpan(), "duplicate field '%s' in %s construction", fname, info.Name)
 				continue
 			}
 		} else {
-			for posIdx < len(info.fieldOrder) && filled[info.fieldOrder[posIdx]] {
+			for posIdx < len(info.FieldOrder) && filled[info.FieldOrder[posIdx]] {
 				posIdx++
 			}
-			if posIdx >= len(info.fieldOrder) {
-				if len(info.fieldOrder) > 0 || len(info.fields) == 0 {
-					c.errAt(a.GetSpan(), "too many arguments for struct %s: it has %d field(s)", info.name, len(info.fieldOrder))
+			if posIdx >= len(info.FieldOrder) {
+				if len(info.FieldOrder) > 0 || len(info.Fields) == 0 {
+					c.errAt(a.GetSpan(), "too many arguments for struct %s: it has %d field(s)", info.Name, len(info.FieldOrder))
 				}
 				break
 			}
-			fname = info.fieldOrder[posIdx]
+			fname = info.FieldOrder[posIdx]
 		}
 		filled[fname] = true
-		ft := info.fields[fname]
+		ft := info.Fields[fname]
 		if ft == nil {
 			continue
 		}
-		if len(info.generics) > 0 && hasTypeVar(ft) {
-			if tv, ca, cb := bindTypeVars(ft, at, seenTypeVars); tv != "" {
+		if len(info.Generics) > 0 && HasTypeVar(ft) {
+			if tv, ca, cb := BindTypeVars(ft, at, seenTypeVars); tv != "" {
 				c.errAt(a.GetSpan(), "conflicting types for generic parameter %s: %s and %s", tv, ca, cb)
 			} else {
-				substFt := substTypeVarsDeep(ft, seenTypeVars)
+				substFt := SubstTypeVarsDeep(ft, seenTypeVars)
 				if !c.compatibleT(substFt, at) {
 					c.errAt(a.GetSpan(), "field '%s': expected %s, got %s", fname, substFt, at)
 				}
@@ -4356,33 +4352,33 @@ func (c *Checker) checkStructConstruction(ex *CallExpr, info *structInfo, s *sco
 		}
 	}
 	var missing []string
-	for _, fname := range info.fieldOrder {
+	for _, fname := range info.FieldOrder {
 		if !filled[fname] {
 			missing = append(missing, "'"+fname+"'")
 		}
 	}
 	if len(missing) > 0 {
-		c.errAt(ex.GetSpan(), "missing field(s) %s in %s construction", strings.Join(missing, ", "), info.name)
+		c.errAt(ex.GetSpan(), "missing field(s) %s in %s construction", strings.Join(missing, ", "), info.Name)
 	}
 	c.checkArgAliasing(ex.Args, false, "struct literal", s)
 	var typeArgs []*VType
 	substMap := map[string]*VType{}
-	for _, g := range info.generics {
+	for _, g := range info.Generics {
 		if tv, ok := seenTypeVars[g]; ok {
 			typeArgs = append(typeArgs, tv)
 			substMap[g] = tv
 		} else {
-			typeArgs = append(typeArgs, tAny)
+			typeArgs = append(typeArgs, TAny)
 		}
 	}
-	fields := info.fields
-	if len(info.generics) > 0 && len(substMap) > 0 {
-		fields = make(map[string]*VType, len(info.fields))
-		for k, ft := range info.fields {
-			fields[k] = substTypeVars(ft, substMap)
+	fields := info.Fields
+	if len(info.Generics) > 0 && len(substMap) > 0 {
+		fields = make(map[string]*VType, len(info.Fields))
+		for k, ft := range info.Fields {
+			fields[k] = SubstTypeVars(ft, substMap)
 		}
 	}
-	return &VType{Kind: "struct", Name: info.name, TypeArgs: typeArgs, StructFields: fields, FieldOrder: info.fieldOrder}
+	return &VType{Kind: "struct", Name: info.Name, TypeArgs: typeArgs, StructFields: fields, FieldOrder: info.FieldOrder}
 }
 
 func (c *Checker) checkBuiltinCall(name string, argTypes []*VType, ex *CallExpr, s *scope) *VType {
@@ -4390,80 +4386,80 @@ func (c *Checker) checkBuiltinCall(name string, argTypes []*VType, ex *CallExpr,
 		if len(argTypes) > 0 {
 			return argTypes[0]
 		}
-		return tAny
+		return TAny
 	}
 	switch name {
 	case "print", "eprint":
-		return tVoid
+		return TVoid
 	case "len":
-		return tInt
+		return TInt
 	case "str", "__vanta_str":
-		return tString
+		return TString
 	case "int", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
 		"wrapping_add", "wrapping_sub", "wrapping_mul":
-		return tInt
+		return TInt
 	case "float":
-		return tFloat
+		return TFloat
 	case "bigint":
 		return &VType{Kind: "bigint"}
 	case "decimal":
 		return &VType{Kind: "decimal"}
 	case "cptr":
-		if len(argTypes) == 1 && !compatible(tInt, argTypes[0]) {
+		if len(argTypes) == 1 && !Compatible(TInt, argTypes[0]) {
 			c.errAt(ex.GetSpan(), "cptr() takes an int address, got %s", argTypes[0])
 		}
-		return tCPtr
+		return TCPtr
 	case "bool":
-		return tBool
+		return TBool
 	case "type":
-		return tString
+		return TString
 	case "abs":
 		at := one()
 		if at.Kind == "int" || at.Kind == "float" || at.Kind == "bigint" || at.Kind == "decimal" {
 			return at
 		}
-		return tAny
+		return TAny
 	case "memo_stats":
-		return mapOf(tString, tInt)
+		return MapOf(TString, TInt)
 	case "memo_clear":
-		return tVoid
+		return TVoid
 	case "min", "max", "dbg", "copy":
 		if len(argTypes) > 0 {
 			return argTypes[0]
 		}
-		return tAny
+		return TAny
 	case "sum":
 		at := one()
 		if at.Kind == "list" {
 			return at.Elem
 		}
-		return tAny
+		return TAny
 	case "__range", "__range_incl", "range":
-		return listOf(tInt)
+		return ListOf(TInt)
 	case "__make_chan":
 		if ex.ChanElem != nil {
-			return chanOf(c.resolveType(ex.ChanElem))
+			return ChanOf(c.ResolveType(ex.ChanElem))
 		}
-		return chanOf(tAny)
+		return ChanOf(TAny)
 	case "some", "Some":
-		return optionOf(one())
+		return OptionOf(one())
 	case "ok", "Ok":
-		return resultOf(one(), tAny)
+		return ResultOf(one(), TAny)
 	case "err", "Err":
-		return resultOf(tAny, one())
+		return ResultOf(TAny, one())
 	case "map":
 		if len(argTypes) >= 2 && argTypes[1] != nil && argTypes[1].Kind == "fn" && argTypes[1].Ret != nil && argTypes[1].Ret.Kind != "void" {
-			return listOf(argTypes[1].Ret)
+			return ListOf(argTypes[1].Ret)
 		}
 		if len(argTypes) >= 1 {
-			return listOf(tAny)
+			return ListOf(TAny)
 		}
-		return tAny
+		return TAny
 	case "filter":
 		if len(argTypes) >= 1 {
 			return argTypes[0]
 		}
-		return tAny
+		return TAny
 	case "reduce":
 		if len(argTypes) >= 2 && argTypes[1] != nil && argTypes[1].Kind == "fn" && argTypes[1].Ret != nil && argTypes[1].Ret.Kind != "void" && argTypes[1].Ret.Kind != "any" {
 			return argTypes[1].Ret
@@ -4471,66 +4467,66 @@ func (c *Checker) checkBuiltinCall(name string, argTypes []*VType, ex *CallExpr,
 		if len(argTypes) >= 3 {
 			return argTypes[2]
 		}
-		return tAny
+		return TAny
 	case "sorted":
 		return one()
 	case "keys":
 		at := one()
 		if at.Kind == "map" {
-			return listOf(at.Key)
+			return ListOf(at.Key)
 		}
-		return listOf(tAny)
+		return ListOf(TAny)
 	case "values":
 		at := one()
 		if at.Kind == "map" {
-			return listOf(at.Val)
+			return ListOf(at.Val)
 		}
-		return listOf(tAny)
+		return ListOf(TAny)
 	case "enumerate":
 		at := one()
 		if at.Kind == "list" && at.Elem != nil {
-			return listOf(tupleOf([]*VType{tInt, at.Elem}))
+			return ListOf(TupleOf([]*VType{TInt, at.Elem}))
 		}
-		return listOf(tupleOf([]*VType{tInt, tAny}))
+		return ListOf(TupleOf([]*VType{TInt, TAny}))
 	case "zip":
-		var e1, e2 *VType = tAny, tAny
+		var e1, e2 *VType = TAny, TAny
 		if len(argTypes) >= 1 && argTypes[0].Kind == "list" && argTypes[0].Elem != nil {
 			e1 = argTypes[0].Elem
 		}
 		if len(argTypes) >= 2 && argTypes[1].Kind == "list" && argTypes[1].Elem != nil {
 			e2 = argTypes[1].Elem
 		}
-		return listOf(tupleOf([]*VType{e1, e2}))
+		return ListOf(TupleOf([]*VType{e1, e2}))
 	case "contains":
-		return tBool
+		return TBool
 	case "push":
 		if len(argTypes) >= 1 {
 			return argTypes[0]
 		}
-		return tAny
+		return TAny
 	case "pop":
 		at := one()
 		if at.Kind == "list" {
 			return at.Elem
 		}
-		return tAny
+		return TAny
 	case "join":
-		return tString
+		return TString
 	case "split":
-		return listOf(tString)
+		return ListOf(TString)
 	case "assert", "assert_eq", "assert_ne":
 		if name == "assert" {
 			c.checkAssertCond(argTypes, ex)
 		}
-		return tVoid
+		return TVoid
 	case "exit":
-		return tVoid
+		return TVoid
 	case "input":
-		return tString
+		return TString
 	case "args":
-		return listOf(tString)
+		return ListOf(TString)
 	}
-	return tAny
+	return TAny
 }
 
 // ---------- Match ----------
@@ -4552,7 +4548,7 @@ func (c *Checker) checkMatch(ex *MatchExpr, s *scope) *VType {
 	c.patNoMove = false
 	if root, direct, _ := placeRoot(ex.Scr); root != nil {
 		if rsy, ok := s.lookup(root.Name); ok && isValueSym(rsy) {
-			scrMovable = direct && c.isMoveType(rsy.typ) && !rsy.noMove
+			scrMovable = direct && c.isMoveType(rsy.Typ) && !rsy.noMove
 			c.patNoMove = !scrMovable
 		}
 	}
@@ -4590,7 +4586,7 @@ func (c *Checker) checkMatch(ex *MatchExpr, s *scope) *VType {
 		if result == nil {
 			result = bt
 		} else {
-			result = unify(result, bt)
+			result = Unify(result, bt)
 		}
 	}
 	if len(ex.Arms) == 0 {
@@ -4606,7 +4602,7 @@ func (c *Checker) checkMatch(ex *MatchExpr, s *scope) *VType {
 	c.recordExprFnTargets(ex, armFns)
 	c.checkExhaustive(ex, st)
 	if result == nil {
-		return tVoid
+		return TVoid
 	}
 	return result
 }
@@ -4656,12 +4652,12 @@ func (c *Checker) patsCover(t *VType, pats []Pattern, missing *[]string, depth i
 	}
 	switch t.Kind {
 	case "enum":
-		info := c.enums[t.Name]
+		info := c.Enums[t.Name]
 		if info == nil {
 			return false
 		}
 		ok := true
-		for _, vname := range info.variantOrder {
+		for _, vname := range info.VariantOrder {
 			var rows [][]Pattern
 			seen := false
 			for _, p := range pats {
@@ -4670,7 +4666,7 @@ func (c *Checker) patsCover(t *VType, pats []Pattern, missing *[]string, depth i
 					rows = append(rows, pe.Args)
 				}
 			}
-			fts := info.variants[vname]
+			fts := info.Variants[vname]
 			if !seen || (len(fts) > 0 && !c.rowsCover(fts, rows, depth+1)) {
 				note(t.Name + "." + vname)
 				ok = false
@@ -4820,7 +4816,7 @@ func (c *Checker) checkExhaustive(ex *MatchExpr, st *VType) {
 	}
 	switch t.Kind {
 	case "enum":
-		if c.enums[t.Name] == nil {
+		if c.Enums[t.Name] == nil {
 			return
 		}
 		c.errAt(ex.GetSpan(), "non-exhaustive match on enum %s: missing %s", t.Name, strings.Join(missing, ", "))
@@ -4836,7 +4832,7 @@ func (c *Checker) bindPattern(pat Pattern, scrut *VType, s *scope) {
 	switch pp := pat.(type) {
 	case *PatWildcard:
 	case *PatVar:
-		psy := &sym{typ: scrut, fnDepth: c.fnDepth, bind: "pattern", declPos: pp.Pos}
+		psy := &sym{Typ: scrut, FnDepth: c.FnDepth, bind: "pattern", DeclPos: pp.Pos}
 		if c.movePlaceType(scrut) {
 			c.patMoveBinds++
 			psy.noMove = c.patNoMove
@@ -4849,7 +4845,7 @@ func (c *Checker) bindPattern(pat Pattern, scrut *VType, s *scope) {
 	case *PatLiteral:
 		c.checkExpr(pp.Value, s)
 	case *PatSome:
-		var inner *VType = tAny
+		var inner *VType = TAny
 		if scrut.Kind == "option" {
 			inner = scrut.Elem
 		} else if scrut.Kind != "any" && scrut.Kind != "typevar" && scrut.Kind != "none" && scrut.Kind != "json" {
@@ -4857,19 +4853,19 @@ func (c *Checker) bindPattern(pat Pattern, scrut *VType, s *scope) {
 		}
 		c.bindPattern(pp.Inner, inner, s)
 	case *PatOk:
-		var inner *VType = tAny
+		var inner *VType = TAny
 		if scrut.Kind == "result" {
 			inner = scrut.Elem
 		}
 		c.bindPattern(pp.Inner, inner, s)
 	case *PatErr:
-		var inner *VType = tAny
+		var inner *VType = TAny
 		if scrut.Kind == "result" {
 			inner = scrut.Val
 		}
 		c.bindPattern(pp.Inner, inner, s)
 	case *PatList:
-		var elem *VType = tAny
+		var elem *VType = TAny
 		if scrut.Kind == "list" {
 			elem = scrut.Elem
 		}
@@ -4878,23 +4874,23 @@ func (c *Checker) bindPattern(pat Pattern, scrut *VType, s *scope) {
 		}
 	case *PatTuple:
 		for i, el := range pp.Elems {
-			var et *VType = tAny
+			var et *VType = TAny
 			if scrut.Kind == "tuple" && i < len(scrut.Params) {
 				et = scrut.Params[i]
 			}
 			c.bindPattern(el, et, s)
 		}
 	case *PatEnum:
-		if info, ok := c.enums[pp.EnumName]; ok {
-			fts, vok := info.variants[pp.Variant]
+		if info, ok := c.Enums[pp.EnumName]; ok {
+			fts, vok := info.Variants[pp.Variant]
 			if !vok {
-				if hint := didYouMean(pp.Variant, info.variantOrder); hint != "" {
+				if hint := DidYouMean(pp.Variant, info.VariantOrder); hint != "" {
 					c.errAt(pp.GetSpan(), "enum %s has no variant '%s' (did you mean '%s'?)", pp.EnumName, pp.Variant, hint)
 				} else {
 					c.errAt(pp.GetSpan(), "enum %s has no variant '%s'", pp.EnumName, pp.Variant)
 				}
 				for _, a := range pp.Args {
-					c.bindPattern(a, tAny, s)
+					c.bindPattern(a, TAny, s)
 				}
 				return
 			}
@@ -4902,43 +4898,43 @@ func (c *Checker) bindPattern(pat Pattern, scrut *VType, s *scope) {
 				c.errAt(pp.GetSpan(), "variant %s.%s expects %d field(s), pattern has %d", pp.EnumName, pp.Variant, len(fts), len(pp.Args))
 			}
 			m := map[string]*VType{}
-			for i, g := range info.generics {
+			for i, g := range info.Generics {
 				if scrut != nil && scrut.Kind == "enum" && i < len(scrut.TypeArgs) {
 					m[g] = scrut.TypeArgs[i]
 				}
 			}
 			for i, a := range pp.Args {
-				var ft *VType = tAny
+				var ft *VType = TAny
 				if i < len(fts) {
-					ft = substTypeVars(fts[i], m)
+					ft = SubstTypeVars(fts[i], m)
 				}
 				c.bindPattern(a, ft, s)
 			}
 		} else {
 			c.errAt(pp.GetSpan(), "unknown enum '%s' in pattern", pp.EnumName)
 			for _, a := range pp.Args {
-				c.bindPattern(a, tAny, s)
+				c.bindPattern(a, TAny, s)
 			}
 		}
 	case *PatStruct:
-		if info, ok := c.structs[pp.Name]; ok {
+		if info, ok := c.Structs[pp.Name]; ok {
 			m := map[string]*VType{}
-			for i, g := range info.generics {
+			for i, g := range info.Generics {
 				if scrut != nil && scrut.Kind == "struct" && i < len(scrut.TypeArgs) {
 					m[g] = scrut.TypeArgs[i]
 				}
 			}
 			for _, f := range pp.Fields {
-				var ft *VType = tAny
+				var ft *VType = TAny
 				if strings.HasPrefix(f.Name, "__") {
 					// positional pattern: index into fieldOrder
 					var idx int
 					fmt.Sscanf(f.Name[2:], "%d", &idx)
-					if idx < len(info.fieldOrder) {
-						ft = substTypeVars(info.fields[info.fieldOrder[idx]], m)
+					if idx < len(info.FieldOrder) {
+						ft = SubstTypeVars(info.Fields[info.FieldOrder[idx]], m)
 					}
-				} else if t2, ok2 := info.fields[f.Name]; ok2 {
-					ft = substTypeVars(t2, m)
+				} else if t2, ok2 := info.Fields[f.Name]; ok2 {
+					ft = SubstTypeVars(t2, m)
 				}
 				if f.Pat != nil {
 					c.bindPattern(f.Pat, ft, s)
@@ -4947,7 +4943,7 @@ func (c *Checker) bindPattern(pat Pattern, scrut *VType, s *scope) {
 		} else {
 			for _, f := range pp.Fields {
 				if f.Pat != nil {
-					c.bindPattern(f.Pat, tAny, s)
+					c.bindPattern(f.Pat, TAny, s)
 				}
 			}
 		}
@@ -5008,8 +5004,8 @@ func (c *Checker) mayHoldRefRec(t *VType, anyCounts bool, seen map[string]bool) 
 			return false
 		}
 		seen[t.Name] = true
-		if info := c.structs[t.Name]; info != nil {
-			for _, ft := range info.fields {
+		if info := c.Structs[t.Name]; info != nil {
+			for _, ft := range info.Fields {
 				if c.mayHoldRefRec(ft, false, seen) {
 					return true
 				}
@@ -5026,8 +5022,8 @@ func (c *Checker) mayHoldRefRec(t *VType, anyCounts bool, seen map[string]bool) 
 			return false
 		}
 		seen["enum "+t.Name] = true
-		if info := c.enums[t.Name]; info != nil {
-			for _, fts := range info.variants {
+		if info := c.Enums[t.Name]; info != nil {
+			for _, fts := range info.Variants {
 				for _, ft := range fts {
 					if c.mayHoldRefRec(ft, false, seen) {
 						return true
@@ -5121,11 +5117,11 @@ func placeRoot(e Expr) (root *VarExpr, direct bool, deref bool) {
 // isValueSym reports whether sy is an ordinary variable (not a builtin,
 // module, or type name) and so can be borrowed.
 func isValueSym(sy *sym) bool {
-	if sy == nil || sy.builtin {
+	if sy == nil || sy.Builtin {
 		return false
 	}
-	if sy.typ != nil {
-		switch sy.typ.Kind {
+	if sy.Typ != nil {
+		switch sy.Typ.Kind {
 		case "module", "structtype", "enumtype":
 			return false
 		}
@@ -5148,10 +5144,10 @@ func (c *Checker) borrowRoots(place Expr, isMut bool, s *scope) []refRoot {
 	if !ok || !isValueSym(sy) {
 		return nil
 	}
-	if !direct && (deref || (sy.typ != nil && sy.typ.Kind == "ref")) {
+	if !direct && (deref || (sy.Typ != nil && sy.Typ.Kind == "ref")) {
 		// reference derived through a reference: it points into whatever the
 		// root reference points into, and reborrows the root variable itself
-		out := []refRoot{{sym: sy, name: root.Name, mutable: isMut, reborrow: true}}
+		out := []refRoot{{sym: sy, Name: root.Name, mutable: isMut, reborrow: true}}
 		for _, r := range sy.refs {
 			r.mutable = r.mutable && isMut
 			out = mergeRefs(out, []refRoot{r})
@@ -5159,18 +5155,18 @@ func (c *Checker) borrowRoots(place Expr, isMut bool, s *scope) []refRoot {
 		return out
 	}
 	field := c.elemTokFor(place, sy)
-	if !direct && !deref && (sy.typ == nil || sy.typ.Kind != "ref") && sy.typ != nil && sy.typ.Kind == "struct" {
+	if !direct && !deref && (sy.Typ == nil || sy.Typ.Kind != "ref") && sy.Typ != nil && sy.Typ.Kind == "struct" {
 		if fp := placeFieldPath(place); fp != "" {
 			topField := fp
 			if dot := strings.IndexByte(fp, '.'); dot >= 0 {
 				topField = fp[:dot]
 			}
-			if sy.typ.StructFields != nil && sy.typ.StructFields[topField] != nil {
+			if sy.Typ.StructFields != nil && sy.Typ.StructFields[topField] != nil {
 				field = fp
 			}
 		}
 	}
-	return []refRoot{{sym: sy, name: root.Name, mutable: isMut, field: field}}
+	return []refRoot{{sym: sy, Name: root.Name, mutable: isMut, field: field}}
 }
 
 func (c *Checker) stmtsTailRefs(stmts []Stmt) []refRoot {
@@ -5297,15 +5293,15 @@ func (c *Checker) bindRefs(holder *sym, roots []refRoot, reg *scope, pos Span, r
 // checkRefEscape rejects storing a reference into a variable that outlives
 // the referent (e.g. `r = &y` where y is declared in an inner block).
 func (c *Checker) checkRefEscape(holder *sym, roots []refRoot, span Span) {
-	if holder == nil || holder.scope == nil {
+	if holder == nil || holder.Scope == nil {
 		return
 	}
 	for _, r := range roots {
-		if r.reborrow || r.capture || r.sym == nil || r.sym.scope == nil || r.sym == holder {
+		if r.reborrow || r.capture || r.sym == nil || r.sym.Scope == nil || r.sym == holder {
 			continue
 		}
-		if r.sym.scope != holder.scope && holder.scope.encloses(r.sym.scope) {
-			c.errAt(span, "cannot store a reference to '%s' in '%s': '%s' does not live long enough (dangling reference)", r.name, holder.name, r.name)
+		if r.sym.Scope != holder.Scope && holder.Scope.encloses(r.sym.Scope) {
+			c.errAt(span, "cannot store a reference to '%s' in '%s': '%s' does not live long enough (dangling reference)", r.Name, holder.Name, r.Name)
 			return
 		}
 	}
@@ -5318,15 +5314,15 @@ func (c *Checker) checkDanglingReturn(e Expr, span Span) {
 		if r.reborrow || r.capture || r.sym == nil || r.sym.isParam || !isValueSym(r.sym) {
 			continue
 		}
-		if c.fnDepth == 0 || r.sym.fnDepth != c.fnDepth {
+		if c.FnDepth == 0 || r.sym.FnDepth != c.FnDepth {
 			continue
 		}
 		if ue, ok := e.(*UnaryExpr); ok && (ue.Op == "&" || ue.Op == "&mut") {
-			c.errAt(span, "cannot return reference to local variable '%s' (dangling reference)", r.name)
+			c.errAt(span, "cannot return reference to local variable '%s' (dangling reference)", r.Name)
 		} else if ve, ok := e.(*VarExpr); ok {
-			c.errAt(span, "cannot return reference '%s' pointing to local variable '%s' (dangling reference)", ve.Name, r.name)
+			c.errAt(span, "cannot return reference '%s' pointing to local variable '%s' (dangling reference)", ve.Name, r.Name)
 		} else {
-			c.errAt(span, "cannot return a value that references local variable '%s' (dangling reference)", r.name)
+			c.errAt(span, "cannot return a value that references local variable '%s' (dangling reference)", r.Name)
 		}
 		return
 	}
@@ -5361,13 +5357,13 @@ func (c *Checker) checkArgAliasing(args []Expr, plainUses bool, where string, s 
 			name := root.Name
 			fp := ""
 			if !direct && !deref {
-				if rsy, found := s.lookup(name); found && (rsy.typ == nil || rsy.typ.Kind != "ref") && rsy.typ != nil && rsy.typ.Kind == "struct" {
+				if rsy, found := s.lookup(name); found && (rsy.Typ == nil || rsy.Typ.Kind != "ref") && rsy.Typ != nil && rsy.Typ.Kind == "struct" {
 					if cand := placeFieldPath(ue.Expr); cand != "" {
 						topField := cand
 						if dot := strings.IndexByte(cand, '.'); dot >= 0 {
 							topField = cand[:dot]
 						}
-						if rsy.typ.StructFields != nil && rsy.typ.StructFields[topField] != nil {
+						if rsy.Typ.StructFields != nil && rsy.Typ.StructFields[topField] != nil {
 							fp = cand
 						}
 					}
@@ -5389,7 +5385,7 @@ func (c *Checker) checkArgAliasing(args []Expr, plainUses bool, where string, s 
 				immFields[name] = append(immFields[name], fp)
 			}
 		} else if ve, ok := arg.(*VarExpr); ok && plainUses {
-			if sy, found := s.lookup(ve.Name); found && isValueSym(sy) && isMutRef(sy.typ) {
+			if sy, found := s.lookup(ve.Name); found && isValueSym(sy) && isMutRef(sy.Typ) {
 				// a `&mut` variable passed to a call is reborrowed for the call
 				if mutB[ve.Name] || immB[ve.Name] {
 					c.errAt(arg.GetSpan(), "cannot borrow '%s' as mutable more than once at a time (the `&mut` reference '%s' is passed twice to the same %s)", ve.Name, ve.Name, where)
@@ -5411,7 +5407,7 @@ func (c *Checker) checkArgAliasing(args []Expr, plainUses bool, where string, s 
 				// may be the same one
 				path, clash := "", mutB[root.Name]
 				if pureFieldPath(arg) {
-					path = contractExprText(arg)
+					path = ContractExprText(arg)
 					if prev, lent := fieldLent[root.Name]; lent {
 						clash = false
 						for _, pp := range prev {
@@ -5443,8 +5439,8 @@ func pureFieldPath(e Expr) bool {
 	return pureFieldPath(fe.Obj)
 }
 
-// mutatingMethods are built-in container methods that modify the receiver in place.
-var mutatingMethods = map[string]bool{
+// MutatingMethods are built-in container methods that modify the receiver in place.
+var MutatingMethods = map[string]bool{
 	"push": true, "append": true, "pop": true, "insert": true, "clear": true,
 	"delete": true, "remove": true, "add": true, "set": true, "extend": true,
 }
@@ -5547,10 +5543,10 @@ func (c *Checker) markMovedMode(exprs []Expr, s *scope, reborrow bool, keeps fun
 			if !ok || !isValueSym(sy) {
 				return
 			}
-			if reborrow && top && isMutRef(sy.typ) {
+			if reborrow && top && isMutRef(sy.Typ) {
 				return // implicit reborrow for the call
 			}
-			if !c.isMoveType(sy.typ) {
+			if !c.isMoveType(sy.Typ) {
 				return
 			}
 			if seen[sy] {
@@ -5561,7 +5557,7 @@ func (c *Checker) markMovedMode(exprs []Expr, s *scope, reborrow bool, keeps fun
 			}
 			seen[sy] = true
 			what := "value"
-			if c.holdsMutRef(sy.typ) {
+			if c.holdsMutRef(sy.Typ) {
 				what = "`&mut`"
 			}
 			if sy.noMove {
@@ -5572,7 +5568,7 @@ func (c *Checker) markMovedMode(exprs []Expr, s *scope, reborrow bool, keeps fun
 				}
 				return
 			}
-			if n := len(c.fnBounds); n > 0 && sy.fnDepth < c.fnBounds[n-1] {
+			if n := len(c.fnBounds); n > 0 && sy.FnDepth < c.fnBounds[n-1] {
 				if _, isClosure := c.fxStack[len(c.fxStack)-1].key.(*FnExpr); isClosure {
 					c.errAt(ex.GetSpan(), "cannot move captured variable '%s' out of a closure (the closure may run more than once; borrow it, or pass it as a parameter)", ex.Name)
 				} else {
@@ -5600,7 +5596,7 @@ func (c *Checker) markMovedMode(exprs []Expr, s *scope, reborrow bool, keeps fun
 			if reborrow && top && isMutRef(t) {
 				return // lent to the callee in place
 			}
-			text := contractExprText(e)
+			text := ContractExprText(e)
 			if c.holdsMutRef(t) {
 				c.errAt(e.GetSpan(), "cannot move a `&mut` out of '%s'; borrow it in place (use '%s' directly, e.g. as `*%s = ...` or as a call argument)", text, text, text)
 				return
@@ -5618,7 +5614,7 @@ func (c *Checker) markMovedMode(exprs []Expr, s *scope, reborrow bool, keeps fun
 			}
 		case *SliceExpr:
 			if root, _, _ := placeRoot(e); root != nil && c.holdsMutRef(c.exprT[e]) {
-				text := contractExprText(e)
+				text := ContractExprText(e)
 				c.errAt(e.GetSpan(), "cannot move a `&mut` out of '%s': a slice would copy the references; borrow the elements in place", text)
 			}
 		case *CallExpr:
@@ -5644,7 +5640,7 @@ func (c *Checker) markMovedMode(exprs []Expr, s *scope, reborrow bool, keeps fun
 				case "pop", "remove", "delete":
 					return // ownership is transferred to the caller
 				}
-				text := contractExprText(fe.Obj)
+				text := ContractExprText(fe.Obj)
 				if c.holdsMutRef(res) {
 					c.errAt(e.GetSpan(), "cannot move a `&mut` out of '%s' with '.%s()': '%s' still holds it; borrow it in place, or take it out with `.pop()`", text, fe.Name, text)
 				} else {
@@ -5742,8 +5738,8 @@ func (c *Checker) exitLoop(f *loopFrame) {
 		if _, was := f.before[sy]; was {
 			continue
 		}
-		if sy.scope != nil && sy.scope.encloses(f.outer) {
-			c.errAt(sp, "value '%s' moved in previous iteration of loop", sy.name)
+		if sy.Scope != nil && sy.Scope.encloses(f.outer) {
+			c.errAt(sp, "value '%s' moved in previous iteration of loop", sy.Name)
 		}
 	}
 	c.moved = unionMoved(unionMoved(f.before, end), f.breakMoved)
@@ -5964,11 +5960,11 @@ func (c *Checker) storeRefsInto(target Expr, value Expr, s *scope, span Span) {
 		return
 	}
 	hsy, ok := s.lookup(root.Name)
-	if !ok || !isValueSym(hsy) || hsy.scope == nil {
+	if !ok || !isValueSym(hsy) || hsy.Scope == nil {
 		return
 	}
 	c.checkRefEscape(hsy, roots, span)
-	c.bindRefs(hsy, roots, hsy.scope, span, false)
+	c.bindRefs(hsy, roots, hsy.Scope, span, false)
 }
 
 // checkPlaceMutation rejects mutating a field/element of (or calling a
@@ -5983,13 +5979,13 @@ func (c *Checker) checkPlaceMutation(target Expr, s *scope, span Span, what stri
 		return
 	}
 	bf := ""
-	if !direct && !deref && (rsy.typ == nil || rsy.typ.Kind != "ref") && rsy.typ != nil && rsy.typ.Kind == "struct" {
+	if !direct && !deref && (rsy.Typ == nil || rsy.Typ.Kind != "ref") && rsy.Typ != nil && rsy.Typ.Kind == "struct" {
 		if fp := placeFieldPath(target); fp != "" {
 			topField := fp
 			if dot := strings.IndexByte(fp, '.'); dot >= 0 {
 				topField = fp[:dot]
 			}
-			if rsy.typ.StructFields != nil && rsy.typ.StructFields[topField] != nil {
+			if rsy.Typ.StructFields != nil && rsy.Typ.StructFields[topField] != nil {
 				bf = fp
 			}
 		}
@@ -6038,7 +6034,7 @@ func cmpFamily(t *VType) string {
 // binaryMismatch returns a diagnostic when both operand types are statically
 // known and every backend rejects the combination at run time ("" otherwise).
 func binaryMismatch(op string, lt, rt *VType) string {
-	if !isConcrete(lt) || !isConcrete(rt) {
+	if !IsConcrete(lt) || !IsConcrete(rt) {
 		return ""
 	}
 	switch op {
@@ -6070,7 +6066,7 @@ func binaryMismatch(op string, lt, rt *VType) string {
 
 // checkCompoundAssign type-checks `target op= value`.
 func (c *Checker) checkCompoundAssign(ex *AssignExpr, targetT, vt *VType, what string) {
-	if !isConcrete(targetT) || !isConcrete(vt) {
+	if !IsConcrete(targetT) || !IsConcrete(vt) {
 		return
 	}
 	op := strings.TrimSuffix(ex.Op, "=")
@@ -6110,20 +6106,20 @@ func (c *Checker) checkMixedAgainst(expected *VType, value Expr, span Span, what
 		if et.Kind == "option" && et.Elem != nil {
 			et = et.Elem
 		}
-		if (et.Kind != "list" && et.Kind != "fixedarray") || !isConcrete(et.Elem) {
+		if (et.Kind != "list" && et.Kind != "fixedarray") || !IsConcrete(et.Elem) {
 			return
 		}
 		for i, t := range ets {
-			if i < len(v.Elems) && isConcrete(t) && !c.compatibleT(et.Elem, t) {
+			if i < len(v.Elems) && IsConcrete(t) && !c.compatibleT(et.Elem, t) {
 				c.errAt(v.Elems[i].GetSpan(), "list element %d: expected %s, got %s", i+1, et.Elem, t)
 			}
 		}
 	case *BinaryExpr:
-		if !isConcrete(expected) {
+		if !IsConcrete(expected) {
 			return
 		}
 		for _, t := range ets {
-			if isConcrete(t) && !c.compatibleT(expected, t) {
+			if IsConcrete(t) && !c.compatibleT(expected, t) {
 				c.errAt(span, "type mismatch: cannot assign %s to %s of type %s", t, what, expected)
 			}
 		}
@@ -6132,39 +6128,39 @@ func (c *Checker) checkMixedAgainst(expected *VType, value Expr, span Span, what
 
 // fnCompatible compares function types. Parameters are compared only when
 // both signatures are fully typed; an untyped side stays permissive.
-func hasTypeVar(t *VType) bool {
+func HasTypeVar(t *VType) bool {
 	if t == nil {
 		return false
 	}
 	if t.Kind == "typevar" {
 		return true
 	}
-	if hasTypeVar(t.Elem) || hasTypeVar(t.Key) || hasTypeVar(t.Val) {
+	if HasTypeVar(t.Elem) || HasTypeVar(t.Key) || HasTypeVar(t.Val) {
 		return true
 	}
 	if t.Kind == "fn" || t.Kind == "tuple" {
 		for _, p := range t.Params {
-			if hasTypeVar(p) {
+			if HasTypeVar(p) {
 				return true
 			}
 		}
-		if t.Kind == "fn" && hasTypeVar(t.Ret) {
+		if t.Kind == "fn" && HasTypeVar(t.Ret) {
 			return true
 		}
 	}
 	for _, a := range t.TypeArgs {
-		if hasTypeVar(a) {
+		if HasTypeVar(a) {
 			return true
 		}
 	}
 	return false
 }
 
-// bindTypeVars matches a parameter type against an argument type, recording
+// BindTypeVars matches a parameter type against an argument type, recording
 // what each type parameter stands for. On a conflict it returns the type
 // parameter's name and the two disagreeing types.
-func bindTypeVars(pt, at *VType, m map[string]*VType) (string, *VType, *VType) {
-	if pt == nil || at == nil || !isConcrete(at) || at.Kind == "none" {
+func BindTypeVars(pt, at *VType, m map[string]*VType) (string, *VType, *VType) {
+	if pt == nil || at == nil || !IsConcrete(at) || at.Kind == "none" {
 		return "", nil, nil
 	}
 	switch pt.Kind {
@@ -6174,39 +6170,39 @@ func bindTypeVars(pt, at *VType, m map[string]*VType) (string, *VType, *VType) {
 			m[pt.Name] = at
 			return "", nil, nil
 		}
-		if compatible(prev, at) {
+		if Compatible(prev, at) {
 			return "", nil, nil
 		}
-		if compatible(at, prev) {
+		if Compatible(at, prev) {
 			m[pt.Name] = at
 			return "", nil, nil
 		}
 		return pt.Name, prev, at
 	case "list", "option", "chan", "set", "ref":
 		if at.Kind == pt.Kind {
-			return bindTypeVars(pt.Elem, at.Elem, m)
+			return BindTypeVars(pt.Elem, at.Elem, m)
 		}
 		if pt.Kind == "option" {
-			return bindTypeVars(pt.Elem, at, m) // T auto-wraps to T?
+			return BindTypeVars(pt.Elem, at, m) // T auto-wraps to T?
 		}
 	case "map":
 		if at.Kind == "map" {
-			if tv, a, b := bindTypeVars(pt.Key, at.Key, m); tv != "" {
+			if tv, a, b := BindTypeVars(pt.Key, at.Key, m); tv != "" {
 				return tv, a, b
 			}
-			return bindTypeVars(pt.Val, at.Val, m)
+			return BindTypeVars(pt.Val, at.Val, m)
 		}
 	case "result":
 		if at.Kind == "result" {
-			if tv, a, b := bindTypeVars(pt.Elem, at.Elem, m); tv != "" {
+			if tv, a, b := BindTypeVars(pt.Elem, at.Elem, m); tv != "" {
 				return tv, a, b
 			}
-			return bindTypeVars(pt.Val, at.Val, m)
+			return BindTypeVars(pt.Val, at.Val, m)
 		}
 	case "tuple":
 		if at.Kind == "tuple" && len(at.Params) == len(pt.Params) {
 			for i := range pt.Params {
-				if tv, a, b := bindTypeVars(pt.Params[i], at.Params[i], m); tv != "" {
+				if tv, a, b := BindTypeVars(pt.Params[i], at.Params[i], m); tv != "" {
 					return tv, a, b
 				}
 			}
@@ -6216,18 +6212,18 @@ func bindTypeVars(pt, at *VType, m map[string]*VType) (string, *VType, *VType) {
 		// parameter and result types (a closure passed to a generic function)
 		if at.Kind == "fn" && len(at.Params) == len(pt.Params) {
 			for i := range pt.Params {
-				if tv, a, b := bindTypeVars(pt.Params[i], at.Params[i], m); tv != "" {
+				if tv, a, b := BindTypeVars(pt.Params[i], at.Params[i], m); tv != "" {
 					return tv, a, b
 				}
 			}
 			if at.Ret != nil && at.Ret.Kind != "void" {
-				return bindTypeVars(pt.Ret, at.Ret, m)
+				return BindTypeVars(pt.Ret, at.Ret, m)
 			}
 		}
 	case "struct", "enum":
 		if at.Kind == pt.Kind && at.Name == pt.Name && len(pt.TypeArgs) == len(at.TypeArgs) {
 			for i := range pt.TypeArgs {
-				if tv, a, b := bindTypeVars(pt.TypeArgs[i], at.TypeArgs[i], m); tv != "" {
+				if tv, a, b := BindTypeVars(pt.TypeArgs[i], at.TypeArgs[i], m); tv != "" {
 					return tv, a, b
 				}
 			}
@@ -6238,8 +6234,8 @@ func bindTypeVars(pt, at *VType, m map[string]*VType) (string, *VType, *VType) {
 
 // substTypeVarsDeep replaces bound type parameters anywhere in t; unbound
 // ones are left as they are (still permissive).
-func substTypeVarsDeep(t *VType, m map[string]*VType) *VType {
-	if t == nil || !hasTypeVar(t) {
+func SubstTypeVarsDeep(t *VType, m map[string]*VType) *VType {
+	if t == nil || !HasTypeVar(t) {
 		return t
 	}
 	if t.Kind == "typevar" {
@@ -6250,27 +6246,27 @@ func substTypeVarsDeep(t *VType, m map[string]*VType) *VType {
 	}
 	nt := *t
 	if t.Elem != nil {
-		nt.Elem = substTypeVarsDeep(t.Elem, m)
+		nt.Elem = SubstTypeVarsDeep(t.Elem, m)
 	}
 	if t.Key != nil {
-		nt.Key = substTypeVarsDeep(t.Key, m)
+		nt.Key = SubstTypeVarsDeep(t.Key, m)
 	}
 	if t.Val != nil {
-		nt.Val = substTypeVarsDeep(t.Val, m)
+		nt.Val = SubstTypeVarsDeep(t.Val, m)
 	}
 	if t.Kind == "fn" || t.Kind == "tuple" {
 		nt.Params = make([]*VType, len(t.Params))
 		for i, p := range t.Params {
-			nt.Params[i] = substTypeVarsDeep(p, m)
+			nt.Params[i] = SubstTypeVarsDeep(p, m)
 		}
 		if t.Ret != nil {
-			nt.Ret = substTypeVarsDeep(t.Ret, m)
+			nt.Ret = SubstTypeVarsDeep(t.Ret, m)
 		}
 	}
 	if len(t.TypeArgs) > 0 {
 		nt.TypeArgs = make([]*VType, len(t.TypeArgs))
 		for i, a := range t.TypeArgs {
-			nt.TypeArgs[i] = substTypeVarsDeep(a, m)
+			nt.TypeArgs[i] = SubstTypeVarsDeep(a, m)
 		}
 	}
 	return &nt
@@ -6286,7 +6282,7 @@ func bodyProducesValue(body []Stmt) bool {
 		return true
 	}
 	found := false
-	walkFnBody(body, func(st Stmt) {
+	WalkFnBody(body, func(st Stmt) {
 		if rs, ok := st.(*ReturnStmt); ok && rs.Value != nil {
 			found = true
 		}
@@ -6300,7 +6296,7 @@ func bodyProducesValue(body []Stmt) bool {
 
 // walkFnBody visits every statement and expression of one function body,
 // without entering nested function declarations, closures or spawn blocks.
-func walkFnBody(stmts []Stmt, onStmt func(Stmt), onExpr func(Expr)) {
+func WalkFnBody(stmts []Stmt, onStmt func(Stmt), onExpr func(Expr)) {
 	var walkE func(e Expr)
 	var walkS func(stmts []Stmt)
 	walkE = func(e Expr) {
@@ -6436,7 +6432,7 @@ func (c *Checker) refinedType(e Expr, t *VType) *VType {
 //      that modify `self` count as mutating methods (paramMutated).
 
 type parFrame struct {
-	scope      *scope // scope holding the loop variable; the body's scopes nest inside it
+	Scope      *scope // scope holding the loop variable; the body's scopes nest inside it
 	loopVar    *sym
 	isRange    bool          // iterating `a..b`: every iteration sees a distinct loop value
 	calleeUses map[*sym]Span // outer variables read by functions the body calls (see checkParReads)
@@ -6492,7 +6488,7 @@ func (c *Checker) holdsMutRef(t *VType) bool {
 // dropDeep reports whether a value of type t has a destructor, directly or
 // in a field / tuple element.
 func (c *Checker) dropDeep(t *VType) bool {
-	if t == nil || len(c.drops) == 0 {
+	if t == nil || len(c.Drops) == 0 {
 		return false
 	}
 	return c.dropDeepRec(t, map[string]bool{})
@@ -6507,15 +6503,15 @@ func (c *Checker) dropDeepRec(t *VType, seen map[string]bool) bool {
 	}
 	switch t.Kind {
 	case "struct":
-		if c.drops[t.Name] {
+		if c.Drops[t.Name] {
 			return true
 		}
 		if t.StructAny || seen[t.Name] {
 			return false
 		}
 		seen[t.Name] = true
-		if info := c.structs[t.Name]; info != nil {
-			for _, ft := range info.fields {
+		if info := c.Structs[t.Name]; info != nil {
+			for _, ft := range info.Fields {
 				if c.dropDeepRec(ft, seen) {
 					return true
 				}
@@ -6538,12 +6534,12 @@ func (c *Checker) dropDeepRec(t *VType, seen map[string]bool) bool {
 // ownsDrop: a destructor-carrying struct, or an option/result/tuple directly
 // holding one. Variables of such types are move-tracked.
 func (c *Checker) ownsDrop(t *VType) bool {
-	if t == nil || len(c.drops) == 0 {
+	if t == nil || len(c.Drops) == 0 {
 		return false
 	}
 	switch t.Kind {
 	case "struct":
-		return c.drops[t.Name]
+		return c.Drops[t.Name]
 	case "option":
 		return c.ownsDrop(t.Elem)
 	case "result":
@@ -6590,8 +6586,8 @@ func (c *Checker) typeHas(t *VType, seen map[string]bool, pred func(*VType) bool
 			return false
 		}
 		seen[t.Name] = true
-		if info := c.structs[t.Name]; info != nil {
-			for _, ft := range info.fields {
+		if info := c.Structs[t.Name]; info != nil {
+			for _, ft := range info.Fields {
 				if c.typeHas(ft, seen, pred) {
 					return true
 				}
@@ -6619,15 +6615,15 @@ func (c *Checker) setCallMoves(ex *CallExpr) {
 	c.callMoves[ex] = true
 }
 
-// builtinMutates reports whether calling the built-in method `name` on a
+// BuiltinMutates reports whether calling the built-in method `name` on a
 // receiver of type t modifies the receiver in place.
-func builtinMutates(t *VType, name string) bool {
+func BuiltinMutates(t *VType, name string) bool {
 	if t == nil {
 		return false
 	}
 	switch t.Kind {
 	case "list", "map", "set", "array", "fixedarray", "any", "typevar":
-		return mutatingMethods[name]
+		return MutatingMethods[name]
 	case "rawbuf":
 		switch name {
 		case "set", "put_u16", "put_u32", "put_u64", "put_f64", "append_str":
@@ -6640,7 +6636,7 @@ func builtinMutates(t *VType, name string) bool {
 // placeThroughRef reports whether a place rooted at variable sy goes through
 // a reference (so the reference, not the binding, decides mutability).
 func (c *Checker) placeThroughRef(place Expr, sy *sym) bool {
-	if sy.typ != nil && sy.typ.Kind == "ref" {
+	if sy.Typ != nil && sy.Typ.Kind == "ref" {
 		return true
 	}
 	isRef := func(e Expr) bool {
@@ -6709,7 +6705,7 @@ func (c *Checker) noteMutation(place Expr, s *scope, span Span, kind mutKind, wh
 	}
 	// rule 2: state shared by the iterations of a `par for`
 	for _, f := range c.parFrames {
-		if f.scope.encloses(sy.scope) {
+		if f.Scope.encloses(sy.Scope) {
 			continue // declared inside the body: private to one iteration
 		}
 		if kind == mutPlace && c.parSlotWrite(f, place, sy, s) {
@@ -6723,7 +6719,7 @@ func (c *Checker) noteMutation(place Expr, s *scope, span Span, kind mutKind, wh
 			if direct {
 				act = "assign to '" + name + "'"
 			} else {
-				act = "assign to '" + contractExprText(place) + "'"
+				act = "assign to '" + ContractExprText(place) + "'"
 			}
 		case mutMethod:
 			act = "call mutating method '" + what + "' on '" + name + "'"
@@ -6734,9 +6730,9 @@ func (c *Checker) noteMutation(place Expr, s *scope, span Span, kind mutKind, wh
 		}
 		hint := "write to out[i] instead, or combine results after the loop"
 		if ix, isIndex := place.(*IndexExpr); isIndex && kind == mutPlace {
-			if _, plain := ix.Obj.(*VarExpr); plain && f.isRange && isSlotContainer(sy.typ) {
-				hint = fmt.Sprintf("only the slot indexed by exactly the loop variable ('%s[%s]') may be written, or combine results after the loop", name, f.loopVar.name)
-			} else if plain && isSlotContainer(sy.typ) {
+			if _, plain := ix.Obj.(*VarExpr); plain && f.isRange && isSlotContainer(sy.Typ) {
+				hint = fmt.Sprintf("only the slot indexed by exactly the loop variable ('%s[%s]') may be written, or combine results after the loop", name, f.loopVar.Name)
+			} else if plain && isSlotContainer(sy.Typ) {
 				hint = "the loop must iterate a range (`for i in a..b`) and write out[i] for each iteration to own a distinct slot"
 			}
 		}
@@ -6745,7 +6741,7 @@ func (c *Checker) noteMutation(place Expr, s *scope, span Span, kind mutKind, wh
 	}
 	// rule 3: spawned fibers cannot mutate outer bindings / shared state
 	for _, sf := range c.spawnFrames {
-		if sy.scope != nil && sf.capturesScope(sy.scope) && !isThreadSafeHandle(sy.typ) {
+		if sy.Scope != nil && sf.capturesScope(sy.Scope) && !isThreadSafeHandle(sy.Typ) {
 			c.errAt(span, "cannot mutate outer variable '%s' inside spawn (send via a channel or copy it instead)", name)
 			break
 		}
@@ -6753,7 +6749,7 @@ func (c *Checker) noteMutation(place Expr, s *scope, span Span, kind mutKind, wh
 	c.checkFiberBorrow(sy, span, kind, name)
 	// effects: the enclosing bodies that see this variable as an outer one
 	for _, f := range c.fxStack {
-		if sy.fnDepth < f.depth {
+		if sy.FnDepth < f.depth {
 			f.fx.mutatesOuter = true
 		}
 	}
@@ -6772,7 +6768,7 @@ func (c *Checker) parSlotWrite(f *parFrame, place Expr, sy *sym, s *scope) bool 
 	if _, direct := ix.Obj.(*VarExpr); !direct {
 		return false
 	}
-	if !isSlotContainer(sy.typ) {
+	if !isSlotContainer(sy.Typ) {
 		return false
 	}
 	symOf := func(e Expr) *sym {
@@ -6802,11 +6798,11 @@ func (c *Checker) parSlotWrite(f *parFrame, place Expr, sy *sym, s *scope) bool 
 		case symOf(mul.Right) == f.loopVar:
 			width = symOf(mul.Left)
 		}
-		if width == nil || width == f.loopVar || width.mutable || width.typ == nil || width.typ.Kind != "int" {
+		if width == nil || width == f.loopVar || width.mutable || width.Typ == nil || width.Typ.Kind != "int" {
 			return false
 		}
 		inner := symOf(innerE)
-		return inner != nil && inner != f.loopVar && inner.bind == "for" && inner.rangeHi == width && f.scope.encloses(inner.scope)
+		return inner != nil && inner != f.loopVar && inner.bind == "for" && inner.rangeHi == width && f.Scope.encloses(inner.Scope)
 	}
 	return rowMajor(sum.Left, sum.Right) || rowMajor(sum.Right, sum.Left)
 }
@@ -6834,16 +6830,16 @@ func (c *Checker) noteVarUse(ex *VarExpr, sy *sym, s *scope) {
 		return
 	}
 	for _, f := range c.capStack {
-		if sy.fnDepth >= f.depth {
+		if sy.FnDepth >= f.depth {
 			continue
 		}
 		switch {
-		case c.isDropType(sy.typ):
+		case c.isDropType(sy.Typ):
 			// the closure pins the captured value for as long as it lives
-			f.refs = mergeRefs(f.refs, []refRoot{{sym: sy, name: ex.Name, capture: true}})
-		case isMutRef(sy.typ):
+			f.refs = mergeRefs(f.refs, []refRoot{{sym: sy, Name: ex.Name, capture: true}})
+		case isMutRef(sy.Typ):
 			// the closure reborrows the captured `&mut` for as long as it lives
-			f.refs = mergeRefs(f.refs, []refRoot{{sym: sy, name: ex.Name, mutable: true, reborrow: true}})
+			f.refs = mergeRefs(f.refs, []refRoot{{sym: sy, Name: ex.Name, mutable: true, reborrow: true}})
 		}
 	}
 	if sy.decl != nil {
@@ -6856,20 +6852,20 @@ func (c *Checker) noteVarUse(ex *VarExpr, sy *sym, s *scope) {
 		}
 	}
 	for _, sf := range c.spawnFrames {
-		if sy.scope == nil || !sf.capturesScope(sy.scope) {
+		if sy.Scope == nil || !sf.capturesScope(sy.Scope) {
 			continue
 		}
-		if (sy.typ != nil && sy.typ.Kind == "ref") || len(sy.refs) > 0 || c.containsRefType(sy.typ) {
+		if (sy.Typ != nil && sy.Typ.Kind == "ref") || len(sy.refs) > 0 || c.containsRefType(sy.Typ) {
 			if !sf.seen[sy] {
 				sf.seen[sy] = true
 				c.errAt(ex.GetSpan(), "cannot capture reference '%s' in spawn (references cannot cross fiber boundaries)", ex.Name)
 			}
 			continue
 		}
-		if sy.decl != nil || sy.fnExpr != nil || len(sy.fnTargets) > 0 || isThreadSafeHandle(sy.typ) {
+		if sy.decl != nil || sy.fnExpr != nil || len(sy.fnTargets) > 0 || isThreadSafeHandle(sy.Typ) {
 			continue
 		}
-		if c.isDropType(sy.typ) {
+		if c.isDropType(sy.Typ) {
 			if !sf.moved[sy] {
 				sf.moved[sy] = true
 				if hasS, hasM := sf.outer.activeBorrows(sy); hasS || hasM {
@@ -6879,7 +6875,7 @@ func (c *Checker) noteVarUse(ex *VarExpr, sy *sym, s *scope) {
 			continue
 		}
 		c.noteFiberCapture(sf, sy)
-		if c.aliasType(sy.typ) && !sf.shared[sy] {
+		if c.aliasType(sy.Typ) && !sf.shared[sy] {
 			sf.shared[sy] = true
 			c.markExtShare(sy, sf.span, "it was captured by spawn")
 		}
@@ -6912,7 +6908,7 @@ func (c *Checker) noteFnUse(key interface{}, name string, sy *sym, s *scope, spa
 	if len(c.spawnFrames) > 0 {
 		inSpawn := false
 		for _, sf := range c.spawnFrames {
-			if sy == nil || (sy.scope != nil && sf.capturesScope(sy.scope)) {
+			if sy == nil || (sy.Scope != nil && sf.capturesScope(sy.Scope)) {
 				inSpawn = true
 				break
 			}
@@ -6931,7 +6927,7 @@ func (c *Checker) noteFnUse(key interface{}, name string, sy *sym, s *scope, spa
 	outer := sy == nil
 	if sy != nil {
 		for _, f := range c.parFrames {
-			if !f.scope.encloses(sy.scope) {
+			if !f.Scope.encloses(sy.Scope) {
 				outer = true
 			}
 		}
@@ -6949,7 +6945,7 @@ func (c *Checker) noteFnUse(key interface{}, name string, sy *sym, s *scope, spa
 }
 
 // enterFnBody starts collecting the effects of a function/closure body
-// (c.fnDepth is already that of the body) and returns the function that ends it.
+// (c.FnDepth is already that of the body) and returns the function that ends it.
 func (c *Checker) enterFnBody(key interface{}) func() {
 	c.pendingFx = nil
 	fx := &fnFx{}
@@ -6959,8 +6955,8 @@ func (c *Checker) enterFnBody(key interface{}) func() {
 		}
 		c.fx[key] = fx
 	}
-	c.fxStack = append(c.fxStack, &fxFrame{depth: c.fnDepth, key: key, fx: fx})
-	c.fnBounds = append(c.fnBounds, c.fnDepth)
+	c.fxStack = append(c.fxStack, &fxFrame{depth: c.FnDepth, key: key, fx: fx})
+	c.fnBounds = append(c.fnBounds, c.FnDepth)
 	return func() {
 		c.fxStack = c.fxStack[:len(c.fxStack)-1]
 		c.fnBounds = c.fnBounds[:len(c.fnBounds)-1]
@@ -7002,8 +6998,8 @@ func (c *Checker) callReborrows(ex *CallExpr, s *scope) []refRoot {
 	var out []refRoot
 	add := func(a Expr) {
 		if ve, ok := a.(*VarExpr); ok {
-			if sy, found := s.lookup(ve.Name); found && isValueSym(sy) && isMutRef(sy.typ) {
-				out = mergeRefs(out, []refRoot{{sym: sy, name: ve.Name, mutable: true, reborrow: true}})
+			if sy, found := s.lookup(ve.Name); found && isValueSym(sy) && isMutRef(sy.Typ) {
+				out = mergeRefs(out, []refRoot{{sym: sy, Name: ve.Name, mutable: true, reborrow: true}})
 			}
 		}
 	}
@@ -7012,7 +7008,7 @@ func (c *Checker) callReborrows(ex *CallExpr, s *scope) []refRoot {
 	}
 	if fe, ok := ex.Fn.(*FieldExpr); ok {
 		if t := c.exprT[fe.Obj]; t != nil && t.Kind == "ref" && t.Elem != nil && t.Elem.Kind == "struct" {
-			if c.methodDecls[t.Elem.Name][fe.Name] != nil {
+			if c.MethodDecls[t.Elem.Name][fe.Name] != nil {
 				add(fe.Obj)
 			}
 		}
@@ -7032,16 +7028,16 @@ func (c *Checker) checkLoopStore(target, value Expr, s *scope, span Span) {
 		return
 	}
 	hsy, ok := s.lookup(root.Name)
-	if !ok || !isValueSym(hsy) || hsy.scope == nil {
+	if !ok || !isValueSym(hsy) || hsy.Scope == nil {
 		return
 	}
 	for _, r := range c.refsOf(value) {
-		if !r.mutable || r.sym == nil || r.sym.scope == nil {
+		if !r.mutable || r.sym == nil || r.sym.Scope == nil {
 			continue
 		}
 		for _, f := range c.loops {
-			if hsy.scope.encloses(f.outer) && r.sym.scope.encloses(f.outer) {
-				c.errAt(span, "cannot borrow '%s' as mutable more than once at a time: '%s' still holds the `&mut` stored in the previous iteration of the loop", r.name, root.Name)
+			if hsy.Scope.encloses(f.outer) && r.sym.Scope.encloses(f.outer) {
+				c.errAt(span, "cannot borrow '%s' as mutable more than once at a time: '%s' still holds the `&mut` stored in the previous iteration of the loop", r.Name, root.Name)
 				return
 			}
 		}
@@ -7057,8 +7053,8 @@ func (c *Checker) ensureFnTables() {
 	if c.fnByName == nil {
 		c.fnByName = map[string]*FnDecl{}
 	}
-	if c.methodDecls == nil {
-		c.methodDecls = map[string]map[string]*FnDecl{}
+	if c.MethodDecls == nil {
+		c.MethodDecls = map[string]map[string]*FnDecl{}
 	}
 	if c.fnScope == nil {
 		c.fnScope = map[*FnDecl]*scope{}
@@ -7071,10 +7067,10 @@ func (c *Checker) registerFn(d *FnDecl, sig *VType, recv string) {
 	if recv == "" {
 		c.fnByName[d.Name] = d
 	} else {
-		if c.methodDecls[recv] == nil {
-			c.methodDecls[recv] = map[string]*FnDecl{}
+		if c.MethodDecls[recv] == nil {
+			c.MethodDecls[recv] = map[string]*FnDecl{}
 		}
-		c.methodDecls[recv][d.Name] = d
+		c.MethodDecls[recv][d.Name] = d
 	}
 	c.mutDirty = true
 }
@@ -7084,7 +7080,7 @@ func (c *Checker) registerFn(d *FnDecl, sig *VType, recv string) {
 // element of it, calls a mutating method on it, takes `&mut` of it, or hands
 // it to another function that does. Computed for all declarations together,
 // to a fixed point.
-func (c *Checker) paramMutated(d *FnDecl, i int) bool {
+func (c *Checker) ParamMutated(d *FnDecl, i int) bool {
 	if d == nil {
 		return false
 	}
@@ -7097,7 +7093,7 @@ func (c *Checker) paramMutated(d *FnDecl, i int) bool {
 
 // calleeDecl resolves the declaration a call invokes, when it is a named
 // function or a method of a known struct type. off is the index of the
-// parameter that receives the first argument (1 for methods: `self` is 0).
+// parameter that receives the first argument (1 for Methods: `self` is 0).
 func (c *Checker) calleeDecl(ex *CallExpr, s *scope) (decl *FnDecl, off int) {
 	switch fn := ex.Fn.(type) {
 	case *VarExpr:
@@ -7110,7 +7106,7 @@ func (c *Checker) calleeDecl(ex *CallExpr, s *scope) (decl *FnDecl, off int) {
 			t = t.Elem
 		}
 		if t != nil && t.Kind == "struct" && !t.StructAny {
-			return c.methodDecls[t.Name][fn.Name], 1
+			return c.MethodDecls[t.Name][fn.Name], 1
 		}
 	}
 	return nil, 0
@@ -7152,7 +7148,7 @@ func (c *Checker) computeMutParams() {
 // walkDeep visits every expression of a body, including nested closures,
 // spawn blocks and local function declarations.
 func walkDeep(stmts []Stmt, onExpr func(Expr)) {
-	walkFnBody(stmts, func(st Stmt) {
+	WalkFnBody(stmts, func(st Stmt) {
 		if fd, ok := st.(*FnDecl); ok {
 			walkDeep(fd.Body, onExpr)
 		}
@@ -7204,8 +7200,8 @@ func (c *Checker) scanParamMut(info *fnInfo) bool {
 			}
 			switch ot.Kind {
 			case "struct":
-				if si := c.structs[ot.Name]; si != nil {
-					t = si.fields[ex.Name]
+				if si := c.Structs[ot.Name]; si != nil {
+					t = si.Fields[ex.Name]
 				}
 			case "tuple":
 				var idx int
@@ -7256,10 +7252,10 @@ func (c *Checker) scanParamMut(info *fnInfo) bool {
 	recvMutated := func(t *VType, name string) bool {
 		if t == nil || t.Kind == "any" || t.Kind == "typevar" || t.Kind == "iface" || (t.Kind == "struct" && t.StructAny) {
 			// unknown receiver: assume the worst a method of that name can do
-			if mutatingMethods[name] {
+			if MutatingMethods[name] {
 				return true
 			}
-			for _, ms := range c.methodDecls {
+			for _, ms := range c.MethodDecls {
 				if md := ms[name]; md != nil && name != "drop" && raw(md, 0) {
 					return true
 				}
@@ -7267,10 +7263,10 @@ func (c *Checker) scanParamMut(info *fnInfo) bool {
 			return false
 		}
 		if t.Kind == "struct" {
-			md := c.methodDecls[t.Name][name]
+			md := c.MethodDecls[t.Name][name]
 			return md != nil && name != "drop" && raw(md, 0)
 		}
-		return builtinMutates(t, name)
+		return BuiltinMutates(t, name)
 	}
 	// parameters named directly in a position that keeps the value
 	kept := c.keptParams[d]
@@ -7286,7 +7282,7 @@ func (c *Checker) scanParamMut(info *fnInfo) bool {
 		ck := c.keptParams[cd]
 		return cd != nil && i < len(ck) && ck[i]
 	}
-	walkFnBody(d.Body, func(st Stmt) {
+	WalkFnBody(d.Body, func(st Stmt) {
 		switch sd := st.(type) {
 		case *LetStmt:
 			// `let q = p` makes q another name for the parameter: what the
@@ -7332,8 +7328,8 @@ func (c *Checker) scanParamMut(info *fnInfo) bool {
 			case *VarExpr:
 				_, shadowed := params[fn.Name]
 				callee := info.byName[fn.Name]
-				_, isStruct := c.structs[fn.Name]
-				_, isBuiltin := builtinCheckSigs[fn.Name]
+				_, isStruct := c.Structs[fn.Name]
+				_, isBuiltin := BuiltinCheckSigs[fn.Name]
 				for j, a := range ex.Args {
 					switch {
 					case shadowed || isStruct:
@@ -7355,7 +7351,7 @@ func (c *Checker) scanParamMut(info *fnInfo) bool {
 				rt := placeType(fn.Obj)
 				var callee *FnDecl
 				if rt != nil && rt.Kind == "struct" {
-					callee = c.methodDecls[rt.Name][fn.Name]
+					callee = c.MethodDecls[rt.Name][fn.Name]
 				}
 				for j, a := range ex.Args {
 					switch {
@@ -7367,7 +7363,7 @@ func (c *Checker) scanParamMut(info *fnInfo) bool {
 						keep(a)
 					case rt == nil:
 						// unknown receiver: any method of that name that keeps its argument
-						for _, ms := range c.methodDecls {
+						for _, ms := range c.MethodDecls {
 							if md := ms[fn.Name]; md != nil && rawKept(md, j+1) {
 								keep(a)
 							}
@@ -7399,7 +7395,7 @@ func (c *Checker) scanParamMut(info *fnInfo) bool {
 					mark(i)
 				}
 				if rt != nil && rt.Kind == "struct" {
-					callee, off = c.methodDecls[rt.Name][fn.Name], 1
+					callee, off = c.MethodDecls[rt.Name][fn.Name], 1
 				}
 			case *VarExpr:
 				if _, shadowed := params[fn.Name]; !shadowed {
@@ -7422,20 +7418,20 @@ func (c *Checker) scanParamMut(info *fnInfo) bool {
 // withStructFields returns a generic struct instance type whose StructFields
 // are substituted with its TypeArgs.
 func (c *Checker) withStructFields(t *VType) *VType {
-	info := c.structs[t.Name]
-	if info == nil || len(info.generics) != len(t.TypeArgs) {
+	info := c.Structs[t.Name]
+	if info == nil || len(info.Generics) != len(t.TypeArgs) {
 		return t
 	}
 	m := map[string]*VType{}
-	for i, g := range info.generics {
+	for i, g := range info.Generics {
 		m[g] = t.TypeArgs[i]
 	}
 	nt := *t
-	nt.StructFields = make(map[string]*VType, len(info.fields))
-	for k, ft := range info.fields {
-		nt.StructFields[k] = substTypeVars(ft, m)
+	nt.StructFields = make(map[string]*VType, len(info.Fields))
+	for k, ft := range info.Fields {
+		nt.StructFields[k] = SubstTypeVars(ft, m)
 	}
-	nt.FieldOrder = info.fieldOrder
+	nt.FieldOrder = info.FieldOrder
 	return &nt
 }
 
@@ -7445,11 +7441,11 @@ func (c *Checker) implGenerics(d *ImplDecl) []string {
 	if len(d.Generics) > 0 {
 		return d.Generics
 	}
-	if info := c.structs[d.TypeName]; info != nil && len(info.generics) > 0 {
-		return info.generics
+	if info := c.Structs[d.TypeName]; info != nil && len(info.Generics) > 0 {
+		return info.Generics
 	}
-	if info := c.enums[d.TypeName]; info != nil && len(info.generics) > 0 {
-		return info.generics
+	if info := c.Enums[d.TypeName]; info != nil && len(info.Generics) > 0 {
+		return info.Generics
 	}
 	return nil
 }

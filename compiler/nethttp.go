@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"bufio"
@@ -15,13 +15,13 @@ import (
 	"time"
 )
 
-// secHTTPMaxBody caps HTTP bodies read into memory by the http module (64 MiB).
+// SecHTTPMaxBody caps HTTP bodies read into memory by the http module (64 MiB).
 // A variable only so tests can lower it.
-var secHTTPMaxBody int64 = 64 << 20
+var SecHTTPMaxBody int64 = 64 << 20
 
-// secHTTPClient is used for http.get/http.post: unlike http.DefaultClient it
+// SecHTTPClient is used for http.get/http.post: unlike http.DefaultClient it
 // gives up on a stalled server instead of hanging the program forever.
-var secHTTPClient = &http.Client{Timeout: 30 * time.Second}
+var SecHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
 // Networking stdlib helpers shared by the interpreter and VM backends.
 // (The native backend has its own copies in the prelude.)
@@ -40,7 +40,7 @@ func netListenMod(c *CallCtx, args []Value) (Value, error) {
 	}
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
-		return nil, rtErr(Span{}, "net.listen: %v", err)
+		return nil, RtErr(Span{}, "net.listen: %v", err)
 	}
 	return &VListener{L: l}, nil
 }
@@ -58,7 +58,7 @@ func netDialMod(c *CallCtx, args []Value) (Value, error) {
 	}
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
-		return nil, rtErr(Span{}, "net.dial: %v", err)
+		return nil, RtErr(Span{}, "net.dial: %v", err)
 	}
 	return &VConn{C: conn, R: bufio.NewReader(conn)}, nil
 }
@@ -88,18 +88,18 @@ func writeHTTPResponse(w http.ResponseWriter, respVal Value) {
 	default:
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(200)
-		fmt.Fprint(w, vantaStr(respVal))
+		fmt.Fprint(w, VantaStr(respVal))
 	}
 }
 
-func httpDoRequest(method, url, body string, headers *VDict) (Value, error) {
+func HTTPDoRequest(method, url, body string, headers *VDict) (Value, error) {
 	var bodyReader io.Reader
 	if method == "POST" {
 		bodyReader = strings.NewReader(body)
 	}
 	req, err := http.NewRequest(method, url, bodyReader)
 	if err != nil {
-		return nil, rtErr(Span{}, "http: %v", err)
+		return nil, RtErr(Span{}, "http: %v", err)
 	}
 	if headers != nil {
 		for k, v := range headers.Snapshot() {
@@ -110,17 +110,17 @@ func httpDoRequest(method, url, body string, headers *VDict) (Value, error) {
 			}
 		}
 	}
-	resp, err := secHTTPClient.Do(req)
+	resp, err := SecHTTPClient.Do(req)
 	if err != nil {
-		return nil, rtErr(Span{}, "http request failed: %v", err)
+		return nil, RtErr(Span{}, "http request failed: %v", err)
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, secHTTPMaxBody+1))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, SecHTTPMaxBody+1))
 	if err != nil {
-		return nil, rtErr(Span{}, "http: reading body: %v", err)
+		return nil, RtErr(Span{}, "http: reading body: %v", err)
 	}
-	if int64(len(b)) > secHTTPMaxBody {
-		return nil, rtErr(Span{}, "http: response body exceeds %d MiB limit", secHTTPMaxBody>>20)
+	if int64(len(b)) > SecHTTPMaxBody {
+		return nil, RtErr(Span{}, "http: response body exceeds %d MiB limit", SecHTTPMaxBody>>20)
 	}
 	hdrs := newDict()
 	for k, vs := range resp.Header {
@@ -131,7 +131,7 @@ func httpDoRequest(method, url, body string, headers *VDict) (Value, error) {
 	return &VHTTPResponse{Status: int64(resp.StatusCode), Headers: hdrs, Body: string(b)}, nil
 }
 
-func httpListenMod(c *CallCtx, args []Value) (Value, error) {
+func HTTPListenMod(c *CallCtx, args []Value) (Value, error) {
 	if err := c.checkSandboxNet(); err != nil {
 		return nil, err
 	}
@@ -149,7 +149,7 @@ func httpListenMod(c *CallCtx, args []Value) (Value, error) {
 	mux := http.NewServeMux()
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
-		bodyBytes, rerr := io.ReadAll(http.MaxBytesReader(w, req.Body, secHTTPMaxBody))
+		bodyBytes, rerr := io.ReadAll(http.MaxBytesReader(w, req.Body, SecHTTPMaxBody))
 		if rerr != nil {
 			var tooBig *http.MaxBytesError
 			if errors.As(rerr, &tooBig) {
@@ -185,7 +185,7 @@ func httpListenMod(c *CallCtx, args []Value) (Value, error) {
 	})
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
-		return nil, rtErr(Span{}, "http.listen: %v", err)
+		return nil, RtErr(Span{}, "http.listen: %v", err)
 	}
 	hs := &VHTTPServer{Srv: srv, Addr: l.Addr().String(), wg: &wg}
 	go srv.Serve(l)
@@ -203,7 +203,7 @@ func httpGetMod(c *CallCtx, args []Value) (Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	return httpDoRequest("GET", url, "", nil)
+	return HTTPDoRequest("GET", url, "", nil)
 }
 
 func httpPostMod(c *CallCtx, args []Value) (Value, error) {
@@ -211,7 +211,7 @@ func httpPostMod(c *CallCtx, args []Value) (Value, error) {
 		return nil, err
 	}
 	if len(args) < 2 || len(args) > 3 {
-		return nil, rtErr(Span{}, "http.post expects 2-3 arguments, got %d", len(args))
+		return nil, RtErr(Span{}, "http.post expects 2-3 arguments, got %d", len(args))
 	}
 	url, err := needString(args[0], "http.post url")
 	if err != nil {
@@ -229,12 +229,12 @@ func httpPostMod(c *CallCtx, args []Value) (Value, error) {
 		}
 		hdrs = d
 	}
-	return httpDoRequest("POST", url, body, hdrs)
+	return HTTPDoRequest("POST", url, body, hdrs)
 }
 
 func httpResponseMod(c *CallCtx, args []Value) (Value, error) {
 	if len(args) < 2 || len(args) > 3 {
-		return nil, rtErr(Span{}, "http.response expects 2-3 arguments, got %d", len(args))
+		return nil, RtErr(Span{}, "http.response expects 2-3 arguments, got %d", len(args))
 	}
 	status, err := needInt(args[0], "http.response status")
 	if err != nil {

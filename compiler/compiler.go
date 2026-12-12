@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -173,7 +173,7 @@ type Program struct {
 	Modules        []ModuleInfo
 	StructFields   map[string][]string
 
-	globalIdx   map[string]int
+	GlobalIdx   map[string]int
 	moduleCache map[string]int
 	mutGlobals  map[int]bool
 	defGlobals  map[int]int
@@ -184,25 +184,25 @@ type Program struct {
 }
 
 func (p *Program) internGlobal(name string) int {
-	if p.globalIdx == nil {
-		p.globalIdx = map[string]int{}
+	if p.GlobalIdx == nil {
+		p.GlobalIdx = map[string]int{}
 		for i, n := range p.Globals {
-			p.globalIdx[n] = i
+			p.GlobalIdx[n] = i
 		}
 	}
-	if idx, ok := p.globalIdx[name]; ok {
+	if idx, ok := p.GlobalIdx[name]; ok {
 		return idx
 	}
 	idx := len(p.Globals)
 	p.Globals = append(p.Globals, name)
-	p.globalIdx[name] = idx
+	p.GlobalIdx[name] = idx
 	return idx
 }
 
-func (p *Program) rebuildIndexes() {
-	p.globalIdx = map[string]int{}
+func (p *Program) RebuildIndexes() {
+	p.GlobalIdx = map[string]int{}
 	for i, n := range p.Globals {
-		p.globalIdx[n] = i
+		p.GlobalIdx[n] = i
 	}
 	p.rebuildConstVals()
 }
@@ -292,7 +292,7 @@ type Compiler struct {
 	finallyStack  []finallyCtx
 	matchDepth    int    // >0 inside compiler-generated match wrappers
 	prefix        string // module global-name prefix ("" for main)
-	constInts     map[string]int
+	consTInts     map[string]int
 	constFns      map[string]*FnDecl
 	file          string
 	dir           string
@@ -308,11 +308,11 @@ func newCompiler(p *Program, enclosing *Compiler, fnType int, name string, span 
 	ci := map[string]int{}
 	cf := map[string]*FnDecl{}
 	if enclosing != nil {
-		ci = enclosing.constInts
+		ci = enclosing.consTInts
 		cf = enclosing.constFns
 	}
 	return &Compiler{
-		constInts: ci,
+		consTInts: ci,
 		constFns:  cf,
 		program:   p, enclosing: enclosing, fnType: fnType,
 		function: &VMFunction{Name: name, Span: span, Chunk: &Chunk{}},
@@ -401,7 +401,7 @@ func (c *Compiler) markInitialized(slot int) {
 }
 
 // defineVarFromStack completes a declaration whose value is already on the stack.
-// For locals: marks slot initialized. For globals: emits OpDefineGlobal (pops).
+// For locals: marks slot initialized. For Globals: emits OpDefineGlobal (pops).
 func (c *Compiler) defineVarFromStack(name string, slot int, span Span) {
 	if c.scopeDepth > 0 {
 		c.locals[slot].Depth = c.scopeDepth
@@ -588,7 +588,7 @@ func (c *Compiler) emitContractCheck(cond Expr, kind string) {
 	sp := cond.GetSpan()
 	c.compileExpr(cond)
 	okJmp := c.emitJump(OpJumpIfTrue, sp)
-	msg := fmt.Sprintf("contract violation in %s: %s failed: %s", c.curFnName, kind, contractExprText(cond))
+	msg := fmt.Sprintf("contract violation in %s: %s failed: %s", c.curFnName, kind, ContractExprText(cond))
 	c.emit(OpConstant, c.makeConstant(msg), sp)
 	c.emit(OpThrow, 0, sp)
 	c.patchJump(okJmp)
@@ -843,7 +843,7 @@ func scanProgramFlags(p *Program, prog []Stmt) {
 					scanStmts(m.Body)
 				}
 			case *ImportStmt:
-				if !stdlibNames[d.Path] {
+				if !StdlibNames[d.Path] {
 					p.HasDrops = true
 					p.HasFixedArrays = true
 				}
@@ -923,7 +923,7 @@ func CompileProgram(prog []Stmt, file, dir string) (result *Program, err error) 
 	return p, nil
 }
 
-func aliasForImport(path, alias string) string {
+func AliasForImport(path, alias string) string {
 	if alias != "" {
 		return alias
 	}
@@ -964,7 +964,7 @@ func (p *Program) compileModuleFile(absPath string) (int, error) {
 		case *EnumDecl:
 			decls[d.Name] = true
 		case *ImportStmt:
-			decls[aliasForImport(d.Path, d.Alias)] = true
+			decls[AliasForImport(d.Path, d.Alias)] = true
 		}
 	}
 	if p.modDecls == nil {
@@ -1156,11 +1156,11 @@ func (c *Compiler) compileStmt(st Stmt) {
 		}
 		if d.Const {
 			if il, ok := d.Value.(*IntLit); ok {
-				c.constInts[d.Name] = int(il.Val)
+				c.consTInts[d.Name] = int(il.Val)
 			}
 			if ue, ok := d.Value.(*UnaryExpr); ok && ue.Op == "-" {
 				if il, ok2 := ue.Expr.(*IntLit); ok2 {
-					c.constInts[d.Name] = -int(il.Val)
+					c.consTInts[d.Name] = -int(il.Val)
 				}
 			}
 		}
@@ -1192,7 +1192,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 			params[i] = p.Name
 		}
 		slot := c.declareVar(d.Name)
-		fn := c.compileFunctionContracts(params, voidBody(d.Body, d.RetType), d.Name, span, d.Requires, d.Ensures)
+		fn := c.compileFunctionContracts(params, VoidBody(d.Body, d.RetType), d.Name, span, d.Requires, d.Ensures)
 		fn.Memo = d.Memo
 		fn.MemoLimit = d.MemoLimit
 		fn.MemoPolicy = d.MemoPolicy
@@ -1234,7 +1234,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 			for i, p := range m.Params {
 				params[i] = p.Name
 			}
-			fn := c.compileFunctionContracts(params, voidBody(m.Body, m.RetType), m.Name, m.GetSpan(), m.Requires, m.Ensures)
+			fn := c.compileFunctionContracts(params, VoidBody(m.Body, m.RetType), m.Name, m.GetSpan(), m.Requires, m.Ensures)
 			c.program.Methods[d.TypeName][m.Name] = fn
 		}
 	case *ImportStmt:
@@ -1771,16 +1771,16 @@ func (c *Compiler) compileTry(d *TryStmt, span Span) {
 }
 
 func (c *Compiler) compileImport(d *ImportStmt, span Span) {
-	alias := aliasForImport(d.Path, d.Alias)
+	alias := AliasForImport(d.Path, d.Alias)
 	slot := c.declareVar(alias)
 	if d.Path == "net" || d.Path == "http" {
 		c.program.HasSpawn = true
 		c.program.HasConcurrency = true
 	}
-	if stdlibNames[d.Path] {
+	if StdlibNames[d.Path] {
 		c.emit(OpImportStd, c.makeConstant(d.Path), span)
 	} else {
-		path := resolveImportPath(d.Path, c.dir)
+		path := ResolveImportPath(d.Path, c.dir)
 		abs, err := filepath.Abs(path)
 		if err != nil {
 			abs = path
@@ -1873,7 +1873,7 @@ func (c *Compiler) compileExprInner(e Expr) {
 			}
 			if ix, ok := ex.Expr.(*IndexExpr); ok {
 				// a reference to a list/array element reads and writes the
-				// element in place (see elemRef)
+				// element in place (see ElemRef)
 				c.compileExpr(ix.Obj)
 				c.compileExpr(ix.Index)
 				c.emit(OpMakeIndexRef, mutBit, span)
@@ -1953,7 +1953,7 @@ func (c *Compiler) compileExprInner(e Expr) {
 		}
 		if ex.Name != "" {
 			slot := c.declareVar(ex.Name)
-			fn := c.compileFunctionMode(params, voidBody(ex.Body, ex.RetType), ex.Name, span, fnDepth)
+			fn := c.compileFunctionMode(params, VoidBody(ex.Body, ex.RetType), ex.Name, span, fnDepth)
 			c.emitClosure(fn, span)
 			wasGlobal := c.scopeDepth == 0
 			c.defineVarFromStack(ex.Name, slot, span)
@@ -1962,7 +1962,7 @@ func (c *Compiler) compileExprInner(e Expr) {
 			}
 			return
 		}
-		fn := c.compileFunctionMode(params, voidBody(ex.Body, ex.RetType), "", span, fnDepth)
+		fn := c.compileFunctionMode(params, VoidBody(ex.Body, ex.RetType), "", span, fnDepth)
 		c.emitClosure(fn, span)
 	case *MatchExpr:
 		if ex.Desugared {
@@ -2529,7 +2529,7 @@ type armCtx struct {
 	scrutSlot int
 }
 
-func collectPatBinds(p Pattern, out *[]string, seen map[string]bool) {
+func CollectPatBinds(p Pattern, out *[]string, seen map[string]bool) {
 	switch pp := p.(type) {
 	case *PatVar:
 		if !seen[pp.Name] {
@@ -2537,28 +2537,28 @@ func collectPatBinds(p Pattern, out *[]string, seen map[string]bool) {
 			*out = append(*out, pp.Name)
 		}
 	case *PatSome:
-		collectPatBinds(pp.Inner, out, seen)
+		CollectPatBinds(pp.Inner, out, seen)
 	case *PatOk:
-		collectPatBinds(pp.Inner, out, seen)
+		CollectPatBinds(pp.Inner, out, seen)
 	case *PatErr:
-		collectPatBinds(pp.Inner, out, seen)
+		CollectPatBinds(pp.Inner, out, seen)
 	case *PatList:
 		for _, e := range pp.Elems {
-			collectPatBinds(e, out, seen)
+			CollectPatBinds(e, out, seen)
 		}
 	case *PatTuple:
 		for _, e := range pp.Elems {
-			collectPatBinds(e, out, seen)
+			CollectPatBinds(e, out, seen)
 		}
 	case *PatStruct:
 		for _, f := range pp.Fields {
 			if f.Pat != nil {
-				collectPatBinds(f.Pat, out, seen)
+				CollectPatBinds(f.Pat, out, seen)
 			}
 		}
 	case *PatEnum:
 		for _, a := range pp.Args {
-			collectPatBinds(a, out, seen)
+			CollectPatBinds(a, out, seen)
 		}
 	}
 }
@@ -2720,7 +2720,7 @@ func (c *Compiler) compileMatch(ex *MatchExpr, span Span) {
 		var bindNames []string
 		seen := map[string]bool{}
 		for _, pat := range arm.Patterns {
-			collectPatBinds(pat, &bindNames, seen)
+			CollectPatBinds(pat, &bindNames, seen)
 		}
 		binds := map[string]int{}
 		for _, bn := range bindNames {
@@ -2863,17 +2863,17 @@ func (c *Compiler) fixedArrayArg(te *TypeExpr) int {
 	}
 	n := te.Len
 	if te.LenName != "" {
-		if v, ok := c.constInts[te.LenName]; ok {
+		if v, ok := c.consTInts[te.LenName]; ok {
 			n = v
 		}
 	}
 	if te.LenExpr != nil && n == 0 {
 		vars := map[string]Value{}
-		for k, v := range c.constInts {
+		for k, v := range c.consTInts {
 			vars[k] = int64(v)
 		}
-		if v, ok := evalConstExpr(te.LenExpr, vars, c.constFns); ok {
-			if iv, ok2 := toInt(v); ok2 {
+		if v, ok := EvalConstExpr(te.LenExpr, vars, c.constFns); ok {
+			if iv, ok2 := ToInt(v); ok2 {
 				n = int(iv)
 				te.Len = n
 			}

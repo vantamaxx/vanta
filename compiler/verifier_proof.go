@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -74,11 +74,11 @@ const (
 // computed. "unknown" means the interval domain could not decide the
 // obligation (see the file header); the runtime check is retained.
 const (
-	ProofDerivInterval        = "interval"
+	ProofDerivInterval         = "interval"
 	ProofDerivContractRequires = "contract-requires"
 	ProofDerivContractEnsures  = "contract-ensures"
-	ProofDerivLoopCounter     = "loop-counter"
-	ProofDerivUnknown         = "unknown"
+	ProofDerivLoopCounter      = "loop-counter"
+	ProofDerivUnknown          = "unknown"
 )
 
 // ProofInterval is a machine-readable interval bound. A nil Lo/Hi
@@ -360,7 +360,7 @@ func (v *staticVerifier) buildProofObligations() {
 	var out []ProofObligation
 
 	for ix, st := range v.boundsSt {
-		text := contractExprText(ix)
+		text := ContractExprText(ix)
 		detail, viol := v.boundsViol[ix]
 		status := statusOf(st > 0, viol)
 		switch status {
@@ -400,7 +400,7 @@ func (v *staticVerifier) buildProofObligations() {
 			fnName = info.decl.Name
 		}
 		if info.req != nil {
-			reqText = contractExprText(info.req)
+			reqText = ContractExprText(info.req)
 		}
 		switch status {
 		case ProofStatusProven:
@@ -422,9 +422,9 @@ func (v *staticVerifier) buildProofObligations() {
 			status := statusOf(proven, viol)
 			switch status {
 			case ProofStatusProven:
-				detail = fmt.Sprintf("ensures proved in %s: ensures '%s'", d.Name, contractExprText(ens))
+				detail = fmt.Sprintf("ensures proved in %s: ensures '%s'", d.Name, ContractExprText(ens))
 			case ProofStatusUnknown:
-				detail = fmt.Sprintf("ensures not proved; runtime contract check retained in %s: ensures '%s'", d.Name, contractExprText(ens))
+				detail = fmt.Sprintf("ensures not proved; runtime contract check retained in %s: ensures '%s'", d.Name, ContractExprText(ens))
 			}
 			expl := explanationFor(status, ProofDerivContractEnsures, v.ensExplain[key], "runtime contract check retained")
 			expl.Callee = d.Name
@@ -440,7 +440,7 @@ func (v *staticVerifier) buildProofObligations() {
 		detail, viol := v.arithViol[node]
 		status := statusOf(st > 0, viol)
 		if status != ProofStatusViolated {
-			text := contractExprText(node)
+			text := ContractExprText(node)
 			switch {
 			case kind == ProofKindShift && status == ProofStatusProven:
 				detail = fmt.Sprintf("shift count proved in range 0..63: %s", text)

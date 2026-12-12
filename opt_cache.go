@@ -239,7 +239,7 @@ func optCacheKey(cSrc, hdrSrc string, opts optBuildOpts, kind, cc, ccVersion str
 	// plus -DVRT_SANDBOX_* guards supplied at compile time, which are not
 	// part of cSrc), so it must be part of the key — otherwise a denied
 	// build could be served for an allowed one (and vice versa).
-	if opts.Sandbox.active() {
+	if opts.Sandbox.Active() {
 		sb := opts.Sandbox
 		fmt.Fprintf(h, "sandbox=on net=%v proc=%v write=%v ffi=%v memMB=%d timeSec=%g outBytes=%d fsRead=%q fsWrite=%q\x00",
 			sb.AllowNet, sb.AllowProc, sb.AllowWrite, sb.AllowFFI, sb.MemLimitMB, sb.TimeLimitSec, sb.OutputLimitBytes, sb.FSReadRoots, sb.FSWriteRoots)

@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -32,9 +32,9 @@ type vmTag uint8
 
 const (
 	vtObj vmTag = iota
-	vtInt
-	vtFloat
-	vtBool
+	vTInt
+	vTFloat
+	vTBool
 )
 
 // vmVal stores scalar primitives unboxed to eliminate heap allocations and GC
@@ -45,15 +45,15 @@ type vmVal struct {
 	tag vmTag
 }
 
-func vmInt(i int64) vmVal     { return vmVal{num: uint64(i), tag: vtInt} }
-func vmFloat(f float64) vmVal { return vmVal{num: math.Float64bits(f), tag: vtFloat} }
+func vmInt(i int64) vmVal     { return vmVal{num: uint64(i), tag: vTInt} }
+func vmFloat(f float64) vmVal { return vmVal{num: math.Float64bits(f), tag: vTFloat} }
 func vmBool(b bool) vmVal {
 	if b {
-		return vmVal{num: 1, tag: vtBool}
+		return vmVal{num: 1, tag: vTBool}
 	}
-	return vmVal{tag: vtBool}
+	return vmVal{tag: vTBool}
 }
-func vmObj(v Value) vmVal { return vmVal{obj: v, tag: vtObj} }
+func VmObj(v Value) vmVal { return vmVal{obj: v, tag: vtObj} }
 
 func toVMVal(v Value) vmVal {
 	switch x := v.(type) {
@@ -70,11 +70,11 @@ func toVMVal(v Value) vmVal {
 
 func (v vmVal) toValue() Value {
 	switch v.tag {
-	case vtInt:
+	case vTInt:
 		return int64(v.num)
-	case vtFloat:
+	case vTFloat:
 		return math.Float64frombits(v.num)
-	case vtBool:
+	case vTBool:
 		return v.num != 0
 	default:
 		return v.obj
@@ -83,11 +83,11 @@ func (v vmVal) toValue() Value {
 
 func vmTruthy(v vmVal) bool {
 	switch v.tag {
-	case vtBool:
+	case vTBool:
 		return v.num != 0
-	case vtInt:
+	case vTInt:
 		return int64(v.num) != 0
-	case vtFloat:
+	case vTFloat:
 		return math.Float64frombits(v.num) != 0
 	default:
 		return truthy(v.obj)
@@ -156,7 +156,7 @@ type VM struct {
 	program      *Program
 	frames       []callFrame
 	stack        []vmVal
-	globals      []vmVal
+	Globals      []vmVal
 	fastClosures []*VMClosure
 	openUpvalues *VMUpvalue
 	handlers     []vmHandler
@@ -199,7 +199,7 @@ func (vm *VM) getGlobalVal(i int) vmVal {
 		vm.mu.RLock()
 		defer vm.mu.RUnlock()
 	}
-	return vm.globals[i]
+	return vm.Globals[i]
 }
 
 func (vm *VM) setGlobalVal(i int, v vmVal) {
@@ -208,11 +208,11 @@ func (vm *VM) setGlobalVal(i int, v vmVal) {
 		vm.mu.Lock()
 		defer vm.mu.Unlock()
 	}
-	vm.globals[i] = v
+	vm.Globals[i] = v
 	vm.fastClosures[i] = fc
 }
 
-func (vm *VM) getGlobal(i int) Value {
+func (vm *VM) GetGlobal(i int) Value {
 	return vm.getGlobalVal(i).toValue()
 }
 
@@ -231,7 +231,7 @@ func (vm *VM) newChildVM() *VM {
 		isChild:      true,
 		frames:       make([]callFrame, 0, 32),
 		stack:        make([]vmVal, 0, 512),
-		globals:      vm.globals,
+		Globals:      vm.Globals,
 		fastClosures: vm.fastClosures,
 		ctx:          &childCtx,
 		executedMods: make(map[int]bool, len(vm.executedMods)),
@@ -278,7 +278,7 @@ func NewVM(p *Program, ctx *CallCtx) *VM {
 		program:      p,
 		frames:       make([]callFrame, 0, 64),
 		stack:        make([]vmVal, 0, 2048),
-		globals:      make([]vmVal, len(p.Globals)),
+		Globals:      make([]vmVal, len(p.Globals)),
 		fastClosures: make([]*VMClosure, len(p.Globals)),
 		ctx:          ctx,
 		executedMods: map[int]bool{},
@@ -295,12 +295,12 @@ func NewVM(p *Program, ctx *CallCtx) *VM {
 	bvs := builtinValues()
 	for i, name := range p.Globals {
 		if v, ok := bvs[name]; ok {
-			vm.globals[i] = toVMVal(v)
+			vm.Globals[i] = toVMVal(v)
 		}
 	}
-	if idx, ok := p.globalIdx["args"]; ok {
-		if idx < len(vm.globals) {
-			vm.globals[idx] = vmObj(strList(ctx.Args))
+	if idx, ok := p.GlobalIdx["args"]; ok {
+		if idx < len(vm.Globals) {
+			vm.Globals[idx] = VmObj(strList(ctx.Args))
 		}
 	}
 	ctx.Call = func(fn Value, a []Value) (Value, error) {
@@ -315,7 +315,7 @@ func NewVM(p *Program, ctx *CallCtx) *VM {
 	return vm
 }
 
-func (vm *VM) pushVal(v vmVal) {
+func (vm *VM) PushVal(v vmVal) {
 	n := len(vm.stack)
 	if n < cap(vm.stack) {
 		vm.stack = vm.stack[:n+1]
@@ -340,9 +340,9 @@ func (vm *VM) pushInt(i int64) {
 		vm.stack = vm.stack[:n+1]
 		s := &vm.stack[n]
 		s.num = uint64(i)
-		if s.tag != vtInt {
+		if s.tag != vTInt {
 			s.obj = nil
-			s.tag = vtInt
+			s.tag = vTInt
 		}
 		return
 	}
@@ -355,9 +355,9 @@ func (vm *VM) pushFloat(f float64) {
 		vm.stack = vm.stack[:n+1]
 		s := &vm.stack[n]
 		s.num = math.Float64bits(f)
-		if s.tag != vtFloat {
+		if s.tag != vTFloat {
 			s.obj = nil
-			s.tag = vtFloat
+			s.tag = vTFloat
 		}
 		return
 	}
@@ -366,7 +366,7 @@ func (vm *VM) pushFloat(f float64) {
 
 func (vm *VM) growAndPushVal(v vmVal) {
 	if len(vm.stack) >= 1<<24 {
-		panic(rtErr(Span{}, "stack overflow (call depth exceeded)"))
+		panic(RtErr(Span{}, "stack overflow (call depth exceeded)"))
 	}
 	vm.stack = append(vm.stack, v)
 	if vm.openUpvalues != nil {
@@ -388,7 +388,7 @@ func (vm *VM) popVal() vmVal {
 
 func (vm *VM) peekVal(n int) vmVal { return vm.stack[len(vm.stack)-n-1] }
 
-func (vm *VM) push(v Value) { vm.pushVal(toVMVal(v)) }
+func (vm *VM) push(v Value) { vm.PushVal(toVMVal(v)) }
 
 func (vm *VM) pop() Value { return vm.popVal().toValue() }
 
@@ -467,18 +467,18 @@ func RunCompiledProgram(p *Program, stdin io.Reader, stdout, stderr io.Writer, p
 // embedded in the program (Program.Sandbox: CLI build flags and/or the
 // source's permissions manifest, already intersected at build time).
 func RunCompiledProgramSandbox(p *Program, stdin io.Reader, stdout, stderr io.Writer, progArgs []string, sb *SandboxConfig) (code int, err error) {
-	ctx := &CallCtx{Out: stdout, ErrOut: stderr, In: stdin, Args: progArgs, LineReader: &lineReader{r: stdin}}
-	ctx.Sandbox = intersectSandbox(sb, p.Sandbox)
+	ctx := &CallCtx{Out: stdout, ErrOut: stderr, In: stdin, Args: progArgs, LineReader: &LineReader{R: stdin}}
+	ctx.Sandbox = IntersectSandbox(sb, p.Sandbox)
 	ctx.initSandbox()
 	vm := NewVM(p, ctx)
 	defer func() {
 		if r := recover(); r != nil {
 			switch e := r.(type) {
-			case ctlExit:
+			case CtlExit:
 				code = e.Code
 				err = nil
-			case *exitError: // exit() inside a value called through CallValue (e.g. a module function)
-				code = e.code
+			case *ExitError: // exit() inside a value called through CallValue (e.g. a module function)
+				code = e.Code
 				err = nil
 			case sandboxLimitError:
 				code = 1
@@ -495,9 +495,9 @@ func RunCompiledProgramSandbox(p *Program, stdin io.Reader, stdout, stderr io.Wr
 			}
 		}
 	}()
-	vm.pushVal(vmObj(&VMClosure{Fn: p.Script}))
-	vm.callFrame(&VMClosure{Fn: p.Script}, 0, nil, false)
-	_, err2 := vm.runUntil(0)
+	vm.PushVal(VmObj(&VMClosure{Fn: p.Script}))
+	vm.CallFrame(&VMClosure{Fn: p.Script}, 0, nil, false)
+	_, err2 := vm.RunUntil(0)
 	if err2 != nil {
 		return 1, err2
 	}
@@ -534,9 +534,9 @@ func (vm *VM) CallValue(fn Value, args []Value, span Span) (result Value, err er
 			switch e := r.(type) {
 			case *VantaError:
 				err = e
-			case ctlExit:
-				err = &exitError{code: e.Code}
-			case *exitError:
+			case CtlExit:
+				err = &ExitError{Code: e.Code}
+			case *ExitError:
 				err = e
 			default:
 				// leave VM state consistent(?) — propagate
@@ -548,47 +548,47 @@ func (vm *VM) CallValue(fn Value, args []Value, span Span) (result Value, err er
 	switch f := fn.(type) {
 	case *VMClosure:
 		if len(args) != f.Fn.NumParams {
-			return nil, rtErr(span, "function %s expects %d argument(s), got %d", f.Fn.Name, f.Fn.NumParams, len(args))
+			return nil, RtErr(span, "function %s expects %d argument(s), got %d", f.Fn.Name, f.Fn.NumParams, len(args))
 		}
 		vm.push(f)
 		for _, a := range args {
 			vm.push(a)
 		}
-		vm.callFrame(f, len(args), nil, false)
-		return vm.runUntil(stop)
+		vm.CallFrame(f, len(args), nil, false)
+		return vm.RunUntil(stop)
 	case *VBuiltin:
-		return f.Fn(vm.ctx, derefBuiltinArgs(f.Name, args))
+		return f.Fn(vm.ctx, DerefBuiltinArgs(f.Name, args))
 	case *VBoundMethod:
 		if f.VMFn != nil {
 			cl := &VMClosure{Fn: f.VMFn}
 			if len(args)+1 != f.VMFn.NumParams {
-				return nil, rtErr(span, "method %s expects %d argument(s), got %d", f.VMFn.Name, f.VMFn.NumParams-1, len(args))
+				return nil, RtErr(span, "method %s expects %d argument(s), got %d", f.VMFn.Name, f.VMFn.NumParams-1, len(args))
 			}
 			vm.push(cl)
 			vm.push(f.Recv)
 			for _, a := range args {
 				vm.push(a)
 			}
-			vm.callFrame(cl, len(args)+1, nil, true)
-			return vm.runUntil(stop)
+			vm.CallFrame(cl, len(args)+1, nil, true)
+			return vm.RunUntil(stop)
 		}
 		return vm.callMethodValue(f.Recv, f.Name, args, span)
 	case *StructTypeVal:
 		return constructStructPositional(f, args, span)
 	case *VEnumCtor:
 		if len(args) != f.Arity {
-			return nil, rtErr(span, "variant %s.%s expects %d argument(s), got %d", f.EnumName, f.Variant, f.Arity, len(args))
+			return nil, RtErr(span, "variant %s.%s expects %d argument(s), got %d", f.EnumName, f.Variant, f.Arity, len(args))
 		}
 		cp := make([]Value, len(args))
 		copy(cp, args)
 		return &VEnumVal{EnumName: f.EnumName, Variant: f.Variant, Fields: cp}, nil
 	}
-	return nil, rtErr(span, "cannot call %s", typeNameOf(fn))
+	return nil, RtErr(span, "cannot call %s", typeNameOf(fn))
 }
 
 func constructStructPositional(stt *StructTypeVal, args []Value, span Span) (Value, error) {
 	if len(args) != len(stt.Fields) {
-		return nil, rtErr(span, "struct %s expects %d field(s), got %d", stt.Name, len(stt.Fields), len(args))
+		return nil, RtErr(span, "struct %s expects %d field(s), got %d", stt.Name, len(stt.Fields), len(args))
 	}
 	cp := make([]Value, len(args))
 	copy(cp, args)
@@ -598,7 +598,7 @@ func constructStructPositional(stt *StructTypeVal, args []Value, span Span) (Val
 // callFrame pushes a frame for closure cl. Stack layout on entry (top):
 // [..., callee, args...] where argc = number of args. For bound methods the
 // caller has already inserted receiver at callee+1 and passes argc including self.
-func (vm *VM) callFrame(cl *VMClosure, argc int, self Value, hasSelf bool) {
+func (vm *VM) CallFrame(cl *VMClosure, argc int, self Value, hasSelf bool) {
 	_ = self
 	if cl.Fn.ExternNoBody {
 		// every call path (direct, module member, function value) ends here
@@ -606,7 +606,7 @@ func (vm *VM) callFrame(cl *VMClosure, argc int, self Value, hasSelf bool) {
 		if len(vm.frames) > 0 {
 			span = vm.spanAt(vm.frame())
 		}
-		panic(rtErr(span, "%s", vm.ctx.externError(cl.Fn.Name)))
+		panic(RtErr(span, "%s", vm.ctx.externError(cl.Fn.Name)))
 	}
 	slots := len(vm.stack) - argc - 1
 	vm.frames = append(vm.frames, callFrame{Closure: cl, IP: 0, Slots: slots, HasSelf: hasSelf})
@@ -614,7 +614,7 @@ func (vm *VM) callFrame(cl *VMClosure, argc int, self Value, hasSelf bool) {
 
 // runUntil runs the dispatch loop until frame count drops to stopFrames,
 // resuming into try/catch handlers on VantaError panics.
-func (vm *VM) runUntil(stopFrames int) (Value, error) {
+func (vm *VM) RunUntil(stopFrames int) (Value, error) {
 	for {
 		result, thrown, completed := vm.dispatch(stopFrames)
 		if completed {
@@ -657,8 +657,8 @@ func (vm *VM) globalsSnapshot() []Value {
 		vm.mu.RLock()
 		defer vm.mu.RUnlock()
 	}
-	out := make([]Value, len(vm.globals))
-	for i, gv := range vm.globals {
+	out := make([]Value, len(vm.Globals))
+	for i, gv := range vm.Globals {
 		out[i] = gv.toValue()
 	}
 	return out
@@ -927,7 +927,7 @@ func (vm *VM) execParFor(cl *VMClosure, lo, hi int64, incl bool, span Span) {
 		return
 	}
 	if incl && hi == math.MaxInt64 {
-		panic(rtErr(span, "integer overflow"))
+		panic(RtErr(span, "integer overflow"))
 	}
 	end := hi
 	if incl {
@@ -1000,20 +1000,20 @@ func (vm *VM) execParFor(cl *VMClosure, lo, hi int64, incl bool, span Span) {
 					switch e := r.(type) {
 					case *VantaError:
 						setErr(e)
-					case ctlExit:
-						setErr(&exitError{code: e.Code})
-					case *exitError:
+					case CtlExit:
+						setErr(&ExitError{Code: e.Code})
+					case *ExitError:
 						setErr(e)
 					default:
 						setErr(child.internalError(r))
 					}
 				}
 			}()
-			child.pushVal(vmObj(wcl))
-			child.pushVal(vmInt(sLo))
-			child.pushVal(vmInt(sHi))
-			child.callFrame(wcl, 2, nil, false)
-			if _, err := child.runUntil(0); err != nil {
+			child.PushVal(VmObj(wcl))
+			child.PushVal(vmInt(sLo))
+			child.PushVal(vmInt(sHi))
+			child.CallFrame(wcl, 2, nil, false)
+			if _, err := child.RunUntil(0); err != nil {
 				setErr(err)
 			}
 		}(children[w], workerClosures[w], subLo, subHi)
@@ -1059,19 +1059,19 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		}
 		switch instr.Op {
 		case OpConstant:
-			vm.pushVal(consts[int(instr.Arg)])
+			vm.PushVal(consts[int(instr.Arg)])
 		case OpNil:
-			vm.pushVal(vmVal{})
+			vm.PushVal(vmVal{})
 		case OpTrue:
-			vm.pushVal(vmBool(true))
+			vm.PushVal(vmBool(true))
 		case OpFalse:
-			vm.pushVal(vmBool(false))
+			vm.PushVal(vmBool(false))
 		case OpPop:
 			vm.stack = vm.stack[:len(vm.stack)-1]
 		case OpDup:
-			vm.pushVal(vm.stack[len(vm.stack)-1])
+			vm.PushVal(vm.stack[len(vm.stack)-1])
 		case OpPick:
-			vm.pushVal(vm.stack[len(vm.stack)-1-int(instr.Arg)])
+			vm.PushVal(vm.stack[len(vm.stack)-1-int(instr.Arg)])
 		case OpSlide:
 			n := int(instr.Arg)
 			if n > 0 {
@@ -1081,7 +1081,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				vm.stack = vm.stack[:newLen]
 			}
 		case OpGetLocal:
-			vm.pushVal(vm.stack[slots+int(instr.Arg)])
+			vm.PushVal(vm.stack[slots+int(instr.Arg)])
 		case OpSetLocal:
 			storeScalar(&vm.stack[slots+int(instr.Arg)], vm.stack[len(vm.stack)-1])
 		case OpSetLocalPop:
@@ -1090,15 +1090,15 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpGetGlobal:
 			idx := int(instr.Arg)
 			if noConc || (!vm.program.HasSpawn && idx < len(vm.program.MutableGlobals) && !vm.program.MutableGlobals[idx]) {
-				vm.pushVal(vm.globals[idx])
+				vm.PushVal(vm.Globals[idx])
 			} else {
-				vm.pushVal(vm.getGlobalVal(idx))
+				vm.PushVal(vm.getGlobalVal(idx))
 			}
 		case OpSetGlobal:
 			idx := int(instr.Arg)
 			v := vm.stack[len(vm.stack)-1]
 			if noConc {
-				vm.globals[idx] = v
+				vm.Globals[idx] = v
 				vm.fastClosures[idx] = vmFastClosure(v)
 			} else {
 				vm.setGlobalVal(idx, v)
@@ -1107,7 +1107,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			idx := int(instr.Arg)
 			v := vm.popVal()
 			if noConc {
-				vm.globals[idx] = v
+				vm.Globals[idx] = v
 				vm.fastClosures[idx] = vmFastClosure(v)
 			} else {
 				vm.setGlobalVal(idx, v)
@@ -1130,7 +1130,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				}
 				uv.mu.Unlock()
 			}
-			vm.pushVal(uvVal)
+			vm.PushVal(uvVal)
 		case OpSetUpvalue:
 			uv := f.Closure.Upvalues[int(instr.Arg)]
 			v := vm.stack[len(vm.stack)-1]
@@ -1186,15 +1186,15 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			vm.stack = vm.stack[:n-1]
 			var eq bool
 			switch {
-			case a.tag == vtInt && b.tag == vtInt:
+			case a.tag == vTInt && b.tag == vTInt:
 				eq = int64(a.num) == int64(b.num)
-			case a.tag == vtBool && b.tag == vtBool:
+			case a.tag == vTBool && b.tag == vTBool:
 				eq = a.num == b.num
-			case a.tag == vtFloat && b.tag == vtFloat:
+			case a.tag == vTFloat && b.tag == vTFloat:
 				eq = math.Float64frombits(a.num) == math.Float64frombits(b.num)
-			case a.tag == vtInt && b.tag == vtFloat:
+			case a.tag == vTInt && b.tag == vTFloat:
 				eq = float64(int64(a.num)) == math.Float64frombits(b.num)
-			case a.tag == vtFloat && b.tag == vtInt:
+			case a.tag == vTFloat && b.tag == vTInt:
 				eq = math.Float64frombits(a.num) == float64(int64(b.num))
 			default:
 				eq = valuesEqual(a.toValue(), b.toValue())
@@ -1206,7 +1206,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			a := vm.stack[n-2]
 			vm.stack = vm.stack[:n-1]
 			var res bool
-			if a.tag == vtInt && b.tag == vtInt {
+			if a.tag == vTInt && b.tag == vTInt {
 				ai, bi := int64(a.num), int64(b.num)
 				switch instr.Op {
 				case OpLess:
@@ -1218,14 +1218,14 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				case OpGreaterEq:
 					res = ai >= bi
 				}
-			} else if (a.tag == vtFloat || a.tag == vtInt) && (b.tag == vtFloat || b.tag == vtInt) {
+			} else if (a.tag == vTFloat || a.tag == vTInt) && (b.tag == vTFloat || b.tag == vTInt) {
 				var af, bf float64
-				if a.tag == vtFloat {
+				if a.tag == vTFloat {
 					af = math.Float64frombits(a.num)
 				} else {
 					af = float64(int64(a.num))
 				}
-				if b.tag == vtFloat {
+				if b.tag == vTFloat {
 					bf = math.Float64frombits(b.num)
 				} else {
 					bf = float64(int64(b.num))
@@ -1245,7 +1245,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				cmp, ok := compareVals(av, bv)
 				if !ok {
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "cannot compare %s with %s", typeNameOf(av), typeNameOf(bv)))
+					panic(RtErr(vm.spanAtIP(f, ip), "cannot compare %s with %s", typeNameOf(av), typeNameOf(bv)))
 				}
 				switch instr.Op {
 				case OpGreater:
@@ -1264,48 +1264,48 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			b := vm.stack[n-1]
 			a := vm.stack[n-2]
 			vm.stack = vm.stack[:n-1]
-			if a.tag == vtInt && b.tag == vtInt {
+			if a.tag == vTInt && b.tag == vTInt {
 				ai, bi := int64(a.num), int64(b.num)
 				switch instr.Op {
 				case OpAdd:
 					r, ok := checkedAdd64(ai, bi)
 					if !ok {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+						panic(RtErr(vm.spanAtIP(f, ip), "integer overflow"))
 					}
 					vm.stack[n-2].num = uint64(r)
 				case OpSubtract:
 					r, ok := checkedSub64(ai, bi)
 					if !ok {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+						panic(RtErr(vm.spanAtIP(f, ip), "integer overflow"))
 					}
 					vm.stack[n-2].num = uint64(r)
 				case OpMultiply:
 					r, ok := checkedMul64(ai, bi)
 					if !ok {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+						panic(RtErr(vm.spanAtIP(f, ip), "integer overflow"))
 					}
 					vm.stack[n-2].num = uint64(r)
 				case OpDivide:
 					if bi == 0 {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "division by zero"))
+						panic(RtErr(vm.spanAtIP(f, ip), "division by zero"))
 					}
 					if ai == math.MinInt64 && bi == -1 {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+						panic(RtErr(vm.spanAtIP(f, ip), "integer overflow"))
 					}
 					vm.stack[n-2].num = uint64(ai / bi)
 				case OpModulo:
 					if bi == 0 {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "modulo by zero"))
+						panic(RtErr(vm.spanAtIP(f, ip), "modulo by zero"))
 					}
 					if ai == math.MinInt64 && bi == -1 {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+						panic(RtErr(vm.spanAtIP(f, ip), "integer overflow"))
 					}
 					vm.stack[n-2].num = uint64(ai % bi)
 				case OpPower:
@@ -1315,21 +1315,21 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 						r, ok := checkedPow64(ai, bi)
 						if !ok {
 							f.IP = ip
-							panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+							panic(RtErr(vm.spanAtIP(f, ip), "integer overflow"))
 						}
 						vm.stack[n-2].num = uint64(r)
 					}
 				}
 				break
 			}
-			if (a.tag == vtFloat || a.tag == vtInt) && (b.tag == vtFloat || b.tag == vtInt) {
+			if (a.tag == vTFloat || a.tag == vTInt) && (b.tag == vTFloat || b.tag == vTInt) {
 				var af, bf float64
-				if a.tag == vtFloat {
+				if a.tag == vTFloat {
 					af = math.Float64frombits(a.num)
 				} else {
 					af = float64(int64(a.num))
 				}
-				if b.tag == vtFloat {
+				if b.tag == vTFloat {
 					bf = math.Float64frombits(b.num)
 				} else {
 					bf = float64(int64(b.num))
@@ -1357,14 +1357,14 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpLocalAddConst:
 			cur := vm.stack[slots+int(instr.Arg)]
 			delta := int64(instr.Arg2)
-			if cur.tag == vtInt {
+			if cur.tag == vTInt {
 				r, ok := checkedAdd64(int64(cur.num), delta)
 				if !ok {
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+					panic(RtErr(vm.spanAtIP(f, ip), "integer overflow"))
 				}
 				vm.pushInt(r)
-			} else if cur.tag == vtFloat {
+			} else if cur.tag == vTFloat {
 				vm.pushFloat(math.Float64frombits(cur.num) + float64(delta))
 			} else {
 				f.IP = ip
@@ -1379,11 +1379,11 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			delta := int64(instr.Arg2)
 			cur := vm.stack[slots+slot]
 			var nextVal vmVal
-			if cur.tag == vtInt {
+			if cur.tag == vTInt {
 				r, ok := checkedAdd64(int64(cur.num), delta)
 				if !ok {
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+					panic(RtErr(vm.spanAtIP(f, ip), "integer overflow"))
 				}
 				nextVal = vmInt(r)
 			} else {
@@ -1392,21 +1392,21 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			}
 			vm.stack[slots+slot] = nextVal
 			if instr.Arg3 == 0 {
-				vm.pushVal(nextVal)
+				vm.PushVal(nextVal)
 			}
 		case OpAddLocal:
 			rhs := vm.popVal()
 			slot := int(instr.Arg)
 			cur := vm.stack[slots+slot]
 			var nextVal vmVal
-			if cur.tag == vtInt && rhs.tag == vtInt {
+			if cur.tag == vTInt && rhs.tag == vTInt {
 				r, ok := checkedAdd64(int64(cur.num), int64(rhs.num))
 				if !ok {
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+					panic(RtErr(vm.spanAtIP(f, ip), "integer overflow"))
 				}
 				nextVal = vmInt(r)
-			} else if cur.tag == vtFloat && rhs.tag == vtFloat {
+			} else if cur.tag == vTFloat && rhs.tag == vTFloat {
 				nextVal = vmFloat(math.Float64frombits(cur.num) + math.Float64frombits(rhs.num))
 			} else {
 				f.IP = ip
@@ -1414,14 +1414,14 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			}
 			vm.stack[slots+slot] = nextVal
 			if instr.Arg2 == 0 {
-				vm.pushVal(nextVal)
+				vm.PushVal(nextVal)
 			}
 		case OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr:
 			n := len(vm.stack)
 			b := vm.stack[n-1]
 			a := vm.stack[n-2]
 			vm.stack = vm.stack[:n-1]
-			if a.tag == vtInt && b.tag == vtInt {
+			if a.tag == vTInt && b.tag == vTInt {
 				ai, bi := int64(a.num), int64(b.num)
 				switch instr.Op {
 				case OpBitAnd:
@@ -1433,21 +1433,21 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				case OpShl:
 					if bi < 0 {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "negative shift count"))
+						panic(RtErr(vm.spanAtIP(f, ip), "negative shift count"))
 					}
 					if bi >= 64 {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "shift count out of range"))
+						panic(RtErr(vm.spanAtIP(f, ip), "shift count out of range"))
 					}
 					vm.stack[n-2].num = uint64(ai << uint(bi))
 				case OpShr:
 					if bi < 0 {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "negative shift count"))
+						panic(RtErr(vm.spanAtIP(f, ip), "negative shift count"))
 					}
 					if bi >= 64 {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "shift count out of range"))
+						panic(RtErr(vm.spanAtIP(f, ip), "shift count out of range"))
 					}
 					vm.stack[n-2].num = uint64(ai >> uint(bi))
 				}
@@ -1459,7 +1459,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpBitNot:
 			n := len(vm.stack) - 1
 			v := vm.stack[n]
-			if v.tag == vtInt {
+			if v.tag == vTInt {
 				vm.stack[n].num = uint64(^int64(v.num))
 			} else {
 				f.IP = ip
@@ -1469,7 +1469,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			slot := int(instr.Arg >> 1)
 			isMut := (instr.Arg & 1) == 1
 			absSlot := slots + slot
-			vm.pushVal(vmObj(&VRef{
+			vm.PushVal(VmObj(&VRef{
 				Mut: isMut,
 				Get: func() Value { return vm.stack[absSlot].toValue() },
 				Set: func(nv Value) { vm.stack[absSlot] = toVMVal(nv) },
@@ -1478,7 +1478,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			idx := int(instr.Arg >> 1)
 			isMut := (instr.Arg & 1) == 1
 			uv := f.Closure.Upvalues[idx]
-			vm.pushVal(vmObj(&VRef{
+			vm.PushVal(VmObj(&VRef{
 				Mut: isMut,
 				Get: func() Value {
 					uv.mu.Lock()
@@ -1502,9 +1502,9 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpMakeGlobalRef:
 			gidx := int(instr.Arg >> 1)
 			isMut := (instr.Arg & 1) == 1
-			vm.pushVal(vmObj(&VRef{
+			vm.PushVal(VmObj(&VRef{
 				Mut: isMut,
-				Get: func() Value { return vm.getGlobal(gidx) },
+				Get: func() Value { return vm.GetGlobal(gidx) },
 				Set: func(nv Value) { vm.setGlobal(gidx, nv) },
 			}))
 		case OpMakeIndexRef:
@@ -1512,12 +1512,12 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			idx := vm.pop()
 			obj := vm.pop()
 			f.IP = ip
-			if r := elemRef(obj, idx, isMut, vm.spanAtIP(f, ip)); r != nil {
-				vm.pushVal(vmObj(r))
+			if r := ElemRef(obj, idx, isMut, vm.spanAtIP(f, ip)); r != nil {
+				vm.PushVal(VmObj(r))
 				break
 			}
 			cell := indexValue(obj, idx, vm.spanAtIP(f, ip))
-			vm.pushVal(vmObj(&VRef{
+			vm.PushVal(VmObj(&VRef{
 				Mut: isMut,
 				Get: func() Value { return cell },
 				Set: func(nv Value) { cell = nv },
@@ -1525,30 +1525,30 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpMatchFail:
 			scrut := vm.pop()
 			f.IP = ip
-			panic(rtErr(vm.spanAtIP(f, ip), "match is non-exhaustive: no pattern matched %s", vantaStr(scrut)))
+			panic(RtErr(vm.spanAtIP(f, ip), "match is non-exhaustive: no pattern matched %s", VantaStr(scrut)))
 		case OpMakeFieldRef:
 			isMut := (instr.Arg & 1) == 1
 			fname := consts[int(instr.Arg>>1)].obj.(string)
 			obj := vm.pop()
 			f.IP = ip
 			span := vm.spanAtIP(f, ip)
-			vm.pushVal(vmObj(&VRef{
+			vm.PushVal(VmObj(&VRef{
 				Mut: isMut,
 				Get: func() Value {
-					o := unwrapRef(obj)
+					o := UnwrapRef(obj)
 					if st, ok := o.(*VStruct); ok {
 						if idx, ok := st.Type.FieldIdx[fname]; ok {
 							return st.Fields[idx]
 						}
 					}
-					panic(rtErr(span, "%s has no field '%s'", typeNameOf(o), fname))
+					panic(RtErr(span, "%s has no field '%s'", typeNameOf(o), fname))
 				},
 				Set: func(nv Value) { setFieldValue(obj, fname, nv, span) },
 			}))
 		case OpMakeCellRef:
 			isMut := (instr.Arg & 1) == 1
 			cell := vm.pop()
-			vm.pushVal(vmObj(&VRef{
+			vm.PushVal(VmObj(&VRef{
 				Mut: isMut,
 				Get: func() Value { return cell },
 				Set: func(nv Value) { cell = nv },
@@ -1562,7 +1562,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				}
 			}
 			f.IP = ip
-			panic(rtErr(vm.spanAtIP(f, ip), "cannot dereference %s", typeNameOf(v.toValue())))
+			panic(RtErr(vm.spanAtIP(f, ip), "cannot dereference %s", typeNameOf(v.toValue())))
 		case OpStoreRef:
 			val := vm.popVal()
 			rv := vm.popVal()
@@ -1572,14 +1572,14 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			}
 			if ref == nil {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "cannot dereference %s", typeNameOf(rv.toValue())))
+				panic(RtErr(vm.spanAtIP(f, ip), "cannot dereference %s", typeNameOf(rv.toValue())))
 			}
 			if !ref.Mut {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "cannot assign through immutable reference"))
+				panic(RtErr(vm.spanAtIP(f, ip), "cannot assign through immutable reference"))
 			}
 			ref.Set(val.toValue())
-			vm.pushVal(val)
+			vm.PushVal(val)
 		case OpNot:
 			n := len(vm.stack) - 1
 			vm.stack[n] = vmBool(!vmTruthy(vm.stack[n]))
@@ -1587,25 +1587,25 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			n := len(vm.stack) - 1
 			v := vm.stack[n]
 			switch v.tag {
-			case vtInt:
+			case vTInt:
 				iv := int64(v.num)
 				if iv == math.MinInt64 {
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+					panic(RtErr(vm.spanAtIP(f, ip), "integer overflow"))
 				}
 				vm.stack[n].num = uint64(-iv)
-			case vtFloat:
+			case vTFloat:
 				vm.stack[n] = vmFloat(-math.Float64frombits(v.num))
 			default:
 				ov := v.toValue()
 				switch nv := ov.(type) {
 				case *VBigInt:
-					vm.stack[n] = vmObj(&VBigInt{I: new(big.Int).Neg(nv.I)})
+					vm.stack[n] = VmObj(&VBigInt{I: new(big.Int).Neg(nv.I)})
 				case *VDecimal:
-					vm.stack[n] = vmObj(&VDecimal{R: new(big.Rat).Neg(nv.R)})
+					vm.stack[n] = VmObj(&VDecimal{R: new(big.Rat).Neg(nv.R)})
 				default:
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "cannot negate %s", typeNameOf(ov)))
+					panic(RtErr(vm.spanAtIP(f, ip), "cannot negate %s", typeNameOf(ov)))
 				}
 			}
 		case OpToBool:
@@ -1626,11 +1626,11 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpJumpIfLocalGeConst:
 			lv := vm.stack[slots+int(instr.Arg)]
 			rhs := int64(instr.Arg2)
-			if lv.tag == vtInt {
+			if lv.tag == vTInt {
 				if int64(lv.num) >= rhs {
 					ip += int(instr.Arg3)
 				}
-			} else if lv.tag == vtFloat {
+			} else if lv.tag == vTFloat {
 				if !(math.Float64frombits(lv.num) < float64(rhs)) {
 					ip += int(instr.Arg3)
 				}
@@ -1639,7 +1639,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				cmp, ok := compareVals(av, rhs)
 				if !ok {
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "cannot compare %s with int", typeNameOf(av)))
+					panic(RtErr(vm.spanAtIP(f, ip), "cannot compare %s with int", typeNameOf(av)))
 				}
 				if cmp >= 0 {
 					ip += int(instr.Arg3)
@@ -1648,11 +1648,11 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpJumpIfLocalGtConst:
 			lv := vm.stack[slots+int(instr.Arg)]
 			rhs := int64(instr.Arg2)
-			if lv.tag == vtInt {
+			if lv.tag == vTInt {
 				if int64(lv.num) > rhs {
 					ip += int(instr.Arg3)
 				}
-			} else if lv.tag == vtFloat {
+			} else if lv.tag == vTFloat {
 				if math.Float64frombits(lv.num) > float64(rhs) {
 					ip += int(instr.Arg3)
 				}
@@ -1661,7 +1661,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				cmp, ok := compareVals(av, rhs)
 				if !ok {
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "cannot compare %s with int", typeNameOf(av)))
+					panic(RtErr(vm.spanAtIP(f, ip), "cannot compare %s with int", typeNameOf(av)))
 				}
 				if cmp > 0 {
 					ip += int(instr.Arg3)
@@ -1670,18 +1670,18 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpJumpIfLocalGeLocal:
 			lv := vm.stack[slots+int(instr.Arg)]
 			rv := vm.stack[slots+int(instr.Arg2)]
-			if lv.tag == vtInt && rv.tag == vtInt {
+			if lv.tag == vTInt && rv.tag == vTInt {
 				if int64(lv.num) >= int64(rv.num) {
 					ip += int(instr.Arg3)
 				}
-			} else if (lv.tag == vtFloat || lv.tag == vtInt) && (rv.tag == vtFloat || rv.tag == vtInt) {
+			} else if (lv.tag == vTFloat || lv.tag == vTInt) && (rv.tag == vTFloat || rv.tag == vTInt) {
 				var af, bf float64
-				if lv.tag == vtFloat {
+				if lv.tag == vTFloat {
 					af = math.Float64frombits(lv.num)
 				} else {
 					af = float64(int64(lv.num))
 				}
-				if rv.tag == vtFloat {
+				if rv.tag == vTFloat {
 					bf = math.Float64frombits(rv.num)
 				} else {
 					bf = float64(int64(rv.num))
@@ -1694,7 +1694,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				cmp, ok := compareVals(av, bv)
 				if !ok {
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "cannot compare %s with %s", typeNameOf(av), typeNameOf(bv)))
+					panic(RtErr(vm.spanAtIP(f, ip), "cannot compare %s with %s", typeNameOf(av), typeNameOf(bv)))
 				}
 				if cmp >= 0 {
 					ip += int(instr.Arg3)
@@ -1703,18 +1703,18 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpJumpIfLocalGtLocal:
 			lv := vm.stack[slots+int(instr.Arg)]
 			rv := vm.stack[slots+int(instr.Arg2)]
-			if lv.tag == vtInt && rv.tag == vtInt {
+			if lv.tag == vTInt && rv.tag == vTInt {
 				if int64(lv.num) > int64(rv.num) {
 					ip += int(instr.Arg3)
 				}
-			} else if (lv.tag == vtFloat || lv.tag == vtInt) && (rv.tag == vtFloat || rv.tag == vtInt) {
+			} else if (lv.tag == vTFloat || lv.tag == vTInt) && (rv.tag == vTFloat || rv.tag == vTInt) {
 				var af, bf float64
-				if lv.tag == vtFloat {
+				if lv.tag == vTFloat {
 					af = math.Float64frombits(lv.num)
 				} else {
 					af = float64(int64(lv.num))
 				}
-				if rv.tag == vtFloat {
+				if rv.tag == vTFloat {
 					bf = math.Float64frombits(rv.num)
 				} else {
 					bf = float64(int64(rv.num))
@@ -1727,7 +1727,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				cmp, ok := compareVals(av, bv)
 				if !ok {
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "cannot compare %s with %s", typeNameOf(av), typeNameOf(bv)))
+					panic(RtErr(vm.spanAtIP(f, ip), "cannot compare %s with %s", typeNameOf(av), typeNameOf(bv)))
 				}
 				if cmp > 0 {
 					ip += int(instr.Arg3)
@@ -1738,9 +1738,9 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpForRangeInit:
 			loV := vm.stack[slots+int(instr.Arg)]
 			hiV := vm.stack[slots+int(instr.Arg2)]
-			if loV.tag != vtInt || hiV.tag != vtInt {
+			if loV.tag != vTInt || hiV.tag != vTInt {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "range bounds must be int"))
+				panic(RtErr(vm.spanAtIP(f, ip), "range bounds must be int"))
 			}
 			if int64(loV.num) >= int64(hiV.num) {
 				ip += int(instr.Arg3)
@@ -1748,9 +1748,9 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpForRangeInitIncl:
 			loV := vm.stack[slots+int(instr.Arg)]
 			hiV := vm.stack[slots+int(instr.Arg2)]
-			if loV.tag != vtInt || hiV.tag != vtInt {
+			if loV.tag != vTInt || hiV.tag != vTInt {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "range bounds must be int"))
+				panic(RtErr(vm.spanAtIP(f, ip), "range bounds must be int"))
 			}
 			if int64(loV.num) > int64(hiV.num) {
 				ip += int(instr.Arg3)
@@ -1758,7 +1758,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpForRangeStep:
 			curV := vm.stack[slots+int(instr.Arg)]
 			hiV := vm.stack[slots+int(instr.Arg2)]
-			if curV.tag == vtInt && hiV.tag == vtInt {
+			if curV.tag == vTInt && hiV.tag == vTInt {
 				cur := int64(curV.num)
 				hi := int64(hiV.num)
 				if cur < hi && cur+1 < hi {
@@ -1769,7 +1769,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpForRangeStepIncl:
 			curV := vm.stack[slots+int(instr.Arg)]
 			hiV := vm.stack[slots+int(instr.Arg2)]
-			if curV.tag == vtInt && hiV.tag == vtInt {
+			if curV.tag == vTInt && hiV.tag == vTInt {
 				cur := int64(curV.num)
 				hi := int64(hiV.num)
 				if cur < hi {
@@ -1787,11 +1787,11 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			}
 			if cl == nil {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "internal error: par for worker is not closure"))
+				panic(RtErr(vm.spanAtIP(f, ip), "internal error: par for worker is not closure"))
 			}
-			if loVal.tag != vtInt || hiVal.tag != vtInt {
+			if loVal.tag != vTInt || hiVal.tag != vTInt {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "range bounds must be int"))
+				panic(RtErr(vm.spanAtIP(f, ip), "range bounds must be int"))
 			}
 			f.IP = ip
 			vm.execParFor(cl, int64(loVal.num), int64(hiVal.num), instr.Arg != 0, vm.spanAtIP(f, ip))
@@ -1807,7 +1807,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				if cl := vm.fastClosures[gidx]; cl != nil && cl.Fn.NumParams == argc {
 					if len(vm.frames) >= 1<<20 {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "stack overflow (call depth exceeded)"))
+						panic(RtErr(vm.spanAtIP(f, ip), "stack overflow (call depth exceeded)"))
 					}
 					n := len(vm.stack)
 					base := n - argc
@@ -1850,7 +1850,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					break
 				}
 				if argc == 1 {
-					gv := vm.globals[gidx]
+					gv := vm.Globals[gidx]
 					if gv.tag == vtObj {
 						if b, ok := gv.obj.(*VBuiltin); ok {
 							if vm.fastBuiltin1(b, &vm.stack[len(vm.stack)-1], vm.stack[len(vm.stack)-1], f, ip, noConc) {
@@ -1878,7 +1878,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					if !c.Fn.IsGenerator && !c.Fn.Memo && !c.Fn.ExternNoBody && argc == c.Fn.NumParams {
 						if len(vm.frames) >= 1<<20 {
 							f.IP = ip
-							panic(rtErr(vm.spanAtIP(f, ip), "stack overflow (call depth exceeded)"))
+							panic(RtErr(vm.spanAtIP(f, ip), "stack overflow (call depth exceeded)"))
 						}
 						f.IP = ip
 						fn := len(vm.frames)
@@ -1954,24 +1954,24 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					}
 					if argc == 1 && name == "push" && arr.Fixed == 0 {
 						argV := vm.stack[recvIdx+1]
-						if arr.Kind == "i64" && argV.tag == vtInt {
+						if arr.Kind == "i64" && argV.tag == vTInt {
 							arr.I = append(arr.I, int64(argV.num))
 							vm.stack = vm.stack[:recvIdx+1]
 							break
 						}
 						if arr.Kind == "f64" {
-							if argV.tag == vtFloat {
+							if argV.tag == vTFloat {
 								arr.F = append(arr.F, math.Float64frombits(argV.num))
 								vm.stack = vm.stack[:recvIdx+1]
 								break
 							}
-							if argV.tag == vtInt {
+							if argV.tag == vTInt {
 								arr.F = append(arr.F, float64(int64(argV.num)))
 								vm.stack = vm.stack[:recvIdx+1]
 								break
 							}
 						}
-						if arr.Kind == "u8" && argV.tag == vtInt {
+						if arr.Kind == "u8" && argV.tag == vTInt {
 							arr.I = append(arr.I, wrapIntBits(int64(argV.num), 8, true))
 							vm.stack = vm.stack[:recvIdx+1]
 							break
@@ -1990,10 +1990,10 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			name := consts[int(instr.Arg>>16)].obj.(string)
 			argc := int(instr.Arg & 0xffff)
 			recvIdx := len(vm.stack) - argc - 1
-			recv := unwrapRef(vm.stack[recvIdx].toValue())
+			recv := UnwrapRef(vm.stack[recvIdx].toValue())
 			args := vm.popArgs(recvIdx, argc)
 			f.IP = ip
-			res, oerr := callOptionMethod(recv, name, args, vm.ctx)
+			res, oerr := CallOptionMethod(recv, name, args, vm.ctx)
 			if oerr != nil {
 				if ve, ok := oerr.(*VantaError); ok && ve.Span.Line == 0 {
 					ve.Span = vm.spanAtIP(f, ip)
@@ -2025,7 +2025,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 		case OpClosure:
 			proto := consts[int(instr.Arg)].obj.(*VMFunction)
 			cl := &VMClosure{Fn: proto, Upvalues: make([]*VMUpvalue, proto.UpvalCnt), definingFn: f.Closure.Fn}
-			vm.pushVal(vmObj(cl))
+			vm.PushVal(VmObj(cl))
 			for i := 0; i < proto.UpvalCnt; i++ {
 				desc := code[ip]
 				ip++
@@ -2043,7 +2043,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			}
 			if cl == nil {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "internal error: spawn of non-function"))
+				panic(RtErr(vm.spanAtIP(f, ip), "internal error: spawn of non-function"))
 			}
 			fiber := &VFiber{done: make(chan struct{})}
 			child := vm.newChildVM()
@@ -2051,9 +2051,9 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				defer close(fiber.done)
 				defer func() {
 					switch r := recover().(type) {
-					case ctlExit:
-						fiber.err = &exitError{code: r.Code}
-					case *exitError:
+					case CtlExit:
+						fiber.err = &ExitError{Code: r.Code}
+					case *ExitError:
 						fiber.err = r
 					case nil:
 					default:
@@ -2062,20 +2062,20 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 						}
 					}
 				}()
-				child.pushVal(vmObj(cl))
-				child.callFrame(cl, 0, nil, false)
-				res, err := child.runUntil(0)
+				child.PushVal(VmObj(cl))
+				child.CallFrame(cl, 0, nil, false)
+				res, err := child.RunUntil(0)
 				if err != nil {
 					fiber.err = err
 				} else {
 					fiber.result = res
 				}
 			}()
-			vm.pushVal(vmObj(fiber))
+			vm.PushVal(VmObj(fiber))
 		case OpMakeIter:
 			coll := vm.pop()
 			f.IP = ip
-			vm.pushVal(vmObj(makeVMIterator(coll, vm.spanAtIP(f, ip))))
+			vm.PushVal(VmObj(makeVMIterator(coll, vm.spanAtIP(f, ip))))
 		case OpIterNext:
 			it := vm.popVal().obj.(*vmIterator)
 			f.IP = ip
@@ -2084,7 +2084,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			v := vm.pop()
 			if vm.gen == nil {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "'yield' outside a generator function"))
+				panic(RtErr(vm.spanAtIP(f, ip), "'yield' outside a generator function"))
 			}
 			f.IP = ip
 			vm.gen.yield(v)
@@ -2104,7 +2104,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			if err != nil {
 				panic(err)
 			}
-			vm.pushVal(vmObj(arr))
+			vm.PushVal(VmObj(arr))
 		case OpDropPop:
 			v := vm.popVal()
 			if v.tag == vtObj {
@@ -2157,7 +2157,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				ip = f.IP
 				break
 			}
-			vm.pushVal(res)
+			vm.PushVal(res)
 			f.IP = ip
 			r2, comp2 := vm.doReturnSequence(stopFrames, vm.spanAtIP(f, ip))
 			if comp2 {
@@ -2222,7 +2222,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				}
 				vm.stack = vm.stack[:base]
 			}
-			vm.pushVal(vmObj(l))
+			vm.PushVal(VmObj(l))
 		case OpBuildTuple:
 			n := int(instr.Arg)
 			t := &VTuple{}
@@ -2234,7 +2234,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				}
 				vm.stack = vm.stack[:base]
 			}
-			vm.pushVal(vmObj(t))
+			vm.PushVal(VmObj(t))
 		case OpTupleElem:
 			obj := vm.popVal().toValue()
 			idx := int(instr.Arg)
@@ -2242,19 +2242,19 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			case *VTuple:
 				if idx < 0 || idx >= len(tv.Elems) {
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "tuple index %d out of range", idx))
+					panic(RtErr(vm.spanAtIP(f, ip), "tuple index %d out of range", idx))
 				}
 				vm.push(tv.Elems[idx])
 			case *VList:
 				v, _, ok := tv.GetNonNeg(idx)
 				if !ok {
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "destructuring index %d out of range", idx))
+					panic(RtErr(vm.spanAtIP(f, ip), "destructuring index %d out of range", idx))
 				}
 				vm.push(v)
 			default:
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "cannot destructure %s", typeNameOf(obj)))
+				panic(RtErr(vm.spanAtIP(f, ip), "cannot destructure %s", typeNameOf(obj)))
 			}
 		case OpJumpIfNotTuple:
 			top := vm.stack[len(vm.stack)-1]
@@ -2264,7 +2264,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				ip += int(instr.Arg)
 			}
 		case OpTryProp:
-			v := optNorm(vm.popVal().toValue())
+			v := OptNorm(vm.popVal().toValue())
 			if instr.Arg == 1 && v != nil {
 				// `?` on an option: a present option is the value it holds
 				vm.push(v)
@@ -2275,7 +2275,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				if tv.Ok {
 					vm.push(tv.Val)
 				} else {
-					vm.pushVal(vmObj(tv))
+					vm.PushVal(VmObj(tv))
 					f.IP = ip
 					r2, comp2 := vm.doReturnSequence(stopFrames, vm.spanAtIP(f, ip))
 					if comp2 {
@@ -2291,7 +2291,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				if tv.Some {
 					vm.push(tv.Val)
 				} else {
-					vm.pushVal(vmVal{})
+					vm.PushVal(vmVal{})
 					f.IP = ip
 					r2, comp2 := vm.doReturnSequence(stopFrames, vm.spanAtIP(f, ip))
 					if comp2 {
@@ -2304,7 +2304,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					ip = f.IP
 				}
 			case nil:
-				vm.pushVal(vmVal{})
+				vm.PushVal(vmVal{})
 				f.IP = ip
 				r2, comp2 := vm.doReturnSequence(stopFrames, vm.spanAtIP(f, ip))
 				if comp2 {
@@ -2330,22 +2330,22 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					hk, ok := hashKey(kv)
 					if !ok {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "unhashable dict key type %s", typeNameOf(kv)))
+						panic(RtErr(vm.spanAtIP(f, ip), "unhashable dict key type %s", typeNameOf(kv)))
 					}
 					d.M[hk] = vv
 				}
 				vm.stack = vm.stack[:base]
 			}
-			vm.pushVal(vmObj(d))
+			vm.PushVal(VmObj(d))
 		case OpIndex:
 			n := len(vm.stack)
 			idxV := vm.stack[n-1]
 			objV := vm.stack[n-2]
-			if objV.tag == vtObj && idxV.tag == vtInt {
+			if objV.tag == vtObj && idxV.tag == vTInt {
 				if arr, ok := objV.obj.(*VArray); ok {
 					if arr.arena != nil && arr.arena.Freed {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+						panic(RtErr(vm.spanAtIP(f, ip), "use after arena free"))
 					}
 					i := int64(idxV.num)
 					al := int64(arr.Len())
@@ -2354,7 +2354,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					}
 					if i < 0 || i >= al {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "array index out of range (len %d)", al))
+						panic(RtErr(vm.spanAtIP(f, ip), "array index out of range (len %d)", al))
 					}
 					vm.stack = vm.stack[:n-1]
 					if arr.Kind == "f64" {
@@ -2372,7 +2372,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					}
 					if i < 0 || i >= nl {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "list index out of range (len %d)", nl))
+						panic(RtErr(vm.spanAtIP(f, ip), "list index out of range (len %d)", nl))
 					}
 					vm.stack = vm.stack[:n-1]
 					vm.stack[n-2] = toVMVal(lst.Elems[i])
@@ -2387,11 +2387,11 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			valV := vm.stack[n-1]
 			idxV := vm.stack[n-2]
 			objV := vm.stack[n-3]
-			if objV.tag == vtObj && idxV.tag == vtInt {
+			if objV.tag == vtObj && idxV.tag == vTInt {
 				if arr, ok := objV.obj.(*VArray); ok {
 					if arr.arena != nil && arr.arena.Freed {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+						panic(RtErr(vm.spanAtIP(f, ip), "use after arena free"))
 					}
 					i := int64(idxV.num)
 					al := int64(arr.Len())
@@ -2400,22 +2400,22 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					}
 					if i < 0 || i >= al {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "array index out of range (len %d)", al))
+						panic(RtErr(vm.spanAtIP(f, ip), "array index out of range (len %d)", al))
 					}
 					if arr.Kind == "f64" {
-						if valV.tag == vtFloat {
+						if valV.tag == vTFloat {
 							arr.F[i] = math.Float64frombits(valV.num)
 							vm.stack = vm.stack[:n-2]
 							vm.stack[n-3] = valV
 							break
 						}
-						if valV.tag == vtInt {
+						if valV.tag == vTInt {
 							arr.F[i] = float64(int64(valV.num))
 							vm.stack = vm.stack[:n-2]
 							vm.stack[n-3] = valV
 							break
 						}
-					} else if valV.tag == vtInt {
+					} else if valV.tag == vTInt {
 						iv := int64(valV.num)
 						if arr.Kind == "u8" {
 							iv = wrapIntBits(iv, 8, true)
@@ -2433,7 +2433,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					}
 					if i < 0 || i >= nl {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "list index out of range (len %d)", nl))
+						panic(RtErr(vm.spanAtIP(f, ip), "list index out of range (len %d)", nl))
 					}
 					lst.Elems[i] = valV.toValue()
 					vm.stack = vm.stack[:n-2]
@@ -2444,7 +2444,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			vm.stack = vm.stack[:n-3]
 			f.IP = ip
 			setIndexValue(objV.toValue(), idxV.toValue(), valV.toValue(), vm.spanAtIP(f, ip))
-			vm.pushVal(valV)
+			vm.PushVal(valV)
 		case OpGetField:
 			name := consts[int(instr.Arg)].obj.(string)
 			obj := vm.pop()
@@ -2467,16 +2467,16 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				ov := objV.toValue()
 				f.IP = ip
 				checkArenaOf(ov, vm.spanAtIP(f, ip))
-				panic(rtErr(vm.spanAtIP(f, ip), "field access on non-struct %s", typeNameOf(ov)))
+				panic(RtErr(vm.spanAtIP(f, ip), "field access on non-struct %s", typeNameOf(ov)))
 			}
 			if sv.arena != nil && sv.arena.Freed {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+				panic(RtErr(vm.spanAtIP(f, ip), "use after arena free"))
 			}
 			idx := int(instr.Arg)
 			if idx < 0 || idx >= len(sv.Fields) {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "struct field index out of range"))
+				panic(RtErr(vm.spanAtIP(f, ip), "struct field index out of range"))
 			}
 			vm.push(sv.Fields[idx])
 		case OpSlice:
@@ -2495,7 +2495,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				case *VList:
 					if t.arena != nil && t.arena.Freed {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+						panic(RtErr(vm.spanAtIP(f, ip), "use after arena free"))
 					}
 					if noConc {
 						vm.stack[n] = vmInt(int64(len(t.Elems)))
@@ -2507,28 +2507,28 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				case *VDict:
 					if t.arena != nil && t.arena.Freed {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+						panic(RtErr(vm.spanAtIP(f, ip), "use after arena free"))
 					}
 					vm.stack[n] = vmInt(int64(t.Len()))
 				case *VArray:
 					if t.arena != nil && t.arena.Freed {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+						panic(RtErr(vm.spanAtIP(f, ip), "use after arena free"))
 					}
 					vm.stack[n] = vmInt(int64(t.Len()))
 				case *VRawBuf:
 					if t.arena != nil && t.arena.Freed {
 						f.IP = ip
-						panic(rtErr(vm.spanAtIP(f, ip), "use after arena free"))
+						panic(RtErr(vm.spanAtIP(f, ip), "use after arena free"))
 					}
 					vm.stack[n] = vmInt(int64(len(t.B)))
 				default:
 					f.IP = ip
-					panic(rtErr(vm.spanAtIP(f, ip), "len expects string, list, or map, got %s", typeNameOf(v.obj)))
+					panic(RtErr(vm.spanAtIP(f, ip), "len expects string, list, or map, got %s", typeNameOf(v.obj)))
 				}
 			} else {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "len expects string, list, or map, got %s", typeNameOf(v.toValue())))
+				panic(RtErr(vm.spanAtIP(f, ip), "len expects string, list, or map, got %s", typeNameOf(v.toValue())))
 			}
 		case OpIn:
 			b := vm.pop()
@@ -2541,34 +2541,34 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			ch, ok := chv.(*VChan)
 			if !ok {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "send requires a channel, got %s", typeNameOf(chv)))
+				panic(RtErr(vm.spanAtIP(f, ip), "send requires a channel, got %s", typeNameOf(chv)))
 			}
 			f.IP = ip
 			ch.Send(v, vm.spanAtIP(f, ip))
-			vm.pushVal(vmVal{})
+			vm.PushVal(vmVal{})
 		case OpRecv:
 			chv := vm.pop()
 			ch, ok := chv.(*VChan)
 			if !ok {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "<- requires a channel, got %s", typeNameOf(chv)))
+				panic(RtErr(vm.spanAtIP(f, ip), "<- requires a channel, got %s", typeNameOf(chv)))
 			}
 			f.IP = ip
 			vm.push(ch.RecvOrErr(vm.spanAtIP(f, ip)))
 		case OpImportStd:
 			name := consts[int(instr.Arg)].obj.(string)
-			vm.pushVal(vmObj(makeStdlibModule(name, vm.ctx)))
+			vm.PushVal(VmObj(makeStdlibModule(name, vm.ctx)))
 		case OpImportModule:
 			modIdx := int(instr.Arg)
 			proto := vm.program.Modules[modIdx].Proto
 			if vm.executedMods[modIdx] {
-				vm.pushVal(vmVal{}) // placeholder consumed by OpFinishImport
+				vm.PushVal(vmVal{}) // placeholder consumed by OpFinishImport
 			} else {
 				vm.executedMods[modIdx] = true
 				f.IP = ip
 				cl := &VMClosure{Fn: proto}
-				vm.pushVal(vmObj(cl))
-				vm.callFrame(cl, 0, nil, false)
+				vm.PushVal(VmObj(cl))
+				vm.CallFrame(cl, 0, nil, false)
 				f = &vm.frames[len(vm.frames)-1]
 				code = f.Closure.Fn.Chunk.Code
 				consts = f.Closure.Fn.Chunk.constVals
@@ -2580,13 +2580,13 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			info := vm.program.Modules[int(instr.Arg)]
 			members := map[string]Value{}
 			for _, e := range info.Exports {
-				members[e.Name] = vm.getGlobal(e.Idx)
+				members[e.Name] = vm.GetGlobal(e.Idx)
 			}
-			vm.pushVal(vmObj(&VModule{Name: info.Name, Members: members}))
+			vm.PushVal(VmObj(&VModule{Name: info.Name, Members: members}))
 		case OpStructType:
-			vm.pushVal(consts[int(instr.Arg)])
+			vm.PushVal(consts[int(instr.Arg)])
 		case OpEnumType:
-			vm.pushVal(consts[int(instr.Arg)])
+			vm.PushVal(consts[int(instr.Arg)])
 		case OpIsEnum:
 			key := consts[int(instr.Arg)].obj.(string)
 			top := vm.stack[len(vm.stack)-1]
@@ -2596,7 +2596,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					ok = true
 				}
 			}
-			vm.pushVal(vmBool(ok))
+			vm.PushVal(vmBool(ok))
 		case OpEnumFieldIdx:
 			objV := vm.popVal()
 			var ev *VEnumVal
@@ -2605,12 +2605,12 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			}
 			if ev == nil {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "enum field access on non-enum %s", typeNameOf(objV.toValue())))
+				panic(RtErr(vm.spanAtIP(f, ip), "enum field access on non-enum %s", typeNameOf(objV.toValue())))
 			}
 			idx := int(instr.Arg)
 			if idx < 0 || idx >= len(ev.Fields) {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "enum field index out of range"))
+				panic(RtErr(vm.spanAtIP(f, ip), "enum field index out of range"))
 			}
 			vm.push(ev.Fields[idx])
 		case OpPushHandler:
@@ -2674,19 +2674,19 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					ok = true
 				}
 			}
-			vm.pushVal(vmBool(ok))
+			vm.PushVal(vmBool(ok))
 		case OpUnwrapSome:
 			v := vm.popVal()
 			if v.tag != vtObj {
-				vm.pushVal(v)
+				vm.PushVal(v)
 				break
 			}
-			if nv := optNorm(v.obj); nv != nil {
+			if nv := OptNorm(v.obj); nv != nil {
 				vm.push(nv)
 				break
 			}
 			f.IP = ip
-			panic(rtErr(vm.spanAtIP(f, ip), "internal error: unwrap some on non-some"))
+			panic(RtErr(vm.spanAtIP(f, ip), "internal error: unwrap some on non-some"))
 		case OpUnwrapOk:
 			v := vm.popVal()
 			if v.tag == vtObj {
@@ -2696,7 +2696,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				}
 			}
 			f.IP = ip
-			panic(rtErr(vm.spanAtIP(f, ip), "internal error: unwrap ok on non-ok"))
+			panic(RtErr(vm.spanAtIP(f, ip), "internal error: unwrap ok on non-ok"))
 		case OpUnwrapErr:
 			v := vm.popVal()
 			if v.tag == vtObj {
@@ -2706,7 +2706,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 				}
 			}
 			f.IP = ip
-			panic(rtErr(vm.spanAtIP(f, ip), "internal error: unwrap err on non-err"))
+			panic(RtErr(vm.spanAtIP(f, ip), "internal error: unwrap err on non-err"))
 		case OpUnwrapOpt:
 			n := len(vm.stack) - 1
 			v := vm.stack[n]
@@ -2721,7 +2721,7 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			}
 		default:
 			f.IP = ip
-			panic(rtErr(vm.spanAtIP(f, ip), "internal error: unknown opcode %d", instr.Op))
+			panic(RtErr(vm.spanAtIP(f, ip), "internal error: unknown opcode %d", instr.Op))
 		}
 	}
 }
@@ -2740,13 +2740,13 @@ func (vm *VM) fastBuiltin1(b *VBuiltin, dst *vmVal, arg vmVal, f *callFrame, ip 
 	switch b.Name {
 	case "float":
 		switch arg.tag {
-		case vtFloat:
+		case vTFloat:
 			storeScalar(dst, arg)
 			return true
-		case vtInt:
+		case vTInt:
 			storeScalar(dst, vmFloat(float64(int64(arg.num))))
 			return true
-		case vtBool:
+		case vTBool:
 			if arg.num != 0 {
 				storeScalar(dst, vmFloat(1.0))
 			} else {
@@ -2756,10 +2756,10 @@ func (vm *VM) fastBuiltin1(b *VBuiltin, dst *vmVal, arg vmVal, f *callFrame, ip 
 		}
 	case "int":
 		switch arg.tag {
-		case vtInt:
+		case vTInt:
 			storeScalar(dst, arg)
 			return true
-		case vtFloat:
+		case vTFloat:
 			iv, err := floatToIntChecked(math.Float64frombits(arg.num), Span{})
 			if err != nil {
 				f.IP = ip
@@ -2767,24 +2767,24 @@ func (vm *VM) fastBuiltin1(b *VBuiltin, dst *vmVal, arg vmVal, f *callFrame, ip 
 			}
 			storeScalar(dst, vmInt(iv))
 			return true
-		case vtBool:
+		case vTBool:
 			storeScalar(dst, vmInt(int64(arg.num)))
 			return true
 		}
 	case "abs":
 		switch arg.tag {
-		case vtInt:
+		case vTInt:
 			n := int64(arg.num)
 			if n == math.MinInt64 {
 				f.IP = ip
-				panic(rtErr(vm.spanAtIP(f, ip), "integer overflow"))
+				panic(RtErr(vm.spanAtIP(f, ip), "integer overflow"))
 			}
 			if n < 0 {
 				n = -n
 			}
 			storeScalar(dst, vmInt(n))
 			return true
-		case vtFloat:
+		case vTFloat:
 			storeScalar(dst, vmFloat(math.Abs(math.Float64frombits(arg.num))))
 			return true
 		}
@@ -2810,7 +2810,7 @@ func (vm *VM) binaryOp(op Opcode, a, b Value, span Span) Value {
 			if bs, ok := b.(string); ok {
 				return as + bs
 			}
-			panic(rtErr(span, "cannot add string and %s", typeNameOf(b)))
+			panic(RtErr(span, "cannot add string and %s", typeNameOf(b)))
 		}
 		if al, ok := a.(*VList); ok {
 			if bl, ok := b.(*VList); ok {
@@ -2832,7 +2832,7 @@ func (vm *VM) binaryOp(op Opcode, a, b Value, span Span) Value {
 	case OpPower:
 		return must(numericBinary("**", a, b, span))
 	}
-	panic(rtErr(span, "internal error: binary op"))
+	panic(RtErr(span, "internal error: binary op"))
 }
 
 // doCall handles OpCall: stack [..., callee, args...], argc args.
@@ -2842,14 +2842,14 @@ func (vm *VM) doCall(argc int, span Span) {
 	switch c := callee.(type) {
 	case *VMClosure:
 		if c.Fn.ExternNoBody {
-			panic(rtErr(span, "%s", vm.ctx.externError(c.Fn.Name)))
+			panic(RtErr(span, "%s", vm.ctx.externError(c.Fn.Name)))
 		}
 		if argc != c.Fn.NumParams {
-			panic(rtErr(span, "function %s expects %d argument(s), got %d", c.Fn.Name, c.Fn.NumParams, argc))
+			panic(RtErr(span, "function %s expects %d argument(s), got %d", c.Fn.Name, c.Fn.NumParams, argc))
 		}
 		if c.Fn.IsGenerator {
 			args := vm.popArgs(calleeIdx, argc)
-			vm.pushVal(vmObj(vm.makeGenerator(c, args)))
+			vm.PushVal(VmObj(vm.makeGenerator(c, args)))
 			return
 		}
 		if c.Fn.Memo {
@@ -2870,12 +2870,12 @@ func (vm *VM) doCall(argc int, span Span) {
 				return
 			}
 			stop := len(vm.frames)
-			vm.pushVal(vmObj(c))
+			vm.PushVal(VmObj(c))
 			for _, a := range args {
 				vm.push(a)
 			}
-			vm.callFrame(c, argc, nil, false)
-			res, err := vm.runUntil(stop)
+			vm.CallFrame(c, argc, nil, false)
+			res, err := vm.RunUntil(stop)
 			if err != nil {
 				panic(err)
 			}
@@ -2884,9 +2884,9 @@ func (vm *VM) doCall(argc int, span Span) {
 			return
 		}
 		if len(vm.frames) >= 1<<20 {
-			panic(rtErr(span, "stack overflow (call depth exceeded)"))
+			panic(RtErr(span, "stack overflow (call depth exceeded)"))
 		}
-		vm.callFrame(c, argc, nil, false)
+		vm.CallFrame(c, argc, nil, false)
 	case *VBuiltin:
 		var args []Value
 		if argc > 0 {
@@ -2894,7 +2894,7 @@ func (vm *VM) doCall(argc int, span Span) {
 		} else {
 			vm.stack = vm.stack[:calleeIdx]
 		}
-		v, err := c.Fn(vm.ctx, derefBuiltinArgs(c.Name, args))
+		v, err := c.Fn(vm.ctx, DerefBuiltinArgs(c.Name, args))
 		if err != nil {
 			panic(err)
 		}
@@ -2902,16 +2902,16 @@ func (vm *VM) doCall(argc int, span Span) {
 	case *VBoundMethod:
 		if c.VMFn != nil {
 			if argc+1 != c.VMFn.NumParams {
-				panic(rtErr(span, "method %s expects %d argument(s), got %d", c.VMFn.Name, c.VMFn.NumParams-1, argc))
+				panic(RtErr(span, "method %s expects %d argument(s), got %d", c.VMFn.Name, c.VMFn.NumParams-1, argc))
 			}
 			// transform [bound, args...] -> [nil(slot0), recv(self), args...]
 			vm.stack[calleeIdx] = vmVal{}
 			vm.insertAt(calleeIdx+1, toVMVal(c.Recv))
 			if len(vm.frames) >= 1<<20 {
-				panic(rtErr(span, "stack overflow (call depth exceeded)"))
+				panic(RtErr(span, "stack overflow (call depth exceeded)"))
 			}
 			cl := &VMClosure{Fn: c.VMFn}
-			vm.callFrame(cl, argc+1, nil, true)
+			vm.CallFrame(cl, argc+1, nil, true)
 		} else {
 			var args []Value
 			if argc > 0 {
@@ -2931,15 +2931,15 @@ func (vm *VM) doCall(argc int, span Span) {
 		if err != nil {
 			panic(err)
 		}
-		vm.pushVal(vmObj(v))
+		vm.PushVal(VmObj(v))
 	case *VEnumCtor:
 		args := vm.popArgs(calleeIdx, argc)
 		if len(args) != c.Arity {
-			panic(rtErr(span, "variant %s.%s expects %d argument(s), got %d", c.EnumName, c.Variant, c.Arity, len(args)))
+			panic(RtErr(span, "variant %s.%s expects %d argument(s), got %d", c.EnumName, c.Variant, c.Arity, len(args)))
 		}
-		vm.pushVal(vmObj(&VEnumVal{EnumName: c.EnumName, Variant: c.Variant, Fields: args}))
+		vm.PushVal(VmObj(&VEnumVal{EnumName: c.EnumName, Variant: c.Variant, Fields: args}))
 	default:
-		panic(rtErr(span, "cannot call %s", typeNameOf(callee)))
+		panic(RtErr(span, "cannot call %s", typeNameOf(callee)))
 	}
 }
 
@@ -2954,7 +2954,7 @@ func (vm *VM) popArgs(calleeIdx, argc int) []Value {
 }
 
 func (vm *VM) insertAt(idx int, v vmVal) {
-	vm.pushVal(vmVal{})
+	vm.PushVal(vmVal{})
 	copy(vm.stack[idx+1:], vm.stack[idx:len(vm.stack)-1])
 	vm.stack[idx] = v
 }
@@ -2963,12 +2963,12 @@ func (vm *VM) insertAt(idx int, v vmVal) {
 // The instruction packs (nameConstIdx << 16) | argc.
 func (vm *VM) doCallMethod(name string, argc int, span Span) {
 	recvIdx := len(vm.stack) - argc - 1
-	recv := unwrapRef(vm.stack[recvIdx].toValue())
+	recv := UnwrapRef(vm.stack[recvIdx].toValue())
 	vm.stack[recvIdx] = toVMVal(recv)
 	// an option method on a present option (the value itself) or on none
-	if optionMethods[name] && !ownsMethod(recv, name, func(tn string) bool { return vm.program.Methods[tn][name] != nil }) {
+	if OptionMethods[name] && !ownsMethod(recv, name, func(tn string) bool { return vm.program.Methods[tn][name] != nil }) {
 		args := vm.popArgs(recvIdx, argc)
-		res, oerr := callOptionMethod(recv, name, args, vm.ctx)
+		res, oerr := CallOptionMethod(recv, name, args, vm.ctx)
 		if oerr != nil {
 			if ve, ok := oerr.(*VantaError); ok && ve.Span.Line == 0 {
 				ve.Span = span
@@ -2982,40 +2982,40 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 		args := vm.popArgs(recvIdx, argc)
 		arity, vok := et.VariantArity[name]
 		if !vok {
-			panic(rtErr(span, "enum %s has no variant '%s'", et.Name, name))
+			panic(RtErr(span, "enum %s has no variant '%s'", et.Name, name))
 		}
 		if len(args) != arity {
-			panic(rtErr(span, "variant %s.%s expects %d argument(s), got %d", et.Name, name, arity, len(args)))
+			panic(RtErr(span, "variant %s.%s expects %d argument(s), got %d", et.Name, name, arity, len(args)))
 		}
-		vm.pushVal(vmObj(&VEnumVal{EnumName: et.Name, Variant: name, Fields: args}))
+		vm.PushVal(VmObj(&VEnumVal{EnumName: et.Name, Variant: name, Fields: args}))
 		return
 	}
 	if ev, ok := recv.(*VEnumVal); ok {
 		if proto := vm.program.Methods[ev.EnumName][name]; proto != nil {
 			if argc+1 != proto.NumParams {
-				panic(rtErr(span, "method %s expects %d argument(s), got %d", name, proto.NumParams-1, argc))
+				panic(RtErr(span, "method %s expects %d argument(s), got %d", name, proto.NumParams-1, argc))
 			}
 			vm.insertAt(recvIdx, vmVal{})
 			if len(vm.frames) >= 1<<20 {
-				panic(rtErr(span, "stack overflow (call depth exceeded)"))
+				panic(RtErr(span, "stack overflow (call depth exceeded)"))
 			}
 			cl := &VMClosure{Fn: proto}
-			vm.callFrame(cl, argc+1, nil, true)
+			vm.CallFrame(cl, argc+1, nil, true)
 			return
 		}
-		panic(rtErr(span, "enum %s has no method '%s'", ev.EnumName, name))
+		panic(RtErr(span, "enum %s has no method '%s'", ev.EnumName, name))
 	}
 	if sv, ok := recv.(*VStruct); ok {
 		if proto := vm.program.Methods[sv.Type.Name][name]; proto != nil {
 			if argc+1 != proto.NumParams {
-				panic(rtErr(span, "method %s expects %d argument(s), got %d", name, proto.NumParams-1, argc))
+				panic(RtErr(span, "method %s expects %d argument(s), got %d", name, proto.NumParams-1, argc))
 			}
 			vm.insertAt(recvIdx, vmVal{})
 			if len(vm.frames) >= 1<<20 {
-				panic(rtErr(span, "stack overflow (call depth exceeded)"))
+				panic(RtErr(span, "stack overflow (call depth exceeded)"))
 			}
 			cl := &VMClosure{Fn: proto}
-			vm.callFrame(cl, argc+1, nil, true)
+			vm.CallFrame(cl, argc+1, nil, true)
 			return
 		}
 		if idx, ok := sv.Type.FieldIdx[name]; ok {
@@ -3032,7 +3032,7 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 			vm.push(v)
 			return
 		}
-		panic(rtErr(span, "struct %s has no method or field '%s'", sv.Type.Name, name))
+		panic(RtErr(span, "struct %s has no method or field '%s'", sv.Type.Name, name))
 	}
 	var args []Value
 	if argc > 0 {
@@ -3050,8 +3050,8 @@ func (vm *VM) doCallMethod(name string, argc int, span Span) {
 // callMethodValue calls a method by name on a receiver.
 func (vm *VM) callMethodValue(recv Value, name string, args []Value, span Span) (Value, error) {
 	checkArenaOf(recv, span)
-	if optionMethods[name] && !ownsMethod(recv, name, func(tn string) bool { return vm.program.Methods[tn][name] != nil }) {
-		res, oerr := callOptionMethod(recv, name, args, vm.ctx)
+	if OptionMethods[name] && !ownsMethod(recv, name, func(tn string) bool { return vm.program.Methods[tn][name] != nil }) {
+		res, oerr := CallOptionMethod(recv, name, args, vm.ctx)
 		if ve, ok := oerr.(*VantaError); ok && ve.Span.Line == 0 {
 			ve.Span = span
 		}
@@ -3063,10 +3063,10 @@ func (vm *VM) callMethodValue(recv Value, name string, args []Value, span Span) 
 	if et, ok := recv.(*EnumTypeVal); ok {
 		arity, vok := et.VariantArity[name]
 		if !vok {
-			return nil, rtErr(span, "enum %s has no variant '%s'", et.Name, name)
+			return nil, RtErr(span, "enum %s has no variant '%s'", et.Name, name)
 		}
 		if len(args) != arity {
-			return nil, rtErr(span, "variant %s.%s expects %d argument(s), got %d", et.Name, name, arity, len(args))
+			return nil, RtErr(span, "variant %s.%s expects %d argument(s), got %d", et.Name, name, arity, len(args))
 		}
 		cp := make([]Value, len(args))
 		copy(cp, args)
@@ -3075,7 +3075,7 @@ func (vm *VM) callMethodValue(recv Value, name string, args []Value, span Span) 
 	if ev, ok := recv.(*VEnumVal); ok {
 		if proto := vm.program.Methods[ev.EnumName][name]; proto != nil {
 			if len(args)+1 != proto.NumParams {
-				return nil, rtErr(span, "method %s expects %d argument(s), got %d", name, proto.NumParams-1, len(args))
+				return nil, RtErr(span, "method %s expects %d argument(s), got %d", name, proto.NumParams-1, len(args))
 			}
 			cl := &VMClosure{Fn: proto}
 			stop := len(vm.frames)
@@ -3084,15 +3084,15 @@ func (vm *VM) callMethodValue(recv Value, name string, args []Value, span Span) 
 			for _, a := range args {
 				vm.push(a)
 			}
-			vm.callFrame(cl, len(args)+1, nil, true)
-			return vm.runUntil(stop)
+			vm.CallFrame(cl, len(args)+1, nil, true)
+			return vm.RunUntil(stop)
 		}
-		return nil, rtErr(span, "enum %s has no method '%s'", ev.EnumName, name)
+		return nil, RtErr(span, "enum %s has no method '%s'", ev.EnumName, name)
 	}
 	if sv, ok := recv.(*VStruct); ok {
 		if proto := vm.program.Methods[sv.Type.Name][name]; proto != nil {
 			if len(args)+1 != proto.NumParams {
-				return nil, rtErr(span, "method %s expects %d argument(s), got %d", name, proto.NumParams-1, len(args))
+				return nil, RtErr(span, "method %s expects %d argument(s), got %d", name, proto.NumParams-1, len(args))
 			}
 			cl := &VMClosure{Fn: proto}
 			stop := len(vm.frames)
@@ -3101,34 +3101,34 @@ func (vm *VM) callMethodValue(recv Value, name string, args []Value, span Span) 
 			for _, a := range args {
 				vm.push(a)
 			}
-			vm.callFrame(cl, len(args)+1, nil, true)
-			return vm.runUntil(stop)
+			vm.CallFrame(cl, len(args)+1, nil, true)
+			return vm.RunUntil(stop)
 		}
 		if idx, ok := sv.Type.FieldIdx[name]; ok {
 			return vm.CallValue(sv.Fields[idx], args, span)
 		}
-		return nil, rtErr(span, "struct %s has no method or field '%s'", sv.Type.Name, name)
+		return nil, RtErr(span, "struct %s has no method or field '%s'", sv.Type.Name, name)
 	}
 	if mv, ok := recv.(*VModule); ok {
 		member, found := mv.Members[name]
 		if !found {
-			return nil, rtErr(span, "module %s has no member '%s'", mv.Name, name)
+			return nil, RtErr(span, "module %s has no member '%s'", mv.Name, name)
 		}
 		return vm.CallValue(member, args, span)
 	}
-	if ov, ok := recv.(*VOption); ok && ov.Some && !optionMethods[name] {
+	if ov, ok := recv.(*VOption); ok && ov.Some && !OptionMethods[name] {
 		return vm.callMethodValue(ov.Val, name, args, span)
 	}
 	if v, handled, berr := callBuiltinMethod(recv, name, args, vm.ctx, nil); handled {
 		return v, berr
 	}
-	return nil, rtErr(span, "%s has no method '%s'", typeNameOf(recv), name)
+	return nil, RtErr(span, "%s has no method '%s'", typeNameOf(recv), name)
 }
 
 func (vm *VM) getField(obj Value, name string, span Span) Value {
-	obj = unwrapRef(obj)
+	obj = UnwrapRef(obj)
 	checkArenaOf(obj, span)
-	if optionMethods[name] && !ownsMethod(obj, name, func(tn string) bool { return vm.program.Methods[tn][name] != nil }) {
+	if OptionMethods[name] && !ownsMethod(obj, name, func(tn string) bool { return vm.program.Methods[tn][name] != nil }) {
 		// an option method on a present option (bound; called via callMethodValue)
 		return &VBoundMethod{Recv: obj, Name: name}
 	}
@@ -3144,7 +3144,7 @@ func (vm *VM) getField(obj Value, name string, span Span) Value {
 		case "body":
 			return o.Body
 		}
-		panic(rtErr(span, "http-request has no field '%s'", name))
+		panic(RtErr(span, "http-request has no field '%s'", name))
 	case *VHTTPResponse:
 		switch name {
 		case "status":
@@ -3154,7 +3154,7 @@ func (vm *VM) getField(obj Value, name string, span Span) Value {
 		case "headers":
 			return o.Headers
 		}
-		panic(rtErr(span, "http-response has no field '%s'", name))
+		panic(RtErr(span, "http-response has no field '%s'", name))
 	case *VDatetime:
 		switch name {
 		case "year":
@@ -3173,20 +3173,20 @@ func (vm *VM) getField(obj Value, name string, span Span) Value {
 		if datetimeMethods[name] {
 			return &VBoundMethod{Recv: o, Name: name}
 		}
-		panic(rtErr(span, "datetime has no field or method '%s'", name))
+		panic(RtErr(span, "datetime has no field or method '%s'", name))
 	case *VTuple:
 		var idx int
-		if _, err := fmt.Sscanf(name, "%d", &idx); err == nil && itoa(idx) == name {
+		if _, err := fmt.Sscanf(name, "%d", &idx); err == nil && Itoa(idx) == name {
 			if idx < 0 || idx >= len(o.Elems) {
-				panic(rtErr(span, "tuple index %d out of range", idx))
+				panic(RtErr(span, "tuple index %d out of range", idx))
 			}
 			return o.Elems[idx]
 		}
-		panic(rtErr(span, "tuple has no field '%s'", name))
+		panic(RtErr(span, "tuple has no field '%s'", name))
 	case *EnumTypeVal:
 		arity, ok := o.VariantArity[name]
 		if !ok {
-			panic(rtErr(span, "enum %s has no variant '%s'", o.Name, name))
+			panic(RtErr(span, "enum %s has no variant '%s'", o.Name, name))
 		}
 		if arity == 0 {
 			return &VEnumVal{EnumName: o.Name, Variant: name}
@@ -3196,7 +3196,7 @@ func (vm *VM) getField(obj Value, name string, span Span) Value {
 		if proto := vm.program.Methods[o.EnumName][name]; proto != nil {
 			return &VBoundMethod{Recv: o, Name: name, VMFn: proto}
 		}
-		panic(rtErr(span, "enum %s has no method '%s'", o.EnumName, name))
+		panic(RtErr(span, "enum %s has no method '%s'", o.EnumName, name))
 	case *VStruct:
 		if idx, ok := o.Type.FieldIdx[name]; ok {
 			return o.Fields[idx]
@@ -3204,17 +3204,17 @@ func (vm *VM) getField(obj Value, name string, span Span) Value {
 		if proto := vm.program.Methods[o.Type.Name][name]; proto != nil {
 			return &VBoundMethod{Recv: o, Name: name, VMFn: proto}
 		}
-		panic(rtErr(span, "struct %s has no field or method '%s'", o.Type.Name, name))
+		panic(RtErr(span, "struct %s has no field or method '%s'", o.Type.Name, name))
 	case *VModule:
 		if v, ok := o.Members[name]; ok {
 			return v
 		}
-		panic(rtErr(span, "module %s has no member '%s'", o.Name, name))
+		panic(RtErr(span, "module %s has no member '%s'", o.Name, name))
 	default:
 		if isBuiltinMethodName(obj, name) {
 			return &VBoundMethod{Recv: obj, Name: name}
 		}
-		panic(rtErr(span, "%s has no field or method '%s'", typeNameOf(obj), name))
+		panic(RtErr(span, "%s has no field or method '%s'", typeNameOf(obj), name))
 	}
 }
 
@@ -3225,7 +3225,7 @@ func (vm *VM) doCallStructNames(names []string, span Span) {
 	callee := vm.stack[calleeIdx].toValue()
 	stt, ok := callee.(*StructTypeVal)
 	if !ok {
-		panic(rtErr(span, "named arguments require a struct type, got %s", typeNameOf(callee)))
+		panic(RtErr(span, "named arguments require a struct type, got %s", typeNameOf(callee)))
 	}
 	args := vm.popArgs(calleeIdx, argc)
 	fields := make([]Value, len(stt.Fields))
@@ -3236,10 +3236,10 @@ func (vm *VM) doCallStructNames(names []string, span Span) {
 		if name != "" {
 			idx, ok := stt.FieldIdx[name]
 			if !ok {
-				panic(rtErr(span, "struct %s has no field '%s'", stt.Name, name))
+				panic(RtErr(span, "struct %s has no field '%s'", stt.Name, name))
 			}
 			if filled[idx] {
-				panic(rtErr(span, "duplicate field '%s'", name))
+				panic(RtErr(span, "duplicate field '%s'", name))
 			}
 			fields[idx] = a
 			filled[idx] = true
@@ -3248,7 +3248,7 @@ func (vm *VM) doCallStructNames(names []string, span Span) {
 				posIdx++
 			}
 			if posIdx >= len(fields) {
-				panic(rtErr(span, "too many arguments for struct %s", stt.Name))
+				panic(RtErr(span, "too many arguments for struct %s", stt.Name))
 			}
 			fields[posIdx] = a
 			filled[posIdx] = true
@@ -3257,7 +3257,7 @@ func (vm *VM) doCallStructNames(names []string, span Span) {
 	}
 	for i, okk := range filled {
 		if !okk {
-			panic(rtErr(span, "missing field '%s' for struct %s", stt.Fields[i], stt.Name))
+			panic(RtErr(span, "missing field '%s' for struct %s", stt.Fields[i], stt.Name))
 		}
 	}
 	vm.push(&VStruct{Type: stt, Fields: fields})
@@ -3298,7 +3298,7 @@ type vmIterator struct {
 }
 
 func makeVMIterator(coll Value, span Span) *vmIterator {
-	coll = unwrapRef(coll) // `for x in xs` where xs is a &list / &mut array
+	coll = UnwrapRef(coll) // `for x in xs` where xs is a &list / &mut array
 	switch c := coll.(type) {
 	case *VArray:
 		return &vmIterator{keys: c.Elems()}
@@ -3313,7 +3313,7 @@ func makeVMIterator(coll Value, span Span) *vmIterator {
 	case *VChan:
 		return &vmIterator{ch: c}
 	}
-	panic(rtErr(span, "cannot iterate over %s", typeNameOf(coll)))
+	panic(RtErr(span, "cannot iterate over %s", typeNameOf(coll)))
 }
 
 func (it *vmIterator) next() Value {
@@ -3378,9 +3378,9 @@ func (vm *VM) makeGenerator(cl *VMClosure, args []Value) Value {
 			case nil:
 			case *VantaError:
 				gen.Err = r
-			case ctlExit:
-				gen.Err = &exitError{code: r.Code}
-			case *exitError:
+			case CtlExit:
+				gen.Err = &ExitError{Code: r.Code}
+			case *ExitError:
 				gen.Err = r
 			default:
 				gen.Err = fmt.Errorf("%v", r)
@@ -3392,8 +3392,8 @@ func (vm *VM) makeGenerator(cl *VMClosure, args []Value) Value {
 		for _, a := range args {
 			child.push(a)
 		}
-		child.callFrame(cl, len(args), nil, false)
-		if _, err := child.runUntil(0); err != nil {
+		child.CallFrame(cl, len(args), nil, false)
+		if _, err := child.RunUntil(0); err != nil {
 			gen.Err = err
 		}
 	}()
@@ -3450,7 +3450,7 @@ func (vm *VM) doReturnSequence(stopFrames int, span Span) (Value, bool) {
 		}
 		return resVal.toValue(), true
 	}
-	vm.pushVal(resVal)
+	vm.PushVal(resVal)
 	return nil, false
 }
 
@@ -3537,12 +3537,12 @@ func (vm *VM) doTailCall(argc int, stopFrames int, span Span) (Value, bool) {
 		}
 	}
 	// push callee + args into the vacated frame base and replace the frame
-	vm.pushVal(vmObj(cl))
+	vm.PushVal(VmObj(cl))
 	if hasBound {
-		vm.pushVal(toVMVal(recvObj))
+		vm.PushVal(toVMVal(recvObj))
 	}
 	for _, a := range rawArgs {
-		vm.pushVal(a)
+		vm.PushVal(a)
 	}
 	vm.frames = append(vm.frames, callFrame{Closure: cl, IP: 0, Slots: frameCopy.Slots, HasSelf: hasBound})
 	return nil, false

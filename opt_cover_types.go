@@ -77,13 +77,13 @@ func (g *optCodegen) covTypeDeclOrder(prog []Stmt) []Stmt {
 		switch d := st.(type) {
 		case *StructDecl:
 			info := g.structInfos[d.Name]
-			for _, f := range info.fieldOrder {
-				valueDeps(info.fields[f], deps)
+			for _, f := range info.FieldOrder {
+				valueDeps(info.Fields[f], deps)
 			}
 		case *EnumDecl:
 			info := g.enumInfos[d.Name]
-			for _, v := range info.variantOrder {
-				for _, ft := range info.variants[v] {
+			for _, v := range info.VariantOrder {
+				for _, ft := range info.Variants[v] {
 					valueDeps(ft, deps)
 				}
 			}

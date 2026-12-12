@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 // Program-wide pre-pass of the static verifier: which variables can change
 // behind the back of the code that uses them (through calls, closures,
@@ -11,23 +11,23 @@ package main
 // given nodes, in source order. visitE returning false skips an
 // expression's children. Function bodies (FnExpr, SpawnExpr, nested
 // FnDecl) are entered only when intoFns is set.
-type astWalker struct {
-	visitE  func(Expr) bool
-	visitS  func(Stmt) bool
-	intoFns bool
+type AstWalker struct {
+	VisitE  func(Expr) bool
+	VisitS  func(Stmt) bool
+	IntoFns bool
 }
 
-func (w *astWalker) stmts(list []Stmt) {
+func (w *AstWalker) Stmts(list []Stmt) {
 	for _, s := range list {
 		w.stmt(s)
 	}
 }
 
-func (w *astWalker) stmt(s Stmt) {
+func (w *AstWalker) stmt(s Stmt) {
 	if s == nil {
 		return
 	}
-	if w.visitS != nil && !w.visitS(s) {
+	if w.VisitS != nil && !w.VisitS(s) {
 		return
 	}
 	switch d := s.(type) {
@@ -38,17 +38,17 @@ func (w *astWalker) stmt(s Stmt) {
 	case *LetTupleStmt:
 		w.expr(d.Value)
 	case *FnDecl:
-		if w.intoFns {
+		if w.IntoFns {
 			for _, r := range d.Requires {
 				w.expr(r)
 			}
 			for _, e := range d.Ensures {
 				w.expr(e)
 			}
-			w.stmts(d.Body)
+			w.Stmts(d.Body)
 		}
 	case *ImplDecl:
-		if w.intoFns {
+		if w.IntoFns {
 			for _, m := range d.Methods {
 				w.stmt(m)
 			}
@@ -57,12 +57,12 @@ func (w *astWalker) stmt(s Stmt) {
 		w.expr(d.Value)
 	case *WhileStmt:
 		w.expr(d.Cond)
-		w.stmts(d.Body)
+		w.Stmts(d.Body)
 	case *ForStmt:
 		w.expr(d.Iter)
-		w.stmts(d.Body)
+		w.Stmts(d.Body)
 	case *UnsafeStmt:
-		w.stmts(d.Body)
+		w.Stmts(d.Body)
 	case *YieldStmt:
 		w.expr(d.Value)
 	case *DeferStmt:
@@ -70,19 +70,19 @@ func (w *astWalker) stmt(s Stmt) {
 	case *ThrowStmt:
 		w.expr(d.Value)
 	case *TryStmt:
-		w.stmts(d.Body)
-		w.stmts(d.CatchBody)
-		w.stmts(d.Finally)
+		w.Stmts(d.Body)
+		w.Stmts(d.CatchBody)
+		w.Stmts(d.Finally)
 	case *BlockStmt:
-		w.stmts(d.Stmts)
+		w.Stmts(d.Stmts)
 	}
 }
 
-func (w *astWalker) expr(e Expr) {
+func (w *AstWalker) expr(e Expr) {
 	if e == nil {
 		return
 	}
-	if w.visitE != nil && !w.visitE(e) {
+	if w.VisitE != nil && !w.VisitE(e) {
 		return
 	}
 	switch ex := e.(type) {
@@ -125,10 +125,10 @@ func (w *astWalker) expr(e Expr) {
 		w.expr(ex.Value)
 	case *IfExpr:
 		w.expr(ex.Cond)
-		w.stmts(ex.Then)
-		w.stmts(ex.Else)
+		w.Stmts(ex.Then)
+		w.Stmts(ex.Else)
 	case *BlockExpr:
-		w.stmts(ex.Stmts)
+		w.Stmts(ex.Stmts)
 	case *MatchExpr:
 		w.expr(ex.Scr)
 		for _, a := range ex.Arms {
@@ -136,12 +136,12 @@ func (w *astWalker) expr(e Expr) {
 			w.expr(a.Body)
 		}
 	case *FnExpr:
-		if w.intoFns {
-			w.stmts(ex.Body)
+		if w.IntoFns {
+			w.Stmts(ex.Body)
 		}
 	case *SpawnExpr:
-		if w.intoFns {
-			w.stmts(ex.Body)
+		if w.IntoFns {
+			w.Stmts(ex.Body)
 		}
 	case *RecvExpr:
 		w.expr(ex.Ch)
@@ -149,7 +149,7 @@ func (w *astWalker) expr(e Expr) {
 }
 
 func walkExpr(e Expr, f func(Expr) bool) {
-	(&astWalker{visitE: f}).expr(e)
+	(&AstWalker{VisitE: f}).expr(e)
 }
 
 func walkExprNames(e Expr, f func(string)) {
@@ -164,8 +164,8 @@ func walkExprNames(e Expr, f func(string)) {
 // walkDecls reports every name the statements declare (outside nested
 // function bodies), and calls onFinally if they contain a finally block.
 func walkDecls(list []Stmt, f func(string), onFinally func()) {
-	w := &astWalker{}
-	w.visitS = func(s Stmt) bool {
+	w := &AstWalker{}
+	w.VisitS = func(s Stmt) bool {
 		switch d := s.(type) {
 		case *LetStmt:
 			f(d.Name)
@@ -185,7 +185,7 @@ func walkDecls(list []Stmt, f func(string), onFinally func()) {
 		}
 		return true
 	}
-	w.visitE = func(e Expr) bool {
+	w.VisitE = func(e Expr) bool {
 		if m, ok := e.(*MatchExpr); ok {
 			for _, a := range m.Arms {
 				for _, p := range a.Patterns {
@@ -197,7 +197,7 @@ func walkDecls(list []Stmt, f func(string), onFinally func()) {
 		}
 		return true
 	}
-	w.stmts(list)
+	w.Stmts(list)
 }
 
 func declNames(list []Stmt) []string {
@@ -240,8 +240,8 @@ func collectEffects(list []Stmt) ([]string, bool) {
 		}
 	}
 	calls := false
-	w := &astWalker{}
-	w.visitE = func(e Expr) bool {
+	w := &AstWalker{}
+	w.VisitE = func(e Expr) bool {
 		switch ex := e.(type) {
 		case *AssignExpr:
 			add(placeRootName(ex.Target))
@@ -263,7 +263,7 @@ func collectEffects(list []Stmt) ([]string, bool) {
 		}
 		return true
 	}
-	w.stmts(list)
+	w.Stmts(list)
 	walkDecls(list, add, nil)
 	return names, calls
 }
@@ -420,7 +420,7 @@ func (s *freeScan) parBody(d *ForStmt) {
 		}
 	}
 	unsafe := false
-	(&astWalker{intoFns: true, visitE: func(e Expr) bool {
+	(&AstWalker{IntoFns: true, VisitE: func(e Expr) bool {
 		switch ex := e.(type) {
 		case *CallExpr:
 			if fv, ok := ex.Fn.(*VarExpr); ok && s.v.isBuiltinName(fv.Name) {
@@ -443,7 +443,7 @@ func (s *freeScan) parBody(d *ForStmt) {
 			}
 		}
 		return true
-	}}).stmts(d.Body)
+	}}).Stmts(d.Body)
 	if unsafe {
 		s.v.parUnsafe[d] = true
 	}
@@ -452,7 +452,7 @@ func (s *freeScan) parBody(d *ForStmt) {
 // scanBodyHazards notes, for a function-like body, operations that can
 // shrink (or grow) a container whose storage a caller may share.
 func (s *freeScan) scanBodyHazards(body []Stmt) {
-	(&astWalker{intoFns: true, visitE: func(e Expr) bool {
+	(&AstWalker{IntoFns: true, VisitE: func(e Expr) bool {
 		switch ex := e.(type) {
 		case *CallExpr:
 			if fe, ok := ex.Fn.(*FieldExpr); ok {
@@ -479,7 +479,7 @@ func (s *freeScan) scanBodyHazards(body []Stmt) {
 			}
 		}
 		return true
-	}}).stmts(body)
+	}}).Stmts(body)
 }
 
 func (s *freeScan) expr(e Expr, _ uint8) {
@@ -623,7 +623,7 @@ func (s *freeScan) call(ce *CallExpr) {
 }
 
 func (v *staticVerifier) isBuiltinName(name string) bool {
-	if _, ok := builtinCheckSigs[name]; !ok {
+	if _, ok := BuiltinCheckSigs[name]; !ok {
 		return false
 	}
 	_, user := v.topFns[name]
@@ -654,8 +654,8 @@ func (v *staticVerifier) scanProgram(prog []Stmt) {
 	// &mut of a variable anywhere but directly as a call argument creates a
 	// reference the verifier does not follow: never track that variable.
 	directArgs := map[*UnaryExpr]bool{}
-	w := &astWalker{intoFns: true}
-	w.visitE = func(e Expr) bool {
+	w := &AstWalker{IntoFns: true}
+	w.VisitE = func(e Expr) bool {
 		switch ex := e.(type) {
 		case *CallExpr:
 			for _, a := range ex.Args {
@@ -687,7 +687,7 @@ func (v *staticVerifier) scanProgram(prog []Stmt) {
 		}
 		return true
 	}
-	w.visitS = func(s Stmt) bool {
+	w.VisitS = func(s Stmt) bool {
 		if l, ok := s.(*LetStmt); ok {
 			if ix, ok2 := l.Value.(*IndexExpr); ok2 {
 				v.markSnap(ix)
@@ -695,7 +695,7 @@ func (v *staticVerifier) scanProgram(prog []Stmt) {
 		}
 		return true
 	}
-	w.stmts(prog)
+	w.Stmts(prog)
 }
 
 // markSnap asks the verifier to relate the index of e (an index place, or

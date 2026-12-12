@@ -48,9 +48,9 @@ func (g *optCodegen) covEqFn(t *VType, span Span) string {
 		if info == nil {
 			g.fail(span, "equality on %s not yet supported in --opt", t)
 		}
-		for _, f := range info.fieldOrder {
+		for _, f := range info.FieldOrder {
 			fc := cIdent(f)
-			fmt.Fprintf(&w, "    if (!%s) return false;\n", g.eqExpr("a."+fc, "b."+fc, info.fields[f], span))
+			fmt.Fprintf(&w, "    if (!%s) return false;\n", g.eqExpr("a."+fc, "b."+fc, info.Fields[f], span))
 		}
 		w.WriteString("    return true;\n")
 	case "list", "array", "fixedarray":

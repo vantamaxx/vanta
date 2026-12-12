@@ -41,7 +41,7 @@ type optIfaceBox struct {
 func (g *optCodegen) ifaceConcretes(name string) []string {
 	var names []string
 	for sname, info := range g.structInfos {
-		if info == nil || len(info.generics) > 0 {
+		if info == nil || len(info.Generics) > 0 {
 			continue
 		}
 		if g.gen != nil && g.gen.structs[sname] != nil {
@@ -50,8 +50,8 @@ func (g *optCodegen) ifaceConcretes(name string) []string {
 		if g.enumInfos != nil && g.enumInfos[sname] != nil {
 			continue
 		}
-		if g.chk != nil && g.chk.ifaces != nil {
-			if _, ok := g.chk.ifaces[name]; ok && !g.chk.conformsTo(&VType{Kind: "struct", Name: sname}, name) {
+		if g.chk != nil && g.chk.Ifaces != nil {
+			if _, ok := g.chk.Ifaces[name]; ok && !g.chk.ConformsTo(&VType{Kind: "struct", Name: sname}, name) {
 				continue
 			}
 		}
@@ -156,11 +156,11 @@ func (g *optCodegen) ifaceBoxConvert(code string, from, to *VType, span Span) (s
 
 // ifaceSigOf returns the declared signature of method on interface name.
 func (g *optCodegen) ifaceSigOf(name, method string) *VType {
-	if g.chk == nil || g.chk.ifaces == nil {
+	if g.chk == nil || g.chk.Ifaces == nil {
 		return nil
 	}
-	if info, ok := g.chk.ifaces[name]; ok && info != nil {
-		return info.methods[method]
+	if info, ok := g.chk.Ifaces[name]; ok && info != nil {
+		return info.Methods[method]
 	}
 	return nil
 }
@@ -172,7 +172,7 @@ func (g *optCodegen) ifaceConcreteMethodSig(conc, method string) *VType {
 	if info == nil {
 		return nil
 	}
-	sig := info.methods[method]
+	sig := info.Methods[method]
 	if sig == nil {
 		return nil
 	}
@@ -205,10 +205,10 @@ func (g *optCodegen) ifaceMethodRetOf(recvT *VType, method string, ex *CallExpr)
 	for _, conc := range concs {
 		key := recvT.Name + "." + method + "/" + conc
 		cov := g.covInit()
-		if cov.ifaceBusy[key] || g.chk == nil || g.chk.methodDecls == nil {
+		if cov.ifaceBusy[key] || g.chk == nil || g.chk.MethodDecls == nil {
 			continue
 		}
-		decl := g.chk.methodDecls[conc][method]
+		decl := g.chk.MethodDecls[conc][method]
 		if decl == nil || decl.RetType != nil {
 			continue
 		}
@@ -227,7 +227,7 @@ func (g *optCodegen) ifaceMethodRetOf(recvT *VType, method string, ex *CallExpr)
 func (g *optCodegen) ifaceFieldTypeOf(recvT *VType, field string) *VType {
 	for _, conc := range g.ifaceConcretes(recvT.Name) {
 		if info := g.structInfos[conc]; info != nil {
-			if ft := info.fields[field]; ft != nil {
+			if ft := info.Fields[field]; ft != nil {
 				return g.genLower(ft)
 			}
 		}
@@ -253,7 +253,7 @@ func (g *optCodegen) ifaceMethodCall(recvT *VType, fe *FieldExpr, ex *CallExpr, 
 	exists := isig != nil
 	if !exists {
 		for _, conc := range box.concretes {
-			if info := g.structInfos[conc]; info != nil && info.methods[meth] != nil {
+			if info := g.structInfos[conc]; info != nil && info.Methods[meth] != nil {
 				exists = true
 				break
 			}
@@ -290,7 +290,7 @@ func (g *optCodegen) ifaceMethodCall(recvT *VType, fe *FieldExpr, ex *CallExpr, 
 			}
 			var call string
 			var callRet *VType
-			if g.chk != nil && g.chk.methodDecls != nil && g.chk.methodDecls[conc] != nil && g.covIsPolyMethod(conc, g.chk.methodDecls[conc][meth]) {
+			if g.chk != nil && g.chk.MethodDecls != nil && g.chk.MethodDecls[conc] != nil && g.covIsPolyMethod(conc, g.chk.MethodDecls[conc][meth]) {
 				if c, ok := g.covPolyMethodCall(conc, meth, selfArg, ex, span); ok {
 					call = c
 				}
@@ -357,7 +357,7 @@ func (g *optCodegen) ifaceFieldAccess(ex *FieldExpr, recvT *VType, oc string, sp
 		g.emit(fmt.Sprintf("    case %d: {", idx))
 		var fct *VType
 		if info := g.structInfos[conc]; info != nil {
-			fct = info.fields[ex.Name]
+			fct = info.Fields[ex.Name]
 		}
 		if fct == nil {
 			g.ifaceMissingError(span, fmt.Sprintf("struct %s has no field or method '%s'", conc, ex.Name))
@@ -412,7 +412,7 @@ func (g *optCodegen) ifaceFieldAssign(tgt *FieldExpr, ae *AssignExpr, recvT *VTy
 		g.emit(fmt.Sprintf("    case %d: {", idx))
 		var fct *VType
 		if info := g.structInfos[conc]; info != nil {
-			fct = info.fields[tgt.Name]
+			fct = info.Fields[tgt.Name]
 		}
 		if fct == nil {
 			g.ifaceMissingError(span, fmt.Sprintf("struct %s has no field '%s'", conc, tgt.Name))

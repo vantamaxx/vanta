@@ -178,7 +178,7 @@ func transpileProgram(prog []Stmt, file string, testNames []string, sb *SandboxC
 	gen.WriteString("var vArgs *VList\n")
 	gen.WriteString(t.wrapInitFuncs())
 	sbCall := ""
-	if sb.active() {
+	if sb.Active() {
 		sbCall = fmt.Sprintf("\tvrtApplySandboxLimits(%d, %d)\n", sb.MemLimitMB, int64(sb.TimeLimitSec+0.999))
 		if !sb.AllowNet {
 			sbCall += "\tpSandboxNoNet = true\n"
@@ -293,7 +293,7 @@ func (t *transpiler) collectStructs(m *nativeModule) {
 		if !ok {
 			continue
 		}
-		info := m.chk.structs[sd.Name]
+		info := m.chk.Structs[sd.Name]
 		if info == nil {
 			continue
 		}
@@ -306,13 +306,13 @@ func (t *transpiler) collectStructs(m *nativeModule) {
 			methods:  map[string]*VType{},
 			pointer:  map[string]bool{},
 		}
-		for _, fname := range info.fieldOrder {
+		for _, fname := range info.FieldOrder {
 			gi.fields = append(gi.fields, structFieldInfo{
-				vanta: fname, goName: goFieldName(fname), typ: info.fields[fname],
+				vanta: fname, goName: goFieldName(fname), typ: info.Fields[fname],
 			})
 			gi.fieldIdx[fname] = len(gi.fields) - 1
 		}
-		for name, mt := range info.methods {
+		for name, mt := range info.Methods {
 			gi.methods[name] = mt
 		}
 		// detect self-mutating methods
@@ -324,7 +324,7 @@ func (t *transpiler) collectStructs(m *nativeModule) {
 		if !ok {
 			continue
 		}
-		info := m.chk.enums[ed.Name]
+		info := m.chk.Enums[ed.Name]
 		if info == nil {
 			continue
 		}
@@ -332,10 +332,10 @@ func (t *transpiler) collectStructs(m *nativeModule) {
 			goName:   "E_" + m.prefix + ed.Name,
 			simple:   ed.Name,
 			modIdx:   m.idx,
-			variants: info.variants,
+			variants: info.Variants,
 			methods:  map[string]*VType{},
 		}
-		for name, mt := range info.methods {
+		for name, mt := range info.Methods {
 			ei.methods[name] = mt
 		}
 		t.enums[fmt.Sprintf("%d:%s", m.idx, ed.Name)] = ei
@@ -442,7 +442,7 @@ func (t *transpiler) collectGlobals(m *nativeModule) {
 	// function signatures first (lets may reference their return types)
 	for _, st := range m.prog {
 		if d, ok := st.(*FnDecl); ok {
-			sig := m.chk.fnSigOfDecl(d, "")
+			sig := m.chk.FnSigOfDecl(d, "")
 			if d.RetType == nil {
 				sig.Ret = t.inferReturnType(m, d.Body)
 			}
@@ -1387,26 +1387,26 @@ func bodyHasTry(stmts []Stmt) bool {
 }
 
 func (t *transpiler) resolveParams(m *nativeModule, generics []string, params []Param) []fnParam {
-	saved := m.chk.generics
-	m.chk.generics = append([]string{}, generics...)
+	saved := m.chk.Generics
+	m.chk.Generics = append([]string{}, generics...)
 	var out []fnParam
 	for _, p := range params {
 		var vt *VType = tAny
 		if p.Type != nil {
-			vt = m.chk.resolveType(p.Type)
+			vt = m.chk.ResolveType(p.Type)
 		}
 		out = append(out, fnParam{name: p.Name, goT: t.goType(vt), typ: vt})
 	}
-	m.chk.generics = saved
+	m.chk.Generics = saved
 	return out
 }
 
 func (t *transpiler) resolveRet(m *nativeModule, generics []string, ann *TypeExpr, inferred *VType) *VType {
 	if ann != nil {
-		saved := m.chk.generics
-		m.chk.generics = append(append([]string{}, saved...), generics...)
-		rt := m.chk.resolveType(ann)
-		m.chk.generics = saved
+		saved := m.chk.Generics
+		m.chk.Generics = append(append([]string{}, saved...), generics...)
+		rt := m.chk.ResolveType(ann)
+		m.chk.Generics = saved
 		return rt
 	}
 	if inferred != nil {
@@ -1620,10 +1620,10 @@ func (t *transpiler) genNamedFunc(m *nativeModule, d *FnDecl) string {
 	}
 	params := t.resolveParams(m, d.Generics, d.Params)
 	inferred := t.inferReturnType(m, d.Body)
-	savedChkGen := m.chk.generics
-	m.chk.generics = d.Generics
+	savedChkGen := m.chk.Generics
+	m.chk.Generics = d.Generics
 	retType := t.resolveRet(m, d.Generics, d.RetType, inferred)
-	m.chk.generics = savedChkGen
+	m.chk.Generics = savedChkGen
 	if ContainsYield(d.Body) {
 		retType = &VType{Kind: "generator", Elem: tAny}
 	}
@@ -1687,10 +1687,10 @@ func (t *transpiler) genMethod(m *nativeModule, typeName string, gi *structGoInf
 		recvParams = params[1:]
 	}
 	inferred := t.inferReturnType(m, meth.Body)
-	savedChkGen := m.chk.generics
-	m.chk.generics = append(append([]string{}, gi.generics...), meth.Generics...)
+	savedChkGen := m.chk.Generics
+	m.chk.Generics = append(append([]string{}, gi.generics...), meth.Generics...)
 	retType := t.resolveRet(m, meth.Generics, meth.RetType, inferred)
-	m.chk.generics = savedChkGen
+	m.chk.Generics = savedChkGen
 	if ContainsYield(meth.Body) {
 		retType = &VType{Kind: "generator", Elem: tAny}
 	}
@@ -1775,7 +1775,7 @@ func (t *transpiler) exprIsVoid(e Expr) bool {
 // the checker recorded `any` for a call result.
 func (t *transpiler) letValueType(m *nativeModule, d *LetStmt) *VType {
 	if d.Type != nil {
-		return m.chk.resolveType(d.Type)
+		return m.chk.ResolveType(d.Type)
 	}
 	if d.Value == nil {
 		return tAny

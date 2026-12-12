@@ -74,8 +74,8 @@ func (g *optCodegen) classifyFFI(te *TypeExpr, vt *VType, isRet bool) *ffiSlot {
 	case TypNamed:
 		s.name = te.Name
 		if it, ok := ffiIntTypes[te.Name]; ok {
-			s.kind, s.ctype, s.ityp = ffiInt, it.ctype, it
-			s.check = it.bits < 64 || it.unsigned
+			s.kind, s.ctype, s.ityp = ffiInt, it.Ctype, it
+			s.check = it.Bits < 64 || it.Unsigned
 			return s
 		}
 		if ct, ok := ffiFloatTypes[te.Name]; ok {
@@ -140,16 +140,16 @@ func (g *optCodegen) classifyFFI(te *TypeExpr, vt *VType, isRet bool) *ffiSlot {
 
 // ffiRange returns the inclusive bounds of an integer C type as C literals.
 func ffiRange(it ffiIntType) (lo, hi string) {
-	if it.unsigned {
-		if it.bits >= 64 {
+	if it.Unsigned {
+		if it.Bits >= 64 {
 			return "0LL", ""
 		}
-		return "0LL", fmt.Sprintf("%dLL", (int64(1)<<uint(it.bits))-1)
+		return "0LL", fmt.Sprintf("%dLL", (int64(1)<<uint(it.Bits))-1)
 	}
-	if it.bits >= 64 {
+	if it.Bits >= 64 {
 		return "", ""
 	}
-	return fmt.Sprintf("(%dLL)", -(int64(1) << uint(it.bits-1))), fmt.Sprintf("%dLL", (int64(1)<<uint(it.bits-1))-1)
+	return fmt.Sprintf("(%dLL)", -(int64(1) << uint(it.Bits-1))), fmt.Sprintf("%dLL", (int64(1)<<uint(it.Bits-1))-1)
 }
 
 func ffiRangeCheck(val string, it ffiIntType) string {
@@ -451,7 +451,7 @@ func (g *optCodegen) emitExternWrapper(d *FnDecl) {
 				args = append(args, fmt.Sprintf("(void*)&t%d", i))
 				if s.mut {
 					back := fmt.Sprintf("    *%s = (%s)t%d;\n", a, g.cType(in.vt, span), i)
-					if in.kind == ffiInt && in.ityp.unsigned && in.ityp.bits >= 64 {
+					if in.kind == ffiInt && in.ityp.Unsigned && in.ityp.Bits >= 64 {
 						back = fmt.Sprintf("    if (__builtin_expect((uint64_t)t%d > (uint64_t)INT64_MAX, 0)) vrt_ffi_ret_range(%s, \"out-parameter\", (uint64_t)t%d);\n", i, symQ, i) + back
 					}
 					copyBack = append(copyBack, back)
@@ -469,7 +469,7 @@ func (g *optCodegen) emitExternWrapper(d *FnDecl) {
 		switch ret.kind {
 		case ffiInt:
 			fmt.Fprintf(&b, "    %s r = (%s)(%s);\n%s", ret.ctype, ret.ctype, call, post)
-			if ret.ityp.unsigned && ret.ityp.bits >= 64 {
+			if ret.ityp.Unsigned && ret.ityp.Bits >= 64 {
 				fmt.Fprintf(&b, "    if (__builtin_expect((uint64_t)r > (uint64_t)INT64_MAX, 0)) vrt_ffi_ret_range(%s, \"returned\", (uint64_t)r);\n", symQ)
 			}
 			b.WriteString("    return (int64_t)r;\n}\n\n")

@@ -964,7 +964,7 @@ func (t *transpiler) genExprInner(e Expr) string {
 
 func (t *transpiler) genVar(ex *VarExpr, span Span) string {
 	if vi := t.lookupVar(ex.Name); vi != nil {
-		if t.curMod != nil && t.curMod.chk != nil && t.curMod.chk.narrowUses[ex] != nil {
+		if t.curMod != nil && t.curMod.chk != nil && t.curMod.chk.NarrowUses[ex] != nil {
 			// flow-narrowed option: the variable holds the present value
 			if nt := t.typesOf(ex); nt != nil && nt.Kind != "option" && (vi.typ == nil || vi.typ.Kind == "option" || vi.typ.Kind == "any") {
 				return t.convert(vi.goName, tAny, nt)
@@ -978,7 +978,7 @@ func (t *transpiler) genVar(ex *VarExpr, span Span) string {
 	if code, ok := builtinValueCode(ex.Name); ok {
 		return code
 	}
-	if _, isStruct := t.curMod.chk.structs[ex.Name]; isStruct {
+	if _, isStruct := t.curMod.chk.Structs[ex.Name]; isStruct {
 		// struct type as a value: only valid as constructor callee (handled in genCall)
 		t.fail(span, "native backend: struct type '%s' used as a value", ex.Name)
 	}

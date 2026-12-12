@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -22,12 +22,12 @@ import (
 //
 // Exact denial messages (stable; tests match on these):
 const (
-	sandboxErrNetwork = "sandbox: network access denied"
-	sandboxErrProc    = "sandbox: process execution denied"
-	sandboxErrWrite   = "sandbox: filesystem write denied"
-	sandboxErrFFI     = "sandbox: FFI access denied"
-	sandboxErrTime    = "sandbox: execution time limit exceeded"
-	sandboxErrMemory  = "sandbox: memory limit exceeded"
+	SandboxErrNetwork = "sandbox: network access denied"
+	SandboxErrProc    = "sandbox: process execution denied"
+	SandboxErrWrite   = "sandbox: filesystem write denied"
+	SandboxErrFFI     = "sandbox: FFI access denied"
+	SandboxErrTime    = "sandbox: execution time limit exceeded"
+	SandboxErrMemory  = "sandbox: memory limit exceeded"
 	sandboxErrOutput  = "sandbox: output limit exceeded"
 	sandboxErrFSRead  = "sandbox: filesystem read denied"
 	sandboxErrFSWrite = "sandbox: filesystem write denied for path"
@@ -66,7 +66,7 @@ type SandboxConfig struct {
 	BaseDir string
 }
 
-func (c *SandboxConfig) active() bool { return c != nil && c.Enabled }
+func (c *SandboxConfig) Active() bool { return c != nil && c.Enabled }
 
 // sandboxState is the mutable runtime side of a config (deadline, heap
 // baseline). One instance is shared by a program's CallCtx and every child
@@ -97,18 +97,18 @@ func (e sandboxLimitError) Error() string { return e.msg }
 // when the sandbox started; compiled binaries enforce an absolute
 // RLIMIT_AS instead (see optSandboxRlimitsC).
 func (s *sandboxState) checkLimits() error {
-	if s == nil || !s.cfg.active() {
+	if s == nil || !s.cfg.Active() {
 		return nil
 	}
 	if s.cfg.TimeLimitSec > 0 && time.Since(s.start) > time.Duration(s.cfg.TimeLimitSec*float64(time.Second)) {
-		return sandboxLimitError{sandboxErrTime}
+		return sandboxLimitError{SandboxErrTime}
 	}
 	if s.cfg.MemLimitMB > 0 {
 		limit := uint64(s.cfg.MemLimitMB) << 20
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
 		if m.HeapAlloc > s.baseHeap && m.HeapAlloc-s.baseHeap > limit {
-			return sandboxLimitError{sandboxErrMemory}
+			return sandboxLimitError{SandboxErrMemory}
 		}
 	}
 	return nil
@@ -117,7 +117,7 @@ func (s *sandboxState) checkLimits() error {
 // step is called from interpreter statement execution and the VM dispatch
 // loop; it amortizes the (relatively expensive) limit checks.
 func (s *sandboxState) step() error {
-	if s == nil || !s.cfg.active() {
+	if s == nil || !s.cfg.Active() {
 		return nil
 	}
 	if s.cfg.TimeLimitSec <= 0 && s.cfg.MemLimitMB <= 0 {
@@ -130,13 +130,13 @@ func (s *sandboxState) step() error {
 }
 
 func (c *CallCtx) initSandbox() {
-	if c != nil && c.Sandbox.active() && c.sandboxSt == nil {
+	if c != nil && c.Sandbox.Active() && c.sandboxSt == nil {
 		c.sandboxSt = newSandboxState(c.Sandbox)
 	}
 }
 
 func (c *CallCtx) sandboxState() *sandboxState {
-	if c == nil || !c.Sandbox.active() {
+	if c == nil || !c.Sandbox.Active() {
 		return nil
 	}
 	c.initSandbox()
@@ -162,24 +162,24 @@ func (c *CallCtx) sandboxStep() error {
 }
 
 func (c *CallCtx) checkSandboxNet() error {
-	if c == nil || !c.Sandbox.active() || c.Sandbox.AllowNet {
+	if c == nil || !c.Sandbox.Active() || c.Sandbox.AllowNet {
 		return nil
 	}
-	return rtErr(Span{}, "%s", sandboxErrNetwork)
+	return RtErr(Span{}, "%s", SandboxErrNetwork)
 }
 
 func (c *CallCtx) checkSandboxProc() error {
-	if c == nil || !c.Sandbox.active() || c.Sandbox.AllowProc {
+	if c == nil || !c.Sandbox.Active() || c.Sandbox.AllowProc {
 		return nil
 	}
-	return rtErr(Span{}, "%s", sandboxErrProc)
+	return RtErr(Span{}, "%s", SandboxErrProc)
 }
 
 func (c *CallCtx) checkSandboxWrite() error {
-	if c == nil || !c.Sandbox.active() || c.Sandbox.AllowWrite {
+	if c == nil || !c.Sandbox.Active() || c.Sandbox.AllowWrite {
 		return nil
 	}
-	return rtErr(Span{}, "%s", sandboxErrWrite)
+	return RtErr(Span{}, "%s", SandboxErrWrite)
 }
 
 // checkSandboxOutput accounts n more bytes of program output against
@@ -188,7 +188,7 @@ func (c *CallCtx) checkSandboxWrite() error {
 // sandboxLimitError, like the time/memory limits, so user try/catch
 // cannot swallow it; builtins panic with the returned error.
 func (c *CallCtx) checkSandboxOutput(n int) error {
-	if c == nil || !c.Sandbox.active() || c.Sandbox.OutputLimitBytes <= 0 {
+	if c == nil || !c.Sandbox.Active() || c.Sandbox.OutputLimitBytes <= 0 {
 		return nil
 	}
 	st := c.sandboxState()
@@ -201,17 +201,17 @@ func (c *CallCtx) checkSandboxOutput(n int) error {
 // externError is the error a bodiless extern call reports: the sandbox FFI
 // denial when the sandbox forbids FFI, else the historical message.
 func (c *CallCtx) externError(name string) string {
-	if c != nil && c.Sandbox.active() && !c.Sandbox.AllowFFI {
-		return sandboxErrFFI
+	if c != nil && c.Sandbox.Active() && !c.Sandbox.AllowFFI {
+		return SandboxErrFFI
 	}
-	return externNeedsCompiledBackend(name)
+	return ExternNeedsCompiledBackend(name)
 }
 
 // ---- flag parsing ----
 
 // parseSandboxArg consumes one sandbox flag at args[i]. Returns the number
 // of arguments consumed (0 if a[i] is not a sandbox flag).
-func parseSandboxArg(cfg **SandboxConfig, args []string, i int) (int, error) {
+func ParseSandboxArg(cfg **SandboxConfig, args []string, i int) (int, error) {
 	a := args[i]
 	name, val, hasEq := a, "", false
 	if eq := strings.IndexByte(a, '='); eq >= 0 {
@@ -300,7 +300,7 @@ func parseSandboxArg(cfg **SandboxConfig, args []string, i int) (int, error) {
 // extractSandboxFlags pulls sandbox flags out of a build argument list
 // (stopping at `--`, skipping the value of `-o`). Returns the config (nil
 // when no sandbox flag was present) and the remaining arguments.
-func extractSandboxFlags(args []string) (*SandboxConfig, []string, error) {
+func ExtractSandboxFlags(args []string) (*SandboxConfig, []string, error) {
 	var cfg *SandboxConfig
 	var rest []string
 	for i := 0; i < len(args); i++ {
@@ -317,7 +317,7 @@ func extractSandboxFlags(args []string) (*SandboxConfig, []string, error) {
 			}
 			continue
 		}
-		n, err := parseSandboxArg(&cfg, args, i)
+		n, err := ParseSandboxArg(&cfg, args, i)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -333,11 +333,11 @@ func extractSandboxFlags(args []string) (*SandboxConfig, []string, error) {
 	return cfg, rest, nil
 }
 
-// sandboxExternName returns the name of the first extern fn declaration in
+// SandboxExternName returns the name of the first extern fn declaration in
 // prog, or "" if there is none.
-func sandboxExternName(prog []Stmt) string {
+func SandboxExternName(prog []Stmt) string {
 	name := ""
-	optWalkAllStmts(prog, func(st Stmt) {
+	OptWalkAllStmts(prog, func(st Stmt) {
 		if name == "" {
 			if fd, ok := st.(*FnDecl); ok && fd.Extern {
 				name = fd.Name
@@ -350,8 +350,8 @@ func sandboxExternName(prog []Stmt) string {
 // sandboxRlimitsC emits the C helper installed at the top of a sandboxed
 // --opt main(): best-effort RLIMIT_CPU (whole seconds, rounded up) and
 // RLIMIT_AS (mem-limit MiB). Empty when no sandbox is active.
-func sandboxRlimitsC(sb *SandboxConfig) string {
-	if !sb.active() {
+func SandboxRlimitsC(sb *SandboxConfig) string {
+	if !sb.Active() {
 		return ""
 	}
 	var b strings.Builder
@@ -369,9 +369,9 @@ func sandboxRlimitsC(sb *SandboxConfig) string {
 	return b.String()
 }
 
-const nativeSandboxLimitsUnix = `//go:build !windows
+const NativeSandboxLimitsUnix = `//go:build !windows
 
-package main
+package compiler
 
 import "syscall"
 
@@ -403,7 +403,7 @@ func vrtApplySandboxRlimits(memMB, cpuSec int64) {
 }
 `
 
-const nativeSandboxLimitsWindows = `//go:build windows
+const NativeSandboxLimitsWindows = `//go:build windows
 
 package main
 
@@ -412,11 +412,11 @@ package main
 func vrtApplySandboxRlimits(memMB, cpuSec int64) {}
 `
 
-// nativeSandboxWatchdog is the cross-platform backstop for native builds:
+// NativeSandboxWatchdog is the cross-platform backstop for native builds:
 // the Go runtime absorbs SIGXCPU on some platforms (observed on darwin), so
 // RLIMIT_CPU alone may not stop a spinning Go program. A watchdog goroutine
 // enforces the time limit by wall clock and the memory limit by live heap.
-const nativeSandboxWatchdog = `package main
+const NativeSandboxWatchdog = `package main
 
 import (
 	"fmt"

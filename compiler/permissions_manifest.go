@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -39,7 +39,7 @@ import (
 // use, in diagnostic order.
 var permissionCapabilities = []string{"fs.read", "fs.write", "network", "subprocess", "ffi"}
 
-// validatePermissionPath reports why a manifest path root is invalid, or
+// ValidatePermissionPath reports why a manifest path root is invalid, or
 // "" when it is acceptable. Roots must be relative, forward-slash paths
 // with no ".." element: the block declares roots relative to the source
 // file's directory, and an escape would silently widen them.
@@ -89,13 +89,13 @@ func manifestSandboxConfig(prog []Stmt, dirFile string) *SandboxConfig {
 			switch d.Capability {
 			case "fs.read":
 				for _, p := range d.Paths {
-					if validatePermissionPath(d.Capability, p) == "" {
+					if ValidatePermissionPath(d.Capability, p) == "" {
 						readRoots = append(readRoots, filepath.Clean(p))
 					}
 				}
 			case "fs.write":
 				for _, p := range d.Paths {
-					if validatePermissionPath(d.Capability, p) == "" {
+					if ValidatePermissionPath(d.Capability, p) == "" {
 						writeRoots = append(writeRoots, filepath.Clean(p))
 					}
 				}
@@ -153,11 +153,11 @@ func cloneSandboxConfig(c *SandboxConfig) *SandboxConfig {
 // is in force (ManifestPresent survives gob even when a root list
 // round-trips to nil) or roots were set directly.
 func (c *SandboxConfig) fsReadRestricted() bool {
-	return c.active() && (c.ManifestPresent || c.FSReadRoots != nil)
+	return c.Active() && (c.ManifestPresent || c.FSReadRoots != nil)
 }
 
 func (c *SandboxConfig) fsWriteRestricted() bool {
-	return c.active() && (c.ManifestPresent || c.FSWriteRoots != nil)
+	return c.Active() && (c.ManifestPresent || c.FSWriteRoots != nil)
 }
 
 // anchorSandboxRoot resolves a root against its config's base directory
@@ -290,8 +290,8 @@ func minPositiveFloat(a, b float64) float64 {
 // take the tighter (smaller positive) value, and filesystem roots must
 // satisfy both sides. Either side inactive yields a copy of the other;
 // both inactive yields nil. Inputs are never mutated.
-func intersectSandbox(a, b *SandboxConfig) *SandboxConfig {
-	aOn, bOn := a.active(), b.active()
+func IntersectSandbox(a, b *SandboxConfig) *SandboxConfig {
+	aOn, bOn := a.Active(), b.Active()
 	if !aOn && !bOn {
 		return nil
 	}
@@ -361,19 +361,19 @@ func absolutizeRoots(roots []string, base string) []string {
 
 // checkSandboxFSRead denies a read outside the manifest's read roots.
 func (c *CallCtx) checkSandboxFSRead(path string) error {
-	if c == nil || !c.Sandbox.active() || !c.Sandbox.fsReadRestricted() {
+	if c == nil || !c.Sandbox.Active() || !c.Sandbox.fsReadRestricted() {
 		return nil
 	}
 	if sandboxPathUnderRoots(path, c.Sandbox.FSReadRoots, c.Sandbox.BaseDir) {
 		return nil
 	}
-	return rtErr(Span{}, "%s for path %q", sandboxErrFSRead, path)
+	return RtErr(Span{}, "%s for path %q", sandboxErrFSRead, path)
 }
 
 // checkSandboxFSWritePath denies a write outside the manifest's write
 // roots; without root restriction it falls back to the AllowWrite gate.
 func (c *CallCtx) checkSandboxFSWritePath(path string) error {
-	if c == nil || !c.Sandbox.active() {
+	if c == nil || !c.Sandbox.Active() {
 		return nil
 	}
 	sb := c.Sandbox
@@ -381,10 +381,10 @@ func (c *CallCtx) checkSandboxFSWritePath(path string) error {
 		if sandboxPathUnderRoots(path, sb.FSWriteRoots, sb.BaseDir) {
 			return nil
 		}
-		return rtErr(Span{}, "%s %q", sandboxErrFSWrite, path)
+		return RtErr(Span{}, "%s %q", sandboxErrFSWrite, path)
 	}
 	if !sb.AllowWrite {
-		return rtErr(Span{}, "%s", sandboxErrWrite)
+		return RtErr(Span{}, "%s", SandboxErrWrite)
 	}
 	return nil
 }
@@ -394,7 +394,7 @@ func (c *CallCtx) checkSandboxFSWritePath(path string) error {
 // literals, compiled only when the matching -D guard define is passed
 // (see compileOptArtifact). Empty string when neither side restricts.
 func sandboxFSGuardC(sb *SandboxConfig) string {
-	if sb == nil || !sb.active() {
+	if sb == nil || !sb.Active() {
 		return ""
 	}
 	readR, writeR := sb.fsReadRestricted(), sb.fsWriteRestricted()
@@ -407,7 +407,7 @@ func sandboxFSGuardC(sb *SandboxConfig) string {
 		fmt.Fprintf(&b, "#ifdef %s\n", define)
 		fmt.Fprintf(&b, "static const char* %s[] = {", name)
 		for _, r := range roots {
-			b.WriteString(cQuote(anchorSandboxRoot(r, sb.BaseDir)))
+			b.WriteString(CQuote(anchorSandboxRoot(r, sb.BaseDir)))
 			b.WriteString(", ")
 		}
 		b.WriteString("0};\n")

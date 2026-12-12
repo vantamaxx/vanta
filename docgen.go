@@ -404,7 +404,7 @@ func generateStdlibRecords() []stdlibRecord {
 		rt := samples[kind]
 		for _, n := range builtinMemberNames(kind) {
 			q := kind + "." + n
-			ft := chk.methodTypeOn(rt, n)
+			ft := chk.MethodTypeOn(rt, n)
 			rec := stdlibRecord{
 				Name: n, Qualified: q, Kind: "method", Receiver: kind,
 				ExampleRef: methodExampleRefs[q],

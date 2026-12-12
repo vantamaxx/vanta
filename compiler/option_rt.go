@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 // Run-time option semantics for the interpreter and the VM (see
 // option_sema.go and "Options" in VANTA_SPEC.md): a present option is the
@@ -9,28 +9,28 @@ package main
 // the language; the few that may still exist (legacy callers) are read as
 // what they hold.
 
-// optNorm turns a legacy *VOption into the flat representation.
-func optNorm(v Value) Value {
+// OptNorm turns a legacy *VOption into the flat representation.
+func OptNorm(v Value) Value {
 	if ov, ok := v.(*VOption); ok {
 		if !ov.Some {
 			return nil
 		}
-		return optNorm(ov.Val)
+		return OptNorm(ov.Val)
 	}
 	return v
 }
 
-// callOptionMethod runs an option method on o (nil = none, anything else =
+// CallOptionMethod runs an option method on o (nil = none, anything else =
 // present).
-func callOptionMethod(o Value, name string, args []Value, ctx *CallCtx) (Value, error) {
-	o = optNorm(o)
+func CallOptionMethod(o Value, name string, args []Value, ctx *CallCtx) (Value, error) {
+	o = OptNorm(o)
 	switch name {
 	case "unwrap":
 		if err := needArgs(name, args, 0); err != nil {
 			return nil, err
 		}
 		if o == nil {
-			return nil, rtErr(Span{}, "called unwrap on none")
+			return nil, RtErr(Span{}, "called unwrap on none")
 		}
 		return o, nil
 	case "unwrap_or":
@@ -56,9 +56,9 @@ func callOptionMethod(o Value, name string, args []Value, ctx *CallCtx) (Value, 
 		if err != nil {
 			return nil, err
 		}
-		return optNorm(v), nil
+		return OptNorm(v), nil
 	}
-	return nil, rtErr(Span{}, "option has no method '%s'", name)
+	return nil, RtErr(Span{}, "option has no method '%s'", name)
 }
 
 // ownsMethod reports whether recv's own type defines method name (so an
@@ -86,9 +86,9 @@ func ownsMethod(recv Value, name string, userMethods func(typeName string) bool)
 // like --opt's json decoding: int -> float widening, deep for lists, maps
 // and options. The error text matches every backend.
 func dynConvert(v Value, t *VType) (Value, error) {
-	v = optNorm(v)
+	v = OptNorm(v)
 	fail := func(want string) (Value, error) {
-		return nil, rtErr(Span{}, "expected %s value, got %s", want, typeNameOf(v))
+		return nil, RtErr(Span{}, "expected %s value, got %s", want, typeNameOf(v))
 	}
 	switch t.Kind {
 	case "int":
@@ -152,7 +152,7 @@ func dynConvert(v Value, t *VType) (Value, error) {
 		var out *VDict
 		for i, p := range pairs {
 			if _, isStr := p.K.(string); !isStr {
-				return nil, rtErr(Span{}, "expected string key, got %s", typeNameOf(p.K))
+				return nil, RtErr(Span{}, "expected string key, got %s", typeNameOf(p.K))
 			}
 			cv, err := dynConvert(p.V, t.Val)
 			if err != nil {

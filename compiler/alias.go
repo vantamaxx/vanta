@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -132,7 +132,7 @@ func (f *aliasFrame) end(sy *sym) (sumEnd, bool) {
 	if i, ok := f.params[sy]; ok {
 		return sumEnd{param: i}, true
 	}
-	if sy.fnDepth < f.depth && isValueSym(sy) && sy.link == nil && sy.poisonOf == nil {
+	if sy.FnDepth < f.depth && isValueSym(sy) && sy.link == nil && sy.poisonOf == nil {
 		return sumEnd{param: -1, sym: sy}, true
 	}
 	return sumEnd{}, false
@@ -149,10 +149,10 @@ type sbRequest struct {
 // sbTarget identifies a callable body and how to check it.
 type sbTarget struct {
 	key    interface{} // *FnDecl or *FnExpr
-	name   string
+	Name   string
 	params []Param
 	hasRet bool
-	scope  *scope
+	Scope  *scope
 	run    func(c *Checker) *VType // returns the body's return type
 }
 
@@ -194,8 +194,8 @@ func (c *Checker) aliasTypeRec(t *VType, seen map[string]bool) bool {
 			return false
 		}
 		seen[t.Name] = true
-		if info := c.enums[t.Name]; info != nil {
-			for _, fts := range info.variants {
+		if info := c.Enums[t.Name]; info != nil {
+			for _, fts := range info.Variants {
 				for _, ft := range fts {
 					if c.aliasTypeRec(ft, seen) {
 						return true
@@ -255,7 +255,7 @@ func (c *Checker) addLink(a *sym, da int, b *sym, db int, span Span) {
 	key := c.linkSyms[k]
 	if key == nil {
 		kk := k
-		key = &sym{name: "\x00link", link: &kk}
+		key = &sym{Name: "\x00link", link: &kk}
 		c.linkSyms[k] = key
 	}
 	if c.moved == nil {
@@ -375,7 +375,7 @@ func (c *Checker) extShareKey(y *sym) *sym {
 	}
 	k := c.extShareSyms[y]
 	if k == nil {
-		k = &sym{name: "\x00extshare", poisonOf: y}
+		k = &sym{Name: "\x00extshare", poisonOf: y}
 		c.extShareSyms[y] = k
 	}
 	return k
@@ -409,7 +409,7 @@ func (c *Checker) poisonKey(y *sym) *sym {
 	}
 	k := c.poisonSyms[y]
 	if k == nil {
-		k = &sym{name: "\x00poison", poisonOf: y}
+		k = &sym{Name: "\x00poison", poisonOf: y}
 		c.poisonSyms[y] = k
 	}
 	return k
@@ -468,7 +468,7 @@ func (c *Checker) aliasMutate(x *sym, m int, wild bool, span Span, what string) 
 			if sp, ok := c.moved[ek]; ok {
 				delete(c.moved, ek)
 				c.errAt(span, "cannot mutate '%s' after %s (line %d); give one side its own value with copy(%s)",
-					x.name, c.extShareWhy[x], sp.Line, x.name)
+					x.Name, c.extShareWhy[x], sp.Line, x.Name)
 			}
 		}
 	}
@@ -496,12 +496,12 @@ func (c *Checker) aliasMutate(x *sym, m int, wild bool, span Span, what string) 
 				if sp, ok := c.moved[ek]; ok {
 					delete(c.moved, ek)
 					c.errAt(span, "cannot mutate '%s' because the value it shares with '%s' cannot be modified after %s (line %d); give one side its own value with copy(%s)",
-						x.name, p.other.name, c.extShareWhy[p.other], sp.Line, x.name)
+						x.Name, p.other.Name, c.extShareWhy[p.other], sp.Line, x.Name)
 				}
 			}
 		}
 		if !c.aliasSlotStore {
-			c.poison(p.other, span, fmt.Sprintf("the value it shares with '%s' was modified%s", x.name, what))
+			c.poison(p.other, span, fmt.Sprintf("the value it shares with '%s' was modified%s", x.Name, what))
 		}
 		for _, f := range c.frames {
 			if _, isX := f.end(x); isX {
@@ -566,7 +566,7 @@ func (c *Checker) aliasNoteMutation(place Expr, sy *sym, span Span, kind mutKind
 		m--
 	case mutMethod:
 		objT = c.exprT[place]
-		if dt := derefT(objT); dt != nil && (dt.Kind == "struct" || dt.Kind == "enum" || ((dt.Kind == "any" || dt.Kind == "typevar") && !mutatingMethods[what])) {
+		if dt := derefT(objT); dt != nil && (dt.Kind == "struct" || dt.Kind == "enum" || ((dt.Kind == "any" || dt.Kind == "typevar") && !MutatingMethods[what])) {
 			wild = true
 		}
 	default:
@@ -597,7 +597,7 @@ func (c *Checker) aliasNoteMutation(place Expr, sy *sym, span Span, kind mutKind
 			n++
 			c.aliasMutate(r.sym, 0, true, span, how)
 		}
-		if n > 0 && sy.typ != nil && sy.typ.Kind == "ref" {
+		if n > 0 && sy.Typ != nil && sy.Typ.Kind == "ref" {
 			return
 		}
 	}
@@ -744,7 +744,7 @@ func (c *Checker) aliasExpr(e Expr, t *VType, s *scope) {
 		if vt := c.exprT[be.Right]; vt == nil || vt.Kind != "ref" {
 			if rs := c.aliasOf(be.Right); len(rs) > 0 {
 				isChanObj := func(sy *sym) bool {
-					return sy == nil || sy == csySent || sy.isChan || (sy.typ != nil && sy.typ.Kind == "chan")
+					return sy == nil || sy == csySent || sy.isChan || (sy.Typ != nil && sy.Typ.Kind == "chan")
 				}
 				for _, r := range rs {
 					if isChanObj(r.sym) {
@@ -793,7 +793,7 @@ func (c *Checker) aliasCompute(e Expr, t *VType, s *scope) []aliasRoot {
 		if !ok || !isValueSym(sy) || sy.decl != nil {
 			return nil
 		}
-		if sy.typ != nil && sy.typ.Kind == "ref" && len(sy.refs) > 0 {
+		if sy.Typ != nil && sy.Typ.Kind == "ref" && len(sy.refs) > 0 {
 			var out []aliasRoot
 			for _, r := range sy.refs {
 				if r.sym != nil && !r.capture {
@@ -884,10 +884,10 @@ func (c *Checker) bindRoots(h *sym, roots []aliasRoot, span Span) {
 	if h == nil || len(roots) == 0 || !isValueSym(h) {
 		return
 	}
-	if h.typ != nil && h.typ.Kind == "ref" {
+	if h.Typ != nil && h.Typ.Kind == "ref" {
 		return // a reference is tracked by the borrow rules
 	}
-	if !c.aliasType(h.typ) {
+	if !c.aliasType(h.Typ) {
 		return
 	}
 	for i, r := range roots {
@@ -925,11 +925,11 @@ func (c *Checker) aliasAssign(ex *AssignExpr, s *scope) {
 		if !found || !isValueSym(sy) {
 			return
 		}
-		if sy.typ != nil && sy.typ.Kind == "ref" {
+		if sy.Typ != nil && sy.Typ.Kind == "ref" {
 			return
 		}
 		if ex.Op != "=" {
-			if c.aliasType(sy.typ) {
+			if c.aliasType(sy.Typ) {
 				c.aliasMutate(sy, 0, false, span, "")
 				for _, r := range roots {
 					if r.sym != sy {
@@ -984,7 +984,7 @@ func (c *Checker) aliasAssign(ex *AssignExpr, s *scope) {
 // storeInto links a value stored at depth `depth` inside variable a.
 func (c *Checker) storeInto(a *sym, depth int, roots []aliasRoot, span Span) {
 	targets := []*sym{a}
-	if a.typ != nil && a.typ.Kind == "ref" && len(a.refs) > 0 {
+	if a.Typ != nil && a.Typ.Kind == "ref" && len(a.refs) > 0 {
 		targets = nil
 		for _, r := range a.refs {
 			if r.sym != nil && !r.capture {
@@ -1091,7 +1091,7 @@ func (c *Checker) aliasLoopRepass(lf *loopFrame, body func()) {
 }
 
 func (c *Checker) outlivesLoop(sy *sym, lf *loopFrame) bool {
-	return sy != nil && sy.scope != nil && sy.scope.encloses(lf.outer)
+	return sy != nil && sy.Scope != nil && sy.Scope.encloses(lf.outer)
 }
 
 // ---------- function bodies ----------
@@ -1104,15 +1104,15 @@ func (c *Checker) aliasEnterBody(s *scope, params []Param, hasRet bool) *aliasFr
 	if req == nil {
 		return nil
 	}
-	f := &aliasFrame{depth: c.fnDepth + 1, params: map[*sym]int{}, sum: req.sum, inline: req.inline, noRet: !hasRet}
+	f := &aliasFrame{depth: c.FnDepth + 1, params: map[*sym]int{}, sum: req.sum, inline: req.inline, noRet: !hasRet}
 	for i, prm := range params {
 		psy := s.vars[prm.Name]
 		if psy == nil {
 			continue
 		}
 		f.params[psy] = i
-		if i < len(req.over) && req.over[i] != nil && (prm.Type == nil || psy.typ == nil || psy.typ.Kind == "any") {
-			psy.typ = req.over[i]
+		if i < len(req.over) && req.over[i] != nil && (prm.Type == nil || psy.Typ == nil || psy.Typ.Kind == "any") {
+			psy.Typ = req.over[i]
 			f.spec = true
 		}
 		if i < len(req.idents) && req.idents[i] != nil {
@@ -1188,7 +1188,7 @@ func (c *Checker) aliasReturn(value Expr, s *scope) {
 		c.fnValueEscapes(value, s)
 	}
 	if n := len(c.frames); n > 0 {
-		if f := c.frames[n-1]; f.depth == c.fnDepth {
+		if f := c.frames[n-1]; f.depth == c.FnDepth {
 			c.aliasExitPoint(f, value)
 		}
 	}
@@ -1217,7 +1217,7 @@ func (c *Checker) summaryFor(t *sbTarget, over []*VType, idents []*sym) *fnSumma
 			fmt.Fprintf(&sb, "%d=%p/%p/%p;", i, idents[i].decl, idents[i].fnExpr, idents[i].fnScope)
 		}
 	}
-	k := sumKey{t.key, t.scope, sb.String()}
+	k := sumKey{t.key, t.Scope, sb.String()}
 	if c.summaries == nil {
 		c.summaries = map[sumKey]*fnSummary{}
 	}
@@ -1265,8 +1265,8 @@ func (c *Checker) runSandbox(t *sbTarget, over []*VType, idents []*sym, sm *fnSu
 	c.mixed, c.refined, c.voidStmts, c.callMoves = nil, nil, nil, nil
 	c.aliasR, c.aliasSeen, c.aliasGen = nil, nil, 0
 	c.moved, c.loops, c.loopDepth = nil, nil, 0
-	c.fnDepth = t.scope.fnDepth
-	c.retStack, c.retInfer, c.yieldInfer, c.generics = nil, nil, nil, nil
+	c.FnDepth = t.Scope.FnDepth
+	c.retStack, c.retInfer, c.yieldInfer, c.Generics = nil, nil, nil, nil
 	c.capStack, c.parFrames, c.fnBounds, c.fxStack = nil, nil, nil, nil
 	c.pendingFx, c.deferred, c.patRefs, c.patAlias = nil, nil, nil, nil
 	c.unsafeDepth, c.repassDepth = 0, 0
@@ -1311,7 +1311,7 @@ func (c *Checker) targetOfDecl(d *FnDecl, sc *scope) *sbTarget {
 	if sc == nil {
 		return nil
 	}
-	return &sbTarget{key: d, name: d.Name, params: d.Params, hasRet: d.RetType != nil, scope: sc, run: func(c *Checker) *VType {
+	return &sbTarget{key: d, Name: d.Name, params: d.Params, hasRet: d.RetType != nil, Scope: sc, run: func(c *Checker) *VType {
 		return c.checkFnBody(d.Params, d.RetType, d.Generics, d.Body, sc, d.GetSpan())
 	}}
 }
@@ -1324,7 +1324,7 @@ func (c *Checker) targetOfFnExpr(fe *FnExpr, sc *scope) *sbTarget {
 	if name == "" {
 		name = "closure"
 	}
-	return &sbTarget{key: fe, name: name, params: fe.Params, hasRet: fe.RetType != nil, scope: sc, run: func(c *Checker) *VType {
+	return &sbTarget{key: fe, Name: name, params: fe.Params, hasRet: fe.RetType != nil, Scope: sc, run: func(c *Checker) *VType {
 		var old *sym
 		had := false
 		if fe.Name != "" {
@@ -1341,7 +1341,7 @@ func (c *Checker) targetOfFnExpr(fe *FnExpr, sc *scope) *sbTarget {
 		if ft != nil && ft.Kind == "fn" {
 			return ft.Ret
 		}
-		return tAny
+		return TAny
 	}}
 }
 
@@ -1581,7 +1581,7 @@ func (c *Checker) aliasUserCall(ex *CallExpr, s *scope, t *sbTarget, args []Expr
 		if any {
 			if sp := c.summaryFor(t, over, idents); sp != nil {
 				if !sp.busy {
-					c.reportSpecErrs(ex, t.name, gen, sp)
+					c.reportSpecErrs(ex, t.Name, gen, sp)
 				}
 				sum = sp
 			}
@@ -1595,7 +1595,7 @@ func (c *Checker) aliasUserCall(ex *CallExpr, s *scope, t *sbTarget, args []Expr
 		// carry a reference: the result does not borrow from the arguments
 		c.setRefs(ex, nil)
 	}
-	return c.applySummary(ex, s, t.name, sum, args, false, recv)
+	return c.applySummary(ex, s, t.Name, sum, args, false, recv)
 }
 
 // endRoots maps a summary end to caller-side roots: (variable, depth inside
@@ -1637,7 +1637,7 @@ func (c *Checker) applySummary(ex *CallExpr, s *scope, name string, sum *fnSumma
 				if sp, ok := c.moved[k]; ok {
 					delete(c.moved, k)
 					c.errAt(span, "'%s' uses '%s' after %s (line %d); the backends disagree on whether '%s' sees that change. Share it with `&mut`, give one side its own value with copy(...), or assign '%s' again first",
-						name, sy.name, c.poisonWhy[sy], sp.Line, sy.name, sy.name)
+						name, sy.Name, c.poisonWhy[sy], sp.Line, sy.Name, sy.Name)
 				}
 			}
 		}
@@ -1718,13 +1718,13 @@ func (c *Checker) applySummary(ex *CallExpr, s *scope, name string, sum *fnSumma
 	if len(sum.sentEnds) > 0 {
 		for se := range sum.sentEnds {
 			for _, x := range c.endRoots(se, args) {
-				if x.sym == nil || x.sym.isChan || (x.sym.typ != nil && x.sym.typ.Kind == "chan") {
+				if x.sym == nil || x.sym.isChan || (x.sym.Typ != nil && x.sym.Typ.Kind == "chan") {
 					continue
 				}
 				c.markExtShare(x.sym, span, fmt.Sprintf("it was sent over a channel in '%s'", name))
 				c.poison(x.sym, span, fmt.Sprintf("it was sent over a channel in '%s'", name))
 				for _, p := range c.partners(x.sym) {
-					if p.other == x.sym || p.other.isChan || (p.other.typ != nil && p.other.typ.Kind == "chan") {
+					if p.other == x.sym || p.other.isChan || (p.other.Typ != nil && p.other.Typ.Kind == "chan") {
 						continue
 					}
 					c.markExtShare(p.other, span, fmt.Sprintf("a value it shares was sent over a channel in '%s'", name))
@@ -1794,8 +1794,8 @@ func (c *Checker) aliasUnknownCall(ex *CallExpr, args []Expr) []aliasRoot {
 // userMethodMutates: some user struct declares a self-modifying method with
 // this name (used for receivers whose type is not known).
 func (c *Checker) userMethodMutates(name string) bool {
-	for _, ms := range c.methodDecls {
-		if d := ms[name]; d != nil && name != "drop" && c.paramMutated(d, 0) {
+	for _, ms := range c.MethodDecls {
+		if d := ms[name]; d != nil && name != "drop" && c.ParamMutated(d, 0) {
 			return true
 		}
 	}
@@ -1803,7 +1803,7 @@ func (c *Checker) userMethodMutates(name string) bool {
 }
 
 func (c *Checker) userMethodNamed(name string) bool {
-	for _, ms := range c.methodDecls {
+	for _, ms := range c.MethodDecls {
 		if ms[name] != nil {
 			return true
 		}
@@ -1850,11 +1850,11 @@ func (c *Checker) aliasCallInner(ex *CallExpr, s *scope) []aliasRoot {
 		return c.aliasUnknownCall(ex, ex.Args)
 	case *VarExpr:
 		sy, found := s.lookup(fn.Name)
-		if _, isStruct := c.structs[fn.Name]; isStruct && (!found || (sy.typ != nil && sy.typ.Kind == "structtype")) {
+		if _, isStruct := c.Structs[fn.Name]; isStruct && (!found || (sy.Typ != nil && sy.Typ.Kind == "structtype")) {
 			c.untrackedStore(ex, s)
 			return wrapArgs()
 		}
-		if !found || sy.builtin {
+		if !found || sy.Builtin {
 			switch fn.Name {
 			case "some", "Some", "ok", "Ok", "err", "Err":
 				return wrapArgs()
@@ -1863,7 +1863,7 @@ func (c *Checker) aliasCallInner(ex *CallExpr, s *scope) []aliasRoot {
 		if !found {
 			return nil
 		}
-		if sy.builtin {
+		if sy.Builtin {
 			switch fn.Name {
 			case "copy", "__range", "__range_incl", "range", "len", "str", "int", "float", "print", "println", "type", "typeof":
 				return nil
@@ -1880,13 +1880,13 @@ func (c *Checker) aliasCallInner(ex *CallExpr, s *scope) []aliasRoot {
 			}
 			return out
 		}
-		if sy.typ != nil && sy.typ.Kind == "structtype" {
+		if sy.Typ != nil && sy.Typ.Kind == "structtype" {
 			return wrapArgs()
 		}
 		if targets := c.targetsOfSym(sy); len(targets) > 0 {
 			if len(targets) == 1 {
 				t := targets[0]
-				t.name = fn.Name
+				t.Name = fn.Name
 				return c.aliasUserCall(ex, s, t, ex.Args, false)
 			}
 			var out []aliasRoot
@@ -1900,7 +1900,7 @@ func (c *Checker) aliasCallInner(ex *CallExpr, s *scope) []aliasRoot {
 	case *FieldExpr:
 		rt := derefT(c.exprT[fn.Obj])
 		if rt == nil {
-			rt = tAny
+			rt = TAny
 		}
 		switch rt.Kind {
 		case "module":
@@ -1912,7 +1912,7 @@ func (c *Checker) aliasCallInner(ex *CallExpr, s *scope) []aliasRoot {
 					}
 				}
 			}
-			if stdlibModuleType(rt.Name) != nil {
+			if StdlibModuleType(rt.Name) != nil {
 				return nil
 			}
 			if ft := c.exprT[ex.Fn]; ft != nil && ft.Kind == "structtype" {
@@ -1925,7 +1925,7 @@ func (c *Checker) aliasCallInner(ex *CallExpr, s *scope) []aliasRoot {
 		}
 		recvRoots := c.aliasOf(fn.Obj)
 		if rt.Kind == "struct" && !rt.StructAny {
-			if d := c.methodDecls[rt.Name][fn.Name]; d != nil {
+			if d := c.MethodDecls[rt.Name][fn.Name]; d != nil {
 				args := append([]Expr{fn.Obj}, ex.Args...)
 				return c.aliasUserCall(ex, s, c.targetOfDecl(d, nil), args, true)
 			}
@@ -1937,7 +1937,7 @@ func (c *Checker) aliasCallInner(ex *CallExpr, s *scope) []aliasRoot {
 			return c.aliasUnknownCall(ex, append([]Expr{fn.Obj}, ex.Args...))
 		}
 		isAny := rt.Kind == "any" || rt.Kind == "typevar"
-		if isAny && !mutatingMethods[fn.Name] && !freshContainerMethods[fn.Name] && c.userMethodNamed(fn.Name) {
+		if isAny && !MutatingMethods[fn.Name] && !freshContainerMethods[fn.Name] && c.userMethodNamed(fn.Name) {
 			// possibly a user method: unknown callee
 			c.untrackedArgs(ex, s, "method '"+fn.Name+"' of a receiver whose type is not known", nil)
 			return c.aliasUnknownCall(ex, append([]Expr{fn.Obj}, ex.Args...))
@@ -2034,16 +2034,16 @@ func (c *Checker) untrackedStore(ex *CallExpr, s *scope) {
 	if rt == nil {
 		return
 	}
-	slotAny := false
+	sloAny := false
 	switch rt.Kind {
 	case "any", "typevar":
-		slotAny = true
+		sloAny = true
 	case "list", "set":
-		slotAny = rt.Elem == nil || rt.Elem.Kind == "any"
+		sloAny = rt.Elem == nil || rt.Elem.Kind == "any"
 	case "map":
-		slotAny = rt.Val == nil || rt.Val.Kind == "any"
+		sloAny = rt.Val == nil || rt.Val.Kind == "any"
 	}
-	if !slotAny {
+	if !sloAny {
 		return
 	}
 	if ve, isVar := fe.Obj.(*VarExpr); isVar {
@@ -2115,7 +2115,7 @@ func (c *Checker) unknownCallee(ex *CallExpr, s *scope, sy *sym, name string) {
 	if sy != nil {
 		inside := true
 		for _, f := range c.parFrames {
-			if !f.scope.encloses(sy.scope) {
+			if !f.Scope.encloses(sy.Scope) {
 				inside = false
 			}
 		}
@@ -2166,7 +2166,7 @@ func (c *Checker) checkParReads(d *ForStmt, outer *scope, pf *parFrame) {
 		if written[ve.Name] == nil {
 			written[ve.Name] = map[string]bool{}
 		}
-		written[ve.Name][contractExprText(ix.Index)] = true
+		written[ve.Name][ContractExprText(ix.Index)] = true
 	})
 	if len(written) == 0 {
 		return
@@ -2189,7 +2189,7 @@ func (c *Checker) checkParReads(d *ForStmt, outer *scope, pf *parFrame) {
 	walkDeep(d.Body, func(e Expr) {
 		switch ex := e.(type) {
 		case *IndexExpr:
-			if ve, ok := ex.Obj.(*VarExpr); ok && written[ve.Name][contractExprText(ex.Index)] {
+			if ve, ok := ex.Obj.(*VarExpr); ok && written[ve.Name][ContractExprText(ex.Index)] {
 				allowed[ve] = true
 			}
 		case *CallExpr:
@@ -2264,7 +2264,7 @@ func (c *Checker) fnValueEscapes(e Expr, s *scope) {
 		// is called from wherever it now goes: assume it does from here on
 		for ev := range sum.events {
 			if ev.end.param < 0 && !ev.handle {
-				c.aliasMutate(ev.end.sym, ev.m, ev.wild, e.GetSpan(), fmt.Sprintf(" by '%s'", t.name))
+				c.aliasMutate(ev.end.sym, ev.m, ev.wild, e.GetSpan(), fmt.Sprintf(" by '%s'", t.Name))
 			}
 		}
 		if bad >= 0 && !reported {

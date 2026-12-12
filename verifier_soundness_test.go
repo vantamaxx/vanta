@@ -50,7 +50,7 @@ func runWithBoundsOracle(t *testing.T, prog []Stmt, info *VerifyInfo) (out strin
 	boundsOracleMu.Lock()
 	defer boundsOracleMu.Unlock()
 	var mu sync.Mutex
-	boundsOracle = func(ix *IndexExpr, obj, idx Value) {
+	SetBoundsOracle(func(ix *IndexExpr, obj, idx Value) {
 		if !info.ProvenBounds[ix] {
 			return
 		}
@@ -70,8 +70,8 @@ func runWithBoundsOracle(t *testing.T, prog []Stmt, info *VerifyInfo) (out strin
 			bad = append(bad, fmt.Sprintf("%s: verifier proved this index in range, but it evaluated to %d with len %d", ix.GetSpan(), i, n))
 			mu.Unlock()
 		}
-	}
-	defer func() { boundsOracle = nil }()
+	})
+	defer func() { SetBoundsOracle(nil) }()
 	var stdout, stderr bytes.Buffer
 	it := NewInterpreter(&stdout, &stderr, strings.NewReader(""), nil)
 	runErr = it.Run(prog, ".")

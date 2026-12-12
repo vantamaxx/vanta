@@ -365,9 +365,9 @@ func (g *optCodegen) jsonEncode(code string, t *VType, span Span) string {
 			cannot(t.Name)
 			break
 		}
-		fmt.Fprintf(&b, "    VJObj* o = vj_obj_new(%d);\n", len(info.fieldOrder))
-		for _, f := range info.fieldOrder {
-			fmt.Fprintf(&b, "    vj_obj_put(o, v_str_lit(%s, %dLL), %s);\n", cQuote(f), len(f), g.jsonEncode("v."+cIdent(f), info.fields[f], span))
+		fmt.Fprintf(&b, "    VJObj* o = vj_obj_new(%d);\n", len(info.FieldOrder))
+		for _, f := range info.FieldOrder {
+			fmt.Fprintf(&b, "    vj_obj_put(o, v_str_lit(%s, %dLL), %s);\n", cQuote(f), len(f), g.jsonEncode("v."+cIdent(f), info.Fields[f], span))
 		}
 		b.WriteString("    return vj_map(o);\n")
 	case "option":

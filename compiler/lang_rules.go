@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"sort"
@@ -32,7 +32,7 @@ func (c *Checker) checkAssertCond(argTypes []*VType, ex *CallExpr) {
 // list is exact (TestStdlibModuleMembersMatchRuntime keeps it in step with the
 // runtime), so an unknown member is a compile error.
 func (c *Checker) stdlibModule(path string) *VType {
-	mt := stdlibModuleType(path)
+	mt := StdlibModuleType(path)
 	if c.stdMods == nil {
 		c.stdMods = map[*VType]bool{}
 	}
@@ -40,7 +40,7 @@ func (c *Checker) stdlibModule(path string) *VType {
 	return mt
 }
 
-// unknownModuleMember reports `mod.name` where a stdlib module has no member
+// unknownModuleMember reports `mod.Name` where a stdlib module has no member
 // `name`. File modules keep their permissive behaviour (their export list
 // does not cover every kind of top-level declaration).
 func (c *Checker) unknownModuleMember(mt *VType, name string, span Span) {
@@ -52,7 +52,7 @@ func (c *Checker) unknownModuleMember(mt *VType, name string, span Span) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	if hint := didYouMean(name, names); hint != "" {
+	if hint := DidYouMean(name, names); hint != "" {
 		c.errAt(span, "module %s has no member '%s' (did you mean '%s'?)", mt.Name, name, hint)
 		return
 	}
@@ -74,8 +74,8 @@ func (c *Checker) checkModuleShadowing(stmts []Stmt) {
 				c.shadowDone = map[*ImportStmt]bool{}
 			}
 			c.shadowDone[d] = true
-			if _, dup := imports[importAlias(d)]; !dup {
-				imports[importAlias(d)] = d
+			if _, dup := imports[ImportAlias(d)]; !dup {
+				imports[ImportAlias(d)] = d
 			}
 		}
 	}
@@ -110,8 +110,8 @@ func (c *Checker) checkModuleShadowing(stmts []Stmt) {
 				report(n, "variable", d.GetSpan())
 			}
 		case *ImportStmt:
-			if first := imports[importAlias(d)]; first != d {
-				report(importAlias(d), "import", d.GetSpan())
+			if first := imports[ImportAlias(d)]; first != d {
+				report(ImportAlias(d), "import", d.GetSpan())
 			}
 		}
 	}
@@ -181,12 +181,12 @@ func (c *Checker) checkPatVarName(v *PatVar) {
 	}
 	var cands []string
 	var enumNames []string
-	for en := range c.enums {
+	for en := range c.Enums {
 		enumNames = append(enumNames, en)
 	}
 	sort.Strings(enumNames)
 	for _, en := range enumNames {
-		for _, vn := range c.enums[en].variantOrder {
+		for _, vn := range c.Enums[en].VariantOrder {
 			if strings.EqualFold(vn, name) {
 				cands = append(cands, "`"+en+"."+vn+"`")
 			}
@@ -199,30 +199,10 @@ func (c *Checker) checkPatVarName(v *PatVar) {
 	c.errAt(v.GetSpan(), "unknown pattern '%s': a binding must start with a lowercase letter or `_`, and an enum variant is written qualified (`Enum.%s`) (%s)", name, name, why)
 }
 
-// voidBody is the body the interpreter and VM run for a function declared
+// VoidBody is the body the interpreter and VM run for a function declared
 // `-> void`: a trailing expression statement is only a statement there, so
 // its value is discarded and the call returns none (as it does on the native
 // and --opt backends, where a void function has no result).
-func voidBody(body []Stmt, ret *TypeExpr) []Stmt {
-	if ret == nil || ret.Kind != TypNamed || ret.Name != "void" || len(body) == 0 {
-		return body
-	}
-	last, ok := body[len(body)-1].(*ExprStmt)
-	if !ok {
-		return body
-	}
-	rs := &ReturnStmt{}
-	rs.Pos = last.GetSpan()
-	out := make([]Stmt, 0, len(body)+1)
-	out = append(out, body...)
-	return append(out, rs)
-}
-
-// iterElemExtra is the element type of `for x in v` for the iterables the
-// checker's main switch does not list: typed arrays (`array<f64>` yields
-// float, `array<i64>`/`array<u8>` yield int), fixed arrays `[T; N]`, and a
-// reference to any iterable (`&list<T>`, `&mut array<f64>`), which every
-// backend auto-dereferences.
 func iterElemExtra(t *VType) (*VType, bool) {
 	if t == nil {
 		return nil, false
@@ -230,14 +210,14 @@ func iterElemExtra(t *VType) (*VType, bool) {
 	switch t.Kind {
 	case "array":
 		if t.Name == "f64" {
-			return tFloat, true
+			return TFloat, true
 		}
-		return tInt, true
+		return TInt, true
 	case "fixedarray":
 		if t.Elem != nil {
 			return t.Elem, true
 		}
-		return tAny, true
+		return TAny, true
 	case "ref":
 		inner := t.Elem
 		if inner == nil {
@@ -249,9 +229,9 @@ func iterElemExtra(t *VType) (*VType, bool) {
 		case "map":
 			return inner.Key, true
 		case "string":
-			return tString, true
+			return TString, true
 		case "any", "typevar":
-			return tAny, true
+			return TAny, true
 		}
 		return iterElemExtra(inner)
 	}
@@ -264,93 +244,6 @@ func iterElemExtra(t *VType) (*VType, bool) {
 // returns its argument unchanged and `copy` keeps its argument type, so they
 // keep the reference; internal
 // helpers (`__...`) manage references themselves.
-func derefBuiltinArgs(name string, args []Value) []Value {
-	switch name {
-	case "type", "dbg", "copy":
-		return args
-	}
-	if strings.HasPrefix(name, "__") {
-		return args
-	}
-	var out []Value
-	for i, a := range args {
-		if _, isRef := a.(*VRef); isRef {
-			if out == nil {
-				out = make([]Value, len(args))
-				copy(out, args)
-			}
-			out[i] = unwrapRef(a)
-		}
-	}
-	if out == nil {
-		return args
-	}
-	return out
-}
-
-// hoistTopLevelFns returns the statements of a file (main program or module)
-// with its top-level `fn` declarations moved to the front, in their original
-// order, so a call above a declaration finds the function on the interpreter
-// and VM, as it does on the native and --opt backends (which compile
-// functions separately from the top-level code). Only functions move:
-// `let`, `const`, structs, imports and every other statement keep their
-// order. A hoisted function that reads a top-level `let` before it is
-// initialised is rejected by the checker (checkTopLevelInitOrder).
-func hoistTopLevelFns(prog []Stmt) []Stmt {
-	n := 0
-	for _, st := range prog {
-		if _, ok := st.(*FnDecl); ok {
-			n++
-		}
-	}
-	if n == 0 {
-		return prog
-	}
-	out := make([]Stmt, 0, len(prog))
-	for _, st := range prog {
-		if _, ok := st.(*FnDecl); ok {
-			out = append(out, st)
-		}
-	}
-	for _, st := range prog {
-		if _, ok := st.(*FnDecl); !ok {
-			out = append(out, st)
-		}
-	}
-	return out
-}
-
-// hoistForCompile is hoistTopLevelFns for the bytecode compiler. A hoisted
-// function body may size a fixed array with a top-level `const` declared
-// further down, so those constants are recorded first (the compiler records
-// the same literal values when it reaches the declarations).
-func (c *Compiler) hoistForCompile(prog []Stmt) []Stmt {
-	for _, st := range prog {
-		d, ok := st.(*LetStmt)
-		if !ok || !d.Const {
-			continue
-		}
-		if il, ok := d.Value.(*IntLit); ok {
-			c.constInts[d.Name] = int(il.Val)
-		}
-		if ue, ok := d.Value.(*UnaryExpr); ok && ue.Op == "-" {
-			if il, ok2 := ue.Expr.(*IntLit); ok2 {
-				c.constInts[d.Name] = -int(il.Val)
-			}
-		}
-	}
-	return hoistTopLevelFns(prog)
-}
-
-// checkTopLevelInitOrder: top-level functions are hoisted on every backend
-// (a call may come before the declaration), but top-level `let`s are still
-// initialised in order. A call made by top-level code to a function that
-// reads (directly or through the functions it calls) a top-level `let`
-// declared at or below the call would see an uninitialised variable: the
-// interpreter reported "undefined variable", the VM computed with `none` and
-// the native backend with a zero value. That is a compile error now.
-// Function values that are stored and called later, closures and spawn
-// bodies are not followed (no false positives).
 func (c *Checker) checkTopLevelInitOrder(prog []Stmt) {
 	type letDecl struct {
 		idx  int
@@ -386,7 +279,7 @@ func (c *Checker) checkTopLevelInitOrder(prog []Stmt) {
 			bound[p.Name] = true
 		}
 		r, cl := map[string]bool{}, map[string]bool{}
-		walkFnBody(fd.Body, func(Stmt) {}, func(e Expr) {
+		WalkFnBody(fd.Body, func(Stmt) {}, func(e Expr) {
 			switch x := e.(type) {
 			case *VarExpr:
 				if _, isLet := lets[x.Name]; isLet && !bound[x.Name] {
@@ -420,7 +313,7 @@ func (c *Checker) checkTopLevelInitOrder(prog []Stmt) {
 			continue
 		}
 		bound := boundNames([]Stmt{st})
-		walkFnBody([]Stmt{st}, func(Stmt) {}, func(e Expr) {
+		WalkFnBody([]Stmt{st}, func(Stmt) {}, func(e Expr) {
 			call, ok := e.(*CallExpr)
 			if !ok {
 				return
@@ -508,7 +401,7 @@ func boundNames(stmts []Stmt) map[string]bool {
 			}
 		}
 	})
-	walkFnBody(stmts, func(st Stmt) {
+	WalkFnBody(stmts, func(st Stmt) {
 		switch d := st.(type) {
 		case *LetStmt:
 			bound[d.Name] = true
@@ -517,7 +410,7 @@ func boundNames(stmts []Stmt) map[string]bool {
 				bound[n] = true
 			}
 		case *ForStmt:
-			for _, n := range strings.FieldsFunc(d.Var, func(r rune) bool { return !isIdentByte(byte(r)) }) {
+			for _, n := range strings.FieldsFunc(d.Var, func(r rune) bool { return !IsIdentByte(byte(r)) }) {
 				bound[n] = true
 			}
 		case *TryStmt:
@@ -538,8 +431,8 @@ func (c *Checker) typedSelfParams(d *ImplDecl, m *FnDecl) []Param {
 	if len(m.Params) == 0 || m.Params[0].Name != "self" || m.Params[0].Type != nil {
 		return m.Params
 	}
-	info := c.structs[d.TypeName]
-	if info == nil || c.enums[d.TypeName] != nil {
+	info := c.Structs[d.TypeName]
+	if info == nil || c.Enums[d.TypeName] != nil {
 		return m.Params
 	}
 	te := &TypeExpr{Kind: TypNamed, Name: d.TypeName, Pos: m.Params[0].Pos}
@@ -597,7 +490,7 @@ func (c *Checker) checkQualifiedType(te *TypeExpr) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	if hint := didYouMean(te.Name, names); hint != "" {
+	if hint := DidYouMean(te.Name, names); hint != "" {
 		c.errAt(te.Pos, "module %s has no type '%s' (did you mean '%s.%s'?)", te.Qual, te.Name, te.Qual, hint)
 		return
 	}

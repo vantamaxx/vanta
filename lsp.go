@@ -459,10 +459,10 @@ func (s *lspServer) handleHover(uri string, pos lspPos) interface{} {
 		}
 	}
 	if doc.chk != nil {
-		if info, ok := doc.chk.structs[word]; ok {
+		if info, ok := doc.chk.Structs[word]; ok {
 			var fs []string
-			for _, f := range info.fieldOrder {
-				fs = append(fs, fmt.Sprintf("%s: %s", f, info.fields[f].String()))
+			for _, f := range info.FieldOrder {
+				fs = append(fs, fmt.Sprintf("%s: %s", f, info.Fields[f].String()))
 			}
 			return map[string]interface{}{
 				"contents": map[string]string{
@@ -471,11 +471,11 @@ func (s *lspServer) handleHover(uri string, pos lspPos) interface{} {
 				},
 			}
 		}
-		if info, ok := doc.chk.enums[word]; ok {
+		if info, ok := doc.chk.Enums[word]; ok {
 			return map[string]interface{}{
 				"contents": map[string]string{
 					"kind":  "markdown",
-					"value": fmt.Sprintf("```vanta\nenum %s { %s }\n```", word, strings.Join(info.variantOrder, ", ")),
+					"value": fmt.Sprintf("```vanta\nenum %s { %s }\n```", word, strings.Join(info.VariantOrder, ", ")),
 				},
 			}
 		}
@@ -500,10 +500,10 @@ func (s *lspServer) handleCompletion(uri string, pos lspPos) []lspCompletionItem
 	_, dotPrefix := wordAt(doc.text, pos)
 	if dotPrefix != "" && doc.chk != nil {
 		// Enum variants?
-		if ei, ok := doc.chk.enums[dotPrefix]; ok {
-			for _, vn := range ei.variantOrder {
+		if ei, ok := doc.chk.Enums[dotPrefix]; ok {
+			for _, vn := range ei.VariantOrder {
 				detail := dotPrefix + "." + vn
-				if fts := ei.variants[vn]; len(fts) > 0 {
+				if fts := ei.Variants[vn]; len(fts) > 0 {
 					ps := make([]string, len(fts))
 					for i, ft := range fts {
 						ps[i] = ft.String()
@@ -531,19 +531,19 @@ func (s *lspServer) handleCompletion(uri string, pos lspPos) []lspCompletionItem
 		for expr, typ := range doc.types {
 			if ve, ok := expr.(*VarExpr); ok && ve.Name == dotPrefix && typ != nil {
 				if typ.Kind == "struct" {
-					if si := doc.chk.structs[typ.Name]; si != nil {
-						for _, fn := range si.fieldOrder {
-							items = append(items, lspCompletionItem{Label: fn, Kind: 5, Detail: si.fields[fn].String()})
+					if si := doc.chk.Structs[typ.Name]; si != nil {
+						for _, fn := range si.FieldOrder {
+							items = append(items, lspCompletionItem{Label: fn, Kind: 5, Detail: si.Fields[fn].String()})
 						}
-						for mn, mt := range si.methods {
+						for mn, mt := range si.Methods {
 							items = append(items, lspCompletionItem{Label: mn, Kind: 2, Detail: mt.String()})
 						}
 						return items
 					}
 				}
 				if typ.Kind == "enum" {
-					if ei := doc.chk.enums[typ.Name]; ei != nil {
-						for mn, mt := range ei.methods {
+					if ei := doc.chk.Enums[typ.Name]; ei != nil {
+						for mn, mt := range ei.Methods {
 							items = append(items, lspCompletionItem{Label: mn, Kind: 2, Detail: mt.String()})
 						}
 						return items

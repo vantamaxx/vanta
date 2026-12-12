@@ -141,11 +141,11 @@ func compilePyExt(src, file, out string, debug bool) (string, error) {
 	structs := map[string]*structInfo{}
 	enums := map[string]*enumInfo{}
 	if _, _, _, _, chk := CheckAndCollect(flat, file); chk != nil {
-		if chk.structs != nil {
-			structs = chk.structs
+		if chk.Structs != nil {
+			structs = chk.Structs
 		}
-		if chk.enums != nil {
-			enums = chk.enums
+		if chk.Enums != nil {
+			enums = chk.Enums
 		}
 	}
 	if err := pyValidateSigs(sigs, structs, enums); err != nil {
@@ -302,16 +302,16 @@ func pyContainsFn(t *VType, structs map[string]*structInfo, enums map[string]*en
 		return pyContainsFn(t.Key, structs, enums, seen) || pyContainsFn(t.Val, structs, enums, seen)
 	case "struct":
 		if info := structs[t.Name]; info != nil {
-			for _, fname := range info.fieldOrder {
-				if pyContainsFn(info.fields[fname], structs, enums, seen) {
+			for _, fname := range info.FieldOrder {
+				if pyContainsFn(info.Fields[fname], structs, enums, seen) {
 					return true
 				}
 			}
 		}
 	case "enum":
 		if info := enums[t.Name]; info != nil {
-			for _, vname := range info.variantOrder {
-				for _, e := range info.variants[vname] {
+			for _, vname := range info.VariantOrder {
+				for _, e := range info.Variants[vname] {
 					if pyContainsFn(e, structs, enums, seen) {
 						return true
 					}
@@ -360,16 +360,16 @@ func pyFnPlacementOK(t *VType, structs map[string]*structInfo, enums map[string]
 		return pyFnPlacementOK(t.Key, structs, enums, seen) && pyFnPlacementOK(t.Val, structs, enums, seen)
 	case "struct":
 		if info := structs[t.Name]; info != nil {
-			for _, fname := range info.fieldOrder {
-				if !pyFnPlacementOK(info.fields[fname], structs, enums, seen) {
+			for _, fname := range info.FieldOrder {
+				if !pyFnPlacementOK(info.Fields[fname], structs, enums, seen) {
 					return false
 				}
 			}
 		}
 	case "enum":
 		if info := enums[t.Name]; info != nil {
-			for _, vname := range info.variantOrder {
-				for _, e := range info.variants[vname] {
+			for _, vname := range info.VariantOrder {
+				for _, e := range info.Variants[vname] {
 					if !pyFnPlacementOK(e, structs, enums, seen) {
 						return false
 					}
@@ -863,8 +863,8 @@ func (g *pyGen) collect(t *VType) {
 		if info == nil {
 			return
 		}
-		for _, fname := range info.fieldOrder {
-			g.collect(info.fields[fname])
+		for _, fname := range info.FieldOrder {
+			g.collect(info.Fields[fname])
 		}
 		g.structOrder = append(g.structOrder, t.Name)
 	case "enum":
@@ -872,8 +872,8 @@ func (g *pyGen) collect(t *VType) {
 		if info == nil {
 			return
 		}
-		for _, vname := range info.variantOrder {
-			for _, e := range info.variants[vname] {
+		for _, vname := range info.VariantOrder {
+			for _, e := range info.Variants[vname] {
 				g.collect(e)
 			}
 		}
@@ -1184,8 +1184,8 @@ func (g *pyGen) genCompoundHelpers(b *strings.Builder) {
 			b.WriteString("    const char* vpy_name = NULL; PyObject* vpy_seq = NULL; Py_ssize_t vpy_n = -1;\n")
 			b.WriteString("    if (PyUnicode_Check(vpy_obj)) { vpy_name = PyUnicode_AsUTF8(vpy_obj); if (!vpy_name) return -1; }\n")
 			b.WriteString("    else { vpy_seq = PySequence_Fast(vpy_obj, \"\"); if (!vpy_seq) { PyErr_Clear(); PyErr_Format(PyExc_TypeError, \"%s: expected an enum variant name or (name, payload...)\", vpy_what); return -1; } vpy_n = PySequence_Fast_GET_SIZE(vpy_seq); if (vpy_n < 1 || !PyUnicode_Check(PySequence_Fast_GET_ITEM(vpy_seq, 0))) { Py_DECREF(vpy_seq); PyErr_Format(PyExc_TypeError, \"%s: expected an enum variant name or (name, payload...)\", vpy_what); return -1; } vpy_name = PyUnicode_AsUTF8(PySequence_Fast_GET_ITEM(vpy_seq, 0)); if (!vpy_name) { Py_DECREF(vpy_seq); return -1; } }\n")
-			for vi, vname := range info.variantOrder {
-				payloads := info.variants[vname]
+			for vi, vname := range info.VariantOrder {
+				payloads := info.Variants[vname]
 				fmt.Fprintf(b, "    if (strcmp(vpy_name, %s) == 0) {\n", cStrLit(vname))
 				if len(payloads) == 0 {
 					b.WriteString("        if (vpy_seq && vpy_n != 1) { Py_DECREF(vpy_seq); PyErr_Format(PyExc_TypeError, \"%s: variant '" + vname + "' takes no payload\", vpy_what); return -1; }\n")
@@ -1201,8 +1201,8 @@ func (g *pyGen) genCompoundHelpers(b *strings.Builder) {
 			fmt.Fprintf(b, "    PyErr_Format(PyExc_TypeError, \"%%s: unknown variant '%%s' for enum %s\", vpy_what, vpy_name);\n", t.Name)
 			b.WriteString("    if (vpy_seq) Py_DECREF(vpy_seq);\n    return -1;\n}\n\n")
 			fmt.Fprintf(b, "static PyObject* vpy_%s_to_py(%s vpy_v) {\n    switch (vpy_v.tag) {\n", suf, ct)
-			for vi, vname := range info.variantOrder {
-				payloads := info.variants[vname]
+			for vi, vname := range info.VariantOrder {
+				payloads := info.Variants[vname]
 				fmt.Fprintf(b, "    case %d: {\n", vi)
 				if len(payloads) == 0 {
 					fmt.Fprintf(b, "        return PyUnicode_FromString(%s);\n", cStrLit(vname))
@@ -1330,8 +1330,8 @@ func (g *pyGen) genStructHelpers(b *strings.Builder) {
 		info := g.structs[name]
 		// Python -> C
 		fmt.Fprintf(b, "static int vpy_to_S_%s(PyObject* vpy_obj, S_%s* vpy_out, VPyCtx* vpy_ctx, const char* vpy_what) {\n", name, name)
-		for _, fname := range info.fieldOrder {
-			ft := info.fields[fname]
+		for _, fname := range info.FieldOrder {
+			ft := info.Fields[fname]
 			objVar := "vpy_f_" + fname + "_obj"
 			refVar := "vpy_f_" + fname + "_ref"
 			fmt.Fprintf(b, "    PyObject* %s = NULL; int %s = 0;\n", objVar, refVar)
@@ -1346,8 +1346,8 @@ func (g *pyGen) genStructHelpers(b *strings.Builder) {
 		// C -> Python (dict)
 		fmt.Fprintf(b, "static PyObject* vpy_from_S_%s(S_%s vpy_v) {\n", name, name)
 		b.WriteString("    PyObject* vpy_d = PyDict_New(); if (!vpy_d) return NULL;\n    PyObject* vpy_o;\n")
-		for _, fname := range info.fieldOrder {
-			ft := info.fields[fname]
+		for _, fname := range info.FieldOrder {
+			ft := info.Fields[fname]
 			fmt.Fprintf(b, "    vpy_o = %s; if (!vpy_o) goto vpy_fail;\n", g.fromCExpr(ft, "vpy_v."+cIdent(fname)))
 			fmt.Fprintf(b, "    if (PyDict_SetItemString(vpy_d, %s, vpy_o) < 0) { Py_DECREF(vpy_o); goto vpy_fail; } Py_DECREF(vpy_o);\n", cStrLit(fname))
 		}

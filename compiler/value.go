@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"bufio"
@@ -187,7 +187,7 @@ type VRef struct {
 	Mut bool
 }
 
-func unwrapRef(v Value) Value {
+func UnwrapRef(v Value) Value {
 	for {
 		r, ok := v.(*VRef)
 		if !ok {
@@ -265,7 +265,7 @@ func (d *VDict) sortedKeys() []Value {
 		keys = append(keys, k)
 	}
 	d.mu.RUnlock()
-	sort.Slice(keys, func(i, j int) bool { return vantaStr(keys[i]) < vantaStr(keys[j]) })
+	sort.Slice(keys, func(i, j int) bool { return VantaStr(keys[i]) < VantaStr(keys[j]) })
 	return keys
 }
 
@@ -275,7 +275,7 @@ func (d *VDict) sortedPairs() []dictPair {
 	for k, v := range snap {
 		pairs = append(pairs, dictPair{K: k, V: v})
 	}
-	sort.Slice(pairs, func(i, j int) bool { return vantaStr(pairs[i].K) < vantaStr(pairs[j].K) })
+	sort.Slice(pairs, func(i, j int) bool { return VantaStr(pairs[i].K) < VantaStr(pairs[j].K) })
 	return pairs
 }
 
@@ -333,7 +333,7 @@ func (c *VChan) Send(v Value, span Span) {
 	if err := func() (err error) {
 		defer func() {
 			if r := recover(); r != nil {
-				err = rtErr(span, "send on closed channel")
+				err = RtErr(span, "send on closed channel")
 			}
 		}()
 		c.Ch <- v
@@ -354,7 +354,7 @@ func (c *VChan) Recv() (Value, bool) {
 func (c *VChan) RecvOrErr(span Span) Value {
 	v, ok := <-c.Ch
 	if !ok {
-		panic(rtErr(span, "receive from closed channel"))
+		panic(RtErr(span, "receive from closed channel"))
 	}
 	return v
 }
@@ -363,7 +363,7 @@ func (c *VChan) RecvOrErr(span Span) Value {
 func (c *VChan) Close(span Span) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = rtErr(span, "close of closed channel")
+			err = RtErr(span, "close of closed channel")
 		}
 	}()
 	close(c.Ch)
@@ -629,7 +629,7 @@ func toFixedArrayValue(v Value, kind string, n int, span Span) (*VArray, error) 
 	case *VList:
 		elems := t.Snapshot()
 		if len(elems) != n {
-			return nil, rtErr(span, "fixed array length mismatch: expected %d, got %d", n, len(elems))
+			return nil, RtErr(span, "fixed array length mismatch: expected %d, got %d", n, len(elems))
 		}
 		for _, e := range elems {
 			if err := add(e); err != nil {
@@ -638,7 +638,7 @@ func toFixedArrayValue(v Value, kind string, n int, span Span) (*VArray, error) 
 		}
 	case *VArray:
 		if t.Len() != n {
-			return nil, rtErr(span, "fixed array length mismatch: expected %d, got %d", n, t.Len())
+			return nil, RtErr(span, "fixed array length mismatch: expected %d, got %d", n, t.Len())
 		}
 		for _, e := range t.Elems() {
 			if err := add(e); err != nil {
@@ -647,10 +647,10 @@ func toFixedArrayValue(v Value, kind string, n int, span Span) (*VArray, error) 
 		}
 	case *VRawBuf:
 		if kind != "u8" && kind != "i64" {
-			return nil, rtErr(span, "cannot convert bytes to fixed array of %s", kind)
+			return nil, RtErr(span, "cannot convert bytes to fixed array of %s", kind)
 		}
 		if len(t.B) != n {
-			return nil, rtErr(span, "fixed array length mismatch: expected %d, got %d", n, len(t.B))
+			return nil, RtErr(span, "fixed array length mismatch: expected %d, got %d", n, len(t.B))
 		}
 		for _, b := range t.B {
 			if err := add(int64(b)); err != nil {
@@ -658,7 +658,7 @@ func toFixedArrayValue(v Value, kind string, n int, span Span) (*VArray, error) 
 			}
 		}
 	default:
-		return nil, rtErr(span, "cannot convert %s to fixed array", typeNameOf(v))
+		return nil, RtErr(span, "cannot convert %s to fixed array", typeNameOf(v))
 	}
 	return arr, nil
 }
@@ -698,19 +698,19 @@ func (a *VArray) convertElem(v Value, span Span) (Value, error) {
 	case "f64":
 		f, ok := toFloat(v)
 		if !ok {
-			return nil, rtErr(span, "array f64 element must be a number, got %s", typeNameOf(v))
+			return nil, RtErr(span, "array f64 element must be a number, got %s", typeNameOf(v))
 		}
 		return f, nil
 	case "u8":
-		iv, ok := toInt(v)
+		iv, ok := ToInt(v)
 		if !ok {
-			return nil, rtErr(span, "array u8 element must be an int, got %s", typeNameOf(v))
+			return nil, RtErr(span, "array u8 element must be an int, got %s", typeNameOf(v))
 		}
 		return wrapIntBits(iv, 8, true), nil
 	default: // i64
-		iv, ok := toInt(v)
+		iv, ok := ToInt(v)
 		if !ok {
-			return nil, rtErr(span, "array i64 element must be an int, got %s", typeNameOf(v))
+			return nil, RtErr(span, "array i64 element must be an int, got %s", typeNameOf(v))
 		}
 		return iv, nil
 	}
@@ -733,7 +733,7 @@ func (a *VArray) Set(i int, v Value, span Span) (Value, error) {
 // Push converts and appends v.
 func (a *VArray) Push(v Value, span Span) (Value, error) {
 	if a.Fixed > 0 {
-		return nil, rtErr(span, "cannot push to fixed-size array")
+		return nil, RtErr(span, "cannot push to fixed-size array")
 	}
 	cv, err := a.convertElem(v, span)
 	if err != nil {
@@ -758,7 +758,7 @@ type VArena struct {
 // the checker catches most cases statically).
 func checkArena(a *VArena, span Span) {
 	if a != nil && a.Freed {
-		panic(rtErr(span, "use after arena free"))
+		panic(RtErr(span, "use after arena free"))
 	}
 }
 
@@ -983,19 +983,19 @@ type CallCtx struct {
 	// MemoCacheOf returns the VM memo cache for a closure value (when running on VM).
 	MemoCacheOf func(fn Value) *VMemoCache
 	// for input/readline buffering
-	LineReader *lineReader
+	LineReader *LineReader
 	// Sandbox is nil (or disabled) when no sandbox applies; see sandbox.go.
 	Sandbox   *SandboxConfig
 	sandboxSt *sandboxState
 }
 
-type lineReader struct {
+type LineReader struct {
 	mu  sync.Mutex
-	r   io.Reader
+	R   io.Reader
 	buf []byte
 }
 
-func (lr *lineReader) readline() (string, error) {
+func (lr *LineReader) readline() (string, error) {
 	lr.mu.Lock()
 	defer lr.mu.Unlock()
 	for {
@@ -1005,7 +1005,7 @@ func (lr *lineReader) readline() (string, error) {
 			return strings.TrimSuffix(line, "\r"), nil
 		}
 		chunk := make([]byte, 4096)
-		n, err := lr.r.Read(chunk)
+		n, err := lr.R.Read(chunk)
 		if n > 0 {
 			lr.buf = append(lr.buf, chunk[:n]...)
 		}
@@ -1042,10 +1042,10 @@ func (e *VantaError) Error() string {
 	if e.Msg != "" {
 		return e.Msg
 	}
-	return vantaStr(e.Val)
+	return VantaStr(e.Val)
 }
 
-func rtErr(span Span, format string, args ...interface{}) *VantaError {
+func RtErr(span Span, format string, args ...interface{}) *VantaError {
 	return &VantaError{Val: fmt.Sprintf(format, args...), Span: span, Msg: fmt.Sprintf(format, args...)}
 }
 
@@ -1053,7 +1053,7 @@ func throwErr(span Span, v Value) *VantaError {
 	return &VantaError{Val: v, Span: span}
 }
 
-type ctlReturn struct{ Val Value }
+type CtlReturn struct{ Val Value }
 
 // ctlTailCall requests frame replacement by a tail call (interpreter trampoline).
 type ctlTailCall struct {
@@ -1065,7 +1065,7 @@ type ctlTailCall struct {
 }
 type ctlBreak struct{}
 type ctlContinue struct{}
-type ctlExit struct{ Code int }
+type CtlExit struct{ Code int }
 
 // ---- Numeric helpers ----
 
@@ -1170,7 +1170,7 @@ func decimalString(r *big.Rat) string {
 	return sign + intPart + "." + fracPart
 }
 
-func toInt(v Value) (int64, bool) {
+func ToInt(v Value) (int64, bool) {
 	switch n := v.(type) {
 	case int64:
 		return n, true
@@ -1233,10 +1233,10 @@ func valuesEqual(a, b Value) bool {
 	}
 	switch av := a.(type) {
 	case nil:
-		return optNorm(b) == nil
+		return OptNorm(b) == nil
 	case *VOption:
 		// legacy wrapper: a present option equals the value it holds
-		return valuesEqual(optNorm(a), optNorm(b))
+		return valuesEqual(OptNorm(a), OptNorm(b))
 	case *VList:
 		bv, ok := b.(*VList)
 		if !ok {
@@ -1265,7 +1265,7 @@ func valuesEqual(a, b Value) bool {
 		}
 		return true
 	case *VRef:
-		return valuesEqual(av.Get(), unwrapRef(b))
+		return valuesEqual(av.Get(), UnwrapRef(b))
 	case *VDict:
 		bv, ok := b.(*VDict)
 		if !ok {
@@ -1453,7 +1453,7 @@ func compareVals(a, b Value) (int, bool) {
 }
 
 // float formatting matching results in tests: integral floats print without decimal in some langs; Vanta prints 2.0 as "2"
-func formatFloat(f float64) string {
+func formaTFloat(f float64) string {
 	if math.IsInf(f, 1) {
 		return "inf"
 	}
@@ -1467,7 +1467,7 @@ func formatFloat(f float64) string {
 }
 
 // vantaStr renders a value the way print/str see it.
-func vantaStr(v Value) string {
+func VantaStr(v Value) string {
 	var sb strings.Builder
 	writeValueStr(&sb, v, false)
 	return sb.String()
@@ -1489,7 +1489,7 @@ func writeValueStr(sb *strings.Builder, v Value, quoted bool) {
 	case int64:
 		sb.WriteString(strconv.FormatInt(t, 10))
 	case float64:
-		sb.WriteString(formatFloat(t))
+		sb.WriteString(formaTFloat(t))
 	case string:
 		if quoted {
 			sb.WriteString(strconv.Quote(t))
@@ -1548,7 +1548,7 @@ func writeValueStr(sb *strings.Builder, v Value, quoted bool) {
 		sb.WriteString(")")
 	case *VOption:
 		// a present option prints as the value it holds
-		writeValueStr(sb, optNorm(t), quoted)
+		writeValueStr(sb, OptNorm(t), quoted)
 	case *VResult:
 		if t.Ok {
 			sb.WriteString("Ok(")
@@ -1714,7 +1714,7 @@ func typeNameOf(v Value) string {
 	case *VStruct:
 		return t.Type.Name
 	case *VOption:
-		return typeNameOf(optNorm(t))
+		return typeNameOf(OptNorm(t))
 	case *VResult:
 		return "result"
 	case *IFunc, *VMClosure, *VBuiltin, *VBoundMethod:
@@ -1800,35 +1800,35 @@ func numericBinary(op string, a, b Value, span Span) (Value, error) {
 			case "+":
 				r, ok := checkedAdd64(ai, bi)
 				if !ok {
-					return nil, rtErr(span, "integer overflow")
+					return nil, RtErr(span, "integer overflow")
 				}
 				return r, nil
 			case "-":
 				r, ok := checkedSub64(ai, bi)
 				if !ok {
-					return nil, rtErr(span, "integer overflow")
+					return nil, RtErr(span, "integer overflow")
 				}
 				return r, nil
 			case "*":
 				r, ok := checkedMul64(ai, bi)
 				if !ok {
-					return nil, rtErr(span, "integer overflow")
+					return nil, RtErr(span, "integer overflow")
 				}
 				return r, nil
 			case "/":
 				if bi == 0 {
-					return nil, rtErr(span, "division by zero")
+					return nil, RtErr(span, "division by zero")
 				}
 				if ai == math.MinInt64 && bi == -1 {
-					return nil, rtErr(span, "integer overflow")
+					return nil, RtErr(span, "integer overflow")
 				}
 				return ai / bi, nil
 			case "%":
 				if bi == 0 {
-					return nil, rtErr(span, "modulo by zero")
+					return nil, RtErr(span, "modulo by zero")
 				}
 				if ai == math.MinInt64 && bi == -1 {
-					return nil, rtErr(span, "integer overflow")
+					return nil, RtErr(span, "integer overflow")
 				}
 				return ai % bi, nil
 			case "**":
@@ -1837,7 +1837,7 @@ func numericBinary(op string, a, b Value, span Span) (Value, error) {
 				}
 				r, ok := checkedPow64(ai, bi)
 				if !ok {
-					return nil, rtErr(span, "integer overflow")
+					return nil, RtErr(span, "integer overflow")
 				}
 				return r, nil
 			}
@@ -1846,7 +1846,7 @@ func numericBinary(op string, a, b Value, span Span) (Value, error) {
 	af, aok := toFloat(a)
 	bf, bok := toFloat(b)
 	if !aok || !bok {
-		return nil, rtErr(span, "operator %s requires numbers, got %s and %s", op, typeNameOf(a), typeNameOf(b))
+		return nil, RtErr(span, "operator %s requires numbers, got %s and %s", op, typeNameOf(a), typeNameOf(b))
 	}
 	switch op {
 	case "+":
@@ -1862,7 +1862,7 @@ func numericBinary(op string, a, b Value, span Span) (Value, error) {
 	case "**":
 		return math.Pow(af, bf), nil
 	}
-	return nil, rtErr(span, "unknown operator %s", op)
+	return nil, RtErr(span, "unknown operator %s", op)
 }
 
 // bitBinary applies &, |, ^, <<, >> with int64 semantics.
@@ -1870,7 +1870,7 @@ func bitBinary(op string, a, b Value, span Span) (Value, error) {
 	ai, aok := a.(int64)
 	bi, bok := b.(int64)
 	if !aok || !bok {
-		return nil, rtErr(span, "operator %s requires int operands, got %s and %s", op, typeNameOf(a), typeNameOf(b))
+		return nil, RtErr(span, "operator %s requires int operands, got %s and %s", op, typeNameOf(a), typeNameOf(b))
 	}
 	switch op {
 	case "&":
@@ -1881,29 +1881,29 @@ func bitBinary(op string, a, b Value, span Span) (Value, error) {
 		return ai ^ bi, nil
 	case "<<":
 		if bi < 0 {
-			return nil, rtErr(span, "negative shift count")
+			return nil, RtErr(span, "negative shift count")
 		}
 		if bi >= 64 {
-			return nil, rtErr(span, "shift count out of range")
+			return nil, RtErr(span, "shift count out of range")
 		}
 		return ai << uint(bi), nil
 	case ">>":
 		if bi < 0 {
-			return nil, rtErr(span, "negative shift count")
+			return nil, RtErr(span, "negative shift count")
 		}
 		if bi >= 64 {
-			return nil, rtErr(span, "shift count out of range")
+			return nil, RtErr(span, "shift count out of range")
 		}
 		return ai >> uint(bi), nil
 	}
-	return nil, rtErr(span, "unknown bitwise operator %s", op)
+	return nil, RtErr(span, "unknown bitwise operator %s", op)
 }
 
 func bitNot(v Value, span Span) (Value, error) {
 	if ai, ok := v.(int64); ok {
 		return ^ai, nil
 	}
-	return nil, rtErr(span, "operator ~ requires an int operand, got %s", typeNameOf(v))
+	return nil, RtErr(span, "operator ~ requires an int operand, got %s", typeNameOf(v))
 }
 
 // wrapIntBits wraps an int64 value to the given width (two's complement),
@@ -1933,7 +1933,7 @@ func bigIntBinary(op string, a, b Value, span Span) (Value, error) {
 	ai, aok := toBigIntValue(a)
 	bi, bok := toBigIntValue(b)
 	if !aok || !bok {
-		return nil, rtErr(span, "operator %s requires numbers, got %s and %s", op, typeNameOf(a), typeNameOf(b))
+		return nil, RtErr(span, "operator %s requires numbers, got %s and %s", op, typeNameOf(a), typeNameOf(b))
 	}
 	r := new(big.Int)
 	switch op {
@@ -1945,12 +1945,12 @@ func bigIntBinary(op string, a, b Value, span Span) (Value, error) {
 		r.Mul(ai, bi)
 	case "/":
 		if bi.Sign() == 0 {
-			return nil, rtErr(span, "division by zero")
+			return nil, RtErr(span, "division by zero")
 		}
 		r.Quo(ai, bi)
 	case "%":
 		if bi.Sign() == 0 {
-			return nil, rtErr(span, "modulo by zero")
+			return nil, RtErr(span, "modulo by zero")
 		}
 		r.Rem(ai, bi)
 	case "**":
@@ -1960,11 +1960,11 @@ func bigIntBinary(op string, a, b Value, span Span) (Value, error) {
 			return math.Pow(af, bf), nil
 		}
 		if !bi.IsInt64() || bi.Int64() > 100000 {
-			return nil, rtErr(span, "exponent too large")
+			return nil, RtErr(span, "exponent too large")
 		}
 		r.Exp(ai, bi, nil)
 	default:
-		return nil, rtErr(span, "unknown operator %s", op)
+		return nil, RtErr(span, "unknown operator %s", op)
 	}
 	return &VBigInt{I: r}, nil
 }
@@ -1973,7 +1973,7 @@ func decimalBinary(op string, a, b Value, span Span) (Value, error) {
 	ar, aok := toRatValue(a)
 	br, bok := toRatValue(b)
 	if !aok || !bok {
-		return nil, rtErr(span, "operator %s requires numbers, got %s and %s", op, typeNameOf(a), typeNameOf(b))
+		return nil, RtErr(span, "operator %s requires numbers, got %s and %s", op, typeNameOf(a), typeNameOf(b))
 	}
 	r := new(big.Rat)
 	switch op {
@@ -1985,12 +1985,12 @@ func decimalBinary(op string, a, b Value, span Span) (Value, error) {
 		r.Mul(ar, br)
 	case "/":
 		if br.Sign() == 0 {
-			return nil, rtErr(span, "division by zero")
+			return nil, RtErr(span, "division by zero")
 		}
 		r.Quo(ar, br)
 	case "%":
 		if br.Sign() == 0 {
-			return nil, rtErr(span, "modulo by zero")
+			return nil, RtErr(span, "modulo by zero")
 		}
 		q := new(big.Rat).Quo(ar, br)
 		trunc := new(big.Int).Quo(q.Num(), q.Denom())
@@ -2003,7 +2003,7 @@ func decimalBinary(op string, a, b Value, span Span) (Value, error) {
 		}
 		exp := br.Num()
 		if !exp.IsInt64() || exp.Int64() > 1000 || exp.Int64() < -1000 {
-			return nil, rtErr(span, "exponent too large")
+			return nil, RtErr(span, "exponent too large")
 		}
 		e := exp.Int64()
 		if e >= 0 {
@@ -2015,7 +2015,7 @@ func decimalBinary(op string, a, b Value, span Span) (Value, error) {
 			r.Quo(r, new(big.Rat).SetInt(new(big.Int).Exp(inv.Denom(), big.NewInt(-e), nil)))
 		}
 	default:
-		return nil, rtErr(span, "unknown operator %s", op)
+		return nil, RtErr(span, "unknown operator %s", op)
 	}
 	return &VDecimal{R: r}, nil
 }
@@ -2158,11 +2158,11 @@ func checkedPow64(base, exp int64) (int64, bool) {
 func floatToIntChecked(f float64, span Span) (int64, error) {
 	switch {
 	case f != f:
-		return 0, rtErr(span, "cannot convert NaN to int")
+		return 0, RtErr(span, "cannot convert NaN to int")
 	case math.IsInf(f, 0):
-		return 0, rtErr(span, "cannot convert inf to int")
+		return 0, RtErr(span, "cannot convert inf to int")
 	case f >= 9223372036854775808.0 || f < -9223372036854775808.0:
-		return 0, rtErr(span, "integer overflow")
+		return 0, RtErr(span, "integer overflow")
 	}
 	return int64(f), nil
 }
@@ -2174,7 +2174,7 @@ func floatToIntChecked(f float64, span Span) (int64, error) {
 func deepCopyValue(v Value) Value {
 	switch x := v.(type) {
 	case *VRef:
-		return deepCopyValue(unwrapRef(x))
+		return deepCopyValue(UnwrapRef(x))
 	case *VList:
 		snap := x.Snapshot()
 		out := &VList{Elems: make([]Value, len(snap))}

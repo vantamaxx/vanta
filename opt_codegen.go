@@ -1768,10 +1768,10 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 			}
 			if gd, isGen := g.genericFns[ve.Name]; isGen {
 				subst := g.inferGenericSubst(gd, ce)
-				savedGen := g.chk.generics
-				g.chk.generics = gd.Generics
-				sig := g.chk.fnSigOfDecl(gd, "")
-				g.chk.generics = savedGen
+				savedGen := g.chk.Generics
+				g.chk.Generics = gd.Generics
+				sig := g.chk.FnSigOfDecl(gd, "")
+				g.chk.Generics = savedGen
 				if sig.Ret != nil {
 					return substTypeVars(sig.Ret, subst)
 				}
@@ -2233,7 +2233,7 @@ func (g *optCodegen) typeOfRaw(e Expr) *VType {
 		}
 		if ot.Kind == "struct" {
 			if info := g.structInfos[ot.Name]; info != nil {
-				if ft, ok2 := info.fields[fe.Name]; ok2 {
+				if ft, ok2 := info.Fields[fe.Name]; ok2 {
 					return ft
 				}
 			}
@@ -2711,8 +2711,8 @@ func (g *optCodegen) copyFn(t *VType, span Span) string {
 	case "struct":
 		fmt.Fprintf(&b, "    %s o = v;\n", ct)
 		if info := g.structInfos[t.Name]; info != nil {
-			for _, fname := range info.fieldOrder {
-				if ft := info.fields[fname]; !plain(ft) {
+			for _, fname := range info.FieldOrder {
+				if ft := info.Fields[fname]; !plain(ft) {
 					fmt.Fprintf(&b, "    o.%s = %s(v.%s);\n", cIdent(fname), g.copyFn(ft, span), cIdent(fname))
 				}
 			}
@@ -2721,9 +2721,9 @@ func (g *optCodegen) copyFn(t *VType, span Span) string {
 	case "enum":
 		fmt.Fprintf(&b, "    %s o = v;\n    switch (v.tag) {\n", ct)
 		if info := g.enumInfos[t.Name]; info != nil {
-			for vi, vname := range info.variantOrder {
+			for vi, vname := range info.VariantOrder {
 				var lines []string
-				for fi, ft := range info.variants[vname] {
+				for fi, ft := range info.Variants[vname] {
 					if !plain(ft) {
 						lines = append(lines, fmt.Sprintf("o.u.v%d.f%d = %s(v.u.v%d.f%d);", vi, fi, g.copyFn(ft, span), vi, fi))
 					}
@@ -3029,8 +3029,8 @@ func cabiSupportedType(t *VType, structs map[string]*structInfo, enums map[strin
 			if info == nil {
 				return false
 			}
-			for _, fname := range info.fieldOrder {
-				if !cabiSupportedType(info.fields[fname], structs, enums, byVal, active) {
+			for _, fname := range info.FieldOrder {
+				if !cabiSupportedType(info.Fields[fname], structs, enums, byVal, active) {
 					return false
 				}
 			}
@@ -3040,8 +3040,8 @@ func cabiSupportedType(t *VType, structs map[string]*structInfo, enums map[strin
 		if info == nil {
 			return false
 		}
-		for _, vname := range info.variantOrder {
-			for _, e := range info.variants[vname] {
+		for _, vname := range info.VariantOrder {
+			for _, e := range info.Variants[vname] {
 				if !cabiSupportedType(e, structs, enums, byVal, active) {
 					return false
 				}
@@ -3143,14 +3143,14 @@ func (g *optCodegen) recordPyCType(t *VType, seen map[string]bool) {
 		g.recordPyCType(t.Val, seen)
 	case "struct":
 		if info := g.structInfos[t.Name]; info != nil {
-			for _, fname := range info.fieldOrder {
-				g.recordPyCType(info.fields[fname], seen)
+			for _, fname := range info.FieldOrder {
+				g.recordPyCType(info.Fields[fname], seen)
 			}
 		}
 	case "enum":
 		if info := g.enumInfos[t.Name]; info != nil {
-			for _, vname := range info.variantOrder {
-				for _, e := range info.variants[vname] {
+			for _, vname := range info.VariantOrder {
+				for _, e := range info.Variants[vname] {
 					g.recordPyCType(e, seen)
 				}
 			}
@@ -3284,13 +3284,13 @@ func (c *cabiHeaderCollect) add(g *optCodegen, t *VType, structs map[string]*str
 		// Forward declaration first: a recursive-through-pointer field
 		// (e.g. list<Self>) names this type before its definition below.
 		c.addDef("S_"+t.Name+"#fwd", "typedef struct S_"+t.Name+" S_"+t.Name+";\n")
-		for _, fname := range info.fieldOrder {
-			c.add(g, info.fields[fname], structs, enums)
+		for _, fname := range info.FieldOrder {
+			c.add(g, info.Fields[fname], structs, enums)
 		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "typedef struct S_%s S_%s;\nstruct S_%s {\n", t.Name, t.Name, t.Name)
-		for _, fname := range info.fieldOrder {
-			fmt.Fprintf(&b, "    %s %s;\n", g.cType(info.fields[fname], Span{}), cIdent(fname))
+		for _, fname := range info.FieldOrder {
+			fmt.Fprintf(&b, "    %s %s;\n", g.cType(info.Fields[fname], Span{}), cIdent(fname))
 		}
 		b.WriteString("};\n")
 		c.addDef("S_"+t.Name, b.String())
@@ -3305,15 +3305,15 @@ func (c *cabiHeaderCollect) add(g *optCodegen, t *VType, structs map[string]*str
 			return
 		}
 		c.addDef("E_"+t.Name+"#fwd", "typedef struct E_"+t.Name+" E_"+t.Name+";\n")
-		for _, vname := range info.variantOrder {
-			for _, e := range info.variants[vname] {
+		for _, vname := range info.VariantOrder {
+			for _, e := range info.Variants[vname] {
 				c.add(g, e, structs, enums)
 			}
 		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "typedef struct E_%s E_%s;\nstruct E_%s {\n    int tag;\n    union {\n", t.Name, t.Name, t.Name)
-		for vi, vname := range info.variantOrder {
-			fts := info.variants[vname]
+		for vi, vname := range info.VariantOrder {
+			fts := info.Variants[vname]
 			if len(fts) == 0 {
 				continue
 			}
@@ -3392,7 +3392,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 	} else {
 		prog = flat
 	}
-	if opts.Sandbox.active() && !opts.Sandbox.AllowFFI {
+	if opts.Sandbox.Active() && !opts.Sandbox.AllowFFI {
 		if name := sandboxExternName(prog); name != "" {
 			return "", "", optError{fmt.Sprintf("%s: extern fn %q (rebuild with --allow-ffi to permit)", sandboxErrFFI, name)}
 		}
@@ -3420,10 +3420,10 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		emittedThunks: map[string]string{},
 		emittedGens:   map[string]string{},
 		opts:          opts,
-		structDrops:   chk.drops,
+		structDrops:   chk.Drops,
 		fnSigs:        map[string]*VType{},
-		enumInfos:     chk.enums,
-		structInfos:   chk.structs,
+		enumInfos:     chk.Enums,
+		structInfos:   chk.Structs,
 		genericFns:    map[string]*FnDecl{},
 		monoDone:      map[string]bool{},
 		topConsts:     map[string]bool{},
@@ -3442,27 +3442,27 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				continue // monomorphized per instance (opt_generics.go)
 			}
 			info := g.structInfos[d.Name]
-			for _, fname := range info.fieldOrder {
+			for _, fname := range info.FieldOrder {
 				// declare the field types first: a container type seen here
 				// for the first time emits its own definition
-				g.cType(info.fields[fname], d.GetSpan())
+				g.cType(info.Fields[fname], d.GetSpan())
 			}
 			g.covTypeComplete(d.Name)
 			fmt.Fprintf(&g.typeDecls, "struct S_%s {\n", d.Name)
-			for _, fname := range info.fieldOrder {
-				ft := info.fields[fname]
+			for _, fname := range info.FieldOrder {
+				ft := info.Fields[fname]
 				fmt.Fprintf(&g.typeDecls, "    %s %s;\n", g.cType(ft, d.GetSpan()), cIdent(fname))
 			}
 			fmt.Fprintf(&g.typeDecls, "};\n")
 			g.genFlushVecFns(d.Name)
 			// print helper for struct
 			fmt.Fprintf(&g.fnDefs, "static inline void v_print_S_%s(S_%s s) {\n    fputs(\"%s(\", stdout);\n", d.Name, d.Name, d.Name)
-			for i, fname := range info.fieldOrder {
+			for i, fname := range info.FieldOrder {
 				if i > 0 {
 					fmt.Fprintf(&g.fnDefs, "    fputs(\", \", stdout);\n")
 				}
 				fmt.Fprintf(&g.fnDefs, "    fputs(\"%s: \", stdout);\n", fname)
-				g.emitPrintValue(&g.fnDefs, "s."+cIdent(fname), info.fields[fname], d.GetSpan(), true)
+				g.emitPrintValue(&g.fnDefs, "s."+cIdent(fname), info.Fields[fname], d.GetSpan(), true)
 			}
 			fmt.Fprintf(&g.fnDefs, "    putchar(')');\n}\n")
 		case *EnumDecl:
@@ -3470,15 +3470,15 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				continue // monomorphized per instance (opt_generics.go)
 			}
 			info := g.enumInfos[d.Name]
-			for _, vname := range info.variantOrder {
-				for _, ft := range info.variants[vname] {
+			for _, vname := range info.VariantOrder {
+				for _, ft := range info.Variants[vname] {
 					g.cType(ft, d.GetSpan())
 				}
 			}
 			g.covTypeComplete(d.Name)
 			fmt.Fprintf(&g.typeDecls, "struct E_%s {\n    int tag;\n    union {\n", d.Name)
-			for vi, vname := range info.variantOrder {
-				fts := info.variants[vname]
+			for vi, vname := range info.VariantOrder {
+				fts := info.Variants[vname]
 				if len(fts) == 0 {
 					continue
 				}
@@ -3492,8 +3492,8 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			g.genFlushVecFns(d.Name)
 			// print & equality helpers for enum
 			fmt.Fprintf(&g.fnDefs, "static inline void v_print_E_%s(E_%s e) {\n    switch (e.tag) {\n", d.Name, d.Name)
-			for vi, vname := range info.variantOrder {
-				fts := info.variants[vname]
+			for vi, vname := range info.VariantOrder {
+				fts := info.Variants[vname]
 				fmt.Fprintf(&g.fnDefs, "    case %d: fputs(\"%s.%s\", stdout);", vi, d.Name, vname)
 				if len(fts) > 0 {
 					fmt.Fprintf(&g.fnDefs, " putchar('(');")
@@ -3509,8 +3509,8 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			}
 			fmt.Fprintf(&g.fnDefs, "    }\n}\n")
 			fmt.Fprintf(&g.fnDefs, "static inline bool v_eq_E_%s(E_%s a, E_%s b) {\n    if (a.tag != b.tag) return false;\n    switch (a.tag) {\n", d.Name, d.Name, d.Name)
-			for vi, vname := range info.variantOrder {
-				fts := info.variants[vname]
+			for vi, vname := range info.VariantOrder {
+				fts := info.Variants[vname]
 				fmt.Fprintf(&g.fnDefs, "    case %d: return ", vi)
 				if len(fts) == 0 {
 					fmt.Fprintf(&g.fnDefs, "true;\n")
@@ -3549,7 +3549,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			if d.Const && d.Value != nil {
 				var vt *VType
 				if d.Type != nil {
-					vt = chk.resolveType(d.Type)
+					vt = chk.ResolveType(d.Type)
 				} else {
 					vt = g.typeOf(d.Value)
 				}
@@ -3569,7 +3569,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			if g.covPolyDecl(d, prog) {
 				continue
 			}
-			sig := chk.fnSigOfDecl(d, "")
+			sig := chk.FnSigOfDecl(d, "")
 			// Infer unannotated parameter types from call sites if available
 			for i, p := range d.Params {
 				if p.Type == nil && sig.Params[i].Kind == "any" {
@@ -3602,7 +3602,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				if len(m.Generics) > 0 {
 					continue
 				}
-				sig := chk.fnSigOfDecl(m, d.TypeName)
+				sig := chk.FnSigOfDecl(m, d.TypeName)
 				if m.RetType == nil {
 					sig.Ret = g.genInferRet(m.Body)
 				}
@@ -3616,7 +3616,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				pfx := "S_"
 				if selfT.Kind == "enum" {
 					pfx = "E_"
-				} else if m.Name != "drop" && chk.paramMutated(m, 0) {
+				} else if m.Name != "drop" && chk.ParamMutated(m, 0) {
 					// a method that modifies self receives it by pointer, so the
 					// receiver sees the change (as on every other backend)
 					sig.Params[0] = refOf(selfT, true)
@@ -3670,7 +3670,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 				if len(m.Generics) > 0 || g.covIsPolyMethod(d.TypeName, m) {
 					continue
 				}
-				sig := chk.fnSigOfDecl(m, d.TypeName)
+				sig := chk.FnSigOfDecl(m, d.TypeName)
 				if m.RetType == nil {
 					sig.Ret = g.genInferRet(m.Body)
 				}
@@ -3889,7 +3889,7 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 		out.WriteString("}\n")
 		out.WriteString("static void* vrt_main_thread(void* __u) { (void)__u; vrt_deep_ok = 1; vrt_main_body(); return NULL; }\n")
 		out.WriteString("int main(int argc, char** argv) {\n    vrt_argc = argc; vrt_argv = argv;\n")
-		if opts.Sandbox.active() {
+		if opts.Sandbox.Active() {
 			out.WriteString("    vrt_sandbox_rlimits();\n")
 		}
 		out.WriteString("    pthread_attr_t __a; pthread_t __th;\n")
@@ -5156,7 +5156,7 @@ func (g *optCodegen) optFnHasDrops(params []Param, sig *VType, body []Stmt, isDr
 			case *LetStmt:
 				var t *VType
 				if d.Type != nil {
-					t = g.chk.resolveType(d.Type)
+					t = g.chk.ResolveType(d.Type)
 				} else if d.Value != nil {
 					t = rawType(d.Value)
 				}
@@ -6228,7 +6228,7 @@ func (g *optCodegen) genStmt(st Stmt) {
 		}
 		g.emit(fmt.Sprintf("    return %s;", tmp))
 	case *FnDecl:
-		sig := g.chk.fnSigOfDecl(d, "")
+		sig := g.chk.FnSigOfDecl(d, "")
 		for i, p := range d.Params {
 			if p.Type == nil && sig.Params[i].Kind == "any" {
 				if inf := g.inferParamFromCalls(d.Name, i); inf != nil {
@@ -7074,30 +7074,6 @@ func optMutatedVars(stmts []Stmt) []string {
 // cQuote renders s as a C string literal. Every byte that is not plain
 // printable ASCII becomes a 3-digit octal escape, which (unlike \x) cannot
 // absorb following characters; '?' is escaped to rule out trigraphs.
-func cQuote(s string) string {
-	var b strings.Builder
-	b.Grow(len(s) + 2)
-	b.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == '"' || c == '\\':
-			b.WriteByte('\\')
-			b.WriteByte(c)
-		case c == '\n':
-			b.WriteString("\\n")
-		case c == '\t':
-			b.WriteString("\\t")
-		case c < 0x20 || c >= 0x7f || c == '?':
-			fmt.Fprintf(&b, "\\%03o", c)
-		default:
-			b.WriteByte(c)
-		}
-	}
-	b.WriteByte('"')
-	return b.String()
-}
-
 func (g *optCodegen) collectOptCaptures(stmts []Stmt, loopVar string) []string {
 	seen := map[string]bool{}
 	defined := map[string]bool{loopVar: true}
@@ -8498,7 +8474,7 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 		return g.ifaceFieldAccess(ex, rt, oc, span)
 	}
 	if rt.Kind == "struct" {
-		if info := g.structInfos[rt.Name]; info == nil || info.fields[ex.Name] == nil {
+		if info := g.structInfos[rt.Name]; info == nil || info.Fields[ex.Name] == nil {
 			if ps := g.covPosSet(ex.GetSpan()); ps != "" {
 				g.emit("    " + ps)
 			}
@@ -8533,7 +8509,7 @@ func (g *optCodegen) genField(ex *FieldExpr, span Span) string {
 }
 
 func enumVariantIndex(info *enumInfo, name string) int {
-	for i, vn := range info.variantOrder {
+	for i, vn := range info.VariantOrder {
 		if vn == name {
 			return i
 		}
@@ -8602,7 +8578,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			rt = &VType{Kind: "enumtype", Name: g.genEnumInstName(ex, rt.Name)}
 			info := g.enumInfos[rt.Name]
 			vi := enumVariantIndex(info, fe.Name)
-			fts := info.variants[fe.Name]
+			fts := info.Variants[fe.Name]
 			if len(ex.Args) == 0 {
 				return fmt.Sprintf("(E_%s){.tag = %d}", rt.Name, vi)
 			}
@@ -8623,7 +8599,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 		if rt.Kind == "enum" {
 			g.genPrepareMethod(rt, fe.Name, span)
 			info := g.enumInfos[rt.Name]
-			sig := info.methods[fe.Name]
+			sig := info.Methods[fe.Name]
 			args := []string{recvVal()}
 			for i, a := range ex.Args {
 				var pt *VType = tAny
@@ -8637,7 +8613,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 		if rt.Kind == "struct" {
 			g.genPrepareMethod(rt, fe.Name, span)
 			info := g.structInfos[rt.Name]
-			if sig := info.methods[fe.Name]; sig != nil {
+			if sig := info.Methods[fe.Name]; sig != nil {
 				args := []string{""}
 				setBack := ""
 				// recvTmp: materialized temporary receiver of a drop
@@ -9033,8 +9009,8 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 					hasNamed = true
 				}
 			}
-			if !hasNamed && len(ex.Args) != len(info.fieldOrder) {
-				g.fail(span, "struct %s expects %d field(s), got %d", name, len(info.fieldOrder), len(ex.Args))
+			if !hasNamed && len(ex.Args) != len(info.FieldOrder) {
+				g.fail(span, "struct %s expects %d field(s), got %d", name, len(info.FieldOrder), len(ex.Args))
 			}
 			for i, a := range ex.Args {
 				var fname string
@@ -9044,9 +9020,9 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 					}
 					fname = ex.ArgNames[i]
 				} else {
-					fname = info.fieldOrder[i]
+					fname = info.FieldOrder[i]
 				}
-				ft, known := info.fields[fname]
+				ft, known := info.Fields[fname]
 				if !known {
 					g.fail(span, "struct %s has no field '%s'", name, fname)
 				}
@@ -9056,7 +9032,7 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				vals[fname] = g.genExprAs(a, ft, span)
 			}
 			var parts []string
-			for _, fn := range info.fieldOrder {
+			for _, fn := range info.FieldOrder {
 				if _, given := vals[fn]; !given {
 					g.fail(span, "missing field '%s' for struct %s", fn, name)
 				}
@@ -9557,10 +9533,10 @@ func (g *optCodegen) emitListReduce(rt *VType, ct, srcExpr string, fnArg, initAr
 
 func (g *optCodegen) inferGenericSubst(gd *FnDecl, ex *CallExpr) map[string]*VType {
 	subst := map[string]*VType{}
-	savedGen := g.chk.generics
-	g.chk.generics = gd.Generics
-	sig := g.chk.fnSigOfDecl(gd, "")
-	g.chk.generics = savedGen
+	savedGen := g.chk.Generics
+	g.chk.Generics = gd.Generics
+	sig := g.chk.FnSigOfDecl(gd, "")
+	g.chk.Generics = savedGen
 	for i, pt := range sig.Params {
 		if i < len(ex.Args) {
 			// Lower through the enclosing instantiation first: inside
@@ -9587,10 +9563,10 @@ func (g *optCodegen) inferGenericSubst(gd *FnDecl, ex *CallExpr) map[string]*VTy
 
 func (g *optCodegen) genMonoCall(gd *FnDecl, ex *CallExpr, span Span) string {
 	subst := g.inferGenericSubst(gd, ex)
-	savedGen := g.chk.generics
-	g.chk.generics = gd.Generics
-	rawSig := g.chk.fnSigOfDecl(gd, "")
-	g.chk.generics = savedGen
+	savedGen := g.chk.Generics
+	g.chk.Generics = gd.Generics
+	rawSig := g.chk.FnSigOfDecl(gd, "")
+	g.chk.Generics = savedGen
 
 	concreteSig := &VType{Kind: "fn", Ret: g.genLower(substTypeVars(rawSig.Ret, subst))}
 	for _, pt := range rawSig.Params {
@@ -9620,14 +9596,14 @@ func (g *optCodegen) genMonoCall(gd *FnDecl, ex *CallExpr, span Span) string {
 		savedReq, savedEns, savedFnN := g.curRequires, g.curEnsures, g.curFnName
 		savedScopes, savedDrops := g.scopes, g.dropScopes
 		g.monoSubst = subst
-		g.chk.generics = gd.Generics
+		g.chk.Generics = gd.Generics
 		savedWant := g.genEnterCtx()
 		g.curRequires, g.curEnsures, g.curFnName = gd.Requires, gd.Ensures, gd.Name
 		g.scopes = []map[string]*optVar{savedScopes[0]}
 		g.dropScopes = [][]string{nil}
 		g.emitFnDef(mangled, gd.Params, concreteSig, gd.Body, gd.GetSpan(), false)
 		g.genLeaveCtx(savedWant)
-		g.chk.generics = savedGen
+		g.chk.Generics = savedGen
 		g.scopes, g.dropScopes = savedScopes, savedDrops
 		g.curRequires, g.curEnsures, g.curFnName = savedReq, savedEns, savedFnN
 		g.monoSubst = savedSubst
@@ -10032,7 +10008,7 @@ func (g *optCodegen) genPatCheck(pat Pattern, cur string, curT *VType, span Span
 	case *PatEnum:
 		info := g.enumInfos[g.genPatEnumName(pp.EnumName, curT)]
 		vi := enumVariantIndex(info, pp.Variant)
-		fts := info.variants[pp.Variant]
+		fts := info.Variants[pp.Variant]
 		conds := []string{fmt.Sprintf("(%s.tag == %d)", cur, vi)}
 		for i, ap := range pp.Args {
 			conds = append(conds, g.genPatCheck(ap, fmt.Sprintf("%s.u.v%d.f%d", cur, vi, i), fts[i], span)...)
@@ -10054,7 +10030,7 @@ func (g *optCodegen) genPatCheck(pat Pattern, cur string, curT *VType, span Span
 		for _, f := range pp.Fields {
 			var ft *VType = tAny
 			if info != nil {
-				ft = info.fields[f.Name]
+				ft = info.Fields[f.Name]
 			}
 			sub := f.Pat
 			if sub == nil {
@@ -10323,7 +10299,7 @@ func compileOptArtifact(src, file, outPath string, opts optBuildOpts) error {
 		return finish()
 	}
 	// Sandbox -D guards last: the OpenSSL probe above rebuilds ccCFlags.
-	if opts.Sandbox.active() {
+	if opts.Sandbox.Active() {
 		if opts.Sandbox.MemLimitMB > 0 {
 			ccCFlags = append(ccCFlags, fmt.Sprintf("-DVRT_SANDBOX_MEM_BYTES=%dLL", opts.Sandbox.MemLimitMB<<20))
 		}

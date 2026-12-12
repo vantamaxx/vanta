@@ -95,7 +95,7 @@ func (g *optCodegen) optLiftConv(code string, from, to *VType, span Span) (strin
 // optNarrowedVar is the C expression for a use of a variable the checker
 // narrowed from T? to T (nil when the use is not narrowed).
 func (g *optCodegen) optNarrowedVar(ex *VarExpr, v *optVar, code string) (string, bool) {
-	if g.chk == nil || g.chk.narrowUses[ex] == nil || v.typ == nil || v.typ.Kind != "option" {
+	if g.chk == nil || g.chk.NarrowUses[ex] == nil || v.typ == nil || v.typ.Kind != "option" {
 		return "", false
 	}
 	return "(" + code + ").val", true
@@ -122,7 +122,7 @@ func (g *optCodegen) optOptionalField(ex *FieldExpr, oc string, rt *VType, span 
 	} else {
 		field = tmp + ".val." + cIdent(ex.Name)
 		if info := g.structInfos[rt.Elem.Name]; info != nil {
-			ft = info.fields[ex.Name]
+			ft = info.Fields[ex.Name]
 		}
 	}
 	if ft == nil {

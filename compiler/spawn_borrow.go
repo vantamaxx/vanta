@@ -1,4 +1,4 @@
-package main
+package compiler
 
 import "fmt"
 
@@ -21,7 +21,7 @@ import "fmt"
 type fiberBorrow struct {
 	sy       *sym
 	spawn    Span
-	scope    *scope // the scope the spawn expression appears in
+	Scope    *scope // the scope the spawn expression appears in
 	holder   *sym   // the fiber handle, when bound by `let h = spawn ...`
 	loops    []*loopFrame
 	released bool
@@ -92,9 +92,9 @@ func (c *Checker) openFiberBorrows(sf *spawnFrame, ex *SpawnExpr, s *scope) {
 		b := &fiberBorrow{
 			sy:     sy,
 			spawn:  ex.GetSpan(),
-			scope:  s,
+			Scope:  s,
 			loops:  append([]*loopFrame(nil), c.loops...),
-			aliasT: c.aliasType(sy.typ),
+			aliasT: c.aliasType(sy.Typ),
 		}
 		st.bySpawn[ex] = append(st.bySpawn[ex], b)
 		st.live = append(st.live, b)
@@ -138,7 +138,7 @@ func (c *Checker) noteFiberJoin(ex *CallExpr, s *scope) {
 		return
 	}
 	for _, b := range c.fibers.live {
-		if !b.released && b.holder == hy && b.scope == s {
+		if !b.released && b.holder == hy && b.Scope == s {
 			b.released = true
 		}
 	}
@@ -150,7 +150,7 @@ func (c *Checker) checkFiberBorrow(sy *sym, span Span, kind mutKind, name string
 		return
 	}
 	for _, sf := range c.spawnFrames {
-		if sy.scope != nil && sf.capturesScope(sy.scope) {
+		if sy.Scope != nil && sf.capturesScope(sy.Scope) {
 			return // reported by the in-spawn mutation rule
 		}
 	}
@@ -179,7 +179,7 @@ func (c *Checker) fiberBorrowErr(b *fiberBorrow, span Span, kind mutKind, name s
 	}
 	join := "join the fiber first"
 	if b.holder != nil {
-		join = fmt.Sprintf("join the fiber first (`%s.join()` in the same block as the spawn)", b.holder.name)
+		join = fmt.Sprintf("join the fiber first (`%s.join()` in the same block as the spawn)", b.holder.Name)
 	}
 	if loop {
 		c.errAt(span, "cannot %s '%s' in this loop: the fiber spawned at line %d in a previous iteration may still read it (spawn captures variables by reference); %s, or copy the value into a new binding (`let snapshot = %s`) and capture that", act, name, b.spawn.Line, join, name)
@@ -213,7 +213,7 @@ func (c *Checker) fiberLoopEnd(f *loopFrame) {
 		if b.released || !inLoopChain(b.loops, f) {
 			continue
 		}
-		if b.sy.scope == nil || !b.sy.scope.encloses(f.outer) {
+		if b.sy.Scope == nil || !b.sy.Scope.encloses(f.outer) {
 			continue // declared inside the loop: a fresh variable per iteration
 		}
 		for _, m := range st.muts[start:] {
@@ -223,7 +223,7 @@ func (c *Checker) fiberLoopEnd(f *loopFrame) {
 			if m.span.Line > b.spawn.Line || (m.span.Line == b.spawn.Line && m.span.Col > b.spawn.Col) {
 				continue // after the spawn: already reported directly
 			}
-			c.fiberBorrowErr(b, m.span, m.kind, b.sy.name, true)
+			c.fiberBorrowErr(b, m.span, m.kind, b.sy.Name, true)
 		}
 	}
 }

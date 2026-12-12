@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 // Option semantics shared by the checker and the four backends (see
 // "Options" in VANTA_SPEC.md).
@@ -15,7 +15,7 @@ package main
 //   - flow narrowing: after `if x == none { return }`, inside
 //     `if x != none { ... }` (and the right operand of `x != none && ...`),
 //     a local x of type T? has type T. Uses of a narrowed variable are
-//     recorded (Checker.narrowUses) so the typed backends (--native, --opt)
+//     recorded (Checker.NarrowUses) so the typed backends (--native, --opt)
 //     unwrap their option representation there.
 //   - option method calls (`o.map(f)` on list<int>?, `o.unwrap()` on a
 //     result?) and `?` on an option are marked on the AST so the untyped
@@ -92,7 +92,7 @@ func (c *Checker) condFacts(e Expr, s *scope) (whenTrue, whenFalse optFacts) {
 // to variables only, never to fields or calls).
 func (c *Checker) optSym(name string, s *scope) *sym {
 	sy, ok := s.lookup(name)
-	if !ok || sy == nil || sy.builtin || sy.isConst || sy.typ == nil || sy.typ.Kind != "option" || sy.typ.Elem == nil {
+	if !ok || sy == nil || sy.Builtin || sy.isConst || sy.Typ == nil || sy.Typ.Kind != "option" || sy.Typ.Elem == nil {
 		return nil
 	}
 	if c.narrowed != nil && c.narrowed[sy] != nil {
@@ -117,14 +117,14 @@ func (c *Checker) narrowIn(facts optFacts, stmts []Stmt, exprs ...Expr) func() {
 			continue
 		}
 		if sy.mutable || sy.isParam {
-			if c.capAssigned[sy.name] || regionAssigns(sy.name, stmts, exprs) {
+			if c.capAssigned[sy.Name] || regionAssigns(sy.Name, stmts, exprs) {
 				continue
 			}
 		}
 		if c.narrowed == nil {
 			c.narrowed = map[*sym]*VType{}
 		}
-		c.narrowed[sy] = sy.typ.Elem
+		c.narrowed[sy] = sy.Typ.Elem
 		applied = append(applied, sy)
 	}
 	return func() {
@@ -148,10 +148,10 @@ func (c *Checker) narrowedType(ex *VarExpr, sy *sym) *VType {
 		c.keepOption = nil
 		return nil
 	}
-	if c.narrowUses == nil {
-		c.narrowUses = map[Expr]*VType{}
+	if c.NarrowUses == nil {
+		c.NarrowUses = map[Expr]*VType{}
 	}
-	c.narrowUses[ex] = sy.typ
+	c.NarrowUses[ex] = sy.Typ
 	return nt
 }
 
@@ -159,7 +159,7 @@ func (c *Checker) narrowedType(ex *VarExpr, sy *sym) *VType {
 // narrowed variable keeps its option meaning, so code written before
 // narrowing existed (`if x.is_some() && x.unwrap() > 0`) is unchanged.
 func (c *Checker) keepOptionRecv(fe *FieldExpr) {
-	if fe.Optional || !optionMethods[fe.Name] {
+	if fe.Optional || !OptionMethods[fe.Name] {
 		return
 	}
 	if v, ok := fe.Obj.(*VarExpr); ok {
@@ -172,11 +172,11 @@ func (c *Checker) dropNarrowing(sy *sym) {
 	if c.narrowed != nil {
 		delete(c.narrowed, sy)
 	}
-	if sy != nil && sy.fnDepth < c.fnDepth {
+	if sy != nil && sy.FnDepth < c.FnDepth {
 		if c.capAssigned == nil {
 			c.capAssigned = map[string]bool{}
 		}
-		c.capAssigned[sy.name] = true
+		c.capAssigned[sy.Name] = true
 	}
 }
 
@@ -218,7 +218,7 @@ func (c *Checker) collectCapturedAssigns(stmts []Stmt) {
 		for _, p := range params {
 			local[p.Name] = true
 		}
-		walkFnBody(body, func(st Stmt) {
+		WalkFnBody(body, func(st Stmt) {
 			switch d := st.(type) {
 			case *LetStmt:
 				local[d.Name] = true
@@ -251,7 +251,7 @@ func (c *Checker) collectCapturedAssigns(stmts []Stmt) {
 			}
 		})
 	}
-	walkFnBody(stmts, func(st Stmt) {
+	WalkFnBody(stmts, func(st Stmt) {
 		switch d := st.(type) {
 		case *FnDecl:
 			inFn(d.Params, d.Body)
@@ -298,7 +298,7 @@ func (c *Checker) guardFacts(st Stmt, s *scope) optFacts {
 // noteOptionOp marks method calls on an option receiver and `?` on an option
 // operand so the interpreter and the VM treat them as option operations.
 func (c *Checker) noteOptionMethod(fe *FieldExpr, recv *VType) {
-	if recv != nil && recv.Kind == "option" && optionMethods[fe.Name] {
+	if recv != nil && recv.Kind == "option" && OptionMethods[fe.Name] {
 		fe.OptRecv = true
 	}
 }
@@ -322,7 +322,7 @@ func (c *Checker) noteDynBoundary(e Expr, from, to *VType) {
 		// must become a float64 there, or later int/int arithmetic
 		// (e.g. `v / 2` inside the callee) computes in integers on the
 		// interpreter and VM while --opt/--native convert.
-		setDynWant(e, to)
+		SetDynWant(e, to)
 		return
 	}
 	if from.Kind != "any" {
@@ -331,7 +331,7 @@ func (c *Checker) noteDynBoundary(e Expr, from, to *VType) {
 	if !dynCheckable(to) {
 		return
 	}
-	setDynWant(e, to)
+	SetDynWant(e, to)
 }
 
 // dynCheckable: the run-time check covers these targets (the same set --opt

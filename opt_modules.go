@@ -89,14 +89,6 @@ func optFlattenImports(prog []Stmt, file string) ([]Stmt, error) {
 	return out, nil
 }
 
-func importAlias(d *ImportStmt) string {
-	if d.Alias != "" {
-		return d.Alias
-	}
-	base := filepath.Base(d.Path)
-	return strings.TrimSuffix(base, filepath.Ext(base))
-}
-
 func (fl *optFlattener) load(d *ImportStmt, fromDir string) (*flatModule, error) {
 	path := resolveImportPath(d.Path, fromDir)
 	abs, err := filepath.Abs(path)

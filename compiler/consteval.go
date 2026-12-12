@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 // Compile-time constant evaluator: evaluates scalar/list expressions and
 // const function calls without executing user code paths that have effects.
@@ -9,16 +9,16 @@ package main
 
 type constReturn struct{ v Value }
 
-func evalConstExpr(e Expr, vars map[string]Value, fns map[string]*FnDecl) (result Value, ok bool) {
+func EvalConstExpr(e Expr, vars map[string]Value, fns map[string]*FnDecl) (result Value, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			result, ok = nil, false
 		}
 	}()
-	return evalConstExprDepth(e, vars, fns, 0)
+	return EvalConstExprDepth(e, vars, fns, 0)
 }
 
-func evalConstExprDepth(e Expr, vars map[string]Value, fns map[string]*FnDecl, depth int) (Value, bool) {
+func EvalConstExprDepth(e Expr, vars map[string]Value, fns map[string]*FnDecl, depth int) (Value, bool) {
 	if depth > 512 {
 		return nil, false
 	}
@@ -39,7 +39,7 @@ func evalConstExprDepth(e Expr, vars map[string]Value, fns map[string]*FnDecl, d
 	case *ListLit:
 		out := &VList{}
 		for _, el := range ex.Elems {
-			v, ok := evalConstExprDepth(el, vars, fns, depth)
+			v, ok := EvalConstExprDepth(el, vars, fns, depth)
 			if !ok {
 				return nil, false
 			}
@@ -47,7 +47,7 @@ func evalConstExprDepth(e Expr, vars map[string]Value, fns map[string]*FnDecl, d
 		}
 		return out, true
 	case *UnaryExpr:
-		v, ok := evalConstExprDepth(ex.Expr, vars, fns, depth)
+		v, ok := EvalConstExprDepth(ex.Expr, vars, fns, depth)
 		if !ok {
 			return nil, false
 		}
@@ -71,26 +71,26 @@ func evalConstExprDepth(e Expr, vars map[string]Value, fns map[string]*FnDecl, d
 		return nil, false
 	case *BinaryExpr:
 		if ex.Op == "&&" {
-			l, ok := evalConstExprDepth(ex.Left, vars, fns, depth)
+			l, ok := EvalConstExprDepth(ex.Left, vars, fns, depth)
 			if !ok || !truthy(l) {
 				return false, ok
 			}
-			r, ok := evalConstExprDepth(ex.Right, vars, fns, depth)
+			r, ok := EvalConstExprDepth(ex.Right, vars, fns, depth)
 			return truthy(r), ok
 		}
 		if ex.Op == "||" {
-			l, ok := evalConstExprDepth(ex.Left, vars, fns, depth)
+			l, ok := EvalConstExprDepth(ex.Left, vars, fns, depth)
 			if !ok {
 				return nil, false
 			}
 			if truthy(l) {
 				return true, true
 			}
-			r, ok := evalConstExprDepth(ex.Right, vars, fns, depth)
+			r, ok := EvalConstExprDepth(ex.Right, vars, fns, depth)
 			return truthy(r), ok
 		}
-		l, ok1 := evalConstExprDepth(ex.Left, vars, fns, depth)
-		r, ok2 := evalConstExprDepth(ex.Right, vars, fns, depth)
+		l, ok1 := EvalConstExprDepth(ex.Left, vars, fns, depth)
+		r, ok2 := EvalConstExprDepth(ex.Right, vars, fns, depth)
 		if !ok1 || !ok2 {
 			return nil, false
 		}
@@ -143,8 +143,8 @@ func evalConstExprDepth(e Expr, vars map[string]Value, fns map[string]*FnDecl, d
 		}
 		return nil, false
 	case *IndexExpr:
-		o, ok1 := evalConstExprDepth(ex.Obj, vars, fns, depth)
-		i, ok2 := evalConstExprDepth(ex.Index, vars, fns, depth)
+		o, ok1 := EvalConstExprDepth(ex.Obj, vars, fns, depth)
+		i, ok2 := EvalConstExprDepth(ex.Index, vars, fns, depth)
 		if !ok1 || !ok2 {
 			return nil, false
 		}
@@ -156,14 +156,14 @@ func evalConstExprDepth(e Expr, vars map[string]Value, fns map[string]*FnDecl, d
 		}
 		var args []Value
 		for _, a := range ex.Args {
-			v, ok := evalConstExprDepth(a, vars, fns, depth)
+			v, ok := EvalConstExprDepth(a, vars, fns, depth)
 			if !ok {
 				return nil, false
 			}
 			args = append(args, v)
 		}
 		if fd, isConstFn := fns[ve.Name]; isConstFn {
-			return evalConstCall(fd, args, vars, fns, depth+1)
+			return EvalConstCall(fd, args, vars, fns, depth+1)
 		}
 		// scalar builtins allowed in const contexts
 		switch ve.Name {
@@ -212,7 +212,7 @@ func evalConstExprDepth(e Expr, vars map[string]Value, fns map[string]*FnDecl, d
 		}
 		return nil, false
 	case *AssignExpr:
-		rv, ok := evalConstExprDepth(ex.Value, vars, fns, depth)
+		rv, ok := EvalConstExprDepth(ex.Value, vars, fns, depth)
 		if !ok {
 			return nil, false
 		}
@@ -221,8 +221,8 @@ func evalConstExprDepth(e Expr, vars map[string]Value, fns map[string]*FnDecl, d
 			vars[tgt.Name] = rv
 			return rv, true
 		case *IndexExpr:
-			o, ok1 := evalConstExprDepth(tgt.Obj, vars, fns, depth)
-			i, ok2 := evalConstExprDepth(tgt.Index, vars, fns, depth)
+			o, ok1 := EvalConstExprDepth(tgt.Obj, vars, fns, depth)
+			i, ok2 := EvalConstExprDepth(tgt.Index, vars, fns, depth)
 			if !ok1 || !ok2 {
 				return nil, false
 			}
@@ -231,7 +231,7 @@ func evalConstExprDepth(e Expr, vars map[string]Value, fns map[string]*FnDecl, d
 		}
 		return nil, false
 	case *IfExpr:
-		c, ok := evalConstExprDepth(ex.Cond, vars, fns, depth)
+		c, ok := EvalConstExprDepth(ex.Cond, vars, fns, depth)
 		if !ok {
 			return nil, false
 		}
@@ -242,22 +242,22 @@ func evalConstExprDepth(e Expr, vars map[string]Value, fns map[string]*FnDecl, d
 		if branch == nil {
 			return nil, true
 		}
-		return evalConstBlockValue(branch, vars, fns, depth+1)
+		return EvalConstBlockValue(branch, vars, fns, depth+1)
 	}
 	return nil, false
 }
 
-func evalConstBlockValue(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl, depth int) (Value, bool) {
+func EvalConstBlockValue(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl, depth int) (Value, bool) {
 	child := make(map[string]Value, len(vars))
 	for k, v := range vars {
 		child[k] = v
 	}
-	v, _, ok := evalConstStmts(stmts, child, fns, depth)
+	v, _, ok := EvalConstStmts(stmts, child, fns, depth)
 	return v, ok
 }
 
 // evalConstStmts executes const-eligible statements; returns (value, returned, ok).
-func evalConstStmts(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl, depth int) (Value, bool, bool) {
+func EvalConstStmts(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl, depth int) (Value, bool, bool) {
 	if depth > 512 {
 		return nil, false, false
 	}
@@ -270,7 +270,7 @@ func evalConstStmts(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl,
 				last = nil
 				continue
 			}
-			v, ok := evalConstExprDepth(d.Value, vars, fns, depth)
+			v, ok := EvalConstExprDepth(d.Value, vars, fns, depth)
 			if !ok {
 				return nil, false, false
 			}
@@ -279,7 +279,7 @@ func evalConstStmts(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl,
 		case *ExprStmt:
 			// branch forms must propagate `return` to the caller
 			if ife, isIf := d.Expr.(*IfExpr); isIf {
-				c, okc := evalConstExprDepth(ife.Cond, vars, fns, depth)
+				c, okc := EvalConstExprDepth(ife.Cond, vars, fns, depth)
 				if !okc {
 					return nil, false, false
 				}
@@ -291,7 +291,7 @@ func evalConstStmts(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl,
 					last = nil
 					continue
 				}
-				v, ret, ok2 := scopedConstBlock(branch, vars, fns, depth+1)
+				v, ret, ok2 := ScopedConstBlock(branch, vars, fns, depth+1)
 				if !ok2 {
 					return nil, false, false
 				}
@@ -302,7 +302,7 @@ func evalConstStmts(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl,
 				continue
 			}
 			if be, isBlock := d.Expr.(*BlockExpr); isBlock {
-				v, ret, ok2 := scopedConstBlock(be.Stmts, vars, fns, depth+1)
+				v, ret, ok2 := ScopedConstBlock(be.Stmts, vars, fns, depth+1)
 				if !ok2 {
 					return nil, false, false
 				}
@@ -312,7 +312,7 @@ func evalConstStmts(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl,
 				last = v
 				continue
 			}
-			v, ok := evalConstExprDepth(d.Expr, vars, fns, depth)
+			v, ok := EvalConstExprDepth(d.Expr, vars, fns, depth)
 			if !ok {
 				return nil, false, false
 			}
@@ -321,10 +321,10 @@ func evalConstStmts(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl,
 			if d.Value == nil {
 				return nil, true, true
 			}
-			v, ok := evalConstExprDepth(d.Value, vars, fns, depth)
+			v, ok := EvalConstExprDepth(d.Value, vars, fns, depth)
 			return v, true, ok
 		case *BlockStmt:
-			v, ret, ok := scopedConstBlock(d.Stmts, vars, fns, depth+1)
+			v, ret, ok := ScopedConstBlock(d.Stmts, vars, fns, depth+1)
 			if !ok {
 				return nil, false, false
 			}
@@ -334,14 +334,14 @@ func evalConstStmts(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl,
 			last = v
 		case *WhileStmt:
 			for iter := 0; iter < 1000000; iter++ {
-				c, ok := evalConstExprDepth(d.Cond, vars, fns, depth)
+				c, ok := EvalConstExprDepth(d.Cond, vars, fns, depth)
 				if !ok {
 					return nil, false, false
 				}
 				if !truthy(c) {
 					break
 				}
-				rv, ret, ok := scopedConstBlock(d.Body, vars, fns, depth+1)
+				rv, ret, ok := ScopedConstBlock(d.Body, vars, fns, depth+1)
 				if !ok {
 					return nil, false, false
 				}
@@ -359,12 +359,12 @@ func evalConstStmts(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl,
 
 // scopedConstBlock evaluates stmts in a child scope: mutations to existing
 // outer variables persist; new locals do not leak.
-func scopedConstBlock(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl, depth int) (Value, bool, bool) {
+func ScopedConstBlock(stmts []Stmt, vars map[string]Value, fns map[string]*FnDecl, depth int) (Value, bool, bool) {
 	child := make(map[string]Value, len(vars))
 	for k, v := range vars {
 		child[k] = v
 	}
-	v, ret, ok := evalConstStmts(stmts, child, fns, depth)
+	v, ret, ok := EvalConstStmts(stmts, child, fns, depth)
 	if !ok {
 		return nil, false, false
 	}
@@ -374,7 +374,7 @@ func scopedConstBlock(stmts []Stmt, vars map[string]Value, fns map[string]*FnDec
 	return v, ret, true
 }
 
-func evalConstCall(fd *FnDecl, args []Value, vars map[string]Value, fns map[string]*FnDecl, depth int) (Value, bool) {
+func EvalConstCall(fd *FnDecl, args []Value, vars map[string]Value, fns map[string]*FnDecl, depth int) (Value, bool) {
 	if depth > 512 {
 		return nil, false
 	}
@@ -388,15 +388,15 @@ func evalConstCall(fd *FnDecl, args []Value, vars map[string]Value, fns map[stri
 	for i, p := range fd.Params {
 		child[p.Name] = args[i]
 	}
-	v, _, ok := evalConstStmts(fd.Body, child, fns, depth+1)
+	v, _, ok := EvalConstStmts(fd.Body, child, fns, depth+1)
 	if !ok {
 		return nil, false
 	}
 	return v, true
 }
 
-// validateConstBody reports the first unsupported construct in a const fn body.
-func validateConstBody(stmts []Stmt, constFns map[string]bool) string {
+// ValidateConstBody reports the first unsupported construct in a const fn body.
+func ValidateConstBody(stmts []Stmt, constFns map[string]bool) string {
 	var walkE func(e Expr) string
 	var walkS func(stmts []Stmt) string
 	walkE = func(e Expr) string {

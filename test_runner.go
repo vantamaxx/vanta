@@ -344,7 +344,7 @@ func runSingleTest(compiled *Program, prog []Stmt, file, name, mode string) (boo
 		if err := it.Run(prog, dir); err != nil {
 			return false, formatErr(err)
 		}
-		fn, ok := it.Globals.get(name)
+		fn, ok := it.Globals.Get(name)
 		if !ok {
 			return false, fmt.Sprintf("test function %s not found", name)
 		}
@@ -365,18 +365,18 @@ func runSingleTest(compiled *Program, prog []Stmt, file, name, mode string) (boo
 		}
 	}
 	var outBuf, errBuf bytes.Buffer
-	ctx := &CallCtx{Out: &outBuf, ErrOut: &errBuf, In: strings.NewReader(""), LineReader: &lineReader{r: strings.NewReader("")}}
+	ctx := &CallCtx{Out: &outBuf, ErrOut: &errBuf, In: strings.NewReader(""), LineReader: &lineReader{R: strings.NewReader("")}}
 	vm := NewVM(compiled, ctx)
-	vm.pushVal(vmObj(&VMClosure{Fn: compiled.Script}))
-	vm.callFrame(&VMClosure{Fn: compiled.Script}, 0, nil, false)
-	if _, err := vm.runUntil(0); err != nil {
+	vm.PushVal(vmObj(&VMClosure{Fn: compiled.Script}))
+	vm.CallFrame(&VMClosure{Fn: compiled.Script}, 0, nil, false)
+	if _, err := vm.RunUntil(0); err != nil {
 		return false, formatErr(err)
 	}
-	idx, ok := compiled.globalIdx[name]
-	if !ok || idx >= len(vm.globals) {
+	idx, ok := compiled.GlobalIdx[name]
+	if !ok || idx >= len(vm.Globals) {
 		return false, fmt.Sprintf("test function %s not found", name)
 	}
-	fn := vm.getGlobal(idx)
+	fn := vm.GetGlobal(idx)
 	if _, err := vm.CallValue(fn, nil, Span{}); err != nil {
 		return false, formatErr(err)
 	}

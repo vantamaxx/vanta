@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 // Drop rule for method receivers: a method taking `self` by value borrows
 // its receiver. When the receiver is a place (a variable, field or element)
@@ -10,14 +10,14 @@ package main
 // soon as the call returns, unless the result still refers to it. The
 // --native backend follows the same rule.
 
-func isPlaceExpr(e Expr) bool {
+func IsPlaceExpr(e Expr) bool {
 	switch x := e.(type) {
 	case *VarExpr:
 		return true
 	case *FieldExpr:
-		return isPlaceExpr(x.Obj)
+		return IsPlaceExpr(x.Obj)
 	case *IndexExpr:
-		return isPlaceExpr(x.Obj)
+		return IsPlaceExpr(x.Obj)
 	case *UnaryExpr:
 		return x.Op == "*"
 	}
@@ -27,7 +27,7 @@ func isPlaceExpr(e Expr) bool {
 // dropTempReceiver drops a temporary struct receiver after a method call.
 func (it *Interpreter) dropTempReceiver(ex *CallExpr, recv, result Value, env *Env) {
 	fe, ok := ex.Fn.(*FieldExpr)
-	if !ok || isPlaceExpr(fe.Obj) || fe.Name == "drop" {
+	if !ok || IsPlaceExpr(fe.Obj) || fe.Name == "drop" {
 		return
 	}
 	sv, ok := recv.(*VStruct)

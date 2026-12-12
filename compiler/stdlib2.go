@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"bytes"
@@ -41,7 +41,7 @@ func bytesOf(v Value) ([]byte, error) {
 			return b, nil
 		}
 	}
-	return nil, rtErr(Span{}, "expected string or bytes, got %s", typeNameOf(v))
+	return nil, RtErr(Span{}, "expected string or bytes, got %s", typeNameOf(v))
 }
 
 func cryptoModule() map[string]Value {
@@ -86,11 +86,11 @@ func cryptoModule() map[string]Value {
 			return nil, err
 		}
 		if n < 0 {
-			return nil, rtErr(Span{}, "random_bytes: negative size")
+			return nil, RtErr(Span{}, "random_bytes: negative size")
 		}
 		b := make([]byte, n)
 		if _, err := io.ReadFull(rand.Reader, b); err != nil {
-			return nil, rtErr(Span{}, "random_bytes: %v", err)
+			return nil, RtErr(Span{}, "random_bytes: %v", err)
 		}
 		return &VRawBuf{B: b}, nil
 	})
@@ -109,7 +109,7 @@ func urlModule() map[string]Value {
 		}
 		u, err := url.Parse(s)
 		if err != nil {
-			return nil, rtErr(Span{}, "url.parse: %v", err)
+			return nil, RtErr(Span{}, "url.parse: %v", err)
 		}
 		port := int64(0)
 		if ps := u.Port(); ps != "" {
@@ -144,9 +144,9 @@ func urlModule() map[string]Value {
 		for k, v := range d.Snapshot() {
 			ks, ok := k.(string)
 			if !ok {
-				return nil, rtErr(Span{}, "encode_query: keys must be strings")
+				return nil, RtErr(Span{}, "encode_query: keys must be strings")
 			}
-			vals.Set(ks, vantaStr(v))
+			vals.Set(ks, VantaStr(v))
 		}
 		return vals.Encode(), nil
 	})
@@ -160,7 +160,7 @@ func urlModule() map[string]Value {
 		}
 		vals, err := url.ParseQuery(s)
 		if err != nil {
-			return nil, rtErr(Span{}, "url.decode_query: %v", err)
+			return nil, RtErr(Span{}, "url.decode_query: %v", err)
 		}
 		d := newDict()
 		for k, vs := range vals {
@@ -177,7 +177,7 @@ func procModule() map[string]Value {
 	members := map[string]Value{}
 	run := func(argv []string) (Value, error) {
 		if len(argv) == 0 {
-			return nil, rtErr(Span{}, "proc: empty command")
+			return nil, RtErr(Span{}, "proc: empty command")
 		}
 		cmd := exec.Command(argv[0], argv[1:]...)
 		var stdout, stderr bytes.Buffer
@@ -189,7 +189,7 @@ func procModule() map[string]Value {
 			if exitErr, ok := err.(*exec.ExitError); ok {
 				status = int64(exitErr.ExitCode())
 			} else {
-				return nil, rtErr(Span{}, "proc: %v", err)
+				return nil, RtErr(Span{}, "proc: %v", err)
 			}
 		}
 		d := newDict()
@@ -298,7 +298,7 @@ func osPathMembers() map[string]Value {
 		}
 		entries, err := os.ReadDir(s)
 		if err != nil {
-			return nil, rtErr(Span{}, "os.list_dir: %v", err)
+			return nil, RtErr(Span{}, "os.list_dir: %v", err)
 		}
 		names := []string{}
 		for _, e := range entries {
@@ -323,7 +323,7 @@ func osPathMembers() map[string]Value {
 			return nil, err
 		}
 		if err := os.MkdirAll(s, 0755); err != nil {
-			return nil, rtErr(Span{}, "os.mkdir_all: %v", err)
+			return nil, RtErr(Span{}, "os.mkdir_all: %v", err)
 		}
 		return true, nil
 	})
@@ -339,7 +339,7 @@ func osPathMembers() map[string]Value {
 			return nil, err
 		}
 		if err := os.RemoveAll(s); err != nil {
-			return nil, rtErr(Span{}, "os.remove: %v", err)
+			return nil, RtErr(Span{}, "os.remove: %v", err)
 		}
 		return true, nil
 	})
@@ -365,13 +365,13 @@ func simdF64Slice(v Value, fn string) ([]float64, error) {
 		for i, e := range elems {
 			f, ok := toFloat(e)
 			if !ok {
-				return nil, rtErr(Span{}, "simd.%s: non-numeric element %s", fn, typeNameOf(e))
+				return nil, RtErr(Span{}, "simd.%s: non-numeric element %s", fn, typeNameOf(e))
 			}
 			out[i] = f
 		}
 		return out, nil
 	}
-	return nil, rtErr(Span{}, "simd.%s expects array or list, got %s", fn, typeNameOf(v))
+	return nil, RtErr(Span{}, "simd.%s expects array or list, got %s", fn, typeNameOf(v))
 }
 
 func simdI64Slice(v Value, fn string) ([]int64, error) {
@@ -391,15 +391,15 @@ func simdI64Slice(v Value, fn string) ([]int64, error) {
 		elems := t.Snapshot()
 		out := make([]int64, len(elems))
 		for i, e := range elems {
-			n, ok := toInt(e)
+			n, ok := ToInt(e)
 			if !ok {
-				return nil, rtErr(Span{}, "simd.%s: non-int element %s", fn, typeNameOf(e))
+				return nil, RtErr(Span{}, "simd.%s: non-int element %s", fn, typeNameOf(e))
 			}
 			out[i] = n
 		}
 		return out, nil
 	}
-	return nil, rtErr(Span{}, "simd.%s expects array or list, got %s", fn, typeNameOf(v))
+	return nil, RtErr(Span{}, "simd.%s expects array or list, got %s", fn, typeNameOf(v))
 }
 
 func simdModule() map[string]Value {
@@ -412,7 +412,7 @@ func simdModule() map[string]Value {
 		for i := 0; i < 4; i++ {
 			f, ok := toFloat(args[i])
 			if !ok {
-				return nil, rtErr(Span{}, "simd.f64x4 expects numeric args")
+				return nil, RtErr(Span{}, "simd.f64x4 expects numeric args")
 			}
 			out[i] = f
 		}
@@ -424,9 +424,9 @@ func simdModule() map[string]Value {
 		}
 		out := make([]int64, 4)
 		for i := 0; i < 4; i++ {
-			n, ok := toInt(args[i])
+			n, ok := ToInt(args[i])
 			if !ok {
-				return nil, rtErr(Span{}, "simd.i64x4 expects int args")
+				return nil, RtErr(Span{}, "simd.i64x4 expects int args")
 			}
 			out[i] = n
 		}
@@ -445,7 +445,7 @@ func simdModule() map[string]Value {
 			return nil, err
 		}
 		if len(a) != len(b) {
-			return nil, rtErr(Span{}, "simd.dot: length mismatch (%d vs %d)", len(a), len(b))
+			return nil, RtErr(Span{}, "simd.dot: length mismatch (%d vs %d)", len(a), len(b))
 		}
 		// Accumulate with math.FMA explicitly (not `s += a*b`): the opt C
 		// kernels call fma() because -ffp-contract=off forbids fusion there,
@@ -501,7 +501,7 @@ func simdModule() map[string]Value {
 				return nil, err
 			}
 			if len(a) != len(b) {
-				return nil, rtErr(Span{}, "simd.%s: length mismatch (%d vs %d)", name, len(a), len(b))
+				return nil, RtErr(Span{}, "simd.%s: length mismatch (%d vs %d)", name, len(a), len(b))
 			}
 			out := make([]float64, len(a))
 			for i := range a {
@@ -523,7 +523,7 @@ func simdModule() map[string]Value {
 		}
 		k, ok := toFloat(args[1])
 		if !ok {
-			return nil, rtErr(Span{}, "simd.scale expects numeric scalar")
+			return nil, RtErr(Span{}, "simd.scale expects numeric scalar")
 		}
 		out := make([]float64, len(a))
 		for i, x := range a {
@@ -548,7 +548,7 @@ func simdModule() map[string]Value {
 			return nil, err
 		}
 		if len(a) != len(b) || len(a) != len(cv) {
-			return nil, rtErr(Span{}, "simd.fma: length mismatch")
+			return nil, RtErr(Span{}, "simd.fma: length mismatch")
 		}
 		out := make([]float64, len(a))
 		for i := range a {
@@ -569,7 +569,7 @@ func simdModule() map[string]Value {
 			return nil, err
 		}
 		if len(a) != len(b) {
-			return nil, rtErr(Span{}, "simd.dot_i64: length mismatch")
+			return nil, RtErr(Span{}, "simd.dot_i64: length mismatch")
 		}
 		var s0, s1, s2, s3 int64
 		i, n := 0, len(a)
@@ -598,7 +598,7 @@ func simdModule() map[string]Value {
 			return nil, err
 		}
 		if len(a) != len(b) {
-			return nil, rtErr(Span{}, "simd.add_i64: length mismatch")
+			return nil, RtErr(Span{}, "simd.add_i64: length mismatch")
 		}
 		out := make([]int64, len(a))
 		for i := range a {
@@ -661,7 +661,7 @@ func simdModule() map[string]Value {
 		kn, ok2 := checkedMul64(k, n)
 		mn, ok3 := checkedMul64(m, n)
 		if m < 0 || k < 0 || n < 0 || !ok1 || !ok2 || !ok3 || int64(len(a)) != mk || int64(len(b)) != kn || mn > int64(1)<<40 {
-			return nil, rtErr(Span{}, "simd.matmul: shape mismatch")
+			return nil, RtErr(Span{}, "simd.matmul: shape mismatch")
 		}
 		out := make([]float64, m*n)
 		mi, ki, ni := int(m), int(k), int(n)

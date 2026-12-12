@@ -307,7 +307,7 @@ func (inst *optGenInst) vtype(g *optCodegen) *VType {
 		return &VType{Kind: "enum", Name: inst.name}
 	}
 	info := g.structInfos[inst.name]
-	return &VType{Kind: "struct", Name: inst.name, StructFields: info.fields, FieldOrder: info.fieldOrder}
+	return &VType{Kind: "struct", Name: inst.name, StructFields: info.Fields, FieldOrder: info.FieldOrder}
 }
 
 // genEnc is the mangling code of a concrete (lowered) type.
@@ -485,11 +485,11 @@ func (g *optCodegen) genInstance(kind, base string, args []*VType) *optGenInst {
 	if kind == "struct" {
 		decl := g.gen.structs[base]
 		span = decl.GetSpan()
-		baseInfo := g.chk.structs[base]
-		info := &structInfo{name: name, fields: map[string]*VType{}, fieldOrder: baseInfo.fieldOrder, methods: map[string]*VType{}}
+		baseInfo := g.chk.Structs[base]
+		info := &structInfo{Name: name, Fields: map[string]*VType{}, FieldOrder: baseInfo.FieldOrder, Methods: map[string]*VType{}}
 		g.structInfos[name] = info // registered first: recursive field types refer to it
-		for _, f := range baseInfo.fieldOrder {
-			info.fields[f] = g.genLowerRec(substTypeVarsDeep(baseInfo.fields[f], inst.subst), 0)
+		for _, f := range baseInfo.FieldOrder {
+			info.Fields[f] = g.genLowerRec(substTypeVarsDeep(baseInfo.Fields[f], inst.subst), 0)
 		}
 		if g.structDrops[base] {
 			g.structDrops[name] = true
@@ -501,15 +501,15 @@ func (g *optCodegen) genInstance(kind, base string, args []*VType) *optGenInst {
 	} else {
 		decl := g.gen.enums[base]
 		span = decl.GetSpan()
-		baseInfo := g.chk.enums[base]
-		info := &enumInfo{name: name, variants: map[string][]*VType{}, variantOrder: baseInfo.variantOrder, methods: map[string]*VType{}}
+		baseInfo := g.chk.Enums[base]
+		info := &enumInfo{Name: name, Variants: map[string][]*VType{}, VariantOrder: baseInfo.VariantOrder, Methods: map[string]*VType{}}
 		g.enumInfos[name] = info
-		for _, v := range baseInfo.variantOrder {
+		for _, v := range baseInfo.VariantOrder {
 			var fts []*VType
-			for _, ft := range baseInfo.variants[v] {
+			for _, ft := range baseInfo.Variants[v] {
 				fts = append(fts, g.genLowerRec(substTypeVarsDeep(ft, inst.subst), 0))
 			}
-			info.variants[v] = fts
+			info.Variants[v] = fts
 		}
 		g.genEmitEnum(inst, info, span)
 	}
@@ -520,9 +520,9 @@ func (g *optCodegen) genEmitStruct(inst *optGenInst, info *structInfo, span Span
 	name := inst.name
 	fmt.Fprintf(&g.typeDecls, "typedef struct S_%s S_%s;\n", name, name)
 	g.gen.building[name] = true
-	cts := make([]string, len(info.fieldOrder))
-	for i, f := range info.fieldOrder {
-		ft := info.fields[f]
+	cts := make([]string, len(info.FieldOrder))
+	for i, f := range info.FieldOrder {
+		ft := info.Fields[f]
 		if !g.optGenConcrete(ft) {
 			g.fail(span, "field '%s' of %s has no concrete type in --opt", f, inst.display)
 		}
@@ -533,10 +533,10 @@ func (g *optCodegen) genEmitStruct(inst *optGenInst, info *structInfo, span Span
 	}
 	delete(g.gen.building, name)
 	fmt.Fprintf(&g.typeDecls, "struct S_%s {\n", name)
-	for i, f := range info.fieldOrder {
+	for i, f := range info.FieldOrder {
 		fmt.Fprintf(&g.typeDecls, "    %s %s;\n", cts[i], cIdent(f))
 	}
-	if len(info.fieldOrder) == 0 {
+	if len(info.FieldOrder) == 0 {
 		g.typeDecls.WriteString("    char _empty;\n")
 	}
 	g.typeDecls.WriteString("};\n")
@@ -548,8 +548,8 @@ func (g *optCodegen) genEmitEnum(inst *optGenInst, info *enumInfo, span Span) {
 	fmt.Fprintf(&g.typeDecls, "typedef struct E_%s E_%s;\n", name, name)
 	g.gen.building[name] = true
 	cts := map[string][]string{}
-	for _, v := range info.variantOrder {
-		for _, ft := range info.variants[v] {
+	for _, v := range info.VariantOrder {
+		for _, ft := range info.Variants[v] {
 			if !g.optGenConcrete(ft) {
 				g.fail(span, "variant %s of %s has no concrete payload type in --opt", v, inst.display)
 			}
@@ -561,7 +561,7 @@ func (g *optCodegen) genEmitEnum(inst *optGenInst, info *enumInfo, span Span) {
 	}
 	delete(g.gen.building, name)
 	fmt.Fprintf(&g.typeDecls, "struct E_%s {\n    int tag;\n    union {\n", name)
-	for vi, v := range info.variantOrder {
+	for vi, v := range info.VariantOrder {
 		if len(cts[v]) == 0 {
 			continue
 		}
@@ -580,8 +580,8 @@ func (g *optCodegen) genEmitEnum(inst *optGenInst, info *enumInfo, span Span) {
 	g.gen.done["eq:"+name] = true
 	fmt.Fprintf(&g.fnDecls, "static inline bool v_eq_E_%s(E_%s a, E_%s b);\n", name, name, name)
 	fmt.Fprintf(&w, "static inline bool v_eq_E_%s(E_%s a, E_%s b) {\n    if (a.tag != b.tag) return false;\n    switch (a.tag) {\n", name, name, name)
-	for vi, v := range info.variantOrder {
-		fts := info.variants[v]
+	for vi, v := range info.VariantOrder {
+		fts := info.Variants[v]
 		fmt.Fprintf(&w, "    case %d: return ", vi)
 		if len(fts) == 0 {
 			w.WriteString("true;\n")
@@ -618,20 +618,20 @@ func (g *optCodegen) genPrintType(t *VType) *VType {
 		info := g.structInfos[name]
 		fmt.Fprintf(&g.fnDecls, "static inline void v_print_S_%s(S_%s s);\n", name, name)
 		fmt.Fprintf(&w, "static inline void v_print_S_%s(S_%s s) {\n    fputs(%s, stdout);\n", name, name, cQuote(inst.base+"("))
-		for i, f := range info.fieldOrder {
+		for i, f := range info.FieldOrder {
 			if i > 0 {
 				w.WriteString("    fputs(\", \", stdout);\n")
 			}
 			fmt.Fprintf(&w, "    fputs(%s, stdout);\n", cQuote(f+": "))
-			g.emitPrintValue(&w, "s."+cIdent(f), info.fields[f], span, true)
+			g.emitPrintValue(&w, "s."+cIdent(f), info.Fields[f], span, true)
 		}
 		w.WriteString("    putchar(')');\n}\n")
 	} else {
 		info := g.enumInfos[name]
 		fmt.Fprintf(&g.fnDecls, "static inline void v_print_E_%s(E_%s e);\n", name, name)
 		fmt.Fprintf(&w, "static inline void v_print_E_%s(E_%s e) {\n    switch (e.tag) {\n", name, name)
-		for vi, v := range info.variantOrder {
-			fts := info.variants[v]
+		for vi, v := range info.VariantOrder {
+			fts := info.Variants[v]
 			fmt.Fprintf(&w, "    case %d: fputs(%s, stdout);", vi, cQuote(inst.base+"."+v))
 			if len(fts) > 0 {
 				w.WriteString(" putchar('(');\n")
@@ -673,8 +673,8 @@ func (g *optCodegen) genEqSupported(t *VType, seen map[string]bool) bool {
 		}
 		seen[t.Name] = true
 		info := g.enumInfos[t.Name]
-		for _, v := range info.variantOrder {
-			for _, ft := range info.variants[v] {
+		for _, v := range info.VariantOrder {
+			for _, ft := range info.Variants[v] {
 				if !g.genEqSupported(ft, seen) {
 					return false
 				}
@@ -823,7 +823,7 @@ func (g *optCodegen) genCtorType(e Expr) (*VType, bool) {
 		}
 	case *FieldExpr:
 		if ve, ok := x.Obj.(*VarExpr); ok && g.gen.enums[ve.Name] != nil && g.lookupVar(ve.Name) == nil {
-			if _, isVariant := g.chk.enums[ve.Name].variants[x.Name]; isVariant {
+			if _, isVariant := g.chk.Enums[ve.Name].Variants[x.Name]; isVariant {
 				base, isEnum = ve.Name, true
 			}
 		}
@@ -948,18 +948,18 @@ func (g *optCodegen) genInferCtor(e Expr) *VType {
 			if decl == nil || g.lookupVar(ve.Name) != nil {
 				return nil
 			}
-			baseInfo := g.chk.structs[ve.Name]
+			baseInfo := g.chk.Structs[ve.Name]
 			m := map[string]*VType{}
 			pos := 0
 			for i, a := range x.Args {
 				fname := ""
 				if i < len(x.ArgNames) && x.ArgNames[i] != "" {
 					fname = x.ArgNames[i]
-				} else if pos < len(baseInfo.fieldOrder) {
-					fname = baseInfo.fieldOrder[pos]
+				} else if pos < len(baseInfo.FieldOrder) {
+					fname = baseInfo.FieldOrder[pos]
 					pos++
 				}
-				if ft := baseInfo.fields[fname]; ft != nil {
+				if ft := baseInfo.Fields[fname]; ft != nil {
 					g.genBind(ft, g.typeOf(a), m)
 				}
 			}
@@ -971,7 +971,7 @@ func (g *optCodegen) genInferCtor(e Expr) *VType {
 				if decl == nil || g.lookupVar(ve.Name) != nil {
 					return nil
 				}
-				fts := g.chk.enums[ve.Name].variants[fe.Name]
+				fts := g.chk.Enums[ve.Name].Variants[fe.Name]
 				m := map[string]*VType{}
 				for i, a := range x.Args {
 					if i < len(fts) {
@@ -1068,17 +1068,17 @@ func (g *optCodegen) genPatEnumName(name string, curT *VType) string {
 // genResolveType resolves a source type annotation in the current
 // monomorphization context.
 func (g *optCodegen) genResolveType(te *TypeExpr) *VType {
-	saved := g.chk.generics
+	saved := g.chk.Generics
 	if len(g.monoSubst) > 0 {
 		gens := append([]string{}, saved...)
 		for k := range g.monoSubst {
 			gens = append(gens, k)
 		}
 		sort.Strings(gens)
-		g.chk.generics = gens
+		g.chk.Generics = gens
 	}
-	t := g.chk.resolveType(te)
-	g.chk.generics = saved
+	t := g.chk.ResolveType(te)
+	g.chk.Generics = saved
 	if len(g.monoSubst) > 0 {
 		t = substTypeVarsDeep(t, g.monoSubst)
 	}
@@ -1121,10 +1121,10 @@ func (g *optCodegen) genRecvSubst(gm *optGenMethod, recv *VType) map[string]*VTy
 // genMethodSig is the concrete signature of a method for receiver recv under
 // subst (impl and method type parameters bound).
 func (g *optCodegen) genMethodSig(gm *optGenMethod, recv *VType, subst map[string]*VType) *VType {
-	saved := g.chk.generics
-	g.chk.generics = append([]string{}, g.genImplGenerics(gm)...)
-	raw := g.chk.fnSigOfDecl(gm.decl, gm.impl.TypeName)
-	g.chk.generics = saved
+	saved := g.chk.Generics
+	g.chk.Generics = append([]string{}, g.genImplGenerics(gm)...)
+	raw := g.chk.FnSigOfDecl(gm.decl, gm.impl.TypeName)
+	g.chk.Generics = saved
 	savedSubst := g.monoSubst
 	g.monoSubst = subst
 	defer func() { g.monoSubst = savedSubst }()
@@ -1162,9 +1162,9 @@ func (g *optCodegen) genEnsureMethod(recv *VType, mname string, span Span) {
 	var methods map[string]*VType
 	if inst.kind == "enum" {
 		pfx = "E_"
-		methods = g.enumInfos[inst.name].methods
+		methods = g.enumInfos[inst.name].Methods
 	} else {
-		methods = g.structInfos[inst.name].methods
+		methods = g.structInfos[inst.name].Methods
 	}
 	if methods[mname] != nil {
 		return
@@ -1172,7 +1172,7 @@ func (g *optCodegen) genEnsureMethod(recv *VType, mname string, span Span) {
 	subst := g.genRecvSubst(gm, recv)
 	selfT := inst.vtype(g)
 	sig := g.genMethodSig(gm, selfT, subst)
-	if inst.kind == "struct" && mname != "drop" && len(gm.decl.Params) > 0 && gm.decl.Params[0].Name == "self" && g.chk.paramMutated(gm.decl, 0) {
+	if inst.kind == "struct" && mname != "drop" && len(gm.decl.Params) > 0 && gm.decl.Params[0].Name == "self" && g.chk.ParamMutated(gm.decl, 0) {
 		sig.Params[0] = refOf(selfT, true)
 		g.selfByRef[inst.name+"."+mname] = true
 	}
@@ -1195,10 +1195,10 @@ func (g *optCodegen) genDeclareAndQueue(cName string, gm *optGenMethod, sig *VTy
 	fmt.Fprintf(&g.fnDecls, "static %s %s(%s);\n", retC, cName, strings.Join(ps, ", "))
 	gens := append(append([]string{}, g.genImplGenerics(gm)...), m.Generics...)
 	g.gen.pending = append(g.gen.pending, func() {
-		savedSubst, savedGen := g.monoSubst, g.chk.generics
+		savedSubst, savedGen := g.monoSubst, g.chk.Generics
 		savedReq, savedEns, savedFnN := g.curRequires, g.curEnsures, g.curFnName
 		savedScopes, savedDrops := g.scopes, g.dropScopes
-		g.monoSubst, g.chk.generics = subst, gens
+		g.monoSubst, g.chk.Generics = subst, gens
 		savedWant := g.genEnterCtx()
 		g.curRequires, g.curEnsures, g.curFnName = m.Requires, m.Ensures, fnName
 		g.scopes = []map[string]*optVar{savedScopes[0]}
@@ -1207,7 +1207,7 @@ func (g *optCodegen) genDeclareAndQueue(cName string, gm *optGenMethod, sig *VTy
 		g.genLeaveCtx(savedWant)
 		g.scopes, g.dropScopes = savedScopes, savedDrops
 		g.curRequires, g.curEnsures, g.curFnName = savedReq, savedEns, savedFnN
-		g.monoSubst, g.chk.generics = savedSubst, savedGen
+		g.monoSubst, g.chk.Generics = savedSubst, savedGen
 	})
 }
 
@@ -1236,10 +1236,10 @@ func (g *optCodegen) genGenericMethodCall(rt *VType, fe *FieldExpr, ex *CallExpr
 	}
 	subst := g.genRecvSubst(gm, rt)
 	// bind the method's own type parameters from the arguments
-	saved := g.chk.generics
-	g.chk.generics = append([]string{}, g.genImplGenerics(gm)...)
-	raw := g.chk.fnSigOfDecl(gm.decl, gm.impl.TypeName)
-	g.chk.generics = saved
+	saved := g.chk.Generics
+	g.chk.Generics = append([]string{}, g.genImplGenerics(gm)...)
+	raw := g.chk.FnSigOfDecl(gm.decl, gm.impl.TypeName)
+	g.chk.Generics = saved
 	m := map[string]*VType{}
 	for i, a := range ex.Args {
 		if i+1 < len(raw.Params) {
@@ -1260,7 +1260,7 @@ func (g *optCodegen) genGenericMethodCall(rt *VType, fe *FieldExpr, ex *CallExpr
 	}
 	selfT := rt
 	sig := g.genMethodSig(gm, selfT, subst)
-	byRef := rt.Kind == "struct" && len(gm.decl.Params) > 0 && gm.decl.Params[0].Name == "self" && g.chk.paramMutated(gm.decl, 0)
+	byRef := rt.Kind == "struct" && len(gm.decl.Params) > 0 && gm.decl.Params[0].Name == "self" && g.chk.ParamMutated(gm.decl, 0)
 	if byRef {
 		sig.Params[0] = refOf(selfT, true)
 	}
@@ -1320,10 +1320,10 @@ func (g *optCodegen) genMethodRetType(ce *CallExpr) *VType {
 		return nil
 	}
 	subst := g.genRecvSubst(gm, rt)
-	saved := g.chk.generics
-	g.chk.generics = append([]string{}, g.genImplGenerics(gm)...)
-	raw := g.chk.fnSigOfDecl(gm.decl, gm.impl.TypeName)
-	g.chk.generics = saved
+	saved := g.chk.Generics
+	g.chk.Generics = append([]string{}, g.genImplGenerics(gm)...)
+	raw := g.chk.FnSigOfDecl(gm.decl, gm.impl.TypeName)
+	g.chk.Generics = saved
 	if len(gm.decl.Generics) > 0 {
 		for i, a := range ce.Args {
 			if i+1 < len(raw.Params) {
@@ -1338,9 +1338,9 @@ func (g *optCodegen) genMethodRetType(ce *CallExpr) *VType {
 		g.genEnsureMethod(rt, fe.Name, ce.GetSpan())
 		var methods map[string]*VType
 		if info := g.structInfos[rt.Name]; info != nil && rt.Kind == "struct" {
-			methods = info.methods
+			methods = info.Methods
 		} else if info := g.enumInfos[rt.Name]; info != nil {
-			methods = info.methods
+			methods = info.Methods
 		}
 		if sig := methods[fe.Name]; sig != nil {
 			return sig.Ret
@@ -1396,7 +1396,7 @@ func (g *optCodegen) genStructural(e Expr) *VType {
 		switch ot.Kind {
 		case "struct":
 			if info := g.structInfos[ot.Name]; info != nil {
-				if ft := info.fields[x.Name]; ft != nil {
+				if ft := info.Fields[x.Name]; ft != nil {
 					return g.genLower(ft)
 				}
 			}

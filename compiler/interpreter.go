@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -31,7 +31,7 @@ type Env struct {
 
 func newEnv(parent *Env) *Env { return &Env{vars: map[string]Value{}, parent: parent} }
 
-func (e *Env) get(name string) (Value, bool) {
+func (e *Env) Get(name string) (Value, bool) {
 	for c := e; c != nil; c = c.parent {
 		c.mu.RLock()
 		v, ok := c.vars[name]
@@ -66,7 +66,7 @@ func (e *Env) set(name string, v Value) bool {
 	return false
 }
 
-func (e *Env) snapshot() map[string]Value {
+func (e *Env) Snapshot() map[string]Value {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	out := make(map[string]Value, len(e.vars))
@@ -137,7 +137,7 @@ type Interpreter struct {
 	Structs      map[string]*StructTypeVal
 	Modules      map[string]*VModule
 	ctx          *CallCtx
-	curDir       string
+	CurDir       string
 	depth        atomic.Int64 // shared across fibers; approximate guard
 	importMu     sync.Mutex
 	loadingEnvs  sync.Map // *Env of each module whose body is executing under importMu
@@ -148,13 +148,13 @@ type Interpreter struct {
 	dropped      map[*VStruct]bool
 	hasDropTypes atomic.Bool
 	mu           sync.Mutex
-	profHook     func(enter bool, name string, span Span)
+	ProfHook     func(enter bool, name string, span Span)
 	stepHook     func(st Stmt, env *Env)
 }
 
 func NewInterpreter(out, errOut io.Writer, in io.Reader, args []string) *Interpreter {
 	raiseInterpStackLimit()
-	ctx := &CallCtx{Out: out, ErrOut: errOut, In: in, Args: args, LineReader: &lineReader{r: in}}
+	ctx := &CallCtx{Out: out, ErrOut: errOut, In: in, Args: args, LineReader: &LineReader{R: in}}
 	it := &Interpreter{
 		Methods:    map[string]map[string]*IFunc{},
 		Structs:    map[string]*StructTypeVal{},
@@ -189,7 +189,7 @@ func (it *Interpreter) Run(prog []Stmt, fileDir string) (err error) {
 	// An in-language permissions manifest narrows (or, when no CLI
 	// sandbox was set, activates) the sandbox for this run.
 	if man := manifestSandboxConfig(prog, ""); man != nil {
-		it.ctx.Sandbox = intersectSandbox(it.ctx.Sandbox, man)
+		it.ctx.Sandbox = IntersectSandbox(it.ctx.Sandbox, man)
 		it.ctx.sandboxSt = nil
 		it.ctx.initSandbox()
 	}
@@ -200,11 +200,11 @@ func (it *Interpreter) Run(prog []Stmt, fileDir string) (err error) {
 			it.constFns[fd.Name] = fd
 		}
 	}
-	oldDir := it.curDir
-	it.curDir = fileDir
+	oldDir := it.CurDir
+	it.CurDir = fileDir
 	var deferPanic interface{}
 	defer func() {
-		it.curDir = oldDir
+		it.CurDir = oldDir
 		if r := recover(); r != nil {
 			switch e := r.(type) {
 			case sandboxLimitError:
@@ -214,12 +214,12 @@ func (it *Interpreter) Run(prog []Stmt, fileDir string) (err error) {
 					it.attachTrace(e)
 				}
 				err = e
-			case ctlExit:
-				err = &exitError{code: e.Code}
-			case *exitError:
+			case CtlExit:
+				err = &ExitError{Code: e.Code}
+			case *ExitError:
 				err = e
-			case ctlReturn:
-				err = rtErr(Span{}, "return outside function")
+			case CtlReturn:
+				err = RtErr(Span{}, "return outside function")
 			default:
 				err = fmt.Errorf("%v", r)
 			}
@@ -230,9 +230,9 @@ func (it *Interpreter) Run(prog []Stmt, fileDir string) (err error) {
 					it.attachTrace(e)
 				}
 				err = e
-			case ctlExit:
-				err = &exitError{code: e.Code}
-			case *exitError:
+			case CtlExit:
+				err = &ExitError{Code: e.Code}
+			case *ExitError:
 				err = e
 			default:
 				err = fmt.Errorf("%v", deferPanic)
@@ -245,16 +245,16 @@ func (it *Interpreter) Run(prog []Stmt, fileDir string) (err error) {
 			deferPanic = dp
 		}
 	}()
-	it.execStmts(hoistTopLevelFns(prog), it.Globals)
+	it.ExecStmts(hoistTopLevelFns(prog), it.Globals)
 	return nil
 }
 
-type exitError struct{ code int }
+type ExitError struct{ Code int }
 
-func (e *exitError) Error() string { return fmt.Sprintf("exit %d", e.code) }
-func (e *exitError) ExitCode() int { return e.code }
+func (e *ExitError) Error() string { return fmt.Sprintf("exit %d", e.Code) }
+func (e *ExitError) ExitCode() int { return e.Code }
 
-func (it *Interpreter) execStmts(stmts []Stmt, env *Env) (result Value) {
+func (it *Interpreter) ExecStmts(stmts []Stmt, env *Env) (result Value) {
 	result = nil
 	for _, st := range stmts {
 		result = it.execStmt(st, env)
@@ -264,13 +264,13 @@ func (it *Interpreter) execStmts(stmts []Stmt, env *Env) (result Value) {
 
 func (it *Interpreter) execBlock(stmts []Stmt, env *Env) (result Value) {
 	if !it.hasDropTypes.Load() {
-		return it.execStmts(stmts, newEnv(env))
+		return it.ExecStmts(stmts, newEnv(env))
 	}
 	benv := newEnv(env)
 	var panicVal interface{}
 	func() {
 		defer func() { panicVal = recover() }()
-		result = it.execStmts(stmts, benv)
+		result = it.ExecStmts(stmts, benv)
 	}()
 	dp := it.runEnvDrops(benv)
 	if panicVal != nil {
@@ -429,10 +429,10 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 		case *VList:
 			elems = tv.Elems
 		default:
-			panic(rtErr(d.GetSpan(), "cannot destructure %s into %d variables", typeNameOf(v), len(d.Names)))
+			panic(RtErr(d.GetSpan(), "cannot destructure %s into %d variables", typeNameOf(v), len(d.Names)))
 		}
 		if len(elems) != len(d.Names) {
-			panic(rtErr(d.GetSpan(), "destructuring length mismatch: expected %d, got %d", len(d.Names), len(elems)))
+			panic(RtErr(d.GetSpan(), "destructuring length mismatch: expected %d, got %d", len(d.Names), len(elems)))
 		}
 		for i, name := range d.Names {
 			if name == "_" {
@@ -442,7 +442,7 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 		}
 		return nil
 	case *FnDecl:
-		fn := &IFunc{Name: d.Name, Body: fnBody(voidBody(d.Body, d.RetType), d.Extern), Requires: d.Requires, Ensures: d.Ensures, Memo: d.Memo, MemoLimit: d.MemoLimit, MemoPolicy: d.MemoPolicy, Env: env, Span: d.GetSpan(), IsGenerator: ContainsYield(d.Body)}
+		fn := &IFunc{Name: d.Name, Body: fnBody(VoidBody(d.Body, d.RetType), d.Extern), Requires: d.Requires, Ensures: d.Ensures, Memo: d.Memo, MemoLimit: d.MemoLimit, MemoPolicy: d.MemoPolicy, Env: env, Span: d.GetSpan(), IsGenerator: ContainsYield(d.Body)}
 		if d.Memo {
 			fn.MemoCache = NewVMemoCache(d.MemoLimit, d.MemoPolicy)
 		}
@@ -482,7 +482,7 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 			if m.Name == "drop" {
 				it.hasDropTypes.Store(true)
 			}
-			fn := &IFunc{Name: m.Name, Body: fnBody(voidBody(m.Body, m.RetType), m.Extern), Requires: m.Requires, Ensures: m.Ensures, Memo: m.Memo, MemoLimit: m.MemoLimit, MemoPolicy: m.MemoPolicy, Env: env, Span: m.GetSpan(), IsGenerator: ContainsYield(m.Body)}
+			fn := &IFunc{Name: m.Name, Body: fnBody(VoidBody(m.Body, m.RetType), m.Extern), Requires: m.Requires, Ensures: m.Ensures, Memo: m.Memo, MemoLimit: m.MemoLimit, MemoPolicy: m.MemoPolicy, Env: env, Span: m.GetSpan(), IsGenerator: ContainsYield(m.Body)}
 			if m.Memo {
 				fn.MemoCache = NewVMemoCache(m.MemoLimit, m.MemoPolicy)
 			}
@@ -516,7 +516,7 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 				if fn, self, hasSelf, isTail := p.tailTarget(it); isTail {
 					panic(ctlTailCall{Fn: fn, Args: p.args, Self: self, HasSelf: hasSelf, Span: d.GetSpan()})
 				}
-				panic(ctlReturn{Val: cloneFixedValue(it.executePrepared(p))})
+				panic(CtlReturn{Val: cloneFixedValue(it.executePrepared(p))})
 			}
 		}
 		var v Value = nil
@@ -526,7 +526,7 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 				v = dynCheck(d.Value, v, d.GetSpan())
 			}
 		}
-		panic(ctlReturn{Val: cloneFixedValue(v)})
+		panic(CtlReturn{Val: cloneFixedValue(v)})
 	case *WhileStmt:
 		for truthy(it.evalExpr(d.Cond, env)) {
 			if it.execLoopBody(d.Body, env) == loopBreak {
@@ -548,9 +548,9 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 		it.execBlock(d.Body, env)
 		return nil
 	case *YieldStmt:
-		chv, ok := env.get("__gen_ch")
+		chv, ok := env.Get("__gen_ch")
 		if !ok {
-			panic(rtErr(d.GetSpan(), "'yield' outside a generator function"))
+			panic(RtErr(d.GetSpan(), "'yield' outside a generator function"))
 		}
 		ch := chv.(*VChan)
 		v := it.evalExpr(d.Value, env)
@@ -606,10 +606,10 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 			(ve.Name == "__range" || ve.Name == "__range_incl" || ve.Name == "range") {
 			loV := it.evalExpr(call.Args[0], env)
 			hiV := it.evalExpr(call.Args[1], env)
-			lo, ok1 := toInt(loV)
-			hi, ok2 := toInt(hiV)
+			lo, ok1 := ToInt(loV)
+			hi, ok2 := ToInt(hiV)
 			if !ok1 || !ok2 {
-				panic(rtErr(d.GetSpan(), "range bounds must be int"))
+				panic(RtErr(d.GetSpan(), "range bounds must be int"))
 			}
 			inclusive := ve.Name == "__range_incl"
 			if d.Parallel {
@@ -677,7 +677,7 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 			return
 		}
 	}
-	iter := unwrapRef(it.evalExpr(d.Iter, env)) // auto-deref `for x in xs` over a &list
+	iter := UnwrapRef(it.evalExpr(d.Iter, env)) // auto-deref `for x in xs` over a &list
 	if gen, isGen := iter.(*VGenerator); isGen {
 		for {
 			if gen.IsClosed() {
@@ -739,7 +739,7 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 		if iter == nil {
 			return
 		}
-		panic(rtErr(d.GetSpan(), "cannot iterate over %s", typeNameOf(iter)))
+		panic(RtErr(d.GetSpan(), "cannot iterate over %s", typeNameOf(iter)))
 	}
 	for _, item := range items {
 		benv := newEnv(env)
@@ -765,7 +765,7 @@ func (it *Interpreter) execLoopBodyEnv(body []Stmt, benv *Env, loopVar string) (
 				panicVal = r
 			}
 		}()
-		it.execStmts(body, benv)
+		it.ExecStmts(body, benv)
 	}()
 	// Loop-body lets of drop types are dropped at the end of every iteration
 	// (the loop variable itself borrows its element and is excluded), on
@@ -801,7 +801,7 @@ func (it *Interpreter) noTail(f func() Value) (result Value) {
 		result = f()
 	}()
 	if tail != nil {
-		panic(ctlReturn{Val: cloneFixedValue(it.callIFunc(tail.Fn, tail.Args, tail.Self, tail.HasSelf, tail.Span))})
+		panic(CtlReturn{Val: cloneFixedValue(it.callIFunc(tail.Fn, tail.Args, tail.Self, tail.HasSelf, tail.Span))})
 	}
 	return result
 }
@@ -821,7 +821,7 @@ func (it *Interpreter) execTry(d *TryStmt, env *Env) (result Value) {
 								pending = r2
 							}
 						}()
-						it.noTail(func() Value { return it.execStmts(d.CatchBody, cenv) })
+						it.noTail(func() Value { return it.ExecStmts(d.CatchBody, cenv) })
 					} else {
 						pending = ve
 					}
@@ -846,7 +846,7 @@ func (it *Interpreter) execTry(d *TryStmt, env *Env) (result Value) {
 func (it *Interpreter) execDefer(d *DeferStmt, env *Env) {
 	call, ok := d.Expr.(*CallExpr)
 	if !ok {
-		panic(rtErr(d.GetSpan(), "defer requires a call expression"))
+		panic(RtErr(d.GetSpan(), "defer requires a call expression"))
 	}
 	// evaluate callee + args immediately (Go-style)
 	var callee Value
@@ -937,7 +937,7 @@ func (it *Interpreter) loadModuleLocked(d *ImportStmt, env *Env) (Value, error) 
 	if isStdlib(d.Path) {
 		return makeStdlibModule(d.Path, it.ctx), nil
 	}
-	path := resolveImportPath(d.Path, it.curDir)
+	path := ResolveImportPath(d.Path, it.CurDir)
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		abs = path
@@ -950,20 +950,20 @@ func (it *Interpreter) loadModuleLocked(d *ImportStmt, env *Env) (Value, error) 
 	it.mu.Unlock()
 	prog, err := ParseFile(path)
 	if err != nil {
-		return nil, rtErr(d.GetSpan(), "import %q: %v", d.Path, err)
+		return nil, RtErr(d.GetSpan(), "import %q: %v", d.Path, err)
 	}
 	modEnv := newEnv(it.BuiltinEnv)
 	modEnv.moduleBody = true
-	savedDir := it.curDir
-	it.curDir = filepath.Dir(abs)
+	savedDir := it.CurDir
+	it.CurDir = filepath.Dir(abs)
 	savedGlobals := it.Globals
 	_ = savedGlobals
 	// execute module body in its own env; methods/structs registered globally by name on it
 	it.loadingEnvs.Store(modEnv, true)
 	it.execStmtsCatching(hoistTopLevelFns(prog), modEnv)
 	it.loadingEnvs.Delete(modEnv)
-	members := modEnv.snapshot()
-	it.curDir = savedDir
+	members := modEnv.Snapshot()
+	it.CurDir = savedDir
 	mod := &VModule{Name: d.Alias, Members: members}
 	it.mu.Lock()
 	it.Modules[abs] = mod
@@ -974,7 +974,7 @@ func (it *Interpreter) loadModuleLocked(d *ImportStmt, env *Env) (Value, error) 
 // execStmtsCatching converts panics to error return via re-panic tagging: used only
 // for module loading; errors propagate as panics to caller (Run recovers).
 func (it *Interpreter) execStmtsCatching(prog []Stmt, env *Env) {
-	it.execStmts(prog, env)
+	it.ExecStmts(prog, env)
 }
 
 // ---------- Expression evaluation ----------
@@ -1004,10 +1004,10 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 		}
 		return &VTuple{Elems: elems}
 	case *TryPropExpr:
-		v := optNorm(it.evalExpr(ex.Expr, env))
+		v := OptNorm(it.evalExpr(ex.Expr, env))
 		if ex.OnOption {
 			if v == nil {
-				panic(ctlReturn{Val: nil})
+				panic(CtlReturn{Val: nil})
 			}
 			return v
 		}
@@ -1016,14 +1016,14 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 			if tv.Ok {
 				return tv.Val
 			}
-			panic(ctlReturn{Val: tv})
+			panic(CtlReturn{Val: tv})
 		case *VOption:
 			if tv.Some {
 				return tv.Val
 			}
-			panic(ctlReturn{Val: nil})
+			panic(CtlReturn{Val: nil})
 		case nil:
-			panic(ctlReturn{Val: nil})
+			panic(CtlReturn{Val: nil})
 		default:
 			// a present option is the value it holds
 			return v
@@ -1034,16 +1034,16 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 			kv := it.evalExpr(k, env)
 			hk, ok := hashKey(kv)
 			if !ok {
-				panic(rtErr(ex.GetSpan(), "unhashable dict key type %s", typeNameOf(kv)))
+				panic(RtErr(ex.GetSpan(), "unhashable dict key type %s", typeNameOf(kv)))
 			}
 			d.M[hk] = it.evalExpr(ex.Values[i], env)
 		}
 		return d
 	case *VarExpr:
-		if v, ok := env.get(ex.Name); ok {
+		if v, ok := env.Get(ex.Name); ok {
 			return v
 		}
-		panic(rtErr(ex.GetSpan(), "undefined variable '%s'", ex.Name))
+		panic(RtErr(ex.GetSpan(), "undefined variable '%s'", ex.Name))
 	case *BinaryExpr:
 		return it.evalBinary(ex, env)
 	case *UnaryExpr:
@@ -1055,7 +1055,7 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 				return &VRef{
 					Mut: isMut,
 					Get: func() Value {
-						v, _ := targetEnv.get(name)
+						v, _ := targetEnv.Get(name)
 						return v
 					},
 					Set: func(nv Value) {
@@ -1070,7 +1070,7 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 				return &VRef{
 					Mut: isMut,
 					Get: func() Value {
-						o := unwrapRef(obj)
+						o := UnwrapRef(obj)
 						if st, ok := o.(*VStruct); ok {
 							if idx, ok := st.Type.FieldIdx[fe.Name]; ok {
 								return st.Fields[idx]
@@ -1087,7 +1087,7 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 				if boundsOracle != nil {
 					boundsOracle(ix, obj, idx)
 				}
-				if r := elemRef(obj, idx, isMut, ix.GetSpan()); r != nil {
+				if r := ElemRef(obj, idx, isMut, ix.GetSpan()); r != nil {
 					return r
 				}
 				cell = indexValue(obj, idx, ix.GetSpan())
@@ -1106,12 +1106,12 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 			if r, ok := v.(*VRef); ok {
 				return r.Get()
 			}
-			panic(rtErr(ex.GetSpan(), "cannot dereference %s", typeNameOf(v)))
+			panic(RtErr(ex.GetSpan(), "cannot dereference %s", typeNameOf(v)))
 		case "-":
 			switch n := v.(type) {
 			case int64:
 				if n == math.MinInt64 {
-					panic(rtErr(ex.GetSpan(), "integer overflow"))
+					panic(RtErr(ex.GetSpan(), "integer overflow"))
 				}
 				return -n
 			case float64:
@@ -1121,7 +1121,7 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 			case *VDecimal:
 				return &VDecimal{R: new(big.Rat).Neg(n.R)}
 			}
-			panic(rtErr(ex.GetSpan(), "cannot negate %s", typeNameOf(v)))
+			panic(RtErr(ex.GetSpan(), "cannot negate %s", typeNameOf(v)))
 		case "!":
 			return !truthy(v)
 		case "~":
@@ -1161,7 +1161,7 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 	case *BlockExpr:
 		return it.execBlock(ex.Stmts, env)
 	case *FnExpr:
-		fn := &IFunc{Name: ex.Name, Body: fnBody(voidBody(ex.Body, ex.RetType), false), Env: env, Span: ex.GetSpan(), IsGenerator: ContainsYield(ex.Body)}
+		fn := &IFunc{Name: ex.Name, Body: fnBody(VoidBody(ex.Body, ex.RetType), false), Env: env, Span: ex.GetSpan(), IsGenerator: ContainsYield(ex.Body)}
 		for _, prm := range ex.Params {
 			fn.Params = append(fn.Params, prm.Name)
 		}
@@ -1177,11 +1177,11 @@ func (it *Interpreter) evalExpr(e Expr, env *Env) Value {
 		chv := it.evalExpr(ex.Ch, env)
 		ch, ok := chv.(*VChan)
 		if !ok {
-			panic(rtErr(ex.GetSpan(), "<- requires a channel, got %s", typeNameOf(chv)))
+			panic(RtErr(ex.GetSpan(), "<- requires a channel, got %s", typeNameOf(chv)))
 		}
 		return ch.RecvOrErr(ex.GetSpan())
 	}
-	panic(rtErr(e.GetSpan(), "internal error: unhandled expression %T", e))
+	panic(RtErr(e.GetSpan(), "internal error: unhandled expression %T", e))
 }
 
 func (it *Interpreter) evalBinary(ex *BinaryExpr, env *Env) Value {
@@ -1200,7 +1200,7 @@ func (it *Interpreter) evalBinary(ex *BinaryExpr, env *Env) Value {
 		}
 		return truthy(it.evalExpr(ex.Right, env))
 	case "??":
-		lv := optNorm(it.evalExpr(ex.Left, env))
+		lv := OptNorm(it.evalExpr(ex.Left, env))
 		if lv == nil {
 			return it.evalExpr(ex.Right, env)
 		}
@@ -1209,7 +1209,7 @@ func (it *Interpreter) evalBinary(ex *BinaryExpr, env *Env) Value {
 		chv := it.evalExpr(ex.Left, env)
 		ch, ok := chv.(*VChan)
 		if !ok {
-			panic(rtErr(ex.GetSpan(), "send requires a channel, got %s", typeNameOf(chv)))
+			panic(RtErr(ex.GetSpan(), "send requires a channel, got %s", typeNameOf(chv)))
 		}
 		v := it.evalExpr(ex.Right, env)
 		ch.Send(v, ex.GetSpan())
@@ -1236,7 +1236,7 @@ func (it *Interpreter) evalBinary(ex *BinaryExpr, env *Env) Value {
 			if rs, ok := rv.(string); ok {
 				return ls + rs
 			}
-			panic(rtErr(ex.GetSpan(), "cannot add string and %s", typeNameOf(rv)))
+			panic(RtErr(ex.GetSpan(), "cannot add string and %s", typeNameOf(rv)))
 		}
 		if ll, ok := lv.(*VList); ok {
 			if rl, ok := rv.(*VList); ok {
@@ -1258,7 +1258,7 @@ func (it *Interpreter) evalBinary(ex *BinaryExpr, env *Env) Value {
 	case "<", "<=", ">", ">=":
 		cmp, ok := compareVals(lv, rv)
 		if !ok {
-			panic(rtErr(ex.GetSpan(), "cannot compare %s with %s", typeNameOf(lv), typeNameOf(rv)))
+			panic(RtErr(ex.GetSpan(), "cannot compare %s with %s", typeNameOf(lv), typeNameOf(rv)))
 		}
 		switch op {
 		case "<":
@@ -1273,7 +1273,7 @@ func (it *Interpreter) evalBinary(ex *BinaryExpr, env *Env) Value {
 	case "in":
 		return containsValue(rv, lv, ex.GetSpan())
 	}
-	panic(rtErr(ex.GetSpan(), "unknown operator %s", op))
+	panic(RtErr(ex.GetSpan(), "unknown operator %s", op))
 }
 
 func must(v Value, err error) Value {
@@ -1308,7 +1308,7 @@ func containsValue(container, item Value, span Span) Value {
 	case string:
 		s, ok := item.(string)
 		if !ok {
-			panic(rtErr(span, "'in' for strings requires a string"))
+			panic(RtErr(span, "'in' for strings requires a string"))
 		}
 		return strings.Contains(t, s)
 	case *VSet:
@@ -1325,7 +1325,7 @@ func containsValue(container, item Value, span Span) Value {
 		}
 		return false
 	}
-	panic(rtErr(span, "'in' requires a list, map, or string, got %s", typeNameOf(container)))
+	panic(RtErr(span, "'in' requires a list, map, or string, got %s", typeNameOf(container)))
 }
 
 func (it *Interpreter) evalAssign(ex *AssignExpr, env *Env) Value {
@@ -1340,13 +1340,13 @@ func (it *Interpreter) evalAssign(ex *AssignExpr, env *Env) Value {
 				if ns, ok := val.(string); ok {
 					val = cs + ns
 				} else {
-					panic(rtErr(ex.GetSpan(), "cannot add %s to string", typeNameOf(val)))
+					panic(RtErr(ex.GetSpan(), "cannot add %s to string", typeNameOf(val)))
 				}
 			} else if cl, ok := cur.(*VList); ok {
 				// xs += ys concatenates into a new list, like xs = xs + ys
 				rl, ok := val.(*VList)
 				if !ok {
-					panic(rtErr(ex.GetSpan(), "operator + requires numbers, got list and %s", typeNameOf(val)))
+					panic(RtErr(ex.GetSpan(), "operator + requires numbers, got list and %s", typeNameOf(val)))
 				}
 				out := &VList{}
 				out.Elems = append(out.Elems, cl.Snapshot()...)
@@ -1363,7 +1363,7 @@ func (it *Interpreter) evalAssign(ex *AssignExpr, env *Env) Value {
 	switch tgt := ex.Target.(type) {
 	case *VarExpr:
 		if !env.set(tgt.Name, val) {
-			panic(rtErr(ex.GetSpan(), "assignment to undefined variable '%s'", tgt.Name))
+			panic(RtErr(ex.GetSpan(), "assignment to undefined variable '%s'", tgt.Name))
 		}
 		return val
 	case *UnaryExpr:
@@ -1371,10 +1371,10 @@ func (it *Interpreter) evalAssign(ex *AssignExpr, env *Env) Value {
 			rv := it.evalExpr(tgt.Expr, env)
 			ref, ok := rv.(*VRef)
 			if !ok {
-				panic(rtErr(ex.GetSpan(), "cannot dereference %s", typeNameOf(rv)))
+				panic(RtErr(ex.GetSpan(), "cannot dereference %s", typeNameOf(rv)))
 			}
 			if !ref.Mut {
-				panic(rtErr(ex.GetSpan(), "cannot assign through immutable reference"))
+				panic(RtErr(ex.GetSpan(), "cannot assign through immutable reference"))
 			}
 			ref.Set(val)
 			return val
@@ -1392,15 +1392,15 @@ func (it *Interpreter) evalAssign(ex *AssignExpr, env *Env) Value {
 		setFieldValue(obj, tgt.Name, val, ex.GetSpan())
 		return val
 	}
-	panic(rtErr(ex.GetSpan(), "invalid assignment target"))
+	panic(RtErr(ex.GetSpan(), "invalid assignment target"))
 }
 
 func (it *Interpreter) evalTarget(e Expr, env *Env) Value {
 	switch ex := e.(type) {
 	case *VarExpr:
-		v, ok := env.get(ex.Name)
+		v, ok := env.Get(ex.Name)
 		if !ok {
-			panic(rtErr(ex.GetSpan(), "undefined variable '%s'", ex.Name))
+			panic(RtErr(ex.GetSpan(), "undefined variable '%s'", ex.Name))
 		}
 		return v
 	case *UnaryExpr:
@@ -1409,7 +1409,7 @@ func (it *Interpreter) evalTarget(e Expr, env *Env) Value {
 			if ref, ok := rv.(*VRef); ok {
 				return ref.Get()
 			}
-			panic(rtErr(ex.GetSpan(), "cannot dereference %s", typeNameOf(rv)))
+			panic(RtErr(ex.GetSpan(), "cannot dereference %s", typeNameOf(rv)))
 		}
 	case *IndexExpr:
 		obj, idx := it.evalExpr(ex.Obj, env), it.evalExpr(ex.Index, env)
@@ -1420,7 +1420,7 @@ func (it *Interpreter) evalTarget(e Expr, env *Env) Value {
 	case *FieldExpr:
 		return it.evalField(ex, env)
 	}
-	panic(rtErr(e.GetSpan(), "invalid assignment target"))
+	panic(RtErr(e.GetSpan(), "invalid assignment target"))
 }
 
 // boundsOracle, when set (tests only), observes every list/array index the
@@ -1429,37 +1429,41 @@ func (it *Interpreter) evalTarget(e Expr, env *Env) Value {
 // in range that is not.
 var boundsOracle func(ix *IndexExpr, obj, idx Value)
 
+// SetBoundsOracle installs the index-evaluation oracle hook used by
+// verifier soundness tests (package main reaches it through the shim).
+func SetBoundsOracle(f func(ix *IndexExpr, obj, idx Value)) { boundsOracle = f }
+
 func indexValue(obj, idx Value, span Span) Value {
-	obj = unwrapRef(obj)
+	obj = UnwrapRef(obj)
 	checkArenaOf(obj, span)
 	switch o := obj.(type) {
 	case *VList:
-		i, ok := toInt(idx)
+		i, ok := ToInt(idx)
 		if !ok {
-			panic(rtErr(span, "list index must be int, got %s", typeNameOf(idx)))
+			panic(RtErr(span, "list index must be int, got %s", typeNameOf(idx)))
 		}
 		v, n, inBounds := o.GetAt(i)
 		if !inBounds {
-			panic(rtErr(span, "list index out of range (len %d)", n))
+			panic(RtErr(span, "list index out of range (len %d)", n))
 		}
 		return v
 	case string:
-		i, ok := toInt(idx)
+		i, ok := ToInt(idx)
 		if !ok {
-			panic(rtErr(span, "string index must be int, got %s", typeNameOf(idx)))
+			panic(RtErr(span, "string index must be int, got %s", typeNameOf(idx)))
 		}
 		r := []rune(o)
 		if i < 0 {
 			i += int64(len(r))
 		}
 		if i < 0 || i >= int64(len(r)) {
-			panic(rtErr(span, "string index out of range"))
+			panic(RtErr(span, "string index out of range"))
 		}
 		return string(r[i])
 	case *VDict:
 		hk, ok := hashKey(idx)
 		if !ok {
-			panic(rtErr(span, "unhashable dict key type %s", typeNameOf(idx)))
+			panic(RtErr(span, "unhashable dict key type %s", typeNameOf(idx)))
 		}
 		if v, found := o.Get(hk); found {
 			return v
@@ -1467,42 +1471,42 @@ func indexValue(obj, idx Value, span Span) Value {
 		return nil
 	case *VRawBuf:
 		checkArena(o.arena, span)
-		i, ok := toInt(idx)
+		i, ok := ToInt(idx)
 		if !ok {
-			panic(rtErr(span, "bytes index must be int, got %s", typeNameOf(idx)))
+			panic(RtErr(span, "bytes index must be int, got %s", typeNameOf(idx)))
 		}
 		if i < 0 {
 			i += int64(len(o.B))
 		}
 		if i < 0 || i >= int64(len(o.B)) {
-			panic(rtErr(span, "bytes index out of range (len %d)", len(o.B)))
+			panic(RtErr(span, "bytes index out of range (len %d)", len(o.B)))
 		}
 		return int64(o.B[i])
 	case *VRawPtr:
 		checkArenaOf(o.Buf, span)
-		i, ok := toInt(idx)
+		i, ok := ToInt(idx)
 		if !ok {
-			panic(rtErr(span, "bytes index must be int, got %s", typeNameOf(idx)))
+			panic(RtErr(span, "bytes index must be int, got %s", typeNameOf(idx)))
 		}
 		pos := o.Off + i
 		if pos < 0 || pos >= int64(len(o.Buf.B)) {
-			panic(rtErr(span, "raw pointer out of bounds (offset %d, len %d)", pos, len(o.Buf.B)))
+			panic(RtErr(span, "raw pointer out of bounds (offset %d, len %d)", pos, len(o.Buf.B)))
 		}
 		return int64(o.Buf.B[pos])
 	case *VArray:
-		i, ok := toInt(idx)
+		i, ok := ToInt(idx)
 		if !ok {
-			panic(rtErr(span, "array index must be int, got %s", typeNameOf(idx)))
+			panic(RtErr(span, "array index must be int, got %s", typeNameOf(idx)))
 		}
 		if i < 0 {
 			i += int64(o.Len())
 		}
 		if i < 0 || i >= int64(o.Len()) {
-			panic(rtErr(span, "array index out of range (len %d)", o.Len()))
+			panic(RtErr(span, "array index out of range (len %d)", o.Len()))
 		}
 		return o.Get(int(i))
 	}
-	panic(rtErr(span, "cannot index %s", typeNameOf(obj)))
+	panic(RtErr(span, "cannot index %s", typeNameOf(obj)))
 }
 
 func sliceValue(obj, lo, hi Value, span Span) Value {
@@ -1511,16 +1515,16 @@ func sliceValue(obj, lo, hi Value, span Span) Value {
 		loI, hiI := 0, 0
 		hasLo, hasHi := lo != nil, hi != nil
 		if hasLo {
-			v, ok := toInt(lo)
+			v, ok := ToInt(lo)
 			if !ok {
-				panic(rtErr(span, "slice bounds must be int"))
+				panic(RtErr(span, "slice bounds must be int"))
 			}
 			loI = int(v)
 		}
 		if hasHi {
-			v, ok := toInt(hi)
+			v, ok := ToInt(hi)
 			if !ok {
-				panic(rtErr(span, "slice bounds must be int"))
+				panic(RtErr(span, "slice bounds must be int"))
 			}
 			hiI = int(v)
 		}
@@ -1534,20 +1538,20 @@ func sliceValue(obj, lo, hi Value, span Span) Value {
 	case string:
 		n = len([]rune(o))
 	default:
-		panic(rtErr(span, "cannot slice %s", typeNameOf(obj)))
+		panic(RtErr(span, "cannot slice %s", typeNameOf(obj)))
 	}
 	loI, hiI := 0, n
 	if lo != nil {
-		v, ok := toInt(lo)
+		v, ok := ToInt(lo)
 		if !ok {
-			panic(rtErr(span, "slice bounds must be int"))
+			panic(RtErr(span, "slice bounds must be int"))
 		}
 		loI = int(v)
 	}
 	if hi != nil {
-		v, ok := toInt(hi)
+		v, ok := ToInt(hi)
 		if !ok {
-			panic(rtErr(span, "slice bounds must be int"))
+			panic(RtErr(span, "slice bounds must be int"))
 		}
 		hiI = int(v)
 	}
@@ -1576,81 +1580,81 @@ func sliceValue(obj, lo, hi Value, span Span) Value {
 }
 
 func setIndexValue(obj, idx, val Value, span Span) {
-	obj = unwrapRef(obj)
+	obj = UnwrapRef(obj)
 	checkArenaOf(obj, span)
 	switch o := obj.(type) {
 	case *VList:
-		i, ok := toInt(idx)
+		i, ok := ToInt(idx)
 		if !ok {
-			panic(rtErr(span, "list index must be int, got %s", typeNameOf(idx)))
+			panic(RtErr(span, "list index must be int, got %s", typeNameOf(idx)))
 		}
 		n, inBounds := o.SetAt(i, val)
 		if !inBounds {
-			panic(rtErr(span, "list index out of range (len %d)", n))
+			panic(RtErr(span, "list index out of range (len %d)", n))
 		}
 		return
 	case *VDict:
 		hk, ok := hashKey(idx)
 		if !ok {
-			panic(rtErr(span, "unhashable dict key type %s", typeNameOf(idx)))
+			panic(RtErr(span, "unhashable dict key type %s", typeNameOf(idx)))
 		}
 		o.Set(hk, val)
 		return
 	case *VRawBuf:
 		checkArena(o.arena, span)
-		i, ok := toInt(idx)
+		i, ok := ToInt(idx)
 		if !ok {
-			panic(rtErr(span, "bytes index must be int, got %s", typeNameOf(idx)))
+			panic(RtErr(span, "bytes index must be int, got %s", typeNameOf(idx)))
 		}
 		if i < 0 {
 			i += int64(len(o.B))
 		}
 		if i < 0 || i >= int64(len(o.B)) {
-			panic(rtErr(span, "bytes index out of range (len %d)", len(o.B)))
+			panic(RtErr(span, "bytes index out of range (len %d)", len(o.B)))
 		}
-		iv, ok := toInt(val)
+		iv, ok := ToInt(val)
 		if !ok {
-			panic(rtErr(span, "bytes element must be int, got %s", typeNameOf(val)))
+			panic(RtErr(span, "bytes element must be int, got %s", typeNameOf(val)))
 		}
 		o.B[i] = byte(iv)
 		return
 	case *VRawPtr:
 		checkArenaOf(o.Buf, span)
-		i, ok := toInt(idx)
+		i, ok := ToInt(idx)
 		if !ok {
-			panic(rtErr(span, "bytes index must be int, got %s", typeNameOf(idx)))
+			panic(RtErr(span, "bytes index must be int, got %s", typeNameOf(idx)))
 		}
-		iv, ok := toInt(val)
+		iv, ok := ToInt(val)
 		if !ok {
-			panic(rtErr(span, "bytes element must be int, got %s", typeNameOf(val)))
+			panic(RtErr(span, "bytes element must be int, got %s", typeNameOf(val)))
 		}
 		pos := o.Off + i
 		if pos < 0 || pos >= int64(len(o.Buf.B)) {
-			panic(rtErr(span, "raw pointer out of bounds (offset %d, len %d)", pos, len(o.Buf.B)))
+			panic(RtErr(span, "raw pointer out of bounds (offset %d, len %d)", pos, len(o.Buf.B)))
 		}
 		o.Buf.B[pos] = byte(iv)
 		return
 	case *VArray:
-		i, ok := toInt(idx)
+		i, ok := ToInt(idx)
 		if !ok {
-			panic(rtErr(span, "array index must be int, got %s", typeNameOf(idx)))
+			panic(RtErr(span, "array index must be int, got %s", typeNameOf(idx)))
 		}
 		if i < 0 {
 			i += int64(o.Len())
 		}
 		if i < 0 || i >= int64(o.Len()) {
-			panic(rtErr(span, "array index out of range (len %d)", o.Len()))
+			panic(RtErr(span, "array index out of range (len %d)", o.Len()))
 		}
 		if _, err := o.Set(int(i), val, span); err != nil {
 			panic(err)
 		}
 		return
 	}
-	panic(rtErr(span, "cannot assign index on %s", typeNameOf(obj)))
+	panic(RtErr(span, "cannot assign index on %s", typeNameOf(obj)))
 }
 
 func setFieldValue(obj Value, name string, val Value, span Span) {
-	obj = unwrapRef(obj)
+	obj = UnwrapRef(obj)
 	checkArenaOf(obj, span)
 	if st, ok := obj.(*VStruct); ok {
 		if idx, ok := st.Type.FieldIdx[name]; ok {
@@ -1658,11 +1662,11 @@ func setFieldValue(obj Value, name string, val Value, span Span) {
 			return
 		}
 	}
-	panic(rtErr(span, "%s has no field '%s'", typeNameOf(obj), name))
+	panic(RtErr(span, "%s has no field '%s'", typeNameOf(obj), name))
 }
 
 func (it *Interpreter) evalField(ex *FieldExpr, env *Env) Value {
-	obj := unwrapRef(it.evalExpr(ex.Obj, env))
+	obj := UnwrapRef(it.evalExpr(ex.Obj, env))
 	if ex.Optional {
 		if obj == nil {
 			return nil
@@ -1675,7 +1679,7 @@ func (it *Interpreter) evalField(ex *FieldExpr, env *Env) Value {
 		}
 	}
 	checkArenaOf(obj, ex.GetSpan())
-	if optionMethods[ex.Name] && !ex.Optional && !ownsMethod(obj, ex.Name, func(tn string) bool {
+	if OptionMethods[ex.Name] && !ex.Optional && !ownsMethod(obj, ex.Name, func(tn string) bool {
 		it.mu.Lock()
 		m := it.Methods[tn][ex.Name]
 		it.mu.Unlock()
@@ -1696,7 +1700,7 @@ func (it *Interpreter) evalField(ex *FieldExpr, env *Env) Value {
 		case "body":
 			return o.Body
 		}
-		panic(rtErr(ex.GetSpan(), "http-request has no field '%s'", ex.Name))
+		panic(RtErr(ex.GetSpan(), "http-request has no field '%s'", ex.Name))
 	case *VHTTPResponse:
 		switch ex.Name {
 		case "status":
@@ -1706,7 +1710,7 @@ func (it *Interpreter) evalField(ex *FieldExpr, env *Env) Value {
 		case "headers":
 			return o.Headers
 		}
-		panic(rtErr(ex.GetSpan(), "http-response has no field '%s'", ex.Name))
+		panic(RtErr(ex.GetSpan(), "http-response has no field '%s'", ex.Name))
 	case *VDatetime:
 		switch ex.Name {
 		case "year":
@@ -1725,20 +1729,20 @@ func (it *Interpreter) evalField(ex *FieldExpr, env *Env) Value {
 		if datetimeMethods[ex.Name] {
 			return &VBoundMethod{Recv: o, Name: ex.Name}
 		}
-		panic(rtErr(ex.GetSpan(), "datetime has no field or method '%s'", ex.Name))
+		panic(RtErr(ex.GetSpan(), "datetime has no field or method '%s'", ex.Name))
 	case *VTuple:
 		var idx int
-		if _, err := fmt.Sscanf(ex.Name, "%d", &idx); err == nil && itoa(idx) == ex.Name {
+		if _, err := fmt.Sscanf(ex.Name, "%d", &idx); err == nil && Itoa(idx) == ex.Name {
 			if idx < 0 || idx >= len(o.Elems) {
-				panic(rtErr(ex.GetSpan(), "tuple index %d out of range", idx))
+				panic(RtErr(ex.GetSpan(), "tuple index %d out of range", idx))
 			}
 			return o.Elems[idx]
 		}
-		panic(rtErr(ex.GetSpan(), "tuple has no field '%s'", ex.Name))
+		panic(RtErr(ex.GetSpan(), "tuple has no field '%s'", ex.Name))
 	case *EnumTypeVal:
 		arity, ok := o.VariantArity[ex.Name]
 		if !ok {
-			panic(rtErr(ex.GetSpan(), "enum %s has no variant '%s'", o.Name, ex.Name))
+			panic(RtErr(ex.GetSpan(), "enum %s has no variant '%s'", o.Name, ex.Name))
 		}
 		if arity == 0 {
 			return &VEnumVal{EnumName: o.Name, Variant: ex.Name}
@@ -1751,7 +1755,7 @@ func (it *Interpreter) evalField(ex *FieldExpr, env *Env) Value {
 		if m != nil {
 			return &VBoundMethod{Recv: o, Name: ex.Name, IFn: m}
 		}
-		panic(rtErr(ex.GetSpan(), "enum %s has no method '%s'", o.EnumName, ex.Name))
+		panic(RtErr(ex.GetSpan(), "enum %s has no method '%s'", o.EnumName, ex.Name))
 	case *VStruct:
 		if idx, ok := o.Type.FieldIdx[ex.Name]; ok {
 			return o.Fields[idx]
@@ -1763,18 +1767,18 @@ func (it *Interpreter) evalField(ex *FieldExpr, env *Env) Value {
 		if m != nil {
 			return &VBoundMethod{Recv: o, Name: ex.Name, IFn: m}
 		}
-		panic(rtErr(ex.GetSpan(), "struct %s has no field or method '%s'", o.Type.Name, ex.Name))
+		panic(RtErr(ex.GetSpan(), "struct %s has no field or method '%s'", o.Type.Name, ex.Name))
 	case *VModule:
 		if v, ok := o.Members[ex.Name]; ok {
 			return v
 		}
-		panic(rtErr(ex.GetSpan(), "module %s has no member '%s'", o.Name, ex.Name))
+		panic(RtErr(ex.GetSpan(), "module %s has no member '%s'", o.Name, ex.Name))
 	default:
 		// builtin method as bound value (list/string/map/option/result/fiber)
 		if isBuiltinMethodName(obj, ex.Name) {
 			return &VBoundMethod{Recv: obj, Name: ex.Name}
 		}
-		panic(rtErr(ex.GetSpan(), "%s has no field or method '%s'", typeNameOf(obj), ex.Name))
+		panic(RtErr(ex.GetSpan(), "%s has no field or method '%s'", typeNameOf(obj), ex.Name))
 	}
 }
 
@@ -1796,7 +1800,7 @@ func (it *Interpreter) prepareCall(ex *CallExpr, env *Env) (*preparedCall, bool)
 		return nil, false
 	}
 	if fe, ok := ex.Fn.(*FieldExpr); ok {
-		recv := unwrapRef(it.evalExpr(fe.Obj, env))
+		recv := UnwrapRef(it.evalExpr(fe.Obj, env))
 		hasNamed := false
 		for _, n := range ex.ArgNames {
 			if n != "" {
@@ -1810,7 +1814,7 @@ func (it *Interpreter) prepareCall(ex *CallExpr, env *Env) (*preparedCall, bool)
 			}
 			stt, isStruct := member.(*StructTypeVal)
 			if !isStruct {
-				panic(rtErr(ex.GetSpan(), "named arguments are only allowed for struct construction"))
+				panic(RtErr(ex.GetSpan(), "named arguments are only allowed for struct construction"))
 			}
 			var sargs []Value
 			for _, a := range ex.Args {
@@ -1835,7 +1839,7 @@ func (it *Interpreter) prepareCall(ex *CallExpr, env *Env) (*preparedCall, bool)
 	if len(ex.ArgNames) > 0 {
 		for _, n := range ex.ArgNames {
 			if n != "" {
-				panic(rtErr(ex.GetSpan(), "named arguments are only allowed for struct construction"))
+				panic(RtErr(ex.GetSpan(), "named arguments are only allowed for struct construction"))
 			}
 		}
 	}
@@ -1844,7 +1848,7 @@ func (it *Interpreter) prepareCall(ex *CallExpr, env *Env) (*preparedCall, bool)
 
 func (it *Interpreter) executePrepared(p *preparedCall) Value {
 	if p.optRecv {
-		v, err := callOptionMethod(p.recv, p.method, p.args, it.ctx)
+		v, err := CallOptionMethod(p.recv, p.method, p.args, it.ctx)
 		if err != nil {
 			if ve, ok := err.(*VantaError); ok && ve.Span.Line == 0 {
 				ve.Span = p.span
@@ -1920,10 +1924,10 @@ func constructStruct(stt *StructTypeVal, call *CallExpr, args []Value, span Span
 			if name != "" {
 				idx, ok := stt.FieldIdx[name]
 				if !ok {
-					panic(rtErr(span, "struct %s has no field '%s'", stt.Name, name))
+					panic(RtErr(span, "struct %s has no field '%s'", stt.Name, name))
 				}
 				if filled[idx] {
-					panic(rtErr(span, "duplicate field '%s'", name))
+					panic(RtErr(span, "duplicate field '%s'", name))
 				}
 				fields[idx] = a
 				filled[idx] = true
@@ -1932,7 +1936,7 @@ func constructStruct(stt *StructTypeVal, call *CallExpr, args []Value, span Span
 					posIdx++
 				}
 				if posIdx >= len(fields) {
-					panic(rtErr(span, "too many arguments for struct %s", stt.Name))
+					panic(RtErr(span, "too many arguments for struct %s", stt.Name))
 				}
 				fields[posIdx] = a
 				filled[posIdx] = true
@@ -1941,7 +1945,7 @@ func constructStruct(stt *StructTypeVal, call *CallExpr, args []Value, span Span
 		}
 	} else {
 		if len(args) != len(fields) {
-			panic(rtErr(span, "struct %s expects %d field(s), got %d", stt.Name, len(fields), len(args)))
+			panic(RtErr(span, "struct %s expects %d field(s), got %d", stt.Name, len(fields), len(args)))
 		}
 		copy(fields, args)
 		for i := range filled {
@@ -1950,7 +1954,7 @@ func constructStruct(stt *StructTypeVal, call *CallExpr, args []Value, span Span
 	}
 	for i, ok := range filled {
 		if !ok {
-			panic(rtErr(span, "missing field '%s' for struct %s", stt.Fields[i], stt.Name))
+			panic(RtErr(span, "missing field '%s' for struct %s", stt.Fields[i], stt.Name))
 		}
 	}
 	return &VStruct{Type: stt, Fields: fields}
@@ -1963,11 +1967,11 @@ func (it *Interpreter) CallValue(fn Value, args []Value, span Span) (result Valu
 			switch e := r.(type) {
 			case *VantaError:
 				err = e
-			case ctlReturn:
+			case CtlReturn:
 				result = e.Val
-			case ctlExit:
-				err = &exitError{code: e.Code}
-			case *exitError:
+			case CtlExit:
+				err = &ExitError{Code: e.Code}
+			case *ExitError:
 				err = e
 			default:
 				panic(r)
@@ -1978,7 +1982,7 @@ func (it *Interpreter) CallValue(fn Value, args []Value, span Span) (result Valu
 	case *IFunc:
 		return it.callIFunc(f, args, nil, false, span), nil
 	case *VBuiltin:
-		return f.Fn(it.ctx, derefBuiltinArgs(f.Name, args))
+		return f.Fn(it.ctx, DerefBuiltinArgs(f.Name, args))
 	case *VBoundMethod:
 		if f.IFn != nil {
 			return it.callIFunc(f.IFn, args, f.Recv, true, span), nil
@@ -1986,7 +1990,7 @@ func (it *Interpreter) CallValue(fn Value, args []Value, span Span) (result Valu
 		return it.CallMethod(f.Recv, f.Name, args, span)
 	case *VEnumCtor:
 		if len(args) != f.Arity {
-			return nil, rtErr(span, "variant %s.%s expects %d argument(s), got %d", f.EnumName, f.Variant, f.Arity, len(args))
+			return nil, RtErr(span, "variant %s.%s expects %d argument(s), got %d", f.EnumName, f.Variant, f.Arity, len(args))
 		}
 		cp := make([]Value, len(args))
 		copy(cp, args)
@@ -1994,19 +1998,19 @@ func (it *Interpreter) CallValue(fn Value, args []Value, span Span) (result Valu
 	case *StructTypeVal:
 		// positional construction without names (ctx path)
 		if len(args) != len(f.Fields) {
-			return nil, rtErr(span, "struct %s expects %d field(s), got %d", f.Name, len(f.Fields), len(args))
+			return nil, RtErr(span, "struct %s expects %d field(s), got %d", f.Name, len(f.Fields), len(args))
 		}
 		cp := make([]Value, len(args))
 		copy(cp, args)
 		return &VStruct{Type: f, Fields: cp}, nil
 	case *VMClosure:
-		return nil, rtErr(span, "internal error: VM closure in interpreter")
+		return nil, RtErr(span, "internal error: VM closure in interpreter")
 	}
-	return nil, rtErr(span, "cannot call %s", typeNameOf(fn))
+	return nil, RtErr(span, "cannot call %s", typeNameOf(fn))
 }
 
 func envGen(env *Env) *VGenerator {
-	if v, ok := env.get("__gen"); ok {
+	if v, ok := env.Get("__gen"); ok {
 		if g, ok := v.(*VGenerator); ok {
 			return g
 		}
@@ -2022,7 +2026,7 @@ func (it *Interpreter) callIFunc(f *IFunc, args []Value, self Value, hasSelf boo
 			ai = 1
 		}
 		if len(args) != len(f.Params)-ai {
-			panic(rtErr(span, "function %s expects %d argument(s), got %d", fnDisplayName(f), len(f.Params)-ai, len(args)))
+			panic(RtErr(span, "function %s expects %d argument(s), got %d", fnDisplayName(f), len(f.Params)-ai, len(args)))
 		}
 		ch := &VChan{Ch: make(chan Value)}
 		gen := &VGenerator{Ch: ch.Ch, Stop: make(chan struct{}), Resume: make(chan struct{})}
@@ -2035,9 +2039,9 @@ func (it *Interpreter) callIFunc(f *IFunc, args []Value, self Value, hasSelf boo
 				case nil:
 				case *VantaError:
 					gen.Err = r
-				case ctlExit:
-					gen.Err = &exitError{code: r.Code}
-				case *exitError:
+				case CtlExit:
+					gen.Err = &ExitError{Code: r.Code}
+				case *ExitError:
 					gen.Err = r
 				default:
 					gen.Err = fmt.Errorf("%v", r)
@@ -2067,20 +2071,20 @@ func memoArgsKey(args []Value) string {
 
 func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSelf bool, span Span, genCh *VChan, gen *VGenerator) Value {
 	if f.Body == nil {
-		panic(rtErr(span, "%s", it.ctx.externError(fnDisplayName(f))))
+		panic(RtErr(span, "%s", it.ctx.externError(fnDisplayName(f))))
 	}
 	if it.depth.Add(1) > maxCallDepth {
 		it.depth.Add(-1)
-		panic(rtErr(span, "stack overflow (call depth exceeded)"))
+		panic(RtErr(span, "stack overflow (call depth exceeded)"))
 	}
 	defer func() { it.depth.Add(-1) }()
 	it.callMu.Lock()
 	it.callStack = append(it.callStack, fmt.Sprintf("at %s (%s)", fnDisplayName(f), f.Span.String()))
 	it.callMu.Unlock()
-	if it.profHook != nil {
+	if it.ProfHook != nil {
 		fnName := fnDisplayName(f)
-		it.profHook(true, fnName, f.Span)
-		defer it.profHook(false, fnName, f.Span)
+		it.ProfHook(true, fnName, f.Span)
+		defer it.ProfHook(false, fnName, f.Span)
 	}
 	defer func() {
 		it.callMu.Lock()
@@ -2122,7 +2126,7 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 		rest := curArgs
 		need := len(curFn.Params) - ai
 		if len(rest) != need {
-			panic(rtErr(span, "function %s expects %d argument(s), got %d", fnDisplayName(curFn), need, len(rest)))
+			panic(RtErr(span, "function %s expects %d argument(s), got %d", fnDisplayName(curFn), need, len(rest)))
 		}
 		for i := 0; i < len(curFn.Params); i++ {
 			if i == 0 && curHasSelf && curFn.Params[0] == "self" {
@@ -2132,7 +2136,7 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 		}
 		for _, req := range curFn.Requires {
 			if !truthy(it.evalExpr(req, callEnv)) {
-				panic(rtErr(req.GetSpan(), "contract violation in %s: requires failed: %s", fnDisplayName(curFn), contractExprText(req)))
+				panic(RtErr(req.GetSpan(), "contract violation in %s: requires failed: %s", fnDisplayName(curFn), ContractExprText(req)))
 			}
 		}
 		var panicVal interface{}
@@ -2140,7 +2144,7 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 		func() {
 			defer func() {
 				switch r := recover().(type) {
-				case ctlReturn:
+				case CtlReturn:
 					result = r.Val
 				case ctlTailCall:
 					tail = &r
@@ -2154,7 +2158,7 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 					panicVal = r
 				}
 			}()
-			result = it.execStmts(curFn.Body, callEnv)
+			result = it.ExecStmts(curFn.Body, callEnv)
 		}()
 		// A tail call is not optimised when this frame still has work to do
 		// after the callee returns: pending defers, or `ensures` contracts
@@ -2181,7 +2185,7 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 			ensEnv.define("result", result)
 			for _, ens := range curFn.Ensures {
 				if !truthy(it.evalExpr(ens, ensEnv)) {
-					panicVal = rtErr(ens.GetSpan(), "contract violation in %s: ensures failed: %s", fnDisplayName(curFn), contractExprText(ens))
+					panicVal = RtErr(ens.GetSpan(), "contract violation in %s: ensures failed: %s", fnDisplayName(curFn), ContractExprText(ens))
 					break
 				}
 			}
@@ -2211,7 +2215,7 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 		}
 		if tail != nil && panicVal == nil {
 			if tail.Fn.Body == nil {
-				panic(rtErr(tail.Span, "%s", externNeedsCompiledBackend(fnDisplayName(tail.Fn))))
+				panic(RtErr(tail.Span, "%s", ExternNeedsCompiledBackend(fnDisplayName(tail.Fn))))
 			}
 			curFn, curArgs, curSelf, curHasSelf = tail.Fn, tail.Args, tail.Self, tail.HasSelf
 			continue
@@ -2252,7 +2256,7 @@ func (it *Interpreter) evalMatch(ex *MatchExpr, env *Env) Value {
 			}
 		}
 	}
-	panic(rtErr(ex.GetSpan(), "match is non-exhaustive: no pattern matched %s", vantaStr(scrut)))
+	panic(RtErr(ex.GetSpan(), "match is non-exhaustive: no pattern matched %s", VantaStr(scrut)))
 }
 
 // matchPattern returns true and fills binds on success.
@@ -2268,7 +2272,7 @@ func matchPattern(pat Pattern, v Value, binds map[string]Value) bool {
 		return valuesEqual(lit, v)
 	case *PatSome:
 		// some(p) matches every present value (options are not wrapped)
-		v = optNorm(v)
+		v = OptNorm(v)
 		if v == nil {
 			return false
 		}
@@ -2424,16 +2428,16 @@ func (it *Interpreter) evalSpawn(ex *SpawnExpr, env *Env) Value {
 		func() {
 			defer func() { panicVal = recover() }()
 			// `return g(x)` in the body must not escape as a tail-call request.
-			f.result = it.noTail(func() Value { return it.execStmts(ex.Body, bodyEnv) })
+			f.result = it.noTail(func() Value { return it.ExecStmts(ex.Body, bodyEnv) })
 		}()
 		dp := it.runEnvDrops(bodyEnv)
 		switch r := panicVal.(type) {
-		case ctlReturn:
+		case CtlReturn:
 			f.result = r.Val
 		case *VantaError:
 			f.err = r
-		case ctlExit:
-			f.err = &exitError{code: r.Code}
+		case CtlExit:
+			f.err = &ExitError{Code: r.Code}
 		case nil:
 			if dp != nil {
 				if ve, ok := dp.(*VantaError); ok {
@@ -2457,9 +2461,9 @@ func (it *Interpreter) CallMethod(recv Value, name string, args []Value, span Sp
 			switch e := r.(type) {
 			case *VantaError:
 				err = e
-			case ctlExit:
-				err = &exitError{code: e.Code}
-			case *exitError:
+			case CtlExit:
+				err = &ExitError{Code: e.Code}
+			case *ExitError:
 				err = e
 			default:
 				panic(r)
@@ -2468,13 +2472,13 @@ func (it *Interpreter) CallMethod(recv Value, name string, args []Value, span Sp
 	}()
 	checkArenaOf(recv, span)
 	// an option method on a present option (the value itself) or on none
-	if optionMethods[name] && !ownsMethod(recv, name, func(tn string) bool {
+	if OptionMethods[name] && !ownsMethod(recv, name, func(tn string) bool {
 		it.mu.Lock()
 		m := it.Methods[tn][name]
 		it.mu.Unlock()
 		return m != nil
 	}) {
-		v, oerr := callOptionMethod(recv, name, args, it.ctx)
+		v, oerr := CallOptionMethod(recv, name, args, it.ctx)
 		if ve, ok := oerr.(*VantaError); ok && ve.Span.Line == 0 {
 			ve.Span = span
 		}
@@ -2487,10 +2491,10 @@ func (it *Interpreter) CallMethod(recv Value, name string, args []Value, span Sp
 	if et, ok := recv.(*EnumTypeVal); ok {
 		arity, vok := et.VariantArity[name]
 		if !vok {
-			return nil, rtErr(span, "enum %s has no variant '%s'", et.Name, name)
+			return nil, RtErr(span, "enum %s has no variant '%s'", et.Name, name)
 		}
 		if len(args) != arity {
-			return nil, rtErr(span, "variant %s.%s expects %d argument(s), got %d", et.Name, name, arity, len(args))
+			return nil, RtErr(span, "variant %s.%s expects %d argument(s), got %d", et.Name, name, arity, len(args))
 		}
 		cp := make([]Value, len(args))
 		copy(cp, args)
@@ -2504,7 +2508,7 @@ func (it *Interpreter) CallMethod(recv Value, name string, args []Value, span Sp
 		if m != nil {
 			return it.callIFunc(m, args, recv, true, span), nil
 		}
-		return nil, rtErr(span, "enum %s has no method '%s'", ev.EnumName, name)
+		return nil, RtErr(span, "enum %s has no method '%s'", ev.EnumName, name)
 	}
 	// struct impl method?
 	if sv, ok := recv.(*VStruct); ok {
@@ -2521,14 +2525,14 @@ func (it *Interpreter) CallMethod(recv Value, name string, args []Value, span Sp
 			case *IFunc, *VBuiltin, *VBoundMethod, *VMClosure:
 				return it.CallValue(fv, args, span)
 			}
-			return nil, rtErr(span, "field '%s' of %s is not callable", name, sv.Type.Name)
+			return nil, RtErr(span, "field '%s' of %s is not callable", name, sv.Type.Name)
 		}
-		return nil, rtErr(span, "struct %s has no method or field '%s'", sv.Type.Name, name)
+		return nil, RtErr(span, "struct %s has no method or field '%s'", sv.Type.Name, name)
 	}
 	if mv, ok := recv.(*VModule); ok {
 		member, found := mv.Members[name]
 		if !found {
-			return nil, rtErr(span, "module %s has no member '%s'", mv.Name, name)
+			return nil, RtErr(span, "module %s has no member '%s'", mv.Name, name)
 		}
 		return it.CallValue(member, args, span)
 	}
@@ -2536,7 +2540,7 @@ func (it *Interpreter) CallMethod(recv Value, name string, args []Value, span Sp
 	if v, handled, berr := callBuiltinMethod(recv, name, args, it.ctx, it); handled {
 		return v, berr
 	}
-	return nil, rtErr(span, "%s has no method '%s'", typeNameOf(recv), name)
+	return nil, RtErr(span, "%s has no method '%s'", typeNameOf(recv), name)
 }
 
 // attachTrace snapshots the interpreter call stack into the error.
@@ -2587,21 +2591,21 @@ func (it *Interpreter) fixedTypeInfo(te *TypeExpr, env *Env) (string, int) {
 	if te.LenExpr != nil && n == 0 {
 		vars := map[string]Value{}
 		for e := env; e != nil; e = e.parent {
-			for k, v := range e.snapshot() {
+			for k, v := range e.Snapshot() {
 				if _, exists := vars[k]; !exists {
 					vars[k] = v
 				}
 			}
 		}
-		if v, ok := evalConstExpr(te.LenExpr, vars, it.constFns); ok {
-			if iv, ok2 := toInt(v); ok2 {
+		if v, ok := EvalConstExpr(te.LenExpr, vars, it.constFns); ok {
+			if iv, ok2 := ToInt(v); ok2 {
 				n = int(iv)
 			}
 		}
 	}
 	if te.LenName != "" {
-		if v, ok := env.get(te.LenName); ok {
-			if iv, ok2 := toInt(v); ok2 {
+		if v, ok := env.Get(te.LenName); ok {
+			if iv, ok2 := ToInt(v); ok2 {
 				n = int(iv)
 			}
 		}

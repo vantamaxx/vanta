@@ -133,7 +133,7 @@ func (g *optCodegen) covPolyDecl(d *FnDecl, prog []Stmt) bool {
 	if g.opts.Freestanding || d.Memo || d.Extern || len(d.Generics) > 0 || isCExtern(d) || d.CName != "" {
 		return false
 	}
-	sig := g.chk.fnSigOfDecl(d, "")
+	sig := g.chk.FnSigOfDecl(d, "")
 	dyn := make([]bool, len(d.Params))
 	any := false
 	for i := range d.Params {

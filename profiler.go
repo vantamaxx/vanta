@@ -86,8 +86,8 @@ func cmdProfile(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	t0 := time.Now()
 
 	it := NewInterpreter(stdout, stderr, stdin, progArgs)
-	it.curDir = fileDirOf(file)
-	it.profHook = func(enter bool, name string, span Span) {
+	it.CurDir = fileDirOf(file)
+	it.ProfHook = func(enter bool, name string, span Span) {
 		now := time.Since(t0).Nanoseconds()
 		mu.Lock()
 		defer mu.Unlock()

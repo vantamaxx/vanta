@@ -66,12 +66,12 @@ func (b *BaseExpr) GetSpan() Span { return b.Pos }
 // (nil: no check).
 func (b *BaseExpr) DynWant() *VType { return b.dynWant }
 
-func (b *BaseExpr) setDynWant(t *VType) { b.dynWant = t }
+func (b *BaseExpr) SetDynWant(t *VType) { b.dynWant = t }
 
-// setDynWant marks e for a run-time type check (see BaseExpr.dynWant).
+// SetDynWant marks e for a run-time type check (see BaseExpr.dynWant).
 func SetDynWant(e Expr, t *VType) {
-	if d, ok := e.(interface{ setDynWant(*VType) }); ok {
-		d.setDynWant(t)
+	if d, ok := e.(interface{ SetDynWant(*VType) }); ok {
+		d.SetDynWant(t)
 	}
 }
 

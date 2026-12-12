@@ -636,23 +636,23 @@ type declGroup struct {
 func findDeclGroups(chk *Checker, file, oldName string) []*declGroup {
 	byPos := map[[2]int]*declGroup{}
 	var order []*declGroup
-	for _, sy := range chk.allSyms {
-		if sy.name != oldName || sy.builtin {
+	for _, sy := range chk.AllSyms {
+		if sy.Name != oldName || sy.Builtin {
 			continue
 		}
-		if sy.declPos.Line <= 0 || sy.declPos.File != file {
+		if sy.DeclPos.Line <= 0 || sy.DeclPos.File != file {
 			continue
 		}
-		key := [2]int{sy.declPos.Line, sy.declPos.Col}
+		key := [2]int{sy.DeclPos.Line, sy.DeclPos.Col}
 		g := byPos[key]
 		if g == nil {
-			g = &declGroup{pos: sy.declPos, fnDepth: sy.fnDepth}
+			g = &declGroup{pos: sy.DeclPos, fnDepth: sy.FnDepth}
 			byPos[key] = g
 			order = append(order, g)
 		}
 		g.syms = append(g.syms, sy)
-		if sy.fnDepth < g.fnDepth {
-			g.fnDepth = sy.fnDepth
+		if sy.FnDepth < g.fnDepth {
+			g.fnDepth = sy.FnDepth
 		}
 	}
 	return order
@@ -944,21 +944,21 @@ func buildRenamePatch(src, file, oldName, newName string, atLine, atCol int) (*e
 	// references through symbol generations that were defined in scopes
 	// not registered in allSyms. They share this declaration's declPos,
 	// so fold them into the selected group by position.
-	for _, sy := range chk.resolved {
-		if sy.name == oldName && sy.declPos.File == file &&
-			sy.declPos.Line == sel.pos.Line && sy.declPos.Col == sel.pos.Col {
+	for _, sy := range chk.Resolved {
+		if sy.Name == oldName && sy.DeclPos.File == file &&
+			sy.DeclPos.Line == sel.pos.Line && sy.DeclPos.Col == sel.pos.Col {
 			selSet[sy] = true
 		}
 	}
 	// Same-scope collision: renaming onto a name already declared in the
 	// target's scope would silently rebind references.
-	for _, sy := range chk.allSyms {
-		if sy.name != newName || sy.builtin || sy.declPos.Line <= 0 || sy.declPos.File != file {
+	for _, sy := range chk.AllSyms {
+		if sy.Name != newName || sy.Builtin || sy.DeclPos.Line <= 0 || sy.DeclPos.File != file {
 			continue
 		}
 		for _, tgt := range sel.syms {
-			if sy.scope != nil && tgt.scope != nil && sy.scope == tgt.scope {
-				return nil, "", fmt.Errorf("cannot rename %q to %q: %q is already declared in the same scope (at %d:%d)", oldName, newName, newName, sy.declPos.Line, sy.declPos.Col)
+			if sy.Scope != nil && tgt.Scope != nil && sy.Scope == tgt.Scope {
+				return nil, "", fmt.Errorf("cannot rename %q to %q: %q is already declared in the same scope (at %d:%d)", oldName, newName, newName, sy.DeclPos.Line, sy.DeclPos.Col)
 			}
 		}
 	}
@@ -973,7 +973,7 @@ func buildRenamePatch(src, file, oldName, newName string, atLine, atCol int) (*e
 		return nil, "", fmt.Errorf("declaration of %q: %w", oldName, err)
 	}
 	addEdit(declEdit)
-	for e, sy := range chk.resolved {
+	for e, sy := range chk.Resolved {
 		if !selSet[sy] {
 			continue
 		}
@@ -990,10 +990,10 @@ func buildRenamePatch(src, file, oldName, newName string, atLine, atCol int) (*e
 
 	isType, isMod := false, false
 	for sy := range selSet {
-		if sy.typ == nil {
+		if sy.Typ == nil {
 			continue
 		}
-		switch sy.typ.Kind {
+		switch sy.Typ.Kind {
 		case "structtype", "enumtype", "iface":
 			isType = true
 		case "module":

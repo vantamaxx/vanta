@@ -252,3 +252,264 @@ var (
 )
 
 var commentsPreserved = compiler.CommentsPreserved
+
+type CallCtx = compiler.CallCtx
+type Chunk = compiler.Chunk
+type Compiler = compiler.Compiler
+type EnumTypeVal = compiler.EnumTypeVal
+type Env = compiler.Env
+type ExportRef = compiler.ExportRef
+type IFunc = compiler.IFunc
+type Instr = compiler.Instr
+type Interpreter = compiler.Interpreter
+type Local = compiler.Local
+type ModuleInfo = compiler.ModuleInfo
+type Opcode = compiler.Opcode
+type Program = compiler.Program
+type SandboxConfig = compiler.SandboxConfig
+type StructTypeVal = compiler.StructTypeVal
+type UpvalueDesc = compiler.UpvalueDesc
+type VArena = compiler.VArena
+type VArray = compiler.VArray
+type VBigInt = compiler.VBigInt
+type VBoundMethod = compiler.VBoundMethod
+type VBuiltin = compiler.VBuiltin
+type VChan = compiler.VChan
+type VConn = compiler.VConn
+type VDatetime = compiler.VDatetime
+type VDecimal = compiler.VDecimal
+type VDict = compiler.VDict
+type VEnumCtor = compiler.VEnumCtor
+type VEnumVal = compiler.VEnumVal
+type VFiber = compiler.VFiber
+type VGenerator = compiler.VGenerator
+type VHTTPRequest = compiler.VHTTPRequest
+type VHTTPResponse = compiler.VHTTPResponse
+type VHTTPServer = compiler.VHTTPServer
+type VList = compiler.VList
+type VListener = compiler.VListener
+type VLoopSignal = compiler.VLoopSignal
+type VM = compiler.VM
+type VMClosure = compiler.VMClosure
+type VMFunction = compiler.VMFunction
+type VMUpvalue = compiler.VMUpvalue
+type VMemoCache = compiler.VMemoCache
+type VModule = compiler.VModule
+type VOption = compiler.VOption
+type VRawBuf = compiler.VRawBuf
+type VRawPtr = compiler.VRawPtr
+type VRef = compiler.VRef
+type VRegex = compiler.VRegex
+type VResult = compiler.VResult
+type VReturnSignal = compiler.VReturnSignal
+type VSet = compiler.VSet
+type VStruct = compiler.VStruct
+type VTuple = compiler.VTuple
+type Value = compiler.Value
+type VantaError = compiler.VantaError
+
+var (
+	contractExprText = compiler.ContractExprText
+	stdlibNames      = compiler.StdlibNames
+	optNorm          = compiler.OptNorm
+	callOptionMethod = compiler.CallOptionMethod
+)
+
+var (
+	resolveImportPath = compiler.ResolveImportPath
+	voidBody          = compiler.VoidBody
+	evalConstExpr     = compiler.EvalConstExpr
+)
+
+var secHasProjectMarker = compiler.SecHasProjectMarker
+
+var (
+	ParseFile                  = compiler.ParseFile
+	elemRef                    = compiler.ElemRef
+	derefBuiltinArgs           = compiler.DerefBuiltinArgs
+	cQuote                     = compiler.CQuote
+	externNeedsCompiledBackend = compiler.ExternNeedsCompiledBackend
+)
+
+var optWalkAllStmts = compiler.OptWalkAllStmts
+
+const (
+	sandboxErrFFI           = compiler.SandboxErrFFI
+	nativeSandboxLimitsUnix = compiler.NativeSandboxLimitsUnix
+)
+
+var (
+	extractSandboxFlags = compiler.ExtractSandboxFlags
+	intersectSandbox    = compiler.IntersectSandbox
+	sandboxExternName   = compiler.SandboxExternName
+)
+
+const (
+	nativeSandboxLimitsWindows = compiler.NativeSandboxLimitsWindows
+	nativeSandboxWatchdog      = compiler.NativeSandboxWatchdog
+)
+
+var (
+	CompileProgram            = compiler.CompileProgram
+	NewInterpreter            = compiler.NewInterpreter
+	RunCompiledProgram        = compiler.RunCompiledProgram
+	RunCompiledProgramSandbox = compiler.RunCompiledProgramSandbox
+	toInt                     = compiler.ToInt
+	vantaStr                  = compiler.VantaStr
+	validateConstBody         = compiler.ValidateConstBody
+)
+
+var cmdDebug = compiler.CmdDebug
+
+var (
+	fileDirOf        = compiler.FileDirOf
+	formatErr        = compiler.FormatErr
+	formatErrInner   = compiler.FormatErrInner
+	FormatDiagnostic = compiler.FormatDiagnostic
+	parseErrorLoc    = compiler.ParseErrorLoc
+)
+
+var (
+	didYouMeanScope = compiler.DidYouMeanScope
+	didYouMean      = compiler.DidYouMean
+	cptrMethodType  = compiler.CptrMethodType
+)
+
+type ffiIntType = compiler.FFIIntType
+
+var (
+	ffiIntTypes = compiler.FFIIntTypes
+	tCPtr       = compiler.TCPtr
+	levenshtein = compiler.Levenshtein
+)
+
+var (
+	ffiFloatTypes  = compiler.FFIFloatTypes
+	ffiStringTypes = compiler.FFIStringTypes
+	cHandleType    = compiler.CHandleType
+)
+
+var isIdentByte = compiler.IsIdentByte
+
+var importAlias = compiler.ImportAlias
+
+type Checker = compiler.Checker
+type VerifyInfo = compiler.VerifyInfo
+type ProofObligation = compiler.ProofObligation
+type ProofSummary = compiler.ProofSummary
+type sym = compiler.Sym
+type scope = compiler.Scope
+type structInfo = compiler.StructInfo
+type enumInfo = compiler.EnumInfo
+
+var (
+	CheckProgram    = compiler.CheckProgram
+	CheckAndCollect = compiler.CheckAndCollect
+)
+
+var (
+	builtinCheckSigs   = compiler.BuiltinCheckSigs
+	stdlibModuleType   = compiler.StdlibModuleType
+	rootVarOf          = compiler.RootVarOf
+	mutatingMethods    = compiler.MutatingMethods
+	builtinMutates     = compiler.BuiltinMutates
+	builtinMemberNames = compiler.BuiltinMemberNames
+)
+
+var (
+	RunVMProgramSandbox = compiler.RunVMProgramSandbox
+	ProofSummaryJSON    = compiler.ProofSummaryJSON
+	parseSandboxArg     = compiler.ParseSandboxArg
+)
+
+type exitError = compiler.ExitError
+type ctlExit = compiler.CtlExit
+
+var CheckProgramSeeded = compiler.CheckProgramSeeded
+
+type ctlReturn = compiler.CtlReturn
+
+var (
+	rtErr                = compiler.RtErr
+	ProofObligationsJSON = compiler.ProofObligationsJSON
+	substTypeVars        = compiler.SubstTypeVars
+)
+
+var sandboxRlimitsC = compiler.SandboxRlimitsC
+
+var substTypeVarsDeep = compiler.SubstTypeVarsDeep
+
+var walkFnBody = compiler.WalkFnBody
+
+type lineReader = compiler.LineReader
+
+var NewVM = compiler.NewVM
+
+var vmObj = compiler.VmObj
+
+var aliasForImport = compiler.AliasForImport
+
+var hasTypeVar = compiler.HasTypeVar
+
+var (
+	listMethods   = compiler.ListMethods
+	stringMethods = compiler.StringMethods
+	mapMethods    = compiler.MapMethods
+	optionMethods = compiler.OptionMethods
+)
+
+var (
+	resultMethods   = compiler.ResultMethods
+	fiberMethods    = compiler.FiberMethods
+	collectPatBinds = compiler.CollectPatBinds
+	bindTypeVars    = compiler.BindTypeVars
+	isPlaceExpr     = compiler.IsPlaceExpr
+)
+
+type astWalker = compiler.AstWalker
+
+const (
+	sandboxErrWrite   = compiler.SandboxErrWrite
+	sandboxErrProc    = compiler.SandboxErrProc
+	sandboxErrNetwork = compiler.SandboxErrNetwork
+)
+
+const (
+	sandboxErrTime   = compiler.SandboxErrTime
+	sandboxErrMemory = compiler.SandboxErrMemory
+)
+
+var RunVMProgram = compiler.RunVMProgram
+
+const (
+	ProofKindBounds   = compiler.ProofKindBounds
+	ProofStatusProven = compiler.ProofStatusProven
+)
+
+var (
+	secHTTPMaxBody = compiler.SecHTTPMaxBody
+	httpDoRequest  = compiler.HTTPDoRequest
+	httpListenMod  = compiler.HTTPListenMod
+	secHTTPClient  = compiler.SecHTTPClient
+)
+
+const (
+	ProofDerivContractEnsures  = compiler.ProofDerivContractEnsures
+	ProofDerivContractRequires = compiler.ProofDerivContractRequires
+	ProofDerivInterval         = compiler.ProofDerivInterval
+	ProofDerivLoopCounter      = compiler.ProofDerivLoopCounter
+	ProofDerivUnknown          = compiler.ProofDerivUnknown
+	ProofKindContract          = compiler.ProofKindContract
+	ProofKindOverflow          = compiler.ProofKindOverflow
+	ProofKindShift             = compiler.ProofKindShift
+	ProofStatusUnknown         = compiler.ProofStatusUnknown
+	ProofStatusViolated        = compiler.ProofStatusViolated
+)
+
+const OpPopHandler = compiler.OpPopHandler
+
+var (
+	ProofObligationJSON = compiler.ProofObligationJSON
+	SetBoundsOracle     = compiler.SetBoundsOracle
+	unwrapRef           = compiler.UnwrapRef
+)

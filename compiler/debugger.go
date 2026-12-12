@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"bufio"
@@ -16,7 +16,7 @@ import (
 type dbgQuit struct{}
 
 // cmdDebug launches Vanta's built-in interactive source-level step debugger.
-func cmdDebug(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func CmdDebug(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) < 1 {
 		fmt.Fprint(stderr, "vanta debug: missing file\n\nUsage: vanta debug <file.vt> [args...]\n")
 		return 2
@@ -50,7 +50,7 @@ func cmdDebug(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Vanta Debugger — %s (type 'help' for commands)\n", file)
 
 	it := NewInterpreter(stdout, stderr, stdin, progArgs)
-	it.curDir = fileDirOf(file)
+	it.CurDir = FileDirOf(file)
 
 	printLine := func(line int) {
 		if line >= 1 && line <= len(lines) {
@@ -141,14 +141,14 @@ func cmdDebug(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 					fmt.Fprintf(stdout, "%s %4d | %s\n", mark, i, lines[i-1])
 				}
 			case "locals":
-				snap := env.snapshot()
+				snap := env.Snapshot()
 				var names []string
 				for k := range snap {
 					names = append(names, k)
 				}
 				sort.Strings(names)
 				for _, k := range names {
-					fmt.Fprintf(stdout, "  %s = %s\n", k, vantaStr(snap[k]))
+					fmt.Fprintf(stdout, "  %s = %s\n", k, VantaStr(snap[k]))
 				}
 			case "p", "print":
 				exprSrc := strings.TrimSpace(strings.TrimPrefix(cmdLine, cmd))
@@ -172,7 +172,7 @@ func cmdDebug(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 							it.stepHook = savedHook
 						}()
 						v := it.evalExpr(es.Expr, env)
-						fmt.Fprintf(stdout, "%s\n", vantaStr(v))
+						fmt.Fprintf(stdout, "%s\n", VantaStr(v))
 					}()
 				}
 			case "bt", "backtrace":
@@ -215,7 +215,7 @@ func cmdDebug(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if runErr != nil {
-		fmt.Fprintln(stderr, formatErr(runErr))
+		fmt.Fprintln(stderr, FormatErr(runErr))
 		return 1
 	}
 	fmt.Fprintln(stdout, "program finished.")

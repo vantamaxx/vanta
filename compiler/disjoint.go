@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"fmt"
@@ -58,13 +58,13 @@ func isElemTok(s string) bool { return strings.HasPrefix(s, "#") }
 // `x[i]` of a list / typed array / fixed array variable x (sy), else "".
 func (c *Checker) elemTokFor(place Expr, sy *sym) string {
 	ix, ok := place.(*IndexExpr)
-	if !ok || sy == nil || sy.typ == nil {
+	if !ok || sy == nil || sy.Typ == nil {
 		return ""
 	}
-	if ve, ok := ix.Obj.(*VarExpr); !ok || ve.Name != sy.name {
+	if ve, ok := ix.Obj.(*VarExpr); !ok || ve.Name != sy.Name {
 		return ""
 	}
-	switch sy.typ.Kind {
+	switch sy.Typ.Kind {
 	case "list", "array", "fixedarray":
 	default:
 		return ""
@@ -129,11 +129,11 @@ func (c *Checker) elemBorrowConflicts(s *scope, target *sym, tok string, span Sp
 				switch {
 				case forMut && !b.mutable:
 					c.elem.conds = append(c.elem.conds, elemCond{a: a, b: ix, span: span,
-						msg: fmt.Sprintf("cannot borrow '%s' as mutable because it is already borrowed (another element of '%s' is borrowed at line %d, and the verifier cannot prove the two indices differ and are in range)", target.name, target.name, a.GetSpan().Line)})
+						msg: fmt.Sprintf("cannot borrow '%s' as mutable because it is already borrowed (another element of '%s' is borrowed at line %d, and the verifier cannot prove the two indices differ and are in range)", target.Name, target.Name, a.GetSpan().Line)})
 					continue
 				case !forMut && b.mutable:
 					c.elem.conds = append(c.elem.conds, elemCond{a: a, b: ix, span: span,
-						msg: fmt.Sprintf("cannot use '%s' because it is mutably borrowed (another element of '%s' is borrowed at line %d, and the verifier cannot prove the two indices differ and are in range)", target.name, target.name, a.GetSpan().Line)})
+						msg: fmt.Sprintf("cannot use '%s' because it is mutably borrowed (another element of '%s' is borrowed at line %d, and the verifier cannot prove the two indices differ and are in range)", target.Name, target.Name, a.GetSpan().Line)})
 					continue
 				}
 			}
@@ -279,42 +279,3 @@ func swapSameExpr(a, b Expr) bool {
 // nil for any other container. The index is checked now, with the error a
 // read would raise; the container cannot change length while the
 // reference lives (it is borrowed), so the element stays the same one.
-func elemRef(obj, idx Value, isMut bool, span Span) *VRef {
-	o := unwrapRef(obj)
-	switch o.(type) {
-	case *VList, *VArray:
-	default:
-		return nil
-	}
-	_ = indexValue(o, idx, span)
-	return &VRef{
-		Mut: isMut,
-		Get: func() Value { return indexValue(o, idx, span) },
-		Set: func(nv Value) { setIndexValue(o, idx, nv, span) },
-	}
-}
-
-// nativeElemRef returns the Go code for `&xs[i]` / `&mut xs[i]` in the
-// --native backend: a reference to the element of a list or typed array.
-func (t *transpiler) nativeElemRef(ix *IndexExpr, isMut bool) string {
-	ot := t.typesOf(ix.Obj)
-	if ot != nil && ot.Kind == "ref" {
-		ot = ot.Elem
-	}
-	if ot == nil || (ot.Kind != "list" && ot.Kind != "array") {
-		return ""
-	}
-	oc := t.genExpr(ix.Obj)
-	ic := t.genExpr(ix.Index)
-	if ot.Kind == "array" && !t.usesArena && isVarExpr(ix.Obj) {
-		// typed arrays held in a variable are Go slices here
-		get, set := map[string]string{"i64": "pIdxI64", "f64": "pIdxF64", "u8": "pIdxU8"}[ot.Name],
-			map[string]string{"i64": "pSetIdxI64", "f64": "pSetIdxF64", "u8": "pSetIdxU8"}[ot.Name]
-		if get != "" {
-			return fmt.Sprintf("(func() *VRef { __o, __i := %s, any(%s); _ = %s(__o, __i); return &VRef{Mut: %v, Get: func() any { return %s(__o, __i) }, Set: func(__v any) { %s(__o, __i, __v) }} })()",
-				oc, ic, get, isMut, get, set)
-		}
-	}
-	return fmt.Sprintf("(func() *VRef { __o, __i := any(%s), any(%s); _ = vIndex(__o, __i); return &VRef{Mut: %v, Get: func() any { return vIndex(__o, __i) }, Set: func(__v any) { vSetIndex(__o, __i, __v) }} })()",
-		oc, ic, isMut)
-}

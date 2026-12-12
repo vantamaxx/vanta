@@ -291,13 +291,13 @@ print(xs[min(0, 1)])
 }
 
 func walkStmtsForIndex(prog []Stmt, f func(*IndexExpr)) {
-	w := &astWalker{intoFns: true, visitE: func(e Expr) bool {
+	w := &astWalker{IntoFns: true, VisitE: func(e Expr) bool {
 		if ix, ok := e.(*IndexExpr); ok {
 			f(ix)
 		}
 		return true
 	}}
-	w.stmts(prog)
+	w.Stmts(prog)
 }
 
 // TestBCENativeTypedArrays: --native reads proven typed-array elements

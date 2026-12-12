@@ -139,27 +139,6 @@ func (g *optCodegen) sysIsHTTPListen(ce *CallExpr) bool {
 }
 
 // optWalkAllStmts visits every statement, including nested function bodies.
-func optWalkAllStmts(stmts []Stmt, visit func(Stmt)) {
-	for _, st := range stmts {
-		visit(st)
-		switch d := st.(type) {
-		case *FnDecl:
-			optWalkAllStmts(d.Body, visit)
-		case *BlockStmt:
-			optWalkAllStmts(d.Stmts, visit)
-		case *WhileStmt:
-			optWalkAllStmts(d.Body, visit)
-		case *ForStmt:
-			optWalkAllStmts(d.Body, visit)
-		case *ImplDecl:
-			for _, m := range d.Methods {
-				optWalkAllStmts(m.Body, visit)
-			}
-		}
-	}
-}
-
-// sysRuntimeC is spliced after the base runtime header.
 func (g *optCodegen) sysRuntimeC() string {
 	if g.sys == nil {
 		return ""
@@ -535,7 +514,7 @@ func (g *optCodegen) sysTypeOf(e Expr) *VType {
 	case *VarExpr:
 		// variables keep the backend type (the checker only knows option / map)
 		if v := g.lookupVar(ex.Name); v != nil && (optIsRawOpt(v.typ) || optIsSysKind(v.typ)) {
-			if optIsRawOpt(v.typ) && g.chk != nil && g.chk.narrowUses[ex] != nil {
+			if optIsRawOpt(v.typ) && g.chk != nil && g.chk.NarrowUses[ex] != nil {
 				return v.typ.Elem // narrowed by the checker (`if m != none`)
 			}
 			return v.typ
@@ -579,7 +558,7 @@ func (g *optCodegen) sysTypeOf(e Expr) *VType {
 			// methods on values derived from it from their backend type.
 			switch ot.Kind {
 			case "string", "list", "map":
-				if mt := g.chk.methodTypeOn(ot, fe.Name); mt != nil && mt.Kind == "fn" && mt.Ret != nil && mt.Ret.Kind != "any" && !optHasAny(mt.Ret) {
+				if mt := g.chk.MethodTypeOn(ot, fe.Name); mt != nil && mt.Kind == "fn" && mt.Ret != nil && mt.Ret.Kind != "any" && !optHasAny(mt.Ret) {
 					return mt.Ret
 				}
 			}

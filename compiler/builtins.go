@@ -1,7 +1,7 @@
 // Copyright 2026 ihateSAS and the Vanta contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package compiler
 
 import (
 	"bufio"
@@ -27,7 +27,7 @@ func bi(name string, fn func(ctx *CallCtx, args []Value) (Value, error)) Value {
 
 func needArgs(name string, args []Value, n int) error {
 	if len(args) != n {
-		return rtErr(Span{}, "%s expects %d argument(s), got %d", name, n, len(args))
+		return RtErr(Span{}, "%s expects %d argument(s), got %d", name, n, len(args))
 	}
 	return nil
 }
@@ -36,38 +36,38 @@ func needString(v Value, what string) (string, error) {
 	if s, ok := v.(string); ok {
 		return s, nil
 	}
-	return "", rtErr(Span{}, "%s must be a string, got %s", what, typeNameOf(v))
+	return "", RtErr(Span{}, "%s must be a string, got %s", what, typeNameOf(v))
 }
 
 func needList(v Value, what string) (*VList, error) {
 	if l, ok := v.(*VList); ok {
 		return l, nil
 	}
-	return nil, rtErr(Span{}, "%s must be a list, got %s", what, typeNameOf(v))
+	return nil, RtErr(Span{}, "%s must be a list, got %s", what, typeNameOf(v))
 }
 
 func needDict(v Value, what string) (*VDict, error) {
 	if d, ok := v.(*VDict); ok {
 		return d, nil
 	}
-	return nil, rtErr(Span{}, "%s must be a map, got %s", what, typeNameOf(v))
+	return nil, RtErr(Span{}, "%s must be a map, got %s", what, typeNameOf(v))
 }
 
 func needInt(v Value, what string) (int64, error) {
-	if i, ok := toInt(v); ok {
+	if i, ok := ToInt(v); ok {
 		if _, isFloat := v.(float64); isFloat {
-			return 0, rtErr(Span{}, "%s must be an int, got float", what)
+			return 0, RtErr(Span{}, "%s must be an int, got float", what)
 		}
 		return i, nil
 	}
-	return 0, rtErr(Span{}, "%s must be an int, got %s", what, typeNameOf(v))
+	return 0, RtErr(Span{}, "%s must be an int, got %s", what, typeNameOf(v))
 }
 
 func needNumFloat(v Value, what string) (float64, error) {
 	if f, ok := toFloat(v); ok {
 		return f, nil
 	}
-	return 0, rtErr(Span{}, "%s must be a number, got %s", what, typeNameOf(v))
+	return 0, RtErr(Span{}, "%s must be a number, got %s", what, typeNameOf(v))
 }
 
 func builtinValues() map[string]Value {
@@ -76,7 +76,7 @@ func builtinValues() map[string]Value {
 	m["print"] = bi("print", func(ctx *CallCtx, args []Value) (Value, error) {
 		parts := make([]string, len(args))
 		for i, a := range args {
-			parts[i] = vantaStr(a)
+			parts[i] = VantaStr(a)
 		}
 		line := strings.Join(parts, " ")
 		if err := ctx.checkSandboxOutput(len(line) + 1); err != nil {
@@ -88,7 +88,7 @@ func builtinValues() map[string]Value {
 	m["eprint"] = bi("eprint", func(ctx *CallCtx, args []Value) (Value, error) {
 		parts := make([]string, len(args))
 		for i, a := range args {
-			parts[i] = vantaStr(a)
+			parts[i] = VantaStr(a)
 		}
 		line := strings.Join(parts, " ")
 		if err := ctx.checkSandboxOutput(len(line) + 1); err != nil {
@@ -101,7 +101,7 @@ func builtinValues() map[string]Value {
 		if err := needArgs("len", args, 1); err != nil {
 			return nil, err
 		}
-		switch t := unwrapRef(args[0]).(type) {
+		switch t := UnwrapRef(args[0]).(type) {
 		case string:
 			return int64(len([]rune(t))), nil
 		case *VList:
@@ -116,13 +116,13 @@ func builtinValues() map[string]Value {
 			checkArena(t.arena, Span{})
 			return int64(len(t.B)), nil
 		}
-		return nil, rtErr(Span{}, "len expects string, list, map, or array, got %s", typeNameOf(args[0]))
+		return nil, RtErr(Span{}, "len expects string, list, map, or array, got %s", typeNameOf(args[0]))
 	})
 	m["str"] = bi("str", func(ctx *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("str", args, 1); err != nil {
 			return nil, err
 		}
-		return vantaStr(args[0]), nil
+		return VantaStr(args[0]), nil
 	})
 	m["__vanta_str"] = m["str"]
 	m["int"] = bi("int", func(ctx *CallCtx, args []Value) (Value, error) {
@@ -145,25 +145,25 @@ func builtinValues() map[string]Value {
 			if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
 				return iv, nil
 			} else if errors.Is(err, strconv.ErrRange) {
-				return nil, rtErr(Span{}, "integer overflow")
+				return nil, RtErr(Span{}, "integer overflow")
 			}
 			if fv, err := strconv.ParseFloat(s, 64); err == nil {
 				return floatToIntChecked(fv, Span{})
 			}
-			return nil, rtErr(Span{}, "cannot convert %q to int", t)
+			return nil, RtErr(Span{}, "cannot convert %q to int", t)
 		case *VBigInt:
 			if !t.I.IsInt64() {
-				return nil, rtErr(Span{}, "integer overflow")
+				return nil, RtErr(Span{}, "integer overflow")
 			}
 			return t.I.Int64(), nil
 		case *VDecimal:
 			q := new(big.Int).Quo(t.R.Num(), t.R.Denom())
 			if !q.IsInt64() {
-				return nil, rtErr(Span{}, "integer overflow")
+				return nil, RtErr(Span{}, "integer overflow")
 			}
 			return q.Int64(), nil
 		}
-		return nil, rtErr(Span{}, "cannot convert %s to int", typeNameOf(v))
+		return nil, RtErr(Span{}, "cannot convert %s to int", typeNameOf(v))
 	})
 	for _, wc := range []struct {
 		name     string
@@ -175,19 +175,19 @@ func builtinValues() map[string]Value {
 			if err := needArgs(nm, args, 1); err != nil {
 				return nil, err
 			}
-			iv, ok := toInt(args[0])
+			iv, ok := ToInt(args[0])
 			if !ok {
 				cv, cerr := builtinValues()["int"].(*VBuiltin).Fn(ctx, args)
 				if cerr != nil {
 					return nil, cerr
 				}
-				iv, _ = toInt(cv)
+				iv, _ = ToInt(cv)
 			}
 			return wrapIntBits(iv, bits, unsigned), nil
 		})
 	}
 	m["cptr"] = bi("cptr", func(ctx *CallCtx, args []Value) (Value, error) {
-		return nil, rtErr(Span{}, "cptr(): C pointers need a compiled backend (vanta run --opt)")
+		return nil, RtErr(Span{}, "cptr(): C pointers need a compiled backend (vanta run --opt)")
 	})
 	m["float"] = bi("float", func(ctx *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("float", args, 1); err != nil {
@@ -208,9 +208,9 @@ func builtinValues() map[string]Value {
 			if fv, err := strconv.ParseFloat(strings.TrimSpace(t), 64); err == nil {
 				return fv, nil
 			}
-			return nil, rtErr(Span{}, "cannot convert %q to float", t)
+			return nil, RtErr(Span{}, "cannot convert %q to float", t)
 		}
-		return nil, rtErr(Span{}, "cannot convert %s to float", typeNameOf(v))
+		return nil, RtErr(Span{}, "cannot convert %s to float", typeNameOf(v))
 	})
 	m["bool"] = bi("bool", func(ctx *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("bool", args, 1); err != nil {
@@ -230,7 +230,7 @@ func builtinValues() map[string]Value {
 			return nil, err
 		}
 		if ctx != nil && ctx.ErrOut != nil {
-			fmt.Fprintf(ctx.ErrOut, "[dbg] %s\n", vantaStr(args[0]))
+			fmt.Fprintf(ctx.ErrOut, "[dbg] %s\n", VantaStr(args[0]))
 		}
 		return args[0], nil
 	})
@@ -246,7 +246,7 @@ func builtinValues() map[string]Value {
 		}
 		lv, ok := args[0].(*VList)
 		if !ok {
-			return nil, rtErr(Span{}, "enumerate expects a list, got %s", typeNameOf(args[0]))
+			return nil, RtErr(Span{}, "enumerate expects a list, got %s", typeNameOf(args[0]))
 		}
 		elems := lv.Snapshot()
 		out := &VList{Elems: make([]Value, len(elems))}
@@ -262,7 +262,7 @@ func builtinValues() map[string]Value {
 		a, ok1 := args[0].(*VList)
 		b, ok2 := args[1].(*VList)
 		if !ok1 || !ok2 {
-			return nil, rtErr(Span{}, "zip expects two lists")
+			return nil, RtErr(Span{}, "zip expects two lists")
 		}
 		ae := a.Snapshot()
 		be := b.Snapshot()
@@ -283,7 +283,7 @@ func builtinValues() map[string]Value {
 		switch t := args[0].(type) {
 		case int64:
 			if t == math.MinInt64 {
-				return nil, rtErr(Span{}, "integer overflow")
+				return nil, RtErr(Span{}, "integer overflow")
 			}
 			if t < 0 {
 				return -t, nil
@@ -296,12 +296,12 @@ func builtinValues() map[string]Value {
 		case *VDecimal:
 			return &VDecimal{R: new(big.Rat).Abs(t.R)}, nil
 		}
-		return nil, rtErr(Span{}, "abs expects a number, got %s", typeNameOf(args[0]))
+		return nil, RtErr(Span{}, "abs expects a number, got %s", typeNameOf(args[0]))
 	})
 	minmax := func(name string, isMin bool) Value {
 		return bi(name, func(ctx *CallCtx, args []Value) (Value, error) {
 			if len(args) == 0 {
-				return nil, rtErr(Span{}, "%s expects at least 1 argument", name)
+				return nil, RtErr(Span{}, "%s expects at least 1 argument", name)
 			}
 			var elems []Value
 			if len(args) == 1 {
@@ -316,13 +316,13 @@ func builtinValues() map[string]Value {
 				elems = args
 			}
 			if len(elems) == 0 {
-				return nil, rtErr(Span{}, "%s of empty list", name)
+				return nil, RtErr(Span{}, "%s of empty list", name)
 			}
 			best := elems[0]
 			for _, e := range elems[1:] {
 				cmp, ok := compareVals(e, best)
 				if !ok {
-					return nil, rtErr(Span{}, "%s requires comparable values", name)
+					return nil, RtErr(Span{}, "%s requires comparable values", name)
 				}
 				if (isMin && cmp < 0) || (!isMin && cmp > 0) {
 					best = e
@@ -366,7 +366,7 @@ func builtinValues() map[string]Value {
 			return nil, err
 		}
 		// options are not wrapped: some(v) is v (and some(none) is none)
-		return optNorm(args[0]), nil
+		return OptNorm(args[0]), nil
 	})
 	m["Some"] = m["some"]
 	m["ok"] = bi("ok", func(ctx *CallCtx, args []Value) (Value, error) {
@@ -452,7 +452,7 @@ func builtinValues() map[string]Value {
 		sort.SliceStable(out.Elems, func(i, j int) bool {
 			cmp, ok := compareVals(out.Elems[i], out.Elems[j])
 			if !ok {
-				serr = rtErr(Span{}, "sorted requires comparable elements")
+				serr = RtErr(Span{}, "sorted requires comparable elements")
 				return false
 			}
 			return cmp < 0
@@ -604,7 +604,7 @@ func builtinValues() map[string]Value {
 			}
 			code = c
 		}
-		panic(ctlExit{Code: int(code)})
+		panic(CtlExit{Code: int(code)})
 	})
 	m["input"] = bi("input", func(ctx *CallCtx, args []Value) (Value, error) {
 		if len(args) > 0 {
@@ -631,7 +631,7 @@ func builtinValues() map[string]Value {
 				return nil, err
 			}
 			if c < 0 {
-				return nil, rtErr(Span{}, "chan capacity must be >= 0")
+				return nil, RtErr(Span{}, "chan capacity must be >= 0")
 			}
 			capacity = int(c)
 		}
@@ -665,7 +665,7 @@ func builtinValues() map[string]Value {
 		addOne := func(v Value) error {
 			hk, ok := hashKey(v)
 			if !ok {
-				return rtErr(Span{}, "unhashable set element type %s", typeNameOf(v))
+				return RtErr(Span{}, "unhashable set element type %s", typeNameOf(v))
 			}
 			st.add(hk)
 			return nil
@@ -706,11 +706,11 @@ func builtinValues() map[string]Value {
 		case string:
 			i, ok := new(big.Int).SetString(strings.TrimSpace(t), 10)
 			if !ok {
-				return nil, rtErr(Span{}, "bigint: invalid integer %q", t)
+				return nil, RtErr(Span{}, "bigint: invalid integer %q", t)
 			}
 			return &VBigInt{I: i}, nil
 		}
-		return nil, rtErr(Span{}, "cannot convert %s to bigint", typeNameOf(args[0]))
+		return nil, RtErr(Span{}, "cannot convert %s to bigint", typeNameOf(args[0]))
 	})
 	m["decimal"] = bi("decimal", func(ctx *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("decimal", args, 1); err != nil {
@@ -720,7 +720,7 @@ func builtinValues() map[string]Value {
 		case string:
 			r, ok := new(big.Rat).SetString(strings.TrimSpace(t))
 			if !ok {
-				return nil, rtErr(Span{}, "decimal: invalid number %q", t)
+				return nil, RtErr(Span{}, "decimal: invalid number %q", t)
 			}
 			return &VDecimal{R: r}, nil
 		case *VDecimal:
@@ -729,16 +729,16 @@ func builtinValues() map[string]Value {
 		if r, ok := toRatValue(args[0]); ok {
 			return &VDecimal{R: r}, nil
 		}
-		return nil, rtErr(Span{}, "cannot convert %s to decimal", typeNameOf(args[0]))
+		return nil, RtErr(Span{}, "cannot convert %s to decimal", typeNameOf(args[0]))
 	})
 	m["assert"] = bi("assert", func(ctx *CallCtx, args []Value) (Value, error) {
 		if len(args) < 1 {
-			return nil, rtErr(Span{}, "assert expects at least 1 argument")
+			return nil, RtErr(Span{}, "assert expects at least 1 argument")
 		}
 		if !truthy(args[0]) {
 			msg := "assertion failed"
 			if len(args) > 1 {
-				msg = vantaStr(args[1])
+				msg = VantaStr(args[1])
 			}
 			return nil, throwErr(Span{}, msg)
 		}
@@ -746,12 +746,12 @@ func builtinValues() map[string]Value {
 	})
 	m["assert_eq"] = bi("assert_eq", func(ctx *CallCtx, args []Value) (Value, error) {
 		if len(args) < 2 {
-			return nil, rtErr(Span{}, "assert_eq expects at least 2 arguments")
+			return nil, RtErr(Span{}, "assert_eq expects at least 2 arguments")
 		}
 		if !valuesEqual(args[0], args[1]) {
-			msg := fmt.Sprintf("expected %s, got %s", vantaStr(args[1]), vantaStr(args[0]))
+			msg := fmt.Sprintf("expected %s, got %s", VantaStr(args[1]), VantaStr(args[0]))
 			if len(args) > 2 {
-				msg = vantaStr(args[2])
+				msg = VantaStr(args[2])
 			}
 			return nil, throwErr(Span{}, msg)
 		}
@@ -759,12 +759,12 @@ func builtinValues() map[string]Value {
 	})
 	m["assert_ne"] = bi("assert_ne", func(ctx *CallCtx, args []Value) (Value, error) {
 		if len(args) < 2 {
-			return nil, rtErr(Span{}, "assert_ne expects at least 2 arguments")
+			return nil, RtErr(Span{}, "assert_ne expects at least 2 arguments")
 		}
 		if valuesEqual(args[0], args[1]) {
-			msg := fmt.Sprintf("expected different values, both were %s", vantaStr(args[0]))
+			msg := fmt.Sprintf("expected different values, both were %s", VantaStr(args[0]))
 			if len(args) > 2 {
-				msg = vantaStr(args[2])
+				msg = VantaStr(args[2])
 			}
 			return nil, throwErr(Span{}, msg)
 		}
@@ -793,7 +793,7 @@ func builtinValues() map[string]Value {
 				return mc.Stats(), nil
 			}
 		}
-		return nil, rtErr(Span{}, "memo_stats expects a @memo / memo fn function")
+		return nil, RtErr(Span{}, "memo_stats expects a @memo / memo fn function")
 	})
 	m["memo_clear"] = bi("memo_clear", func(ctx *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("memo_clear", args, 1); err != nil {
@@ -809,7 +809,7 @@ func builtinValues() map[string]Value {
 				return nil, nil
 			}
 		}
-		return nil, rtErr(Span{}, "memo_clear expects a @memo / memo fn function")
+		return nil, RtErr(Span{}, "memo_clear expects a @memo / memo fn function")
 	})
 	return m
 }
@@ -848,10 +848,10 @@ func rangeList(args []Value, inclusive bool) (Value, error) {
 		}
 		start, end, step = s, e, st
 	default:
-		return nil, rtErr(Span{}, "range expects 1-3 arguments, got %d", len(args))
+		return nil, RtErr(Span{}, "range expects 1-3 arguments, got %d", len(args))
 	}
 	if step == 0 {
-		return nil, rtErr(Span{}, "range step cannot be zero")
+		return nil, RtErr(Span{}, "range step cannot be zero")
 	}
 	out := &VList{}
 	if step > 0 {
@@ -870,7 +870,7 @@ func joinListParts(l *VList) []string {
 	elems := l.Snapshot()
 	parts := make([]string, len(elems))
 	for i, e := range elems {
-		parts[i] = vantaStr(e)
+		parts[i] = VantaStr(e)
 	}
 	return parts
 }
@@ -888,23 +888,23 @@ func registerBuiltins(env *Env, ctx *CallCtx) {
 
 // ---------- Builtin methods ----------
 
-var listMethods = map[string]bool{
+var ListMethods = map[string]bool{
 	"push": true, "append": true, "pop": true, "len": true, "map": true,
 	"filter": true, "reduce": true, "sum": true, "join": true, "contains": true,
 	"index": true, "slice": true, "reverse": true, "sort": true, "sorted": true, "first": true, "last": true,
 }
-var stringMethods = map[string]bool{
+var StringMethods = map[string]bool{
 	"upper": true, "lower": true, "trim": true, "trim_left": true, "trim_right": true,
 	"ltrim": true, "rtrim": true, "split": true, "join": true, "contains": true,
 	"starts_with": true, "ends_with": true, "replace": true, "len": true, "chars": true, "repeat": true,
 }
-var mapMethods = map[string]bool{
+var MapMethods = map[string]bool{
 	"len": true, "keys": true, "values": true, "entries": true, "get": true, "has": true, "delete": true, "remove": true,
 }
-var optionMethods = map[string]bool{
+var OptionMethods = map[string]bool{
 	"unwrap": true, "unwrap_or": true, "is_some": true, "is_none": true, "map": true,
 }
-var resultMethods = map[string]bool{
+var ResultMethods = map[string]bool{
 	"unwrap": true, "is_ok": true, "is_err": true,
 }
 var setMethods = map[string]bool{
@@ -936,7 +936,7 @@ var datetimeMethods = map[string]bool{
 var listenerMethods = map[string]bool{"accept": true, "addr": true, "close": true}
 var connMethods = map[string]bool{"read": true, "read_line": true, "write": true, "close": true}
 var httpServerMethods = map[string]bool{"addr": true, "close": true}
-var fiberMethods = map[string]bool{
+var FiberMethods = map[string]bool{
 	"join": true, "await": true, "wait": true, "done": true,
 }
 var chanMethods = map[string]bool{"close": true}
@@ -944,19 +944,19 @@ var chanMethods = map[string]bool{"close": true}
 func isBuiltinMethodName(recv Value, name string) bool {
 	switch recv.(type) {
 	case nil:
-		return optionMethods[name]
+		return OptionMethods[name]
 	case *VList:
-		return listMethods[name]
+		return ListMethods[name]
 	case string:
-		return stringMethods[name]
+		return StringMethods[name]
 	case *VDict:
-		return mapMethods[name]
+		return MapMethods[name]
 	case *VOption:
-		return optionMethods[name]
+		return OptionMethods[name]
 	case *VResult:
-		return resultMethods[name]
+		return ResultMethods[name]
 	case *VFiber:
-		return fiberMethods[name]
+		return FiberMethods[name]
 	case *VChan:
 		return chanMethods[name]
 	case *VSet:
@@ -993,8 +993,8 @@ func isBuiltinMethodName(recv Value, name string) bool {
 // it may be nil (VM): fiber join handled for shared VFiber values anyway.
 func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *Interpreter) (Value, bool, error) {
 	// a bare `none` (nil) of type T? supports the option methods
-	if recv == nil && optionMethods[name] {
-		v, err := callOptionMethod(nil, name, args, ctx)
+	if recv == nil && OptionMethods[name] {
+		v, err := CallOptionMethod(nil, name, args, ctx)
 		return v, true, err
 	}
 	// a null C pointer (the only C pointer the interpreter and VM can hold)
@@ -1107,7 +1107,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			sort.SliceStable(out.Elems, func(i, j int) bool {
 				cmp, ok := compareVals(out.Elems[i], out.Elems[j])
 				if !ok {
-					serr = rtErr(Span{}, "sort requires comparable elements")
+					serr = RtErr(Span{}, "sort requires comparable elements")
 					return false
 				}
 				return cmp < 0
@@ -1253,7 +1253,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			}
 			hk, ok := hashKey(args[0])
 			if !ok {
-				return nil, true, rtErr(Span{}, "unhashable key type %s", typeNameOf(args[0]))
+				return nil, true, RtErr(Span{}, "unhashable key type %s", typeNameOf(args[0]))
 			}
 			if v, found := r.Get(hk); found {
 				return v, true, nil
@@ -1279,8 +1279,8 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			return r.Delete(hk), true, nil
 		}
 	case *VOption:
-		if optionMethods[name] {
-			v, err := callOptionMethod(r, name, args, ctx)
+		if OptionMethods[name] {
+			v, err := CallOptionMethod(r, name, args, ctx)
 			return v, true, err
 		}
 	case *VResult:
@@ -1303,7 +1303,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			}
 			hk, ok := hashKey(args[0])
 			if !ok {
-				return nil, true, rtErr(Span{}, "unhashable set element type %s", typeNameOf(args[0]))
+				return nil, true, RtErr(Span{}, "unhashable set element type %s", typeNameOf(args[0]))
 			}
 			r.add(hk)
 			return r, true, nil
@@ -1338,7 +1338,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			}
 			other, ok := args[0].(*VSet)
 			if !ok {
-				return nil, true, rtErr(Span{}, "union expects a set, got %s", typeNameOf(args[0]))
+				return nil, true, RtErr(Span{}, "union expects a set, got %s", typeNameOf(args[0]))
 			}
 			out := newSet()
 			for _, e := range r.SnapshotOrder() {
@@ -1354,7 +1354,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			}
 			other, ok := args[0].(*VSet)
 			if !ok {
-				return nil, true, rtErr(Span{}, "intersect expects a set, got %s", typeNameOf(args[0]))
+				return nil, true, RtErr(Span{}, "intersect expects a set, got %s", typeNameOf(args[0]))
 			}
 			out := newSet()
 			otherMap := other.SnapshotMap()
@@ -1370,7 +1370,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			}
 			other, ok := args[0].(*VSet)
 			if !ok {
-				return nil, true, rtErr(Span{}, "difference expects a set, got %s", typeNameOf(args[0]))
+				return nil, true, RtErr(Span{}, "difference expects a set, got %s", typeNameOf(args[0]))
 			}
 			out := newSet()
 			otherMap := other.SnapshotMap()
@@ -1503,7 +1503,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 		case "accept":
 			c, err := r.L.Accept()
 			if err != nil {
-				return nil, true, rtErr(Span{}, "accept: %v", err)
+				return nil, true, RtErr(Span{}, "accept: %v", err)
 			}
 			return &VConn{C: c, R: bufioNewReader(c)}, true, nil
 		case "addr":
@@ -1546,7 +1546,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			}
 			nw, werr := io.WriteString(r.C, str)
 			if werr != nil {
-				return nil, true, rtErr(Span{}, "write: %v", werr)
+				return nil, true, RtErr(Span{}, "write: %v", werr)
 			}
 			return int64(nw), true, nil
 		case "close":
@@ -1568,7 +1568,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 		switch name {
 		case "to_int":
 			if !r.I.IsInt64() {
-				return nil, true, rtErr(Span{}, "integer overflow")
+				return nil, true, RtErr(Span{}, "integer overflow")
 			}
 			return r.I.Int64(), true, nil
 		case "abs":
@@ -1579,7 +1579,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 		case "to_int":
 			q := new(big.Int).Quo(r.R.Num(), r.R.Denom())
 			if !q.IsInt64() {
-				return nil, true, rtErr(Span{}, "integer overflow")
+				return nil, true, RtErr(Span{}, "integer overflow")
 			}
 			return q.Int64(), true, nil
 		case "abs":
@@ -1588,7 +1588,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 	case *VRawBuf:
 		boundsErr := func(i int64) error {
 			if i < 0 || i >= int64(len(r.B)) {
-				return rtErr(Span{}, "bytes index out of range (len %d)", len(r.B))
+				return RtErr(Span{}, "bytes index out of range (len %d)", len(r.B))
 			}
 			return nil
 		}
@@ -1639,7 +1639,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, err
 			}
 			if i+8 > int64(len(r.B)) || i < 0 {
-				return nil, true, rtErr(Span{}, "bytes index out of range (len %d)", len(r.B))
+				return nil, true, RtErr(Span{}, "bytes index out of range (len %d)", len(r.B))
 			}
 			bits := uint64(0)
 			for k := 0; k < 8; k++ {
@@ -1665,7 +1665,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, err
 			}
 			if i+8 > int64(len(r.B)) || i < 0 {
-				return nil, true, rtErr(Span{}, "bytes index out of range (len %d)", len(r.B))
+				return nil, true, RtErr(Span{}, "bytes index out of range (len %d)", len(r.B))
 			}
 			bits := math.Float64bits(f)
 			for k := 0; k < 8; k++ {
@@ -1694,7 +1694,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 		checkBounds := func(off int64, size int64) error {
 			checkArena(r.Buf.arena, Span{})
 			if off < 0 || off+size > int64(len(r.Buf.B)) {
-				return rtErr(Span{}, "raw pointer out of bounds (offset %d, len %d)", off, len(r.Buf.B))
+				return RtErr(Span{}, "raw pointer out of bounds (offset %d, len %d)", off, len(r.Buf.B))
 			}
 			return nil
 		}
@@ -1791,30 +1791,30 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if err := needArgs(name, args, 1); err != nil {
 				return nil, true, err
 			}
-			i, ok := toInt(args[0])
+			i, ok := ToInt(args[0])
 			if !ok {
-				return nil, true, rtErr(Span{}, "array index must be int, got %s", typeNameOf(args[0]))
+				return nil, true, RtErr(Span{}, "array index must be int, got %s", typeNameOf(args[0]))
 			}
 			if i < 0 {
 				i += int64(r.Len())
 			}
 			if i < 0 || i >= int64(r.Len()) {
-				return nil, true, rtErr(Span{}, "array index out of range (len %d)", r.Len())
+				return nil, true, RtErr(Span{}, "array index out of range (len %d)", r.Len())
 			}
 			return r.Get(int(i)), true, nil
 		case "set":
 			if err := needArgs(name, args, 2); err != nil {
 				return nil, true, err
 			}
-			i, ok := toInt(args[0])
+			i, ok := ToInt(args[0])
 			if !ok {
-				return nil, true, rtErr(Span{}, "array index must be int, got %s", typeNameOf(args[0]))
+				return nil, true, RtErr(Span{}, "array index must be int, got %s", typeNameOf(args[0]))
 			}
 			if i < 0 {
 				i += int64(r.Len())
 			}
 			if i < 0 || i >= int64(r.Len()) {
-				return nil, true, rtErr(Span{}, "array index out of range (len %d)", r.Len())
+				return nil, true, RtErr(Span{}, "array index out of range (len %d)", r.Len())
 			}
 			cv, err := r.Set(int(i), args[1], Span{})
 			if err != nil {
@@ -1841,13 +1841,13 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 		case "min", "max":
 			elems := r.Elems()
 			if len(elems) == 0 {
-				return nil, true, rtErr(Span{}, "%s of empty array", name)
+				return nil, true, RtErr(Span{}, "%s of empty array", name)
 			}
 			best := elems[0]
 			for _, e := range elems[1:] {
 				cmp, ok := compareVals(e, best)
 				if !ok {
-					return nil, true, rtErr(Span{}, "%s requires comparable elements", name)
+					return nil, true, RtErr(Span{}, "%s requires comparable elements", name)
 				}
 				if (name == "min" && cmp < 0) || (name == "max" && cmp > 0) {
 					best = e
@@ -1866,10 +1866,10 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, err
 			}
 			if r.Freed {
-				return nil, true, rtErr(Span{}, "allocation from freed arena")
+				return nil, true, RtErr(Span{}, "allocation from freed arena")
 			}
 			if !setArenaValue(args[0], r) {
-				return nil, true, rtErr(Span{}, "arena.alloc expects a heap value (struct/list/map/set/array/bytes), got %s", typeNameOf(args[0]))
+				return nil, true, RtErr(Span{}, "arena.alloc expects a heap value (struct/list/map/set/array/bytes), got %s", typeNameOf(args[0]))
 			}
 			return args[0], true, nil
 		case "free":
@@ -1910,7 +1910,7 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				if ve, ok := r.err.(*VantaError); ok {
 					return nil, true, ve
 				}
-				return nil, true, rtErr(Span{}, "%v", r.err)
+				return nil, true, RtErr(Span{}, "%v", r.err)
 			}
 			return r.result, true, nil
 		case "done":
@@ -1924,7 +1924,7 @@ func bufioNewReader(c net.Conn) *bufio.Reader { return bufio.NewReader(c) }
 
 // ---------- Stdlib modules ----------
 
-func isStdlib(path string) bool { return stdlibNames[path] }
+func isStdlib(path string) bool { return StdlibNames[path] }
 
 func makeStdlibModule(name string, ctx *CallCtx) Value {
 	members := map[string]Value{}
@@ -2123,7 +2123,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			}
 			var raw interface{}
 			if err := json.Unmarshal([]byte(s), &raw); err != nil {
-				return nil, rtErr(Span{}, "json.parse: %v", err)
+				return nil, RtErr(Span{}, "json.parse: %v", err)
 			}
 			return jsonToValue(raw), nil
 		})
@@ -2137,7 +2137,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			}
 			b, err := json.Marshal(enc)
 			if err != nil {
-				return nil, rtErr(Span{}, "json.stringify: %v", err)
+				return nil, RtErr(Span{}, "json.stringify: %v", err)
 			}
 			return string(b), nil
 		})
@@ -2169,7 +2169,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 		members["cwd"] = bi("os.cwd", func(c *CallCtx, args []Value) (Value, error) {
 			wd, err := os.Getwd()
 			if err != nil {
-				return nil, rtErr(Span{}, "os.cwd: %v", err)
+				return nil, RtErr(Span{}, "os.cwd: %v", err)
 			}
 			return wd, nil
 		})
@@ -2198,7 +2198,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			}
 			b, err := os.ReadFile(p)
 			if err != nil {
-				return nil, rtErr(Span{}, "io.read_file: %v", err)
+				return nil, RtErr(Span{}, "io.read_file: %v", err)
 			}
 			return string(b), nil
 		})
@@ -2218,7 +2218,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 				return nil, err
 			}
 			if err := os.WriteFile(p, []byte(data), 0644); err != nil {
-				return nil, rtErr(Span{}, "io.write_file: %v", err)
+				return nil, RtErr(Span{}, "io.write_file: %v", err)
 			}
 			return nil, nil
 		})
@@ -2258,7 +2258,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 				return nil, err
 			}
 			if b < a {
-				return nil, rtErr(Span{}, "randint: max < min")
+				return nil, RtErr(Span{}, "randint: max < min")
 			}
 			return a + rng.Int64N(b-a+1), nil
 		})
@@ -2283,7 +2283,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			}
 			elems := l.Snapshot()
 			if len(elems) == 0 {
-				return nil, rtErr(Span{}, "choice from empty list")
+				return nil, RtErr(Span{}, "choice from empty list")
 			}
 			return elems[rng.IntN(len(elems))], nil
 		})
@@ -2302,7 +2302,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 		compileRe := func(pat string) (*VRegex, error) {
 			re, err := regexp.Compile(pat)
 			if err != nil {
-				return nil, rtErr(Span{}, "invalid regex: %v", err)
+				return nil, RtErr(Span{}, "invalid regex: %v", err)
 			}
 			return &VRegex{Re: re}, nil
 		}
@@ -2323,7 +2323,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 		withRe := func(nm string, f func(re *VRegex, args []Value) (Value, error)) Value {
 			return bi("re."+nm, func(c *CallCtx, args []Value) (Value, error) {
 				if len(args) < 1 {
-					return nil, rtErr(Span{}, "%s expects at least 1 argument", nm)
+					return nil, RtErr(Span{}, "%s expects at least 1 argument", nm)
 				}
 				pat, err := needString(args[0], nm+" pattern")
 				if err != nil {
@@ -2406,7 +2406,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			}
 			tm, err := time.ParseInLocation(strftimeLayout(f), str, time.Local)
 			if err != nil {
-				return nil, rtErr(Span{}, "datetime.parse: %v", err)
+				return nil, RtErr(Span{}, "datetime.parse: %v", err)
 			}
 			return &VDatetime{T: tm}, nil
 		})
@@ -2470,7 +2470,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 				return nil, err
 			}
 			if n < 0 {
-				return nil, rtErr(Span{}, "array.zeros: negative length")
+				return nil, RtErr(Span{}, "array.zeros: negative length")
 			}
 			return &VArray{Kind: "i64", I: make([]int64, n)}, nil
 		})
@@ -2484,7 +2484,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 				return nil, err
 			}
 			if n < 0 {
-				return nil, rtErr(Span{}, "raw.alloc: negative size")
+				return nil, RtErr(Span{}, "raw.alloc: negative size")
 			}
 			return &VRawBuf{B: make([]byte, n)}, nil
 		})
@@ -2504,14 +2504,14 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 			}
 			buf, ok := args[0].(*VRawBuf)
 			if !ok {
-				return nil, rtErr(Span{}, "raw.ptr expects a bytes buffer, got %s", typeNameOf(args[0]))
+				return nil, RtErr(Span{}, "raw.ptr expects a bytes buffer, got %s", typeNameOf(args[0]))
 			}
 			off, err := needInt(args[1], "raw.ptr offset")
 			if err != nil {
 				return nil, err
 			}
 			if off < 0 || off > int64(len(buf.B)) {
-				return nil, rtErr(Span{}, "raw.ptr offset out of range (len %d)", len(buf.B))
+				return nil, RtErr(Span{}, "raw.ptr offset out of range (len %d)", len(buf.B))
 			}
 			return &VRawPtr{Buf: buf, Off: off}, nil
 		})
@@ -2519,7 +2519,7 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 		members["listen"] = bi("net.listen", netListenMod)
 		members["dial"] = bi("net.dial", netDialMod)
 	case "http":
-		members["listen"] = bi("http.listen", httpListenMod)
+		members["listen"] = bi("http.listen", HTTPListenMod)
 		members["get"] = bi("http.get", httpGetMod)
 		members["post"] = bi("http.post", httpPostMod)
 		members["response"] = bi("http.response", httpResponseMod)
@@ -2591,7 +2591,7 @@ func jsonFromValue(v Value) (interface{}, error) {
 		for k, val := range t.Snapshot() {
 			ks, ok := k.(string)
 			if !ok {
-				return nil, rtErr(Span{}, "json.stringify requires string map keys, got %s", typeNameOf(k))
+				return nil, RtErr(Span{}, "json.stringify requires string map keys, got %s", typeNameOf(k))
 			}
 			enc, err := jsonFromValue(val)
 			if err != nil {
@@ -2629,7 +2629,7 @@ func jsonFromValue(v Value) (interface{}, error) {
 		}
 		return map[string]interface{}{"Err": enc}, nil
 	}
-	return nil, rtErr(Span{}, "json.stringify cannot encode %s", typeNameOf(v))
+	return nil, RtErr(Span{}, "json.stringify cannot encode %s", typeNameOf(v))
 }
 
 func rawReadInt(r *VRawBuf, args []Value, size int, _ bool) (Value, bool, error) {
@@ -2641,7 +2641,7 @@ func rawReadInt(r *VRawBuf, args []Value, size int, _ bool) (Value, bool, error)
 		return nil, true, err
 	}
 	if i < 0 || i+int64(size) > int64(len(r.B)) {
-		return nil, true, rtErr(Span{}, "bytes index out of range (len %d)", len(r.B))
+		return nil, true, RtErr(Span{}, "bytes index out of range (len %d)", len(r.B))
 	}
 	var v uint64
 	for k := 0; k < size; k++ {
@@ -2663,7 +2663,7 @@ func rawWriteInt(r *VRawBuf, args []Value, size int) (Value, bool, error) {
 		return nil, true, err
 	}
 	if i < 0 || i+int64(size) > int64(len(r.B)) {
-		return nil, true, rtErr(Span{}, "bytes index out of range (len %d)", len(r.B))
+		return nil, true, RtErr(Span{}, "bytes index out of range (len %d)", len(r.B))
 	}
 	uv := uint64(v)
 	for k := 0; k < size; k++ {

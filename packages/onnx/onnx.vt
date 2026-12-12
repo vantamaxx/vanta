@@ -1,0 +1,1132 @@
+// onnx: a minimal ONNX reader/executor in pure Vanta.
+//
+//   import "onnx"
+//
+//   let m = onnx.load("model.onnx")
+//   let y = onnx.run(m, "X", onnx.from_rows([[1.0, 2.0]]))
+//   print(y.data)
+//
+// This is a deliberately small subset of ONNX, not ONNX Runtime:
+//   * protobuf wire format is parsed generically (varint, fixed32/64,
+//     length-delimited; groups are rejected), then Model/Graph/
+//     Node/Tensor/Attribute messages are decoded from it.
+//   * Initializer tensors support data_types FLOAT(1), UINT8(2),
+//     INT8(3), UINT16(4), INT16(5), INT32(6), INT64(7), BOOL(9),
+//     FLOAT16(10), DOUBLE(11), UINT32(12), UINT64(13), from either
+//     raw_data or the repeated *_data fields (packed or unpacked).
+//     String tensors and external-data tensors are rejected.
+//   * Executable ops: Gemm (transA/transB, alpha/beta, bias
+//     broadcast), MatMul (2-D, plus the usual 1-D promotions),
+//     Add (same-shape plus rank<=2 broadcasting), Relu, Sigmoid,
+//     Softmax (axis over a 1-D/2-D tensor), Reshape (shape from a
+//     tensor input, with 0-copy and -1 inference), Flatten.
+// Everything else (Conv, attention, batched matmul, control flow,
+// sequences, custom ops, ...) throws "onnx: unsupported op ..." —
+// an honest failure, never a guessed result. Execution is plain
+// f64 loops on the CPU; think tiny MLPs, not production models.
+//
+// Test fixtures in testdata/ are hand-encoded protobuf (see
+// tools/gen_fixtures.py for the exact layout and regeneration).
+import "io"
+import "math"
+import "raw"
+/// A dense tensor: row-major `data` (floats) for numeric tensors,
+/// plus `idata` holding the exact integers for integer tensors
+/// (e.g. a Reshape shape tensor). For float tensors idata is [].
+struct TensorVal {
+    shape: list<int>,
+    data: list<float>,
+    idata: list<int>,
+}
+/// One graph node. Scalar attributes land in `iattrs`/`fattrs`;
+/// repeated attributes keep every element in `ilists`/`flists`
+/// (the executor only needs scalars today).
+struct Node {
+    op: string,
+    name: string,
+    inputs: list<string>,
+    outputs: list<string>,
+    iattrs: map<string, int>,
+    fattrs: map<string, float>,
+    ilists: map<string, list<int>>,
+    flists: map<string, list<float>>,
+}
+/// A parsed model: nodes in graph order, initializers by name, and
+/// the declared graph input/output names.
+struct Model {
+    ir_version: int,
+    producer: string,
+    graph_name: string,
+    nodes: list<Node>,
+    initializers: map<string, TensorVal>,
+    inputs: list<string>,
+    outputs: list<string>,
+}
+struct VarintRes {
+    value: int,
+    next: int,
+}
+struct Field {
+    num: int,
+    wire: int,
+    start: int,
+    end: int,
+    varint: int,
+}
+struct TensorParsed {
+    name: string,
+    tensor: TensorVal,
+}
+struct AttrParsed {
+    name: string,
+    atype: int,
+    fval: float,
+    ival: int,
+    fvals: list<float>,
+    ivals: list<int>,
+    has_f: bool,
+    has_i: bool,
+}
+/// Element count of a shape (1 for a scalar shape []).
+fn element_count(shape: list<int>) -> int {
+    let mut n = 1
+    for d in shape {
+        if d < 0 {
+            throw "onnx: negative dimension ${d} in shape ${shape}"
+        }
+        n *= d
+    }
+    return n
+}
+/// A float tensor from shape + flat row-major data.
+fn tensor(shape: list<int>, data: list<float>) -> TensorVal {
+    let want = element_count(shape)
+    if len(data) != want {
+        throw "onnx: shape ${shape} needs ${want} values, got ${len(data)}"
+    }
+    return TensorVal(shape: copy(shape), data: copy(data), idata: [])
+}
+/// A 2-D float tensor from equally long rows.
+fn from_rows(rows: list<list<float>>) -> TensorVal {
+    if len(rows) == 0 {
+        return TensorVal(shape: [0, 0], data: [], idata: [])
+    }
+    let cols = len(rows[0])
+    let mut data: list<float> = []
+    for r in rows {
+        if len(r) != cols {
+            throw "onnx: ragged rows (expected ${cols} columns, got ${len(r)})"
+        }
+        for v in r {
+            data.push(v)
+        }
+    }
+    return TensorVal(shape: [len(rows), cols], data: data, idata: [])
+}
+/// A 1-D float tensor.
+fn vec(xs: list<float>) -> TensorVal {
+    return TensorVal(shape: [len(xs)], data: copy(xs), idata: [])
+}
+/// The ops the executor implements (see the file header). Anything
+/// else throws at run time.
+fn supported_ops() -> list<string> {
+    return ["Gemm", "MatMul", "Add", "Relu", "Sigmoid", "Softmax", "Reshape", "Flatten"]
+}
+fn byte_at(bytes: list<int>, i: int) -> int {
+    return bytes[i] & 255
+}
+fn pow2f(e: int) -> float {
+    let mut r = 1.0
+    if e >= 0 {
+        let mut i = 0
+        while i < e {
+            r *= 2.0
+            i += 1
+        }
+        return r
+    }
+    let mut i = 0
+    while i < -e {
+        r /= 2.0
+        i += 1
+    }
+    return r
+}
+fn f32_from_bits(u: int) -> float {
+    let mut sign = 1.0
+    let mut bits = u
+    if bits >= 2147483648 {
+        sign = -1.0
+        bits -= 2147483648
+    }
+    let exp = bits / 8388608
+    let frac = bits % 8388608
+    if exp == 255 {
+        if frac == 0 {
+            return sign * (1.0 / 0.0)
+        }
+        return 0.0 / 0.0
+    }
+    if exp == 0 {
+        return sign * (float(frac) / 8388608.0) * pow2f(-126)
+    }
+    return sign * (1.0 + float(frac) / 8388608.0) * pow2f(exp - 127)
+}
+fn f16_from_bits(u: int) -> float {
+    let mut sign = 1.0
+    let mut bits = u
+    if bits >= 32768 {
+        sign = -1.0
+        bits -= 32768
+    }
+    let exp = bits / 1024
+    let frac = bits % 1024
+    if exp == 31 {
+        if frac == 0 {
+            return sign * (1.0 / 0.0)
+        }
+        return 0.0 / 0.0
+    }
+    if exp == 0 {
+        return sign * (float(frac) / 1024.0) * pow2f(-14)
+    }
+    return sign * (1.0 + float(frac) / 1024.0) * pow2f(exp - 15)
+}
+fn le_u16(bytes: list<int>, i: int) -> int {
+    return byte_at(bytes, i) + byte_at(bytes, i + 1) * 256
+}
+fn le_u32(bytes: list<int>, i: int) -> int {
+    return byte_at(bytes, i) + byte_at(bytes, i + 1) * 256 + byte_at(bytes, i + 2) * 65536 + byte_at(bytes, i + 3) * 16777216
+}
+fn le_i64(bytes: list<int>, i: int) -> int {
+    let mut u = 0
+    let mut k = 7
+    while k >= 0 {
+        u = wrapping_add(wrapping_mul(u, 256), byte_at(bytes, i + k))
+        k -= 1
+    }
+    return u
+}
+fn le_f64(bytes: list<int>, i: int) -> float {
+    let mut b = raw.alloc(8)
+    let mut k = 0
+    while k < 8 {
+        b[k] = byte_at(bytes, i + k)
+        k += 1
+    }
+    return b.f64_at(0)
+}
+fn read_uvarint(bytes: list<int>, pos: int, hi: int) -> VarintRes {
+    let mut result = 0
+    let mut factor = 1
+    let mut p = pos
+    while p < hi {
+        let b = byte_at(bytes, p)
+        result = wrapping_add(result, wrapping_mul(b & 127, factor))
+        p += 1
+        if (b & 128) == 0 {
+            return VarintRes(value: result, next: p)
+        }
+        factor = wrapping_mul(factor, 128)
+        if p - pos >= 10 {
+            throw "onnx: varint longer than 10 bytes at byte ${pos}"
+        }
+    }
+    throw "onnx: truncated varint at byte ${pos}"
+}
+/// Generic protobuf field scan over bytes[lo:hi]. Wire types 0/1/2/5
+/// are returned with their payload ranges; groups (3/4) and invalid
+/// wires (6/7) throw.
+fn scan_fields(bytes: list<int>, lo: int, hi: int) -> list<Field> {
+    let mut out: list<Field> = []
+    let mut p = lo
+    while p < hi {
+        let t = read_uvarint(bytes, p, hi)
+        let tagv = t.value
+        p = t.next
+        if tagv < 0 {
+            throw "onnx: negative protobuf tag at byte ${p}"
+        }
+        let num = tagv / 8
+        let wire = tagv % 8
+        if wire == 0 {
+            let v = read_uvarint(bytes, p, hi)
+            out.push(Field(num: num, wire: wire, start: p, end: v.next, varint: v.value))
+            p = v.next
+        } else if wire == 1 {
+            if p + 8 > hi {
+                throw "onnx: truncated 64-bit field ${num}"
+            }
+            out.push(Field(num: num, wire: wire, start: p, end: p + 8, varint: 0))
+            p += 8
+        } else if wire == 5 {
+            if p + 4 > hi {
+                throw "onnx: truncated 32-bit field ${num}"
+            }
+            out.push(Field(num: num, wire: wire, start: p, end: p + 4, varint: 0))
+            p += 4
+        } else if wire == 2 {
+            let lenv = read_uvarint(bytes, p, hi)
+            let payload = lenv.next
+            if lenv.value < 0 || payload + lenv.value > hi {
+                throw "onnx: length-delimited field ${num} overruns its message"
+            }
+            out.push(Field(num: num, wire: wire, start: payload, end: payload + lenv.value, varint: 0))
+            p = payload + lenv.value
+        } else {
+            throw "onnx: unsupported protobuf wire type ${wire} for field ${num} (groups are not supported)"
+        }
+    }
+    return out
+}
+fn field_string(bytes: list<int>, f: Field) -> string {
+    let mut b = raw.alloc(f.end - f.start)
+    let mut i = f.start
+    while i < f.end {
+        b[i - f.start] = byte_at(bytes, i)
+        i += 1
+    }
+    return b.to_string()
+}
+fn packed_varints(bytes: list<int>, f: Field) -> list<int> {
+    let mut out: list<int> = []
+    let mut p = f.start
+    while p < f.end {
+        let v = read_uvarint(bytes, p, f.end)
+        out.push(v.value)
+        p = v.next
+    }
+    return out
+}
+fn packed_f32(bytes: list<int>, f: Field) -> list<float> {
+    let mut out: list<float> = []
+    let mut p = f.start
+    while p + 4 <= f.end {
+        out.push(f32_from_bits(le_u32(bytes, p)))
+        p += 4
+    }
+    if p != f.end {
+        throw "onnx: packed float field ${f.num} has a partial element"
+    }
+    return out
+}
+fn decode_raw_tensor(bytes: list<int>, start: int, end: int, data_type: int, name: string) -> TensorVal {
+    let mut data: list<float> = []
+    let mut idata: list<int> = []
+    if data_type == 1 {
+        let mut p = start
+        while p + 4 <= end {
+            data.push(f32_from_bits(le_u32(bytes, p)))
+            p += 4
+        }
+    } else if data_type == 11 {
+        let mut p = start
+        while p + 8 <= end {
+            data.push(le_f64(bytes, p))
+            p += 8
+        }
+    } else if data_type == 7 {
+        let mut p = start
+        while p + 8 <= end {
+            let v = le_i64(bytes, p)
+            idata.push(v)
+            data.push(float(v))
+            p += 8
+        }
+    } else if data_type == 6 || data_type == 12 {
+        let mut p = start
+        while p + 4 <= end {
+            let u = le_u32(bytes, p)
+            let mut v = u
+            if data_type == 6 && u >= 2147483648 {
+                v = u - 4294967296
+            }
+            idata.push(v)
+            data.push(float(v))
+            p += 4
+        }
+    } else if data_type == 13 {
+        let mut p = start
+        while p + 8 <= end {
+            let v = le_i64(bytes, p)
+            idata.push(v)
+            if v < 0 {
+                data.push(float(v) + 18446744073709551616.0)
+            } else {
+                data.push(float(v))
+            }
+            p += 8
+        }
+    } else if data_type == 10 {
+        let mut p = start
+        while p + 2 <= end {
+            data.push(f16_from_bits(le_u16(bytes, p)))
+            p += 2
+        }
+    } else if data_type == 5 || data_type == 4 {
+        let mut p = start
+        while p + 2 <= end {
+            let mut v = le_u16(bytes, p)
+            if data_type == 5 && v >= 32768 {
+                v = v - 65536
+            }
+            idata.push(v)
+            data.push(float(v))
+            p += 2
+        }
+    } else if data_type == 2 || data_type == 3 || data_type == 9 {
+        let mut p = start
+        while p < end {
+            let mut v = byte_at(bytes, p)
+            if data_type == 3 && v >= 128 {
+                v = v - 256
+            }
+            if data_type == 9 {
+                if v != 0 {
+                    v = 1
+                }
+            }
+            idata.push(v)
+            data.push(float(v))
+            p += 1
+        }
+    } else if data_type == 8 {
+        throw "onnx: string tensor \"${name}\" is not supported"
+    } else {
+        throw "onnx: unsupported tensor data_type ${data_type} for tensor \"${name}\""
+    }
+    return TensorVal(shape: [], data: data, idata: idata)
+}
+fn parse_tensor(bytes: list<int>, lo: int, hi: int) -> TensorParsed {
+    let fields = scan_fields(bytes, lo, hi)
+    let mut dims: list<int> = []
+    let mut data_type = 1
+    let mut name = ""
+    let mut fdata: list<float> = []
+    let mut idata: list<int> = []
+    let mut raw_start = -1
+    let mut raw_end = -1
+    for f in fields {
+        if f.num == 1 {
+            if f.wire == 0 {
+                dims.push(f.varint)
+            } else if f.wire == 2 {
+                for v in packed_varints(bytes, f) {
+                    dims.push(v)
+                }
+            }
+        } else if f.num == 2 && f.wire == 0 {
+            data_type = f.varint
+        } else if f.num == 4 {
+            if f.wire == 5 {
+                fdata.push(f32_from_bits(le_u32(bytes, f.start)))
+            } else if f.wire == 2 {
+                for v in packed_f32(bytes, f) {
+                    fdata.push(v)
+                }
+            }
+        } else if f.num == 5 || f.num == 7 || f.num == 11 {
+            if f.wire == 0 {
+                idata.push(f.varint)
+            } else if f.wire == 2 {
+                for v in packed_varints(bytes, f) {
+                    idata.push(v)
+                }
+            }
+        } else if f.num == 10 {
+            if f.wire == 1 {
+                fdata.push(le_f64(bytes, f.start))
+            } else if f.wire == 2 {
+                let mut p = f.start
+                while p + 8 <= f.end {
+                    fdata.push(le_f64(bytes, p))
+                    p += 8
+                }
+            }
+        } else if f.num == 8 && f.wire == 2 {
+            name = field_string(bytes, f)
+        } else if f.num == 9 && f.wire == 2 {
+            raw_start = f.start
+            raw_end = f.end
+        } else if f.num == 13 {
+            throw "onnx: external-data tensor \"${name}\" is not supported"
+        }
+    }
+    let mut t: TensorVal
+    if raw_start >= 0 {
+        t = decode_raw_tensor(bytes, raw_start, raw_end, data_type, name)
+    } else {
+        let mut data = fdata
+        let mut ivals = idata
+        if len(data) == 0 && len(ivals) > 0 {
+            for v in ivals {
+                data.push(float(v))
+            }
+        }
+        if len(ivals) == 0 && len(data) > 0 && data_type != 1 && data_type != 11 && data_type != 10 {
+            for v in data {
+                ivals.push(int(v))
+            }
+        }
+        t = TensorVal(shape: [], data: data, idata: ivals)
+    }
+    let want = element_count(dims)
+    // data and idata always have the same length when both are
+    // populated; integer tensors carry their count in idata.
+    let have_n = if len(t.data) > 0 { len(t.data) } else { len(t.idata) }
+    if have_n != want {
+        throw "onnx: tensor \"${name}\" declares shape ${dims} (${want} values) but holds ${have_n}"
+    }
+    t.shape = copy(dims)
+    return TensorParsed(name: name, tensor: t)
+}
+fn parse_attribute(bytes: list<int>, lo: int, hi: int) -> AttrParsed {
+    let fields = scan_fields(bytes, lo, hi)
+    let mut out = AttrParsed(name: "", atype: 0, fval: 0.0, ival: 0, fvals: [], ivals: [], has_f: false, has_i: false)
+    for f in fields {
+        if f.num == 1 && f.wire == 2 {
+            out.name = field_string(bytes, f)
+        } else if f.num == 20 && f.wire == 0 {
+            out.atype = f.varint
+        } else if f.num == 2 && f.wire == 5 {
+            out.fval = f32_from_bits(le_u32(bytes, f.start))
+            out.has_f = true
+        } else if f.num == 3 && f.wire == 0 {
+            out.ival = f.varint
+            out.has_i = true
+        } else if f.num == 7 {
+            if f.wire == 5 {
+                out.fvals.push(f32_from_bits(le_u32(bytes, f.start)))
+            } else if f.wire == 2 {
+                for v in packed_f32(bytes, f) {
+                    out.fvals.push(v)
+                }
+            }
+        } else if f.num == 8 {
+            if f.wire == 0 {
+                out.ivals.push(f.varint)
+            } else if f.wire == 2 {
+                for v in packed_varints(bytes, f) {
+                    out.ivals.push(v)
+                }
+            }
+        }
+    }
+    return out
+}
+fn parse_node(bytes: list<int>, lo: int, hi: int) -> Node {
+    let fields = scan_fields(bytes, lo, hi)
+    let mut inputs: list<string> = []
+    let mut outputs: list<string> = []
+    let mut name = ""
+    let mut op = ""
+    let mut iattrs: map<string, int> = {}
+    let mut fattrs: map<string, float> = {}
+    let mut ilists: map<string, list<int>> = {}
+    let mut flists: map<string, list<float>> = {}
+    for f in fields {
+        if f.num == 1 && f.wire == 2 {
+            inputs.push(field_string(bytes, f))
+        } else if f.num == 2 && f.wire == 2 {
+            outputs.push(field_string(bytes, f))
+        } else if f.num == 3 && f.wire == 2 {
+            name = field_string(bytes, f)
+        } else if f.num == 4 && f.wire == 2 {
+            op = field_string(bytes, f)
+        } else if f.num == 5 && f.wire == 2 {
+            let a = parse_attribute(bytes, f.start, f.end)
+            if a.has_i {
+                iattrs[a.name] = a.ival
+            }
+            if a.has_f {
+                fattrs[a.name] = a.fval
+            }
+            if len(a.ivals) > 0 {
+                ilists[a.name] = a.ivals
+                if !iattrs.has(a.name) {
+                    iattrs[a.name] = a.ivals[0]
+                }
+            }
+            if len(a.fvals) > 0 {
+                flists[a.name] = a.fvals
+                if !fattrs.has(a.name) {
+                    fattrs[a.name] = a.fvals[0]
+                }
+            }
+        }
+    }
+    if op == "" {
+        throw "onnx: graph node without op_type"
+    }
+    return Node(op: op, name: name, inputs: inputs, outputs: outputs, iattrs: iattrs, fattrs: fattrs, ilists: ilists, flists: flists)
+}
+fn value_info_name(bytes: list<int>, lo: int, hi: int) -> string {
+    let fields = scan_fields(bytes, lo, hi)
+    for f in fields {
+        if f.num == 1 && f.wire == 2 {
+            return field_string(bytes, f)
+        }
+    }
+    return ""
+}
+fn parse_graph(bytes: list<int>, lo: int, hi: int) -> Model {
+    let fields = scan_fields(bytes, lo, hi)
+    let mut m = Model(ir_version: 0, producer: "", graph_name: "", nodes: [], initializers: {}, inputs: [], outputs: [])
+    for f in fields {
+        if f.num == 1 && f.wire == 2 {
+            m.nodes.push(parse_node(bytes, f.start, f.end))
+        } else if f.num == 2 && f.wire == 2 {
+            m.graph_name = field_string(bytes, f)
+        } else if f.num == 5 && f.wire == 2 {
+            let tp = parse_tensor(bytes, f.start, f.end)
+            if tp.name == "" {
+                throw "onnx: unnamed initializer in graph \"${m.graph_name}\""
+            }
+            m.initializers[tp.name] = tp.tensor
+        } else if f.num == 11 && f.wire == 2 {
+            m.inputs.push(value_info_name(bytes, f.start, f.end))
+        } else if f.num == 12 && f.wire == 2 {
+            m.outputs.push(value_info_name(bytes, f.start, f.end))
+        }
+    }
+    return m
+}
+/// Parses ONNX model bytes (list of byte values 0..255) into a Model.
+fn parse_bytes(bytes: list<int>) -> Model {
+    if len(bytes) == 0 {
+        throw "onnx: empty model bytes"
+    }
+    let fields = scan_fields(bytes, 0, len(bytes))
+    let mut m = Model(ir_version: 0, producer: "", graph_name: "", nodes: [], initializers: {}, inputs: [], outputs: [])
+    let mut have_graph = false
+    for f in fields {
+        if f.num == 1 && f.wire == 0 {
+            m.ir_version = f.varint
+        } else if f.num == 2 && f.wire == 2 {
+            m.producer = field_string(bytes, f)
+        } else if f.num == 7 && f.wire == 2 {
+            let g = parse_graph(bytes, f.start, f.end)
+            m.graph_name = g.graph_name
+            m.nodes = g.nodes
+            m.initializers = g.initializers
+            m.inputs = g.inputs
+            m.outputs = g.outputs
+            have_graph = true
+        }
+    }
+    if !have_graph {
+        throw "onnx: model has no graph (field 7)"
+    }
+    return m
+}
+/// Reads a model file and parses it. The file is read as bytes, so
+/// binary content survives regardless of its byte values.
+fn load(path: string) -> Model {
+    let text = io.read_file(path)
+    let buf = raw.from_string(text)
+    let mut bytes: list<int> = []
+    let mut i = 0
+    while i < len(buf) {
+        bytes.push(buf.get(i))
+        i += 1
+    }
+    return parse_bytes(bytes)
+}
+fn env_get(env: map<string, TensorVal>, name: string, node_name: string) -> TensorVal {
+    if !env.has(name) {
+        throw "onnx: node \"${node_name}\" needs input \"${name}\", which is not an initializer or bound input"
+    }
+    return env[name]
+}
+fn int_attr(node: Node, name: string, dflt: int) -> int {
+    if node.iattrs.has(name) {
+        return node.iattrs[name]
+    }
+    return dflt
+}
+fn float_attr(node: Node, name: string, dflt: float) -> float {
+    if node.fattrs.has(name) {
+        return node.fattrs[name]
+    }
+    return dflt
+}
+fn transpose2d(t: TensorVal) -> TensorVal {
+    if len(t.shape) != 2 {
+        throw "onnx: transpose needs a 2-D tensor, got shape ${t.shape}"
+    }
+    let r = t.shape[0]
+    let c = t.shape[1]
+    let mut data: list<float> = []
+    let mut j = 0
+    while j < c {
+        let mut i = 0
+        while i < r {
+            data.push(t.data[i * c + j])
+            i += 1
+        }
+        j += 1
+    }
+    return TensorVal(shape: [c, r], data: data, idata: [])
+}
+fn matmul2d(a: TensorVal, b: TensorVal, ctx: string) -> TensorVal {
+    if len(a.shape) != 2 || len(b.shape) != 2 {
+        throw "onnx: ${ctx} needs 2-D tensors, got ${a.shape} and ${b.shape}"
+    }
+    let r = a.shape[0]
+    let k = a.shape[1]
+    let c = b.shape[1]
+    if b.shape[0] != k {
+        throw "onnx: ${ctx} inner dimensions differ ${a.shape} vs ${b.shape}"
+    }
+    let mut data: list<float> = []
+    let mut i = 0
+    while i < r {
+        let mut j = 0
+        while j < c {
+            let mut s = 0.0
+            let mut t = 0
+            while t < k {
+                s += a.data[i * k + t] * b.data[t * c + j]
+                t += 1
+            }
+            data.push(s)
+            j += 1
+        }
+        i += 1
+    }
+    return TensorVal(shape: [r, c], data: data, idata: [])
+}
+fn add_bias_or_matrix(acc: TensorVal, c: TensorVal, beta: float, ctx: string) -> TensorVal {
+    // acc is [M, N]; c is [M, N], [N], or a single value.
+    let m = acc.shape[0]
+    let n = acc.shape[1]
+    let mut data: list<float> = []
+    if len(c.shape) == 2 && c.shape[0] == m && c.shape[1] == n {
+        let mut i = 0
+        while i < len(acc.data) {
+            data.push(acc.data[i] + beta * c.data[i])
+            i += 1
+        }
+    } else if len(c.shape) == 1 && c.shape[0] == n {
+        let mut i = 0
+        while i < m {
+            let mut j = 0
+            while j < n {
+                data.push(acc.data[i * n + j] + beta * c.data[j])
+                j += 1
+            }
+            i += 1
+        }
+    } else if len(c.data) == 1 {
+        let mut i = 0
+        while i < len(acc.data) {
+            data.push(acc.data[i] + beta * c.data[0])
+            i += 1
+        }
+    } else {
+        throw "onnx: ${ctx} bias shape ${c.shape} does not broadcast onto ${acc.shape}"
+    }
+    return TensorVal(shape: copy(acc.shape), data: data, idata: [])
+}
+fn op_gemm(env: map<string, TensorVal>, node: Node) -> TensorVal {
+    if len(node.inputs) < 2 {
+        throw "onnx: Gemm node \"${node.name}\" needs at least 2 inputs"
+    }
+    let mut a = env_get(env, node.inputs[0], node.name)
+    let mut b = env_get(env, node.inputs[1], node.name)
+    if int_attr(node, "transA", 0) != 0 {
+        a = transpose2d(a)
+    }
+    if int_attr(node, "transB", 0) != 0 {
+        b = transpose2d(b)
+    }
+    let alpha = float_attr(node, "alpha", 1.0)
+    let beta = float_attr(node, "beta", 1.0)
+    let mut y = matmul2d(a, b, "Gemm")
+    if alpha != 1.0 {
+        let mut scaled: list<float> = []
+        for v in y.data {
+            scaled.push(v * alpha)
+        }
+        y = TensorVal(shape: copy(y.shape), data: scaled, idata: [])
+    }
+    if len(node.inputs) >= 3 && node.inputs[2] != "" {
+        let c = env_get(env, node.inputs[2], node.name)
+        y = add_bias_or_matrix(y, c, beta, "Gemm")
+    }
+    return y
+}
+fn op_matmul(env: map<string, TensorVal>, node: Node) -> TensorVal {
+    if len(node.inputs) != 2 {
+        throw "onnx: MatMul node \"${node.name}\" needs exactly 2 inputs"
+    }
+    let a = env_get(env, node.inputs[0], node.name)
+    let b = env_get(env, node.inputs[1], node.name)
+    if len(a.shape) == 2 && len(b.shape) == 2 {
+        return matmul2d(a, b, "MatMul")
+    }
+    if len(a.shape) == 1 && len(b.shape) == 2 {
+        if b.shape[0] != a.shape[0] {
+            throw "onnx: MatMul inner dimensions differ ${a.shape} vs ${b.shape}"
+        }
+        let mut data: list<float> = []
+        let mut j = 0
+        while j < b.shape[1] {
+            let mut s = 0.0
+            let mut t = 0
+            while t < a.shape[0] {
+                s += a.data[t] * b.data[t * b.shape[1] + j]
+                t += 1
+            }
+            data.push(s)
+            j += 1
+        }
+        return TensorVal(shape: [b.shape[1]], data: data, idata: [])
+    }
+    if len(a.shape) == 2 && len(b.shape) == 1 {
+        if a.shape[1] != b.shape[0] {
+            throw "onnx: MatMul inner dimensions differ ${a.shape} vs ${b.shape}"
+        }
+        let mut data: list<float> = []
+        let mut i = 0
+        while i < a.shape[0] {
+            let mut s = 0.0
+            let mut t = 0
+            while t < b.shape[0] {
+                s += a.data[i * a.shape[1] + t] * b.data[t]
+                t += 1
+            }
+            data.push(s)
+            i += 1
+        }
+        return TensorVal(shape: [a.shape[0]], data: data, idata: [])
+    }
+    if len(a.shape) == 1 && len(b.shape) == 1 {
+        if a.shape[0] != b.shape[0] {
+            throw "onnx: MatMul inner dimensions differ ${a.shape} vs ${b.shape}"
+        }
+        let mut s = 0.0
+        let mut t = 0
+        while t < a.shape[0] {
+            s += a.data[t] * b.data[t]
+            t += 1
+        }
+        return TensorVal(shape: [1], data: [s], idata: [])
+    }
+    throw "onnx: MatMul supports rank<=2 operands (no batched matmul), got ${a.shape} and ${b.shape}"
+}
+fn op_add(env: map<string, TensorVal>, node: Node) -> TensorVal {
+    if len(node.inputs) != 2 {
+        throw "onnx: Add node \"${node.name}\" needs exactly 2 inputs"
+    }
+    let a = env_get(env, node.inputs[0], node.name)
+    let b = env_get(env, node.inputs[1], node.name)
+    if a.shape == b.shape {
+        let mut data: list<float> = []
+        let mut i = 0
+        while i < len(a.data) {
+            data.push(a.data[i] + b.data[i])
+            i += 1
+        }
+        return TensorVal(shape: copy(a.shape), data: data, idata: [])
+    }
+    if len(a.data) == 1 {
+        let mut data: list<float> = []
+        for v in b.data {
+            data.push(a.data[0] + v)
+        }
+        return TensorVal(shape: copy(b.shape), data: data, idata: [])
+    }
+    if len(b.data) == 1 {
+        let mut data: list<float> = []
+        for v in a.data {
+            data.push(v + b.data[0])
+        }
+        return TensorVal(shape: copy(a.shape), data: data, idata: [])
+    }
+    if len(a.shape) == 2 && len(b.shape) == 2 {
+        let m = a.shape[0]
+        let n = a.shape[1]
+        if (b.shape[0] == 1 || b.shape[0] == m) && (b.shape[1] == 1 || b.shape[1] == n) {
+            let mut data: list<float> = []
+            let mut i = 0
+            while i < m {
+                let mut j = 0
+                while j < n {
+                    let bi = if b.shape[0] == 1 { 0 } else { i }
+                    let bj = if b.shape[1] == 1 { 0 } else { j }
+                    data.push(a.data[i * n + j] + b.data[bi * b.shape[1] + bj])
+                    j += 1
+                }
+                i += 1
+            }
+            return TensorVal(shape: copy(a.shape), data: data, idata: [])
+        }
+    }
+    if len(a.shape) == 2 && len(b.shape) == 1 && b.shape[0] == a.shape[1] {
+        return add_bias_or_matrix(a, b, 1.0, "Add")
+    }
+    if len(b.shape) == 2 && len(a.shape) == 1 && a.shape[0] == b.shape[1] {
+        return add_bias_or_matrix(b, a, 1.0, "Add")
+    }
+    throw "onnx: Add shapes ${a.shape} and ${b.shape} do not broadcast (rank<=2 broadcasting only)"
+}
+fn op_softmax(t: TensorVal, axis: int, node_name: string) -> TensorVal {
+    if len(t.shape) == 1 {
+        let mut mx = t.data[0]
+        for v in t.data {
+            if v > mx {
+                mx = v
+            }
+        }
+        let mut data: list<float> = []
+        let mut denom = 0.0
+        for v in t.data {
+            let e = math.exp(v - mx)
+            data.push(e)
+            denom += e
+        }
+        let mut i = 0
+        while i < len(data) {
+            data[i] = data[i] / denom
+            i += 1
+        }
+        return TensorVal(shape: copy(t.shape), data: data, idata: [])
+    }
+    if len(t.shape) != 2 {
+        throw "onnx: Softmax node \"${node_name}\" supports rank<=2 tensors, got shape ${t.shape}"
+    }
+    let m = t.shape[0]
+    let n = t.shape[1]
+    let mut ax = axis
+    if ax < 0 {
+        ax += 2
+    }
+    let mut out: list<float> = []
+    let mut ii = 0
+    while ii < m * n {
+        out.push(0.0)
+        ii += 1
+    }
+    if ax == 1 {
+        let mut r = 0
+        while r < m {
+            let mut mx = t.data[r * n]
+            let mut j = 0
+            while j < n {
+                if t.data[r * n + j] > mx {
+                    mx = t.data[r * n + j]
+                }
+                j += 1
+            }
+            let mut denom = 0.0
+            let mut j2 = 0
+            while j2 < n {
+                let e = math.exp(t.data[r * n + j2] - mx)
+                out[r * n + j2] = e
+                denom += e
+                j2 += 1
+            }
+            let mut j3 = 0
+            while j3 < n {
+                out[r * n + j3] = out[r * n + j3] / denom
+                j3 += 1
+            }
+            r += 1
+        }
+    } else if ax == 0 {
+        let mut c = 0
+        while c < n {
+            let mut mx = t.data[c]
+            let mut r = 0
+            while r < m {
+                if t.data[r * n + c] > mx {
+                    mx = t.data[r * n + c]
+                }
+                r += 1
+            }
+            let mut denom = 0.0
+            let mut r2 = 0
+            while r2 < m {
+                let e = math.exp(t.data[r2 * n + c] - mx)
+                out[r2 * n + c] = e
+                denom += e
+                r2 += 1
+            }
+            let mut r3 = 0
+            while r3 < m {
+                out[r3 * n + c] = out[r3 * n + c] / denom
+                r3 += 1
+            }
+            c += 1
+        }
+    } else {
+        throw "onnx: Softmax node \"${node_name}\" axis ${axis} is out of range for shape ${t.shape}"
+    }
+    return TensorVal(shape: copy(t.shape), data: out, idata: [])
+}
+fn op_reshape(env: map<string, TensorVal>, node: Node) -> TensorVal {
+    if len(node.inputs) != 2 {
+        throw "onnx: Reshape node \"${node.name}\" needs a data input and a shape tensor input"
+    }
+    let t = env_get(env, node.inputs[0], node.name)
+    let shape_t = env_get(env, node.inputs[1], node.name)
+    let mut want: list<int> = []
+    if len(shape_t.idata) > 0 {
+        for v in shape_t.idata {
+            want.push(v)
+        }
+    } else {
+        for v in shape_t.data {
+            want.push(int(v))
+        }
+    }
+    let total = len(t.data)
+    let mut known = 1
+    let mut unknown_at = -1
+    let mut i = 0
+    while i < len(want) {
+        let d = want[i]
+        if d == 0 {
+            if i >= len(t.shape) {
+                throw "onnx: Reshape node \"${node.name}\" 0-dim at position ${i} has no source dimension in ${t.shape}"
+            }
+            want[i] = t.shape[i]
+            known *= want[i]
+        } else if d == -1 {
+            if unknown_at >= 0 {
+                throw "onnx: Reshape node \"${node.name}\" has more than one -1 dimension"
+            }
+            unknown_at = i
+        } else if d < 0 {
+            throw "onnx: Reshape node \"${node.name}\" bad dimension ${d}"
+        } else {
+            known *= d
+        }
+        i += 1
+    }
+    if unknown_at >= 0 {
+        if known == 0 || total % known != 0 {
+            throw "onnx: Reshape node \"${node.name}\" cannot infer -1: ${total} elements into shape ${want}"
+        }
+        want[unknown_at] = total / known
+    }
+    if element_count(want) != total {
+        throw "onnx: Reshape node \"${node.name}\" shape ${want} changes element count ${total}"
+    }
+    return TensorVal(shape: want, data: copy(t.data), idata: [])
+}
+fn op_flatten(t: TensorVal, axis: int, node_name: string) -> TensorVal {
+    let rank = len(t.shape)
+    let mut ax = axis
+    if ax < 0 {
+        ax += rank
+    }
+    if ax < 0 || ax > rank {
+        throw "onnx: Flatten node \"${node_name}\" axis ${axis} is out of range for shape ${t.shape}"
+    }
+    let mut before = 1
+    let mut i = 0
+    while i < ax {
+        before *= t.shape[i]
+        i += 1
+    }
+    let mut after = 1
+    let mut j = ax
+    while j < rank {
+        after *= t.shape[j]
+        j += 1
+    }
+    return TensorVal(shape: [before, after], data: copy(t.data), idata: [])
+}
+// Pure: deep-copies the environment, adds this node's outputs and
+// returns the new environment (tiny models, so the copy is cheap
+// insurance against aliasing surprises across backends).
+fn execute_node(env_in: map<string, TensorVal>, node: Node) -> map<string, TensorVal> {
+    let mut env = copy(env_in)
+    let mut result: TensorVal
+    if node.op == "Gemm" {
+        result = op_gemm(env, node)
+    } else if node.op == "MatMul" {
+        result = op_matmul(env, node)
+    } else if node.op == "Add" {
+        result = op_add(env, node)
+    } else if node.op == "Relu" {
+        let t = env_get(env, node.inputs[0], node.name)
+        let mut data: list<float> = []
+        for v in t.data {
+            data.push(if v > 0.0 { v } else { 0.0 })
+        }
+        result = TensorVal(shape: copy(t.shape), data: data, idata: [])
+    } else if node.op == "Sigmoid" {
+        let t = env_get(env, node.inputs[0], node.name)
+        let mut data: list<float> = []
+        for v in t.data {
+            if v >= 0.0 {
+                data.push(1.0 / (1.0 + math.exp(-v)))
+            } else {
+                let e = math.exp(v)
+                data.push(e / (1.0 + e))
+            }
+        }
+        result = TensorVal(shape: copy(t.shape), data: data, idata: [])
+    } else if node.op == "Softmax" {
+        let t = env_get(env, node.inputs[0], node.name)
+        result = op_softmax(t, int_attr(node, "axis", -1), node.name)
+    } else if node.op == "Reshape" {
+        result = op_reshape(env, node)
+    } else if node.op == "Flatten" {
+        let t = env_get(env, node.inputs[0], node.name)
+        result = op_flatten(t, int_attr(node, "axis", 1), node.name)
+    } else {
+        throw "onnx: unsupported op \"${node.op}\" in node \"${node.name}\" (supported: Gemm, MatMul, Add, Relu, Sigmoid, Softmax, Reshape, Flatten)"
+    }
+    let mut oi = 0
+    while oi < len(node.outputs) {
+        env[node.outputs[oi]] = result
+        oi += 1
+    }
+    return env
+}
+/// Runs a model with named inputs bound, returning the first
+/// declared graph output (or the last node's output when the graph
+/// declares none). Initializers are pre-bound; bound inputs win.
+fn run_with(m: Model, inputs: map<string, TensorVal>) -> TensorVal {
+    let mut env: map<string, TensorVal> = copy(m.initializers)
+    for k in inputs.keys() {
+        env[k] = inputs[k]
+    }
+    for node in m.nodes {
+        env = execute_node(env, node)
+    }
+    if len(m.outputs) > 0 && m.outputs[0] != "" {
+        return env_get(env, m.outputs[0], "<graph output>")
+    }
+    if len(m.nodes) == 0 {
+        throw "onnx: graph \"${m.graph_name}\" has no nodes"
+    }
+    let last = m.nodes[len(m.nodes) - 1]
+    if len(last.outputs) == 0 {
+        throw "onnx: last node \"${last.name}\" has no outputs"
+    }
+    return env_get(env, last.outputs[0], "<graph output>")
+}
+fn default_input_name(m: Model) -> string {
+    for name in m.inputs {
+        if !m.initializers.has(name) {
+            return name
+        }
+    }
+    throw "onnx: graph \"${m.graph_name}\" declares no non-initializer input; pass an explicit input_name to run"
+}
+/// Runs a model with a single bound input. `input_name` may be ""
+/// to use the first declared non-initializer graph input.
+fn run(m: Model, input_name: string, input: TensorVal) -> TensorVal {
+    let mut name = input_name
+    if name == "" {
+        name = default_input_name(m)
+    }
+    let mut inputs: map<string, TensorVal> = {}
+    inputs[name] = input
+    return run_with(m, inputs)
+}

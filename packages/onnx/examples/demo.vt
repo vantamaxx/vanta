@@ -1,0 +1,26 @@
+// Run: vanta run examples/demo.vt [path-to-tiny_mlp.onnx]
+// (from packages/onnx, or from the repo root; with no argument it
+// looks for testdata/tiny_mlp.onnx in the usual places)
+import "onnx"
+import "os"
+
+fn fixture() -> string {
+    if len(os.args) > 0 {
+        return os.args[0]
+    }
+    let cands = ["packages/onnx/testdata/tiny_mlp.onnx", "testdata/tiny_mlp.onnx", "./packages/onnx/testdata/tiny_mlp.onnx", "onnx/testdata/tiny_mlp.onnx"]
+    for c in cands {
+        if os.exists(c) {
+            return c
+        }
+    }
+    throw "demo: tiny_mlp.onnx not found; pass its path as an argument"
+}
+fn main() {
+    let m = onnx.load(fixture())
+    print("graph:", m.graph_name, "nodes:", len(m.nodes), "producer:", m.producer)
+    let y = onnx.run(m, "X", onnx.from_rows([[1.0, 2.0], [-1.0, 0.5]]))
+    print("Y shape:", y.shape)
+    print("Y data:", y.data)
+}
+main()

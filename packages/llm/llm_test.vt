@@ -166,3 +166,118 @@ fn test_chat_via_retries_exhausted() {
     assert(caught.contains("connection refused"))
     assert(caught.contains("2 attempt"))
 }
+fn person_schema() -> any {
+    return {"type": "object", "required": ["name", "age"], "fields": {"name": {"type": "string"}, "age": {"type": "int", "minimum": 0}}}
+}
+fn test_parse_and_validate_pure() {
+    let v = llm.parse_and_validate(person_schema(), "{\"name\":\"ada\",\"age\":36}")
+    assert_eq(v["name"], "ada")
+    assert_eq(v["age"], 36)
+    // code fences are stripped before parsing
+    let v2 = llm.parse_and_validate(person_schema(), "```json\n{\"name\":\"ada\",\"age\":36}\n```")
+    assert_eq(v2["name"], "ada")
+    let mut caught = ""
+    try {
+        llm.parse_and_validate(person_schema(), "{\"name\":123}")
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("$.name"))
+    assert(caught.contains("$.age"))
+    let mut caught2 = ""
+    try {
+        llm.parse_and_validate(person_schema(), "not json")
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("not valid JSON"))
+}
+fn test_chat_json_first_try() {
+    if !have_key() {
+        return
+    }
+    let mut calls = [0]
+    let transport = fn(_url: string, _body: string, _headers: any) -> any {
+        calls[0] = calls[0] + 1
+        return {"status": 200, "body": ok_body("{\"name\":\"ada\",\"age\":36}")}
+    }
+    let v = llm.chat_json_via(cli(), [llm.user("who?")], person_schema(), transport)
+    assert_eq(v["name"], "ada")
+    assert_eq(v["age"], 36)
+    assert_eq(calls[0], 1)
+}
+fn test_chat_json_repairs_schema_errors_once() {
+    if !have_key() {
+        return
+    }
+    let mut calls = [0]
+    let transport = fn(_url: string, body: string, _headers: any) -> any {
+        calls[0] = calls[0] + 1
+        if calls[0] == 1 {
+            return {"status": 200, "body": ok_body("{\"name\":123}")}
+        }
+        // the repair round-trip must carry the validation errors
+        assert(body.contains("$.name"))
+        assert(body.contains("$.age"))
+        assert(body.contains("did not match"))
+        return {"status": 200, "body": ok_body("{\"name\":\"ada\",\"age\":36}")}
+    }
+    let v = llm.chat_json_via(cli(), [llm.user("who?")], person_schema(), transport)
+    assert_eq(v["name"], "ada")
+    assert_eq(calls[0], 2)
+}
+fn test_chat_json_repairs_invalid_json() {
+    if !have_key() {
+        return
+    }
+    let mut calls = [0]
+    let transport = fn(_url: string, _body: string, _headers: any) -> any {
+        calls[0] = calls[0] + 1
+        if calls[0] == 1 {
+            return {"status": 200, "body": ok_body("sure! here is the person")}
+        }
+        return {"status": 200, "body": ok_body("```json\n{\"name\":\"bo\",\"age\":7}\n```")}
+    }
+    let v = llm.chat_json_via(cli(), [llm.user("who?")], person_schema(), transport)
+    assert_eq(v["name"], "bo")
+    assert_eq(calls[0], 2)
+}
+fn test_chat_json_repairs_exhausted() {
+    if !have_key() {
+        return
+    }
+    let mut calls = [0]
+    let transport = fn(_url: string, _body: string, _headers: any) -> any {
+        calls[0] = calls[0] + 1
+        return {"status": 200, "body": ok_body("{\"name\":123}")}
+    }
+    let mut caught = ""
+    try {
+        llm.chat_json_via(cli(), [llm.user("who?")], person_schema(), transport)
+    }
+    catch e {
+        caught = str(e)
+    }
+    // default is exactly one repair: initial attempt + 1 retry
+    assert_eq(calls[0], 2)
+    assert(caught.contains("$.name"))
+    assert(caught.contains("after 1 repair"))
+    // zero repairs: a single attempt, no second chance
+    let mut calls2 = [0]
+    let transport2 = fn(_url: string, _body: string, _headers: any) -> any {
+        calls2[0] = calls2[0] + 1
+        return {"status": 200, "body": ok_body("{\"name\":123}")}
+    }
+    let mut caught2 = ""
+    try {
+        llm.chat_json_via_repairs(cli(), [llm.user("who?")], person_schema(), transport2, 0)
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert_eq(calls2[0], 1)
+    assert(caught2.contains("$.age"))
+    assert(caught2.contains("after 0 repair"))
+}

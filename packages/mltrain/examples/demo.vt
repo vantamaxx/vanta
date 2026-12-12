@@ -1,0 +1,30 @@
+// Run: vanta run examples/demo.vt   (from packages/mltrain)
+import "mltrain"
+
+fn main() {
+    // XOR with a [2, 4, 1] tanh/sigmoid MLP trained by Adam.
+    let xor = mltrain.xor_dataset()
+    let xnet = mltrain.new_net([2, 4, 1], "tanh", "sigmoid", 42)
+    let xres = mltrain.train_adam(xnet, xor.x, xor.y, 300, 4, 0.05, 7)
+    print("xor initial loss:", mltrain.loss(xnet, xor.x, xor.y))
+    print("xor final loss:", xres.losses[len(xres.losses) - 1])
+    for row in xor.x {
+        print("xor", row, "->", mltrain.forward(xres.net, row))
+    }
+
+    // Linear regression y = 2*x0 - 3*x1 + 1 with a [2, 1] linear net.
+    let lin = mltrain.linear_dataset(40, 11)
+    let lnet = mltrain.new_net([2, 1], "identity", "identity", 3)
+    let lres = mltrain.train_adam(lnet, lin.x, lin.y, 200, 40, 0.05, 5)
+    print("linear final loss:", lres.losses[len(lres.losses) - 1])
+    print("linear recovered weights:", lres.net.weights[0], "bias:", lres.net.biases[0])
+    print("linear pred at [1, 1] (want -0.0):", mltrain.forward(lres.net, [1.0, 1.0]))
+
+    // Iris-lite (synthetic) classification with a [4, 8, 3] MLP.
+    let iris = mltrain.iris_lite_dataset(19)
+    let inet = mltrain.new_net([4, 8, 3], "tanh", "identity", 23)
+    let ires = mltrain.train_adam(inet, iris.x, iris.y, 200, 8, 0.05, 29)
+    print("iris-lite final loss:", ires.losses[len(ires.losses) - 1])
+    print("iris-lite train accuracy:", mltrain.accuracy(ires.net, iris.x, iris.labels))
+}
+main()

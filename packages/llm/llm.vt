@@ -23,10 +23,18 @@
 // (`build_body`, `endpoint`, `auth_headers`, `parse_response`), and the
 // retry loop is factored into `chat_via`, which takes an injectable
 // transport — tests drive it with a fake transport, no network.
+//
+// Structured output: `chat_json` validates the reply against a
+// `schema`-package schema (the sibling package imported below —
+// fetch both with `vanta get llm` and `vanta get schema`; v1 `get`
+// does not resolve transitive dependencies) and makes ONE bounded
+// repair round-trip by default: the validation errors are fed back
+// to the model and a corrected reply is validated again.
 import "http"
 import "json"
 import "os"
 import "time"
+import "../schema/schema.vt" as schema
 /// Client configuration. `api_key_env` names the environment variable
 /// the key is read from at call time; the key itself is never stored.
 struct Client {
@@ -232,4 +240,101 @@ fn chat(c: Client, messages: list<any>) -> string {
         return {"status": resp.status, "body": resp.body}
     }
     return chat_via(c, messages, http_transport)
+}
+// --- structured output (chat_json) ---
+struct ParseAttempt {
+    ok: bool,
+    value: any,
+    error: string,
+}
+fn attempt_parse(text: string) -> ParseAttempt {
+    let mut value: any = none
+    try {
+        value = json.parse(text)
+        return ParseAttempt(ok: true, value: value, error: "")
+    }
+    catch e {
+        return ParseAttempt(ok: false, value: none, error: str(e))
+    }
+}
+fn strip_code_fence(text: string) -> string {
+    let lines = text.trim().split("\n")
+    if len(lines) == 0 {
+        return ""
+    }
+    let mut kept: list<string> = []
+    let mut start = 0
+    let mut end = len(lines)
+    if lines[0].trim().starts_with("```") {
+        start = 1
+    }
+    if end > start && lines[end - 1].trim() == "```" {
+        end -= 1
+    }
+    let mut i = start
+    while i < end {
+        kept.push(lines[i])
+        i += 1
+    }
+    return kept.join("\n").trim()
+}
+/// Parses a reply as JSON (a surrounding markdown code fence is
+/// stripped first) and validates it against a `schema`-package
+/// schema. Returns the parsed value; throws listing every schema
+/// error (`$.path: message`) or the JSON parse failure. Pure.
+fn parse_and_validate(sch: any, text: string) -> any {
+    let parsed = attempt_parse(strip_code_fence(text))
+    if !parsed.ok {
+        throw "llm: response is not valid JSON: " + parsed.error
+    }
+    return schema.assert_valid(sch, parsed.value)
+}
+/// `chat_json` against an injected transport, with up to
+/// `max_repairs` repair round-trips (0..3): when a reply fails to
+/// parse or validate, the assistant's previous reply and the
+/// formatted schema errors are appended to the conversation and the
+/// model is asked for a corrected JSON-only reply. Transport/HTTP
+/// failures are NOT repaired — they throw from `chat_via` as usual.
+/// Throws the last validation errors when repairs are exhausted.
+fn chat_json_via_repairs(c: Client, messages: list<any>, sch: any, transport: fn(string, string, any) -> any, max_repairs: int) -> any
+    requires max_repairs >= 0 && max_repairs <= 3
+{
+    let mut msgs: list<any> = copy(messages)
+    let mut attempt = 0
+    while attempt <= max_repairs {
+        let reply = chat_via(c, msgs, transport)
+        let mut value: any = none
+        let mut err_text = ""
+        try {
+            value = parse_and_validate(sch, reply)
+        }
+        catch e {
+            err_text = str(e)
+        }
+        if err_text == "" {
+            return value
+        }
+        if attempt == max_repairs {
+            throw "llm: chat_json response failed schema validation after ${attempt} repair attempt(s):\n${err_text}"
+        }
+        attempt += 1
+        msgs.push(assistant(truncate(reply, 2000)))
+        msgs.push(user("Your previous reply did not match the required JSON schema. Reply with ONLY a JSON value matching the schema — no prose, no code fence.\nValidation errors:\n" + err_text))
+    }
+    throw "llm: chat_json: unreachable"
+}
+/// Structured-output chat with ONE repair round-trip by default:
+/// a reply that fails JSON parsing or `schema` validation is sent
+/// back with the errors listed, and the corrected reply is
+/// validated again. Returns the parsed, validated JSON value.
+fn chat_json_via(c: Client, messages: list<any>, sch: any, transport: fn(string, string, any) -> any) -> any {
+    return chat_json_via_repairs(c, messages, sch, transport, 1)
+}
+/// `chat_json_via` over stdlib http with one repair round-trip.
+fn chat_json(c: Client, messages: list<any>, sch: any) -> any {
+    let http_transport = fn(url: string, body: string, headers: any) -> any {
+        let resp = http.post(url, body, headers)
+        return {"status": resp.status, "body": resp.body}
+    }
+    return chat_json_via_repairs(c, messages, sch, http_transport, 1)
 }

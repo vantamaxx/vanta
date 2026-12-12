@@ -1,0 +1,264 @@
+import "mltrain"
+fn close(a: float, b: float, tol: float) -> bool {
+    let d = a - b
+    return d <= tol && -d <= tol
+}
+fn is_permutation(xs: list<int>, n: int) -> bool {
+    if len(xs) != n {
+        return false
+    }
+    let mut seen: list<int> = []
+    for i in 0..n {
+        seen.push(0)
+    }
+    for v in xs {
+        if v < 0 || v >= n || seen[v] == 1 {
+            return false
+        }
+        seen[v] = 1
+    }
+    return true
+}
+fn test_activations_and_softmax() {
+    assert(close(mltrain.activate("sigmoid", 0.0), 0.5, 1e-12))
+    assert(close(mltrain.activate("tanh", 0.0), 0.0, 1e-12))
+    assert(close(mltrain.activate("tanh", 1.0), 0.7615941559557649, 1e-12))
+    assert_eq(mltrain.activate("relu", -2.0), 0.0)
+    assert_eq(mltrain.activate("relu", 2.0), 2.0)
+    assert_eq(mltrain.activate("identity", -3.5), -3.5)
+    let s = mltrain.softmax([0.0, 0.0, 0.0])
+    assert(close(s[0], 1.0 / 3.0, 1e-12) && close(s[1], 1.0 / 3.0, 1e-12) && close(s[2], 1.0 / 3.0, 1e-12))
+    let big = mltrain.softmax([1000.0, 1000.0])
+    assert(close(big[0], 0.5, 1e-12) && close(big[1], 0.5, 1e-12))
+}
+fn test_forward_known_weights() {
+    let net = mltrain.net_from_weights([2, 1], [[2.0, -3.0]], [[1.0]], "identity", "identity")
+    assert_eq(mltrain.forward(net, [1.0, 1.0]), [0.0])
+    assert_eq(mltrain.forward(net, [0.0, 0.0]), [1.0])
+    assert_eq(mltrain.forward(net, [2.0, 1.0]), [2.0])
+    // hidden relu layer: [2,2,1], W1 is the identity (flat rows are
+    // fan-in first: [in0->h0, in0->h1, in1->h0, in1->h1])
+    let net2 = mltrain.net_from_weights([2, 2, 1], [[1.0, 0.0, 0.0, 1.0], [1.0, 1.0]], [[0.0, 0.0], [0.0]], "relu", "identity")
+    assert_eq(mltrain.forward(net2, [1.0, 1.0]), [2.0])
+    assert_eq(mltrain.predict(net2, [[0.0, 0.0], [1.0, 1.0]]), [[0.0], [2.0]])
+}
+fn test_seeded_init_and_shuffle() {
+    let a = mltrain.new_net([3, 5, 2], "tanh", "sigmoid", 42)
+    let b = mltrain.new_net([3, 5, 2], "tanh", "sigmoid", 42)
+    let c = mltrain.new_net([3, 5, 2], "tanh", "sigmoid", 43)
+    assert_eq(a.weights, b.weights)
+    assert_eq(a.biases, b.biases)
+    assert(a.weights != c.weights)
+    assert_eq(len(a.weights[0]), 15)
+    assert_eq(len(a.weights[1]), 10)
+    assert_eq(len(a.biases[1]), 2)
+    // Glorot bound for layer 0: sqrt(6/(3+5)) ~ 0.866
+    for w in a.weights[0] {
+        assert(w >= -0.87 && w <= 0.87)
+    }
+    let idx = mltrain.shuffle_indices(12, 7)
+    assert(is_permutation(idx, 12))
+    assert_eq(idx, mltrain.shuffle_indices(12, 7))
+    assert(idx != mltrain.shuffle_indices(12, 8))
+    let batches = mltrain.batch_indices(10, 4, 3)
+    assert_eq(len(batches), 3)
+    assert_eq(len(batches[2]), 2)
+    let mut flat: list<int> = []
+    for batch in batches {
+        for v in batch {
+            flat.push(v)
+        }
+    }
+    assert(is_permutation(flat, 10))
+    let split = mltrain.split_indices(20, 0.25, 5)
+    assert_eq(len(split.test_idx), 5)
+    assert_eq(len(split.train_idx), 15)
+    let mut all_idx: list<int> = []
+    for v in split.train_idx {
+        all_idx.push(v)
+    }
+    for v in split.test_idx {
+        all_idx.push(v)
+    }
+    assert(is_permutation(all_idx, 20))
+}
+fn test_dataset_helpers() {
+    assert_eq(mltrain.one_hot(2, 4), [0.0, 0.0, 1.0, 0.0])
+    let xor = mltrain.xor_dataset()
+    assert_eq(xor.x, [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
+    assert_eq(xor.y, [[0.0], [1.0], [1.0], [0.0]])
+    assert_eq(xor.labels, [0, 0, 0, 0])
+    let lin = mltrain.linear_dataset(8, 11)
+    assert_eq(lin.x, mltrain.linear_dataset(8, 11).x)
+    for i in 0..8 {
+        assert(close(lin.y[i][0], 2.0 * lin.x[i][0] - 3.0 * lin.x[i][1] + 1.0, 1e-12))
+        assert(lin.x[i][0] >= -1.0 && lin.x[i][0] <= 1.0)
+    }
+    let iris = mltrain.iris_lite_dataset(19)
+    assert_eq(len(iris.x), 30)
+    assert_eq(len(iris.x[0]), 4)
+    assert_eq(len(iris.y[0]), 3)
+    assert_eq(iris.labels, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2])
+    assert_eq(iris.y[0], [1.0, 0.0, 0.0])
+    assert_eq(iris.y[29], [0.0, 0.0, 1.0])
+    let mut caught = ""
+    try {
+        mltrain.dataset([[1.0], [1.0, 2.0]], [[1.0], [0.0]])
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("ragged"))
+}
+fn test_gradient_matches_finite_difference() {
+    // One SGD step on one sample must move each parameter by
+    // -lr * dLoss/dparam, with the gradient from finite differences
+    // of the public `loss`. This pins the manual backprop formulas.
+    let sizes = [2, 3, 1]
+    let w0 = [[0.3, -0.7, 1.2, 0.9, 0.1, -0.4]]
+    let b0 = [[0.2, -0.1, 0.05]]
+    let w1 = [[0.8, -0.6, 0.4]]
+    let weights = [w0[0], w1[0]]
+    let biases = [b0[0], [0.15]]
+    let net = mltrain.net_from_weights(sizes, weights, biases, "tanh", "sigmoid")
+    let xs = [[0.7, -0.2]]
+    let ys = [[1.0]]
+    let lr = 0.01
+    let res = mltrain.train_sgd(net, xs, ys, 1, 1, lr, 1)
+    let eps = 1e-6
+    let mut l = 0
+    while l < 2 {
+        let mut k = 0
+        while k < len(weights[l]) {
+            let mut wp: list<list<float>> = [copy(weights[0]), copy(weights[1])]
+            let mut wm: list<list<float>> = [copy(weights[0]), copy(weights[1])]
+            wp[l][k] = wp[l][k] + eps
+            wm[l][k] = wm[l][k] - eps
+            let lp = mltrain.loss(mltrain.net_from_weights(sizes, wp, biases, "tanh", "sigmoid"), xs, ys)
+            let lm = mltrain.loss(mltrain.net_from_weights(sizes, wm, biases, "tanh", "sigmoid"), xs, ys)
+            let fd = (lp - lm) / (2.0 * eps)
+            let step = res.net.weights[l][k] - weights[l][k]
+            assert(close(step, -lr * fd, 1e-5))
+            k += 1
+        }
+        let mut j = 0
+        while j < len(biases[l]) {
+            let mut bp: list<list<float>> = [copy(biases[0]), copy(biases[1])]
+            let mut bm: list<list<float>> = [copy(biases[0]), copy(biases[1])]
+            bp[l][j] = bp[l][j] + eps
+            bm[l][j] = bm[l][j] - eps
+            let lp = mltrain.loss(mltrain.net_from_weights(sizes, weights, bp, "tanh", "sigmoid"), xs, ys)
+            let lm = mltrain.loss(mltrain.net_from_weights(sizes, weights, bm, "tanh", "sigmoid"), xs, ys)
+            let fd = (lp - lm) / (2.0 * eps)
+            let step = res.net.biases[l][j] - biases[l][j]
+            assert(close(step, -lr * fd, 1e-5))
+            j += 1
+        }
+        l += 1
+    }
+    // training must not mutate the caller's net
+    assert_eq(net.weights, weights)
+}
+fn test_xor_training() {
+    let xor = mltrain.xor_dataset()
+    let net = mltrain.new_net([2, 4, 1], "tanh", "sigmoid", 42)
+    let res = mltrain.train_adam(net, xor.x, xor.y, 300, 4, 0.05, 7)
+    let final_loss = res.losses[len(res.losses) - 1]
+    assert_eq(len(res.losses), 300)
+    assert(final_loss < 0.01)
+    assert(final_loss < mltrain.loss(net, xor.x, xor.y))
+    for i in 0..4 {
+        let p = mltrain.forward(res.net, xor.x[i])[0]
+        assert(close(p, xor.y[i][0], 0.1))
+    }
+}
+fn test_linear_regression_fit() {
+    let lin = mltrain.linear_dataset(40, 11)
+    let net = mltrain.new_net([2, 1], "identity", "identity", 3)
+    let res = mltrain.train_adam(net, lin.x, lin.y, 200, 40, 0.05, 5)
+    let final_loss = res.losses[len(res.losses) - 1]
+    assert(final_loss < 0.001)
+    // true model: y = 2*x0 - 3*x1 + 1
+    assert(close(res.net.weights[0][0], 2.0, 0.1))
+    assert(close(res.net.weights[0][1], -3.0, 0.1))
+    assert(close(res.net.biases[0][0], 1.0, 0.1))
+    assert(close(mltrain.forward(res.net, [1.0, 1.0])[0], 0.0, 0.2))
+    // SGD also fits, and its loss history decreases overall
+    let net2 = mltrain.new_net([2, 1], "identity", "identity", 3)
+    let start = mltrain.loss(net2, lin.x, lin.y)
+    let res2 = mltrain.train_sgd(net2, lin.x, lin.y, 300, 40, 0.3, 5)
+    let end = res2.losses[len(res2.losses) - 1]
+    assert(end < start * 0.05)
+    assert(end < 0.01)
+}
+fn test_iris_lite_classification() {
+    let iris = mltrain.iris_lite_dataset(19)
+    let net = mltrain.new_net([4, 8, 3], "tanh", "identity", 23)
+    let res = mltrain.train_adam(net, iris.x, iris.y, 200, 8, 0.05, 29)
+    let final_loss = res.losses[len(res.losses) - 1]
+    assert(final_loss < 0.1)
+    assert(mltrain.accuracy(res.net, iris.x, iris.labels) >= 0.9)
+    // split sanity: train on the train fold, still classify most
+    let split = mltrain.split_indices(30, 0.2, 4)
+    let mut tx: list<list<float>> = []
+    let mut ty: list<list<float>> = []
+    let mut tlab: list<int> = []
+    for i in split.train_idx {
+        tx.push(iris.x[i])
+        ty.push(iris.y[i])
+        tlab.push(iris.labels[i])
+    }
+    let res2 = mltrain.train_adam(mltrain.new_net([4, 8, 3], "tanh", "identity", 23), tx, ty, 200, 8, 0.05, 29)
+    assert(mltrain.accuracy(res2.net, tx, tlab) >= 0.9)
+}
+fn test_softmax_output_trains() {
+    let iris = mltrain.iris_lite_dataset(19)
+    let net = mltrain.new_net([4, 6, 3], "relu", "softmax", 31)
+    let before = mltrain.loss(net, iris.x, iris.y)
+    let res = mltrain.train_adam(net, iris.x, iris.y, 60, 10, 0.05, 37)
+    let after = res.losses[len(res.losses) - 1]
+    assert(after < before)
+    for row in iris.x {
+        let p = mltrain.forward(res.net, row)
+        let mut s = 0.0
+        for v in p {
+            s += v
+        }
+        assert(close(s, 1.0, 1e-9))
+    }
+}
+fn test_errors_throw() {
+    let mut caught = ""
+    try {
+        mltrain.new_net([2, 1], "bogus", "identity", 1)
+    }
+    catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("unknown hidden activation"))
+    let mut caught2 = ""
+    try {
+        mltrain.net_from_weights([2, 3], [[1.0, 2.0]], [[0.0, 0.0, 0.0]], "relu", "identity")
+    }
+    catch e {
+        caught2 = str(e)
+    }
+    assert(caught2.contains("needs 6 values"))
+    let net = mltrain.new_net([2, 1], "identity", "identity", 1)
+    let mut caught3 = ""
+    try {
+        mltrain.forward(net, [1.0, 2.0, 3.0])
+    }
+    catch e {
+        caught3 = str(e)
+    }
+    assert(caught3.contains("expects 2"))
+}
+fn test_readme_example() {
+    let net = mltrain.new_net([2, 4, 1], "tanh", "sigmoid", 42)
+    let ds = mltrain.xor_dataset()
+    let res = mltrain.train_adam(net, ds.x, ds.y, 300, 4, 0.05, 7)
+    let p = mltrain.forward(res.net, [0.0, 1.0])[0]
+    assert(p > 0.9)
+    assert_eq(len(res.losses), 300)
+}

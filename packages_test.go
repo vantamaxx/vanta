@@ -108,30 +108,21 @@ func TestPackageLog(t *testing.T) {
 	})
 }
 
-// TestPackageLinalgOpt runs linalg's tests under --opt. --opt does not load
-// user modules yet, so the package's own amalgamation tool first inlines
-// linalg.vt into the test file and appends a runner for the test_ functions.
+// TestPackageLinalgOpt runs linalg's tests under --opt directly: the --opt
+// backend loads the user module (linalg_test.vt imports "linalg", resolved
+// to the sibling linalg.vt) and flattens it, so no amalgamation is needed.
 func TestPackageLinalgOpt(t *testing.T) {
 	if _, err := exec.LookPath("clang"); err != nil {
-		t.Skip("clang not available")
+		if _, err := exec.LookPath("cc"); err != nil {
+			t.Skip("no C compiler available")
+		}
 	}
 	dir, err := filepath.Abs(filepath.Join("packages", "linalg"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var src, errBuf bytes.Buffer
-	args := []string{"run", filepath.Join(dir, "tools", "amalgamate.vt"),
-		filepath.Join(dir, "linalg.vt"), filepath.Join(dir, "linalg_test.vt"), "--tests"}
-	if rc := runMain(args, strings.NewReader(""), &src, &errBuf); rc != 0 {
-		t.Fatalf("amalgamate: rc=%d\n%s", rc, errBuf.String())
-	}
-	prog := filepath.Join(t.TempDir(), "linalg_opt_test.vt")
-	if err := os.WriteFile(prog, src.Bytes(), 0644); err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	errBuf.Reset()
-	rc := runMain([]string{"run", "--opt", prog}, strings.NewReader(""), &out, &errBuf)
+	var out, errBuf bytes.Buffer
+	rc := runMain([]string{"test", "--opt", filepath.Join(dir, "linalg_test.vt")}, strings.NewReader(""), &out, &errBuf)
 	m := vantaTestSummary.FindStringSubmatch(out.String())
 	if rc != 0 || m == nil || m[2] != "0" || m[1] == "0" {
 		t.Fatalf("linalg under --opt: rc=%d\nstdout:\n%s\nstderr:\n%s", rc, out.String(), errBuf.String())

@@ -1,5 +1,16 @@
-// amalgamate.vt: inline a single-file package into a program, so the result
-// can be compiled by backends that do not load user modules yet (`--opt`).
+// amalgamate.vt: inline a single-file package into a program, producing one
+// standalone .vt file. This is no longer needed for `--opt`: the optimized
+// backend loads user modules itself (it flattens imports internally; see
+// opt_modules.go and TestOptModulesRunBuildTestEntryPoints), so programs
+// and tests can simply `import "linalg"` and run under every backend,
+// including:
+//
+//   vanta run --opt examples/bench.vt
+//   vanta test --opt linalg_test.vt
+//
+// The tool is kept as a general-purpose inliner for anyone who wants a
+// single self-contained source file (e.g. to hand a program to a reader
+// without the package alongside it).
 //
 //   vanta run tools/amalgamate.vt <package.vt> <program.vt> [--tests] > out.vt
 //   vanta run --opt out.vt

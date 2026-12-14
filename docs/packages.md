@@ -48,10 +48,9 @@ and `matmul` use `simd.dot` and `simd.matmul`. Also included are
 transpose, identity, trace, the Frobenius, 1, 2 and infinity norms, LU
 factorisation with partial pivoting, `solve`, `det` and `inverse`. Shape
 errors are `requires` contracts, so the error message names the violated
-condition. linalg runs on every backend and is fastest under `--opt`; the
-package ships `tools/amalgamate.vt` to inline itself into a program
-because `--opt` does not load user modules yet. `examples/bench.vt` times
-the main kernels.
+condition. linalg runs on every backend and is fastest under `--opt`,
+which loads user modules directly (no amalgamation step needed).
+`examples/bench.vt` times the main kernels.
 
 ## log
 

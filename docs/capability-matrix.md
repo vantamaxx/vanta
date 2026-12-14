@@ -6,7 +6,8 @@ catchable or compile-time error) · **◐ partial** (works with a documented
 restriction or divergence — see Notes) · **? unverified** (from docs/code
 only; not probed in this audit — do not rely on it) · **—** not applicable.
 
-Method: at HEAD `4819e32` a locally built `vanta` binary ran
+Method: at this commit (HEAD `9010260`, module rows re-verified for
+`TestOptModulesRunBuildTestEntryPoints`) a locally built `vanta` binary ran
 ~24 small probe programs plus targeted follow-ups under each backend:
 `--interp`, default VM (`run`), `build --native` + execute, `run --opt`,
 and `build --opt --freestanding` (object production only; freestanding
@@ -52,7 +53,7 @@ this stamp does not upgrade them.
 | FFI: `extern fn` **with** Vanta body | ✅ | ✅ | ✅ (or `Ext_<name>` from `ffi.go`) | ✅ (body, unless `@cname`) | ? |
 | FFI: bodiless `extern fn` (calls C) | ❌ runtime (`needs a compiled backend`) | ❌ runtime (same) | ◐ builds; runtime ❌ without `Ext_<name>` in `ffi.go` | ✅ (verified `hypot` → libm) | ? |
 | `vanta bindgen` (header → `.vt`) | — (CLI tool, backend-independent; verified on a small C header) | — | — | — | — |
-| User file imports (`import "./mod.vt"`, packages) | ✅ | ✅ | ✅ | ✅ (verified; flattened — contrary to older package notes saying “not yet”) | ? |
+| User file imports (`import "./mod.vt"`, bare and vendored packages) | ✅ | ✅ | ✅ | ✅ at `run --opt`, `build --opt` and `test --opt` (verified byte-identical to interp/VM/native-build on a relative + vendored fixture with two-level chains; imports are flattened by `optFlattenImports` and the flattened program is checked) — restrictions in Notes | ◐ (same flattening; freestanding string-function bug below also applies) |
 | Inclusive range to `INT64_MAX` (`0..=9223372036854775807`) | ❌ hangs (verified timeout; **bug**) | ✅ | ❌ hangs (verified timeout; **bug**) | ✅ | ? |
 | Deadlock detection (all fibers blocked → exit 2) | ✅ (+ Go goroutine dump on stderr) | ✅ (+ dump) | ? (not probed; shared runtime expected) | ✅ (clean one-line message) | — |
 | Native-only restrictions: `return`/`break` inside `if` expr as call arg | ✅ (allowed) | ✅ | ❌ compile error (`use --fast`) | ✅ | ? |
@@ -102,8 +103,11 @@ probed. Treat the whole wasm column as `?` unless a row says otherwise.
   (native), `"llvm-simd"` (opt) — informational only.
 - **Freestanding enum printing bug:** `build --opt --freestanding` on a
   program that prints an enum value fails C compilation
-  (`call to undeclared function 'fputs'`). Arithmetic/`simd`/`raw` objects
-  build fine. This is a bug, not a clean unsupported-feature error.
+  (`call to undeclared function 'fputs'`); likewise a function returning
+  `string` fails (`unknown type name 'VStr'`) — both reproduce in
+  single-file programs, so they are not module-specific.
+  Arithmetic/`simd`/`raw` objects build fine. This is a bug, not a clean
+  unsupported-feature error.
 - **`..=INT64_MAX` hang** on interp/native is a bug: the loop never
   terminates (verified >8s on 2 iterations). VM/opt complete correctly.
 - **`https`/`http2` (re-verified by `TestHTTP2Backends` in `http2_test.go`,
@@ -148,6 +152,18 @@ probed. Treat the whole wasm column as `?` unless a row says otherwise.
   backends (server-side `r.Proto`/ALPN, `resp.proto`) →
   `HTTP2Status`; `--no-check` scope → `NoCheckScope`; `check`
   single-file handling → `CheckSingleFile`.
+- **User modules under `--opt`:** relative (`./mod.vt`), bare
+  (`import "pkg"`) and vendored (`vendor/<pkg>/<pkg>.vt`, resolved by
+  `ResolveImportPath`) imports all load at `run --opt`, `build --opt` and
+  `test --opt`, including multi-level chains and vendored packages that
+  import sibling vendored packages; output is byte-identical to
+  interp/VM/`--native` builds (`TestOptModulesRunBuildTestEntryPoints`,
+  `TestOptModulesCheckerErrorInModule`). Two shapes diverge with clean
+  errors: (1) two imported modules defining the same struct/enum type
+  name — the flattened program has one global type namespace, so the
+  checker rejects it under `--opt` (and `--native` rejects it too; only
+  interp/VM accept it); (2) import cycles — rejected by the flattener
+  (`import cycle through ...`), tolerated by the VM.
 - **WebAssembly (`build --wasm`):** transpiles like `--native` and then
   builds with `GOOS=js GOARCH=wasm`; `--wasm` is mutually exclusive with
   `--opt`/`--native`/`--bytecode` (usage error, exit 2) and never falls

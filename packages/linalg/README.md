@@ -36,17 +36,18 @@ print(linalg.format(linalg.matmul(a, linalg.identity(2))))
 ## Backends and `--opt`
 
 linalg runs on every backend. It is fastest under `--opt`, where the
-`simd` calls compile to vectorised C. `--opt` does not yet accept user
-modules, so `tools/amalgamate.vt` inlines the package into a single
-program first:
+`simd` calls compile to vectorised C. The `--opt` backend loads user
+modules directly (it flattens imports internally), so no amalgamation is
+needed — the same `import "linalg"` works everywhere:
 
 ```
-vanta run tools/amalgamate.vt linalg.vt examples/bench.vt > /tmp/bench_opt.vt
-vanta run --opt /tmp/bench_opt.vt
+vanta run --opt examples/bench.vt
+vanta test --opt linalg_test.vt
 ```
 
-`--tests` appends a runner for the `test_*` functions, which is how the
-test suite checks linalg under `--opt`. On an M-series laptop
+(`tools/amalgamate.vt` remains available as a general-purpose tool for
+producing a single self-contained source file, but it is not required for
+any backend.) On an M-series laptop
 `examples/bench.vt` reports matmul 256×256 in about 3 ms under `--opt`
 (about 10 ms on the VM) and an LU solve of 256×256 in about 5 ms (about
 900 ms on the VM).

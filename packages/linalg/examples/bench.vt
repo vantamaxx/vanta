@@ -1,8 +1,8 @@
 // A small linalg benchmark: matmul, LU solve, dot and transpose.
-// Not run by the tests. Fastest path (`--opt`, via the amalgamation tool):
+// Not run by the tests. Fastest path (`--opt`; the backend loads the
+// `linalg` module itself, no amalgamation needed):
 //
-//   vanta run tools/amalgamate.vt linalg.vt examples/bench.vt > /tmp/bench_opt.vt
-//   vanta run --opt /tmp/bench_opt.vt
+//   vanta run --opt examples/bench.vt
 //
 // It also runs as is on the VM (`vanta run examples/bench.vt`) and natively
 // (`vanta build --native examples/bench.vt -o bench && ./bench`).

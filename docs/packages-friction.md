@@ -220,10 +220,26 @@ Backends: interp = `--interp`, VM = default, native = `--native`/`build
 
 ## `--opt` gaps
 
-23. **open — `--opt` rejects every user module** ("module "m" is not yet
-    supported in --opt"). linalg therefore ships `tools/amalgamate.vt`,
-    which inlines the package into one program; `packages_test.go` uses it
-    to run the linalg tests under `--opt`.
+23. **fixed — `--opt` loads user modules.** An earlier `--opt` rejected
+    every user module ("module "m" is not yet supported in --opt"), which
+    is why linalg shipped `tools/amalgamate.vt`. The optimized backend now
+    flattens imports before code generation (`opt_modules.go`:
+    `optFlattenImports`, called from `compileOptArtifact` and
+    `TranspileOptCEx`, so `run --opt`, `build --opt` and `test --opt` all
+    resolve relative (`./mod.vt`), bare (`import "mod"`) and vendored
+    (`vendor/<pkg>/<pkg>.vt`) imports via `ResolveImportPath`, including
+    multi-level chains, and the flattened program is then checked exactly
+    as on the other backends. `TestPackageLinalgOpt` now runs linalg's
+    tests directly under `--opt`, and
+    `TestOptModulesRunBuildTestEntryPoints` locks in byte-identical
+    interp/VM/opt/native-build output for a relative+vendored fixture; the
+    amalgamation tool is kept only as a general-purpose single-file
+    inliner. Two module shapes still diverge under `--opt` (clean errors,
+    not silent miscompiles): two modules defining the same struct/enum
+    type name (the flattened program has one global type namespace;
+    `--native` rejects this too, while interp/VM accept it), and import
+    cycles (rejected with `import cycle through ...`; the VM tolerates
+    them).
 
 24. **open — `--opt` code generation errors on valid programs:**
     ```
@@ -238,8 +254,8 @@ Backends: interp = `--interp`, VM = default, native = `--native`/`build
 25. **open — `--opt` lacks `eprint`, `exit`, `args`, `type`, `str` in
     some positions, `.chars()`, `join` and the `json` module.** The csv,
     cli, log and router packages cannot run under `--opt` for these reasons.
-    The amalgamated linalg test runner reports failure by throwing, because
-    `exit` is unavailable.
+    (The `vanta test --opt` harness reports failure by throwing, because
+    `exit` is unavailable; user-module loading itself is fixed — see 23.)
 
 ## Checker false positives and type-system gaps
 

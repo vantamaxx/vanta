@@ -46,6 +46,12 @@ const optRuntimeHeader = `#if defined(__APPLE__)
 #include <ctype.h>
 #include <pthread.h>
 #include <unistd.h>
+
+// Forward declarations: LSan-ignore allocation wrappers (defined by the
+// vec-grow section below; declared here so every assembly order sees
+// them before first use).
+static inline void* v_lsan_malloc(size_t vlt_n);
+static inline void* v_lsan_realloc(void* vlt_p, size_t vlt_n);
 #include <setjmp.h>
 #include <errno.h>
 #include <signal.h>
@@ -2972,6 +2978,7 @@ type optBuildOpts struct {
 const optFreestandingHeader = `#include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+
 
 // Zero-libc build: there is no unwinder or stderr, so runtime faults trap.
 #define VRT_MAX_CALL_DEPTH 2048

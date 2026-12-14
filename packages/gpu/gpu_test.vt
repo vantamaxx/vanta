@@ -1,0 +1,45 @@
+import "gpu"
+fn test_f32_roundtrip() {
+    let xs = [0.0, 1.5, -2.25, 1e+30, -1e-30, 3.141592653589793]
+    let back = gpu.bytes_f32(gpu.f32_bytes(xs))
+    assert(len(back) == 6)
+    assert(back[0] == 0.0)
+    assert(back[1] == 1.5)
+    assert(back[2] == -2.25)
+    assert(gpu.f32_from_bits(gpu.f32_bits(1.0)) == 1.0)
+    assert(gpu.f32_from_bits(gpu.f32_bits(-0.5)) == -0.5)
+}
+fn test_available_gate() {
+    // interp/VM/native must report false without touching externs.
+    let a = gpu.available()
+    assert(type(a) == "bool")
+}
+fn test_matmul_when_available() {
+    if !gpu.available() {
+        return // shim not built / not --opt: documented skip
+    }
+    let n = 4
+    let mut a: list<float> = []
+    let mut b: list<float> = []
+    for i in 0..n * n {
+        a.push(float(i % 5) - 2.0)
+        b.push(float(i * 3 % 7) - 3.0)
+    }
+    let c = gpu.matmul_f32_lists(a, b, n)
+    assert(len(c) == n * n)
+    // CPU f64 reference, f32 tolerance.
+    let mut i0 = 0
+    while i0 < n {
+        let mut j0 = 0
+        while j0 < n {
+            let mut acc = 0.0
+            for k in 0..n {
+                acc += a[i0 * n + k] * b[k * n + j0]
+            }
+            let d = c[i0 * n + j0] - acc
+            assert(d < 0.01 && d > -0.01)
+            j0 += 1
+        }
+        i0 += 1
+    }
+}

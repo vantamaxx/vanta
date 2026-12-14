@@ -81,6 +81,15 @@
         }
       }
     },
+    "gpu": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/gpu",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
     "graph": {
       "latest": "0.1.0",
       "versions": {

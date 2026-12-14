@@ -1,0 +1,155 @@
+// gpu: Metal-accelerated f32 matmul via a small ObjC shim
+// (packages/gpu/gpu_shim.m, built by build.sh into libvantagpu.dylib).
+//
+//   import "gpu"
+//
+//   if gpu.available() {
+//       let c = gpu.matmul_f32_lists(a, b, n)   // f32 GPU, tolerance vs f64
+//   }
+//
+// Honest scope: macOS/Metal only today (CUDA/Vulkan are documented
+// future routes in docs/gpu-kernels.md), f32 arithmetic only (Apple
+// GPUs have no FP64 — results are f32-rounded and will differ from
+// f64 CPU matmul beyond ~1e-3 relative at these sizes), and --opt
+// only: bodiless extern calls fail on interp/VM by design, so
+// available() returns false there without touching the shim.
+import "math"
+import "raw"
+import "simd"
+@header("gpu_shim.h")
+@link("vantagpu")
+// Functions.
+extern fn vanta_gpu_available() -> i32
+extern fn vanta_gpu_matmul_f32(__A: rawbuf, __B: rawbuf, __C: rawbuf, __n: i32) -> i32
+/// True when the Metal shim is usable from this binary: only the
+/// --opt backend (simd.backend() == "llvm-simd") loads the shim;
+/// interp/VM/native report false without calling it.
+fn available() -> bool {
+    if simd.backend() != "llvm-simd" {
+        return false
+    }
+    let mut ok = false
+    try {
+        ok = vanta_gpu_available() == 1
+    }
+    catch e {
+        ok = false
+    }
+    return ok
+}
+/// Low-level f32 matmul on raw little-endian f32 buffers (n*n each,
+/// row-major). Throws when the shim is unavailable or fails.
+fn matmul_f32_raw(a: rawbuf, b: rawbuf, n: int) -> rawbuf {
+    let mut out = raw.alloc(n * n * 4)
+    let rc = vanta_gpu_matmul_f32(a, b, out, n)
+    if rc != 0 {
+        throw "gpu: matmul_f32 failed (rc=${rc}); build packages/gpu/build.sh and put libvantagpu.dylib on the library path"
+    }
+    return out
+}
+fn f32_from_bits(bits: int) -> float {
+    let sign = bits >> 31 & 1
+    let exp = bits >> 23 & 255
+    let frac = bits & 8388607
+    let mut v = 0.0
+    if exp == 255 {
+        if frac == 0 {
+            v = 1.0 / 0.0
+        } else {
+            v = 1.0 / 0.0 - 1.0 / 0.0
+        }
+    } else if exp == 0 {
+        v = float(frac) * math.pow(2.0, -149.0)
+    } else {
+        v = (1.0 + float(frac) / 8.388608e+06) * math.pow(2.0, float(exp - 127))
+    }
+    if sign == 1 {
+        return -v
+    }
+    return v
+}
+fn f32_bits(x: float) -> int {
+    if x != x {
+        return 2143289344 // quiet NaN 0x7FC00000
+    }
+    let mut buf = raw.alloc(8)
+    buf.put_f64(0, x)
+    let bits = buf.u64_at(0)
+    let sign = if bits < 0 {
+        1
+    } else {
+        0
+    }
+    let exp64 = bits >> 52 & 2047
+    let frac = bits & 4503599627370495
+    if exp64 == 2047 {
+        if frac == 0 {
+            return sign << 31 | 2139095040
+        }
+        return sign << 31 | 2143289344
+    }
+    if exp64 == 0 {
+        return sign << 31
+    }
+    let e = exp64 - 1023 + 127
+    if e >= 255 {
+        return sign << 31 | 2139095040
+    }
+    if e <= 0 {
+        let sig = frac | 4503599627370496
+        let shift = 1 - e + 29
+        if shift > 53 {
+            return sign << 31
+        }
+        let mut v = sig >> shift
+        let rem = sig & (1 << shift) - 1
+        let halfway = 1 << shift - 1
+        let up = rem > halfway || rem == halfway && v % 2 == 1
+        if up {
+            v += 1
+        }
+        return sign << 31 | v
+    }
+    let mut expf = e
+    let mut fracf = frac >> 29
+    let rem = frac & 536870911
+    let halfway = 268435456
+    let up2 = rem > halfway || rem == halfway && fracf % 2 == 1
+    if up2 {
+        fracf += 1
+        if fracf == 8388608 {
+            fracf = 0
+            expf += 1
+            if expf >= 255 {
+                return sign << 31 | 2139095040
+            }
+        }
+    }
+    return sign << 31 | expf << 23 | fracf
+}
+/// Encodes f64 values as little-endian f32 bytes (round-to-nearest).
+fn f32_bytes(xs: list<float>) -> rawbuf {
+    let mut buf = raw.alloc(len(xs) * 4)
+    for i in 0..len(xs) {
+        buf.put_u32(i * 4, f32_bits(xs[i]))
+    }
+    return buf
+}
+/// Decodes little-endian f32 bytes to f64 values.
+fn bytes_f32(buf: rawbuf) -> list<float> {
+    let mut out: list<float> = []
+    let mut i = 0
+    while i + 4 <= len(buf) {
+        out.push(f32_from_bits(buf.u32_at(i)))
+        i += 4
+    }
+    return out
+}
+/// f32 GPU matmul over plain lists (values rounded to f32 first).
+/// `a` and `b` are n*n row-major. Throws when unavailable.
+fn matmul_f32_lists(a: list<float>, b: list<float>, n: int) -> list<float> {
+    if len(a) != n * n || len(b) != n * n {
+        throw "gpu: matmul_f32_lists needs n*n elements in both inputs"
+    }
+    return bytes_f32(matmul_f32_raw(f32_bytes(a), f32_bytes(b), n))
+}

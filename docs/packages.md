@@ -383,6 +383,12 @@ Forgiving HTML tokenizer + DOM-lite tree (`find_all`, `find_by_id`,
 `text_content`, `attr`); never throws on malformed markup. See
 `packages/html/README.md`.
 
+## gpu
+
+Metal-accelerated f32 matmul via a small ObjC shim (`packages/gpu`),
+`--opt` only, f32-rounded by design (Apple GPUs have no FP64).
+Build with `packages/gpu/build.sh`; see `docs/gpu-kernels.md`.
+
 ## inference (documentation only, not registered)
 
 There is no `import "inference"` module. `packages/inference/README.md`

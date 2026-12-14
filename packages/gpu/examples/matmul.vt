@@ -1,0 +1,18 @@
+import "gpu"
+fn main() {
+    print("gpu available:", gpu.available())
+    if !gpu.available() {
+        print("build the shim first: sh packages/gpu/build.sh (macOS)")
+        return
+    }
+    let n = 64
+    let mut a: list<float> = []
+    let mut b: list<float> = []
+    for i in 0..n * n {
+        a.push(float(i % 7) * 0.25)
+        b.push(float(i % 5) * 0.5)
+    }
+    let c = gpu.matmul_f32_lists(a, b, n)
+    print("c[0]=", c[0], "c[last]=", c[n * n - 1])
+}
+main()

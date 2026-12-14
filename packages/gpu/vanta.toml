@@ -1,0 +1,3 @@
+name = "gpu"
+version = "0.1.0"
+description = "Metal f32 matmul via ObjC shim (--opt only)"

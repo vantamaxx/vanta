@@ -143,9 +143,12 @@ channel deadlock · `exit(n)`/`os.exit(n)` in a program propagates `n`.
 12. **Deadlock prints a Go goroutine dump** after the `fatal error: all
     goroutines are asleep - deadlock!` line on interpreter/VM (not `--opt`);
     exit code is 2 everywhere.
-13. **HTTPS under `--opt` is not verified end-to-end** by this bundle
-    (connection-refused behaviour matches Go backends; TLS needs OpenSSL in
-    the C runtime). Prefer VM/`--native` for HTTPS clients until verified.
+13. **HTTPS/`http2` under `--opt` is HTTP/1.1-only**: HTTPS is verified
+    end-to-end when the build probe finds OpenSSL (connection-refused
+    behaviour matches Go backends), but ALPN offers only `http/1.1` (no
+    nghttp2), so h2-only servers fail the handshake. The Go backends
+    (interp/VM/`--native`) negotiate HTTP/2 over TLS automatically;
+    check `resp.proto`. See [docs/http2.md](docs/http2.md).
 
 ## Pointers
 
@@ -153,6 +156,8 @@ channel deadlock · `exit(n)`/`os.exit(n)` in a program propagates `n`.
 - [docs/api.md](docs/api.md) — stdlib + package signatures (checker-derived).
 - [docs/capability-matrix.md](docs/capability-matrix.md) — backend × feature,
   probe-verified at this commit.
+- [docs/http2.md](docs/http2.md) — HTTP/2/HTTP/3 per backend (verified
+  server-side; `--opt` is HTTP/1.1-only).
 - [docs/bindgen.md](docs/bindgen.md) — calling C (`extern`, `@header`/`@link`, `vanta bindgen`).
 - [docs/packages.md](docs/packages.md) — official packages (cli, csv, router, linalg, log, testkit, sqlite).
 - [examples/](examples/) — hello, modern, numeric, concurrent, systems, ffi, project layout.

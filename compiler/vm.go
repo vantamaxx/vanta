@@ -3153,6 +3153,8 @@ func (vm *VM) getField(obj Value, name string, span Span) Value {
 			return o.Body
 		case "headers":
 			return o.Headers
+		case "proto":
+			return o.Proto
 		}
 		panic(RtErr(span, "http-response has no field '%s'", name))
 	case *VDatetime:

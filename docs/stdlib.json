@@ -2161,6 +2161,24 @@
       "notes": "field access (no callable signature in methodTypeOn)"
     },
     {
+      "name": "proto",
+      "qualified": "http-response.proto",
+      "kind": "field",
+      "receiver": "http-response",
+      "signature": "http-response.proto",
+      "params": [],
+      "return": "any",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      },
+      "notes": "field access (no callable signature in methodTypeOn)"
+    },
+    {
       "name": "status",
       "qualified": "http-response.status",
       "kind": "field",

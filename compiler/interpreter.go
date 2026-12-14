@@ -1709,6 +1709,8 @@ func (it *Interpreter) evalField(ex *FieldExpr, env *Env) Value {
 			return o.Body
 		case "headers":
 			return o.Headers
+		case "proto":
+			return o.Proto
 		}
 		panic(RtErr(ex.GetSpan(), "http-response has no field '%s'", ex.Name))
 	case *VDatetime:

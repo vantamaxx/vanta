@@ -502,6 +502,10 @@ type VHTTPResponse struct {
 	Status  int64
 	Headers *VDict
 	Body    string
+	// Proto is the response protocol as reported by the transport
+	// (e.g. "HTTP/2.0", "HTTP/1.1"); empty for locally constructed
+	// responses (http.response).
+	Proto string
 }
 
 // VGenerator is a suspended generator (yield) object.

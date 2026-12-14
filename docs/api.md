@@ -182,8 +182,12 @@ and `req` has `method`, `path`, `headers`, `body` (no query string);
 server methods `addr()`, `close()` (drains in-flight).
 `http.get(url)`, `http.post(url, body[, headers])`,
 `http.response(status, body[, headers])` — responses have `status: int`,
-`headers`, `body: string`. Client timeout 30s; bodies capped at 64 MiB.
-Handlers serialize per server. See capability matrix for `https`.
+`headers`, `body: string`, `proto: string` (the protocol the response
+arrived over, e.g. `"HTTP/2.0"` or `"HTTP/1.1"`; `""` for a locally built
+`http.response(...)`). Client timeout 30s; bodies capped at 64 MiB.
+Handlers serialize per server. See [http2.md](http2.md) for per-backend
+HTTP/2 status (Go backends negotiate h2 over TLS; `--opt` is HTTP/1.1
+only) and the capability matrix for `https`.
 
 ### simd
 `f64x4(a,b,c,d) -> array<f64>`, `i64x4(a,b,c,d) -> array<i64>`,

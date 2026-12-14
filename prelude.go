@@ -3309,6 +3309,8 @@ func vGetProp(v any, name string) any {
 			return rp.Headers
 		case "body":
 			return rp.Body
+		case "proto":
+			return rp.Proto
 		}
 	}
 	if dt, ok := v.(*VDatetime); ok {
@@ -3402,6 +3404,7 @@ type VHTTPResponse struct {
 	Status  int64
 	Headers *VDict
 	Body    string
+	Proto   string
 }
 
 func pNetListen(addr any) any {
@@ -3567,7 +3570,7 @@ func pHTTPDo(method, url, body string, headers *VDict) any {
 			hdrs.M[k] = vs[0]
 		}
 	}
-	return &VHTTPResponse{Status: int64(resp.StatusCode), Headers: hdrs, Body: string(b)}
+	return &VHTTPResponse{Status: int64(resp.StatusCode), Headers: hdrs, Body: string(b), Proto: resp.Proto}
 }
 func pHTTPGet(url any) any { return pHTTPDo("GET", vAsString(url), "", nil) }
 func pHTTPPost(url, body, headers any) any {

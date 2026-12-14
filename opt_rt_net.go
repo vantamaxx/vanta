@@ -1235,6 +1235,7 @@ typedef struct VHttpReq {
 typedef struct VHttpResp {
     int64_t status;
     VStr body;
+    VStr proto;  // response protocol ("HTTP/1.1"); empty for http.response(...)
     int64_t nh;
     VStr* hk;
     VStr* hv;
@@ -1253,6 +1254,7 @@ static VHttpResp* v_http_response(int64_t status, VStr body, int64_t nh, VStr* h
     VHttpResp* r = (VHttpResp*)v_arena_alloc_raw(&v_str_arena, sizeof(VHttpResp));
     r->status = status;
     r->body = body;
+    r->proto = v_str_lit("", 0);
     r->nh = nh;
     r->hk = hk;
     r->hv = hv;
@@ -2139,6 +2141,7 @@ static char* vrt_url_resolve(const char* base, const char* ref) {
 
 typedef struct {
     int status;
+    char proto[16];  // status-line protocol token, e.g. "HTTP/1.1"
     VRtHdrs h;
     VRtBuf body;
 } VRtResp;
@@ -2256,6 +2259,12 @@ static int vrt_http_exchange(const VRtURL* u, const char* method, const char* bo
         }
         if (code >= 100 && code <= 199 && code != 101) { vrt_hdrs_free(&h); continue; }
         resp->status = code;
+        {
+            int64_t tn = sp - line.p;
+            if (tn >= (int64_t)sizeof resp->proto) tn = (int64_t)sizeof resp->proto - 1;
+            memcpy(resp->proto, line.p, (size_t)tn);
+            resp->proto[tn] = 0;
+        }
         bool no_body = strcmp(method, "HEAD") == 0 || code == 204 || code == 304 || (code >= 100 && code <= 199);
         const char* te = vrt_hdrs_get(&h, "Transfer-Encoding");
         bool chunked = te && vrt_ieq(te, "chunked");
@@ -2485,6 +2494,7 @@ static VHttpResp* vrt_http_do(const char* method0, VStr url, VStr body, int64_t 
     VHttpResp* r = (VHttpResp*)v_arena_alloc_raw(&v_str_arena, sizeof(VHttpResp));
     r->status = resp.status;
     r->body = vrt_arena_str(resp.body.p ? resp.body.p : "", resp.body.n);
+    r->proto = vrt_arena_str(resp.proto, (int64_t)strlen(resp.proto));
     r->kind = 0;
     vrt_hdrs_to_arena(&resp.h, &r->nh, &r->hk, &r->hv);
     vrt_hdrs_free(&resp.h);

@@ -34,7 +34,8 @@ for the checkable subset (see `agent_bundle_test.go`).
 | `re` (regex module + regex methods) | ✅ | ✅ | ✅ | ✅ | ❌ (module rejected freestanding — by analogy with `net`/`json`; `re` itself ?) |
 | `net` (TCP listen/dial/accept/read/write) | ✅ | ✅ | ✅ | ✅ (POSIX sockets) | ❌ (`module "net" is not supported in --freestanding mode`) |
 | `http` client/server (plain HTTP) | ✅ | ✅ | ✅ | ✅ (serialized handlers; 64 MiB body cap) | ❌ (via `net` rejection) |
-| `https` client | ◐ (Go TLS; refused-path probed, successful handshake not probed offline) | ◐ (same) | ◐ (same) | ◐ (refused-path identical to Go backends; TLS via OpenSSL in C runtime — successful handshake **unverified**) | ❌ |
+| `https` client | ✅ (successful handshake verified; negotiates HTTP/2 — see [http2.md](http2.md)) | ✅ (same) | ✅ (same) | ◐ (successful handshake verified vs local TLS server via OpenSSL, but **HTTP/1.1-only ALPN**; refused-path errors match Go backends) | ❌ |
+| HTTP/2 client (over TLS) | ✅ (`HTTP/2.0` observed server-side) | ✅ | ✅ | ❌ (negotiates HTTP/1.1 only — works with h2-capable servers that accept 1.1, fails h2-only servers; no nghttp2) | ❌ |
 | `crypto`, `url`, `datetime`, `strings`, `json`, `encoding` data modules | ✅ | ✅ | ✅ | ✅ | ❌ (clean module errors; probed for `json`/`encoding`) |
 | `proc` (`run`/`run_shell`) | ✅ | ✅ | ✅ | ✅ (`posix_spawn`) | ? (not probed; process spawning is not zero-libc) |
 | `os`/`io`/`time`/`random` | ✅ | ✅ | ✅ | ◐ (`random.choice`/`random.shuffle` ❌ in opt: `not yet supported in --opt (use --native)`; `rand`/`randint`/`seed`, `os.stat`/`rename`/`walk` ✅) | ◐ (`os.stat`/`rename`/`walk` ❌ clean freestanding errors; rest ?) |
@@ -71,13 +72,18 @@ for the checkable subset (see `agent_bundle_test.go`).
   build fine. This is a bug, not a clean unsupported-feature error.
 - **`..=INT64_MAX` hang** on interp/native is a bug: the loop never
   terminates (verified >8s on 2 iterations). VM/opt complete correctly.
-- **`https` under `--opt`:** the C runtime contains an OpenSSL path
-  (`VRT_HAVE_OPENSSL`), and connection-refused errors are byte-identical
-  to the Go backends. A successful TLS handshake was **not** verified in
-  this audit (no suitable local TLS endpoint); treat opt-https as `?`
-  until probed with a real certificate. Plain-HTTP client/server **was**
-  verified under `--opt`. The README's older “no TLS in the C backend”
-  wording predates the OpenSSL runtime; prefer this matrix.
+- **`https`/`http2` (re-verified by `TestHTTP2Backends` in `http2_test.go`,
+  server-side `r.Proto` capture against a local h2 TLS server):** the Go
+  backends (interp/VM/native, stdlib `net/http` with default transport)
+  negotiate **HTTP/2.0** over TLS automatically; `--opt` completes TLS
+  via OpenSSL (`VRT_HAVE_OPENSSL`, probe in `optProbeOpenSSL`) but offers
+  ALPN `http/1.1` only — no nghttp2 in the tree — so it works with any
+  server that accepts HTTP/1.1 and fails h2-only servers at the
+  handshake. Responses expose the negotiated protocol as `resp.proto`
+  on all `http` backends. `http.listen` is cleartext HTTP/1.1 on every
+  backend (no TLS serving API, no server push); there is no WebSocket
+  API and no HTTP/3/QUIC anywhere. Full matrix and method:
+  [http2.md](http2.md).
 - **Documented but not re-probed (`?`):** struct/`impl` declarations
   inside functions and method-as-value for builtin methods on `--native`
   (README Limitations); `vanta build --opt --lib` C-ABI export shape;

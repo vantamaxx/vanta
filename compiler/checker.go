@@ -3850,6 +3850,8 @@ func (c *Checker) fieldTypeOn(ot *VType, name string, span Span) *VType {
 			return TInt
 		case "body":
 			return TString
+		case "proto":
+			return TString
 		case "headers":
 			return MapOf(TString, TString)
 		}
@@ -3924,7 +3926,7 @@ func BuiltinMemberNames(kind string) []string {
 	case "http-request":
 		return []string{"method", "path", "body", "headers"}
 	case "http-response":
-		return []string{"status", "body", "headers"}
+		return []string{"status", "body", "headers", "proto"}
 	}
 	return nil
 }

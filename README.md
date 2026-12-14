@@ -378,8 +378,9 @@ Run `vanta lsp` from any editor supporting LSP (VS Code, Neovim, Zed, Helix, Ema
   systems, enum/struct/tuple, ownership/drop, arena/raw, slices, `defer`,
   UTF-8 string loops/case conversion, capturing/mutating closures, nested
   functions, generators, and SIMD code directly to zero-GC C11 + Clang/LLVM `-O3`.
-  Programs using dynamic `any` containers or `https` (no TLS in the C
-  backend) should use `vanta build --native` or `vanta run`; plain
+  Programs using dynamic `any` containers or `https` (TLS in the C
+  backend is OpenSSL when found at build time, HTTP/1.1-only — see
+  `docs/http2.md`) should use `vanta build --native` or `vanta run`; plain
   `vanta build` falls back to `--native` automatically for them.
   `--opt --freestanding` targets omit pthread generators and heap `defer`.
 - **Native Go backend subset:** `return`/`break`/`continue` inside *nested*

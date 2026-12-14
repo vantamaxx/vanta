@@ -1325,7 +1325,7 @@ func (t *transpiler) fieldCore(recvCode string, recvType *VType, name string, sp
 		return fmt.Sprintf("func(args ...any) any { return vCallMethod(%s, %q, args...) }", recvCode, name)
 	}
 	if recvType != nil && (recvType.Kind == "http-request" || recvType.Kind == "http-response") {
-		goNames := map[string]string{"method": "Method", "path": "Path", "headers": "Headers", "body": "Body", "status": "Status"}
+		goNames := map[string]string{"method": "Method", "path": "Path", "headers": "Headers", "body": "Body", "status": "Status", "proto": "Proto"}
 		if gn, ok := goNames[name]; ok {
 			if isAnyReturningCall(recvCode) || strings.HasPrefix(recvCode, "pHTTP") {
 				recvCode = "vAssert[" + t.goType(recvType) + "](" + recvCode + ")"

@@ -128,7 +128,7 @@ func HTTPDoRequest(method, url, body string, headers *VDict) (Value, error) {
 			hdrs.M[k] = vs[0]
 		}
 	}
-	return &VHTTPResponse{Status: int64(resp.StatusCode), Headers: hdrs, Body: string(b)}, nil
+	return &VHTTPResponse{Status: int64(resp.StatusCode), Headers: hdrs, Body: string(b), Proto: resp.Proto}, nil
 }
 
 func HTTPListenMod(c *CallCtx, args []Value) (Value, error) {

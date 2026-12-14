@@ -620,6 +620,8 @@ func (g *optCodegen) sysTypeOf(e Expr) *VType {
 				return tInt
 			case "body":
 				return tString
+			case "proto":
+				return tString
 			case "headers":
 				return optTHdrMap
 			}
@@ -1103,6 +1105,10 @@ func (g *optCodegen) sysGenExpr(e Expr) (string, bool) {
 		case "status":
 			if ot.Kind == "http-response" {
 				return fmt.Sprintf("(%s)->status", oc), true
+			}
+		case "proto":
+			if ot.Kind == "http-response" {
+				return fmt.Sprintf("(%s)->proto", oc), true
 			}
 		case "headers":
 			mc := g.sysHdrHelpers(span)

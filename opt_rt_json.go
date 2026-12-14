@@ -1049,7 +1049,7 @@ static int64_t vj_len(VJson v) {
     case VJ_LIST: return v.u.a->len;
     case VJ_MAP: return v.u.o->len;
     }
-    vj_fail1("len expects string, list, map, or array, got ", v, "");
+    vj_fail1("len expects string, list, map, set, or array, got ", v, "");
 }
 static bool vj_has(VJson o, VJson k) {
     switch (o.tag) {

@@ -142,7 +142,7 @@ func TestCapabilityMatrixVerified(t *testing.T) {
 	}
 
 	t.Run("AllBackendParity", func(t *testing.T) {
-		wantGo := cmxParityWant("go-runtime", "threw")
+		wantGo := cmxParityWant("go-runtime", "2")
 		t.Run("interp", func(t *testing.T) {
 			out, err := runInterpSrc(cmxParitySrc, "")
 			if err != nil {
@@ -232,13 +232,16 @@ func TestCapabilityMatrixVerified(t *testing.T) {
 			t.Skip("no C compiler in PATH")
 		}
 		// Matrix documents this as a bug (not a clean error): printing an
-		// enum value under --opt --freestanding fails C compilation on
-		// undeclared `fputs`. If this starts succeeding, the matrix cell
-		// (and this probe's expectation) must be updated together.
+		// enum value under --opt --freestanding used to fail C compilation
+		// on undeclared `fputs`; print helpers are now no-op stubs in
+		// freestanding mode and the object builds (printing is elided).
 		src := "enum C { Red, Green }\nprint(C.Red)\n"
-		err := compileOptArtifact(src, "test.vt", filepath.Join(t.TempDir(), "cmx_fs_enum.o"), optBuildOpts{Freestanding: true})
-		if err == nil || !strings.Contains(err.Error(), "fputs") {
-			t.Fatalf("freestanding enum-print bug changed: err=%v (want C-compile failure mentioning fputs)", err)
+		out := filepath.Join(t.TempDir(), "cmx_fs_enum.o")
+		if err := compileOptArtifact(src, "test.vt", out, optBuildOpts{Freestanding: true}); err != nil {
+			t.Fatalf("freestanding enum-print now builds, got err=%v", err)
+		}
+		if fi, err := os.Stat(out); err != nil || fi.Size() == 0 {
+			t.Fatalf("freestanding object missing/empty: %v", err)
 		}
 	})
 
@@ -267,12 +270,21 @@ func TestCapabilityMatrixVerified(t *testing.T) {
 						t.Errorf("%s free %s: got %q, want %q", run.name, tc.name, out, tc.interpVMOut)
 					}
 				}
-				// Codegen rejection precedes any CC lookup in
-				// compileOptArtifact, so this needs no clang.
-				err := cmxOptCompileErr(t, tc.src)
-				want := fmt.Sprintf("undefined variable %q", tc.name)
-				if err == nil || !strings.Contains(err.Error(), want) {
-					t.Errorf("opt free %s: compile error = %v, want substring %q", tc.name, err, want)
+				// --opt now desugars free keys/values/split/pop/bool to
+				// their method forms (backend-consistency fix); the
+				// binary must run and match interp/VM output.
+				if !sysHaveCC() {
+					t.Skip("no C compiler in PATH")
+				}
+				f := cmxWriteFile(t, tc.name+".vt", tc.src)
+				bin := filepath.Join(t.TempDir(), "cmx_free_"+tc.name)
+				rc, _, stderr := cmxRunMain("build", "--opt", f, "-o", bin)
+				if rc != 0 {
+					t.Fatalf("opt free %s build rc=%d stderr=%q", tc.name, rc, stderr)
+				}
+				out, err := exec.Command(bin).Output()
+				if err != nil || string(out) != tc.interpVMOut {
+					t.Errorf("opt free %s: got %q err=%v, want %q", tc.name, out, err, tc.interpVMOut)
 				}
 			})
 		}
@@ -283,11 +295,8 @@ func TestCapabilityMatrixVerified(t *testing.T) {
 			keysFile := cmxWriteFile(t, "keys.vt", "let m = {\"a\": 1}\nprint(keys(m))\n")
 			outBin := filepath.Join(t.TempDir(), "keys_opt_bin")
 			rc, _, stderr := cmxRunMain("build", "--opt", keysFile, "-o", outBin)
-			if rc != exitUnsupported {
-				t.Errorf("explicit build --opt on unsupported feature: rc=%d, want %d (exitUnsupported); stderr=%q", rc, exitUnsupported, stderr)
-			}
-			if !strings.Contains(stderr, "undefined variable \"keys\"") {
-				t.Errorf("explicit build --opt stderr = %q, want undefined variable \"keys\"", stderr)
+			if rc != 0 {
+				t.Errorf("explicit build --opt on free keys (now supported): rc=%d, want 0; stderr=%q", rc, stderr)
 			}
 			badFile := cmxWriteFile(t, "bad.vt", "let x: int = \"hi\"\nprint(x)\n")
 			rc, _, stderr = cmxRunMain("build", "--opt", badFile, "-o", outBin)
@@ -302,8 +311,8 @@ func TestCapabilityMatrixVerified(t *testing.T) {
 			if rc != 0 {
 				t.Fatalf("default build (opt->native fallback) rc=%d, stderr=%q", rc, stderr)
 			}
-			if !strings.Contains(stderr, "falling back to --native") {
-				t.Errorf("default build stderr = %q, want opt->native fallback notice", stderr)
+			if strings.Contains(stderr, "falling back to --native") {
+				t.Errorf("default build fell back to native (%q); --opt now accepts free keys directly", stderr)
 			}
 			out, err := exec.Command(fbBin).Output()
 			if err != nil || string(out) != "[\"a\"]\n" {

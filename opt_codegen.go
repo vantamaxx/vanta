@@ -3516,16 +3516,21 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			}
 			fmt.Fprintf(&g.typeDecls, "};\n")
 			g.genFlushVecFns(d.Name)
-			// print helper for struct
-			fmt.Fprintf(&g.fnDefs, "static inline void v_print_S_%s(S_%s s) {\n    fputs(\"%s(\", stdout);\n", d.Name, d.Name, d.Name)
-			for i, fname := range info.FieldOrder {
-				if i > 0 {
-					fmt.Fprintf(&g.fnDefs, "    fputs(\", \", stdout);\n")
+			// print helper for struct (a no-op stub in freestanding mode:
+			// there is no libc stdout, and print statements are elided)
+			if g.opts.Freestanding {
+				fmt.Fprintf(&g.fnDefs, "static inline void v_print_S_%s(S_%s s) { (void)s; }\n", d.Name, d.Name)
+			} else {
+				fmt.Fprintf(&g.fnDefs, "static inline void v_print_S_%s(S_%s s) {\n    fputs(\"%s(\", stdout);\n", d.Name, d.Name, d.Name)
+				for i, fname := range info.FieldOrder {
+					if i > 0 {
+						fmt.Fprintf(&g.fnDefs, "    fputs(\", \", stdout);\n")
+					}
+					fmt.Fprintf(&g.fnDefs, "    fputs(\"%s: \", stdout);\n", fname)
+					g.emitPrintValue(&g.fnDefs, "s."+cIdent(fname), info.Fields[fname], d.GetSpan(), true)
 				}
-				fmt.Fprintf(&g.fnDefs, "    fputs(\"%s: \", stdout);\n", fname)
-				g.emitPrintValue(&g.fnDefs, "s."+cIdent(fname), info.Fields[fname], d.GetSpan(), true)
+				fmt.Fprintf(&g.fnDefs, "    putchar(')');\n}\n")
 			}
-			fmt.Fprintf(&g.fnDefs, "    putchar(')');\n}\n")
 		case *EnumDecl:
 			if len(d.Generics) > 0 {
 				continue // monomorphized per instance (opt_generics.go)
@@ -3551,24 +3556,29 @@ func TranspileOptCEx(prog []Stmt, file string, opts optBuildOpts) (cSrc string, 
 			}
 			fmt.Fprintf(&g.typeDecls, "        int _pad;\n    } u;\n};\n")
 			g.genFlushVecFns(d.Name)
-			// print & equality helpers for enum
-			fmt.Fprintf(&g.fnDefs, "static inline void v_print_E_%s(E_%s e) {\n    switch (e.tag) {\n", d.Name, d.Name)
-			for vi, vname := range info.VariantOrder {
-				fts := info.Variants[vname]
-				fmt.Fprintf(&g.fnDefs, "    case %d: fputs(\"%s.%s\", stdout);", vi, d.Name, vname)
-				if len(fts) > 0 {
-					fmt.Fprintf(&g.fnDefs, " putchar('(');")
-					for fi, ft := range fts {
-						if fi > 0 {
-							fmt.Fprintf(&g.fnDefs, " fputs(\", \", stdout);")
+			// print & equality helpers for enum (print is a no-op stub
+			// in freestanding mode, as for structs above)
+			if g.opts.Freestanding {
+				fmt.Fprintf(&g.fnDefs, "static inline void v_print_E_%s(E_%s e) { (void)e; }\n", d.Name, d.Name)
+			} else {
+				fmt.Fprintf(&g.fnDefs, "static inline void v_print_E_%s(E_%s e) {\n    switch (e.tag) {\n", d.Name, d.Name)
+				for vi, vname := range info.VariantOrder {
+					fts := info.Variants[vname]
+					fmt.Fprintf(&g.fnDefs, "    case %d: fputs(\"%s.%s\", stdout);", vi, d.Name, vname)
+					if len(fts) > 0 {
+						fmt.Fprintf(&g.fnDefs, " putchar('(');")
+						for fi, ft := range fts {
+							if fi > 0 {
+								fmt.Fprintf(&g.fnDefs, " fputs(\", \", stdout);")
+							}
+							g.emitPrintValue(&g.fnDefs, fmt.Sprintf("e.u.v%d.f%d", vi, fi), ft, d.GetSpan(), true)
 						}
-						g.emitPrintValue(&g.fnDefs, fmt.Sprintf("e.u.v%d.f%d", vi, fi), ft, d.GetSpan(), true)
+						fmt.Fprintf(&g.fnDefs, " putchar(')');")
 					}
-					fmt.Fprintf(&g.fnDefs, " putchar(')');")
+					fmt.Fprintf(&g.fnDefs, " break;\n")
 				}
-				fmt.Fprintf(&g.fnDefs, " break;\n")
+				fmt.Fprintf(&g.fnDefs, "    }\n}\n")
 			}
-			fmt.Fprintf(&g.fnDefs, "    }\n}\n")
 			fmt.Fprintf(&g.fnDefs, "static inline bool v_eq_E_%s(E_%s a, E_%s b) {\n    if (a.tag != b.tag) return false;\n    switch (a.tag) {\n", d.Name, d.Name, d.Name)
 			for vi, vname := range info.VariantOrder {
 				fts := info.Variants[vname]
@@ -4656,13 +4666,13 @@ func optFreeVarsAndBoxes(params []Param, body []Stmt, mutated map[string]bool) (
 				scopes = append(scopes, map[string]bool{})
 				walkS(d.Body)
 				scopes = scopes[:len(scopes)-1]
-				if d.CatchBody != nil {
+				if d.HasCatchClause() {
 					scopes = append(scopes, map[string]bool{})
 					bind(d.CatchVar)
 					walkS(d.CatchBody)
 					scopes = scopes[:len(scopes)-1]
 				}
-				if d.Finally != nil {
+				if d.HasFinallyClause() {
 					scopes = append(scopes, map[string]bool{})
 					walkS(d.Finally)
 					scopes = scopes[:len(scopes)-1]
@@ -6614,6 +6624,11 @@ func (g *optCodegen) genStmt(st Stmt) {
 		var elemT *VType
 		if itT.Kind == "list" {
 			elemT = itT.Elem
+			if elemT != nil && elemT.Kind == "any" {
+				// list<any> is a VVec of VJson in --opt; the loop
+				// variable is a json value.
+				elemT = tJSON
+			}
 		} else if itT.Name == "f64" {
 			elemT = tFloat
 		} else {
@@ -8205,6 +8220,14 @@ func (g *optCodegen) genExprAs(e Expr, want *VType, span Span) string {
 	}
 	code := g.genExpr(e)
 	from := g.typeOf(e)
+	// A method's `self` is recorded by the checker as the struct value
+	// type, but its C representation is a pointer (S_T* v_self): converting
+	// it to the value type must dereference (`let mut c: C = self`).
+	if ve, ok := e.(*VarExpr); ok && want != nil {
+		if v := g.lookupVar(ve.Name); v != nil && v.typ != nil && v.typ.Kind == "ref" && !v.boxed {
+			from = v.typ
+		}
+	}
 	// A lambda literal was already specialized by genLambda to the wanted
 	// signature (genSetWant above), so its code already has the wanted C
 	// type even when the checker's recorded signature differs (any return).
@@ -9234,8 +9257,22 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 			}
 			// Any other static type: a runtime error like the interpreter
 			// (reachable only through clone/type-mismatch paths).
-			g.emit(fmt.Sprintf("    vrt_rt_error(\"len expects string, list, map, or array, got %s\");", at.Kind))
+			g.emit(fmt.Sprintf("    vrt_rt_error(\"len expects string, list, map, set, or array, got %s\");", at.Kind))
 			return "0"
+		case "bool":
+			if len(ex.Args) == 1 {
+				return fmt.Sprintf("((%s) != 0)", g.genCond(ex.Args[0]))
+			}
+		case "keys", "values", "pop", "split":
+			// Free-function forms desugar to the method forms, which are
+			// fully implemented (m.keys(), xs.pop(), s.split(sep)).
+			if g.lookupVar(name) == nil && len(ex.Args) >= 1 {
+				fe := &FieldExpr{Obj: ex.Args[0], Name: name}
+				fe.Pos = span
+				synth := &CallExpr{Fn: fe, Args: ex.Args[1:]}
+				synth.Pos = span
+				return g.genExpr(synth)
+			}
 		case "int":
 			at := g.typeOf(ex.Args[0])
 			ac := g.genExpr(ex.Args[0])
@@ -9793,6 +9830,12 @@ func (g *optCodegen) genModCall(mod, name string, ex *CallExpr, span Span) strin
 			return fmt.Sprintf("exp((double)(%s))", arg(0))
 		case "atan2":
 			return fmt.Sprintf("atan2((double)(%s), (double)(%s))", arg(0), arg(1))
+		case "tanh":
+			return fmt.Sprintf("tanh((double)(%s))", arg(0))
+		case "sinh":
+			return fmt.Sprintf("sinh((double)(%s))", arg(0))
+		case "cosh":
+			return fmt.Sprintf("cosh((double)(%s))", arg(0))
 		case "abs":
 			if g.typeOf(ex.Args[0]).Kind == "int" {
 				return fmt.Sprintf("vrt_iabs((int64_t)(%s))", arg(0))
@@ -9996,9 +10039,49 @@ func (g *optCodegen) emitPrintValue(w *strings.Builder, code string, t *VType, s
 	}
 }
 
+// patHasOptLike reports whether a pattern contains a Some/Ok/Err
+// sub-pattern (possibly nested in a tuple/list/enum pattern).
+func patHasOptLike(p Pattern) bool {
+	switch pp := p.(type) {
+	case *PatSome, *PatOk, *PatErr:
+		return true
+	case *PatTuple:
+		for _, el := range pp.Elems {
+			if patHasOptLike(el) {
+				return true
+			}
+		}
+	case *PatList:
+		for _, px := range pp.Elems {
+			if patHasOptLike(px) {
+				return true
+			}
+		}
+	case *PatEnum:
+		for _, ap := range pp.Args {
+			if patHasOptLike(ap) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (g *optCodegen) genMatch(ex *MatchExpr, span Span) string {
 	st := g.typeOf(ex.Scr)
 	rt := g.typeOf(ex)
+	if st != nil && (st.Kind == "json" || st.Kind == "any") {
+		for _, arm := range ex.Arms {
+			for _, pat := range arm.Patterns {
+				if patHasOptLike(pat) {
+					// A json value has no .some/.ok field to test;
+					// matching option/result patterns on dynamic
+					// values is a --native/VM feature in --opt.
+					g.fail(span, "matching Some/Ok/Err patterns on a dynamically typed (any/json) value is not supported in --opt (use --native)")
+				}
+			}
+		}
+	}
 	if rt != nil && rt.Kind == "json" {
 		if g.opts.Freestanding {
 			g.fail(span, "match with heterogeneous arm types is not supported in --freestanding mode")

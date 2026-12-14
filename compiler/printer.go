@@ -705,19 +705,19 @@ func (p *Printer) Stmt(st Stmt) {
 			p.flushInlineComments(p.lastCloseL, p.lastCloseC)
 			nextL, nextC = p.lastCloseL, p.lastCloseC+1
 		}
-		if d.CatchBody != nil {
+		if d.HasCatchClause() {
 			p.Sb.WriteString(p.indent() + "catch " + d.CatchVar + " ")
 			p.hasClosed = false
 			p.blockAt(d.CatchBody, nextL, nextC)
 			p.Sb.WriteString("\n")
 			if p.hasClosed {
-				if d.Finally != nil {
+				if d.HasFinallyClause() {
 					p.flushInlineComments(p.lastCloseL, p.lastCloseC)
 				}
 				nextL, nextC = p.lastCloseL, p.lastCloseC+1
 			}
 		}
-		if d.Finally != nil {
+		if d.HasFinallyClause() {
 			p.Sb.WriteString(p.indent() + "finally ")
 			p.hasClosed = false
 			p.blockAt(d.Finally, nextL, nextC)

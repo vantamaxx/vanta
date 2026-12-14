@@ -440,36 +440,65 @@ func vThrowf(format string, args ...any) {
 	panic(pThrowVal(fmt.Sprintf(format, args...)))
 }
 
-func pParRange(lo, hi int64, incl bool, fn func(a, b int64)) {
-	end := hi
+// pRangeStep advances a counting loop by one and reports whether the
+// just-finished iteration was the last. It never increments past the
+// bound, so a counting loop to INT64_MAX terminates instead of
+// wrapping to INT64_MIN (the VM/opt loop opcodes behave the same way).
+func pRangeStep(cur, hi int64, incl bool) (int64, bool) {
 	if incl {
-		end = hi + 1
+		if cur >= hi {
+			return cur, true
+		}
+		return cur + 1, false
 	}
-	total := end - lo
-	if total <= 0 {
+	next := cur + 1
+	return next, next >= hi
+}
+
+// pParRange splits [lo, hi] (or [lo, hi) when !incl) into inclusive
+// chunks [a, b] passed to fn. Counts are computed as offsets from lo
+// in uint64 so an inclusive bound of INT64_MAX (conceptual end hi+1)
+// cannot overflow.
+func pParRange(lo, hi int64, incl bool, fn func(a, b int64)) {
+	if (!incl && lo >= hi) || (incl && lo > hi) {
 		return
 	}
-	nw := int64(runtime.NumCPU())
+	// Number of values, as an offset count (lo <= hi here; for the
+	// widest possible range this wraps, but such a loop never finishes).
+	total := uint64(hi) - uint64(lo)
+	if incl {
+		total++
+	}
+	if total == 0 {
+		return
+	}
+	last := hi
+	if !incl {
+		last = hi - 1
+	}
+	nw := uint64(runtime.NumCPU())
 	if nw > total {
 		nw = total
 	}
 	if nw <= 1 {
-		fn(lo, end)
+		fn(lo, last)
 		return
 	}
 	var wg sync.WaitGroup
 	var firstErr any
 	var errMu sync.Mutex
 	chunk := (total + nw - 1) / nw
-	for w := int64(0); w < nw; w++ {
-		a := lo + w*chunk
-		b := a + chunk
-		if b > end {
-			b = end
+	for w := uint64(0); w < nw; w++ {
+		aOff := w * chunk
+		bOff := aOff + chunk
+		if bOff > total {
+			bOff = total
 		}
-		if a >= b {
+		if aOff >= bOff {
 			continue
 		}
+		a := lo + int64(aOff)
+		b := lo + int64(bOff-1)
 		wg.Add(1)
 		go func(s, e int64) {
 			defer wg.Done()
@@ -1474,7 +1503,7 @@ func vLen(v any) int64 {
 	case *VArray:
 		return int64(t.Len())
 	}
-	vThrowf("len expects string, list, map, or array, got %s", vTypeName(v))
+	vThrowf("len expects string, list, map, set, or array, got %s", vTypeName(v))
 	return 0
 }
 
@@ -2753,6 +2782,9 @@ func pMathSin(v any) any     { return math.Sin(vAsFloat64(v)) }
 func pMathCos(v any) any     { return math.Cos(vAsFloat64(v)) }
 func pMathTan(v any) any     { return math.Tan(vAsFloat64(v)) }
 func pMathExp(v any) any     { return math.Exp(vAsFloat64(v)) }
+func pMathTanh(v any) any    { return math.Tanh(vAsFloat64(v)) }
+func pMathSinh(v any) any    { return math.Sinh(vAsFloat64(v)) }
+func pMathCosh(v any) any    { return math.Cosh(vAsFloat64(v)) }
 func pMathLog(v any) any     { return math.Log(vAsFloat64(v)) }
 func pMathLog10(v any) any   { return math.Log10(vAsFloat64(v)) }
 
@@ -4094,30 +4126,30 @@ func pCryptoPbkdf2(pw, salt, iterV, keyLenV any) any {
 	}
 	return &VRawBuf{B: pPbkdf2SHA256(pBytesOf(pw), pBytesOf(salt), int(iter), int(keyLen))}
 }
-func pEncodingBase64Encode(v any) any {
+func pEncodingBase64Encode(v any) string {
 	return base64.StdEncoding.EncodeToString(pBytesOf(v))
 }
-func pEncodingBase64Decode(v any) any {
+func pEncodingBase64Decode(v any) *VRawBuf {
 	b, err := base64.StdEncoding.DecodeString(vAsString(v))
 	if err != nil {
 		vThrowf("encoding.base64_decode: %v", err)
 	}
 	return &VRawBuf{B: b}
 }
-func pEncodingBase64URLEncode(v any) any {
+func pEncodingBase64URLEncode(v any) string {
 	return base64.URLEncoding.EncodeToString(pBytesOf(v))
 }
-func pEncodingBase64URLDecode(v any) any {
+func pEncodingBase64URLDecode(v any) *VRawBuf {
 	b, err := base64.URLEncoding.DecodeString(vAsString(v))
 	if err != nil {
 		vThrowf("encoding.base64_url_decode: %v", err)
 	}
 	return &VRawBuf{B: b}
 }
-func pEncodingHexEncode(v any) any {
+func pEncodingHexEncode(v any) string {
 	return hex.EncodeToString(pBytesOf(v))
 }
-func pEncodingHexDecode(v any) any {
+func pEncodingHexDecode(v any) *VRawBuf {
 	b, err := hex.DecodeString(vAsString(v))
 	if err != nil {
 		vThrowf("encoding.hex_decode: %v", err)

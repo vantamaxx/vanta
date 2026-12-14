@@ -1026,6 +1026,12 @@ func (t *transpiler) genStdlibCall(stdlib, name string, ex *CallExpr, span Span)
 			return "pMathLog(" + raw(0) + ")"
 		case "log10":
 			return "pMathLog10(" + raw(0) + ")"
+		case "tanh":
+			return "pMathTanh(" + raw(0) + ")"
+		case "sinh":
+			return "pMathSinh(" + raw(0) + ")"
+		case "cosh":
+			return "pMathCosh(" + raw(0) + ")"
 		case "abs":
 			return "vAbs(" + raw(0) + ")"
 		case "max":

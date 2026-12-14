@@ -317,10 +317,9 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 				curT := t.temp()
 				t.emit(fmt.Sprintf("var %s int64 = %s", loT, t.convert(t.genExpr(call.Args[0]), t.typesOf(call.Args[0]), tInt)))
 				t.emit(fmt.Sprintf("var %s int64 = %s", hiT, t.convert(t.genExpr(call.Args[1]), t.typesOf(call.Args[1]), tInt)))
-				cmp := "<"
-				if incl {
-					cmp = "<="
-				}
+				// done-flag loop: a plain `cur <= hi; cur++` wraps past
+				// INT64_MAX and never terminates for `..=INT64_MAX`.
+				doneT := t.temp()
 				if d.Parallel {
 					plo := t.temp()
 					phi := t.temp()
@@ -332,7 +331,9 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 					t.topFnSeq++
 					t.curTopFn = t.topFnSeq
 					savedParDrops := t.enterDropClosure()
-					t.emit(fmt.Sprintf("for %s := %s; %s < %s; %s++ {", curT, plo, curT, phi, curT))
+					t.emit(fmt.Sprintf("var %s int64 = %s", curT, plo))
+					t.emit(fmt.Sprintf("var %s bool = %s > %s", doneT, plo, phi))
+					t.emit(fmt.Sprintf("for ; !%s; %s, %s = pRangeStep(%s, %s, true) {", doneT, curT, doneT, curT, phi))
 					t.pushScope()
 					t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: tInt})
 					t.emit(fmt.Sprintf("var %s int64 = %s", goIdent(d.Var), curT))
@@ -354,7 +355,13 @@ func (t *transpiler) genFor(d *ForStmt, span Span) {
 					t.emit("})")
 					return
 				}
-				t.emit(fmt.Sprintf("for %s := %s; %s %s %s; %s++ {", curT, loT, curT, cmp, hiT, curT))
+				t.emit(fmt.Sprintf("var %s int64 = %s", curT, loT))
+				if incl {
+					t.emit(fmt.Sprintf("var %s bool = %s > %s", doneT, loT, hiT))
+				} else {
+					t.emit(fmt.Sprintf("var %s bool = %s >= %s", doneT, loT, hiT))
+				}
+				t.emit(fmt.Sprintf("for ; !%s; %s, %s = pRangeStep(%s, %s, %v) {", doneT, curT, doneT, curT, hiT, incl))
 				t.pushScope()
 				t.defineVar(d.Var, &varInfo{goName: goIdent(d.Var), typ: tInt})
 				t.emit(fmt.Sprintf("var %s int64 = %s", goIdent(d.Var), curT))
@@ -594,8 +601,8 @@ func (t *transpiler) emitCtlReturn() {
 }
 
 func (t *transpiler) genTry(d *TryStmt, span Span) {
-	hasCatch := d.CatchBody != nil
-	hasFinally := d.Finally != nil
+	hasCatch := d.HasCatchClause()
+	hasFinally := d.HasFinallyClause()
 	t.emit("__ctl = nil")
 	t.emit("func() any {")
 	// finally defer registered first (runs last)

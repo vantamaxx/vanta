@@ -656,6 +656,9 @@ func StdlibModuleType(name string) *VType {
 		m.Members["max"] = anyFn(TAny)
 		m.Members["min"] = anyFn(TAny)
 		m.Members["atan2"] = FnType([]*VType{TAny, TAny}, TFloat)
+		m.Members["tanh"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["sinh"] = FnType([]*VType{TAny}, TFloat)
+		m.Members["cosh"] = FnType([]*VType{TAny}, TFloat)
 	case "strings":
 		for _, n := range []string{"upper", "lower", "trim", "trim_left", "trim_right", "reverse", "repeat", "replace"} {
 			m.Members[n] = anyFn(TString)
@@ -990,6 +993,10 @@ func (c *Checker) preRegister(stmts []Stmt, s *scope) {
 			c.recordLinkDirective(d)
 		case *StructDecl:
 			info := &structInfo{Name: d.Name, Generics: d.Generics, Fields: map[string]*VType{}, Methods: map[string]*VType{}}
+			// registered before its fields are resolved, so a recursive
+			// field (kids: list<Node>) refers to this struct instead of
+			// degrading to any (mirrors EnumDecl below)
+			c.Structs[d.Name] = info
 			saved := c.Generics
 			c.Generics = append([]string{}, d.Generics...)
 			for _, f := range d.Fields {
@@ -1831,12 +1838,12 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 		return TVoid
 	case *TryStmt:
 		c.checkBlockBodyVoid(d.Body, s)
-		if d.CatchBody != nil {
+		if d.HasCatchClause() {
 			cs := newScope(s)
 			cs.define(d.CatchVar, &sym{Typ: TAny, bind: "catch", DeclPos: d.CatchPos})
 			c.checkBlockBodyVoid(d.CatchBody, cs)
 		}
-		if d.Finally != nil {
+		if d.HasFinallyClause() {
 			c.checkBlockBodyVoid(d.Finally, s)
 		}
 		return TVoid
@@ -5823,13 +5830,13 @@ func (c *Checker) stmtExits(st Stmt) bool {
 			return !stmtsBreak(d.Body)
 		}
 	case *TryStmt:
-		if d.Finally != nil && c.blockExits(d.Finally) {
+		if d.HasFinallyClause() && c.blockExits(d.Finally) {
 			return true
 		}
 		if !c.blockExits(d.Body) {
 			return false
 		}
-		return d.CatchBody == nil || c.blockExits(d.CatchBody)
+		return !d.HasCatchClause() || c.blockExits(d.CatchBody)
 	case *ExprStmt:
 		return c.exprExits(d.Expr)
 	}

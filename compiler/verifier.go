@@ -1495,7 +1495,7 @@ func (v *staticVerifier) rangeLoop(d *ForStmt, rc *CallExpr, incl, parUnsafe boo
 
 func (v *staticVerifier) tryStmt(d *TryStmt, env *vEnv) {
 	pre := env.clone()
-	if d.Finally != nil {
+	if d.HasFinallyClause() {
 		v.finallies = append(v.finallies, d.Finally)
 	}
 	// Any state reached inside the try body may be the one an exception
@@ -1510,17 +1510,17 @@ func (v *staticVerifier) tryStmt(d *TryStmt, env *vEnv) {
 	}
 	exc := vJoin(acc, pre)
 	result := tEnv
-	if d.CatchBody != nil {
+	if d.HasCatchClause() {
 		cEnv := exc.clone()
 		v.pushScope()
 		v.declare(d.CatchVar)
 		v.havocName(cEnv, d.CatchVar)
 		var cAcc *vEnv
-		if d.Finally != nil {
+		if d.HasFinallyClause() {
 			v.tries = append(v.tries, cEnv.clone())
 		}
 		v.stmtList(d.CatchBody, cEnv)
-		if d.Finally != nil {
+		if d.HasFinallyClause() {
 			cAcc = v.tries[len(v.tries)-1]
 			v.tries = v.tries[:len(v.tries)-1]
 			for _, n := range append(declNames(d.CatchBody), d.CatchVar) {
@@ -1531,7 +1531,7 @@ func (v *staticVerifier) tryStmt(d *TryStmt, env *vEnv) {
 		v.popScope(cEnv)
 		result = vJoin(tEnv, cEnv)
 	}
-	if d.Finally != nil {
+	if d.HasFinallyClause() {
 		v.finallies = v.finallies[:len(v.finallies)-1]
 		// The finally block runs after normal completion and while an
 		// exception (or return/break) passes through; analyse it from all.

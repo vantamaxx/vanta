@@ -39,7 +39,7 @@
         "opt": "supported",
         "vm": "supported"
       },
-      "notes": "Freestanding: arith/enum/simd build; printing an enum value fails C compile (bug)."
+      "notes": "Freestanding: arith/enum/simd/struct objects build; printing is elided (zero-libc)."
     },
     {
       "feature": "Deadlock detection (all fibers blocked → exit 2)",
@@ -127,15 +127,26 @@
       "notes": "Erased on interp/VM, Go type params on native, monomorphized on opt."
     },
     {
+      "feature": "HTTP/2 client (over TLS)",
+      "support": {
+        "freestanding": "unsupported",
+        "interp": "supported",
+        "native": "supported",
+        "opt": "unsupported",
+        "vm": "supported"
+      },
+      "notes": "Opt negotiates HTTP/1.1 only (no nghttp2); h2-only servers fail the handshake. resp.proto reports the negotiated protocol."
+    },
+    {
       "feature": "Inclusive range to INT64_MAX (0..=9223372036854775807)",
       "support": {
         "freestanding": "unverified",
-        "interp": "unsupported",
-        "native": "unsupported",
+        "interp": "supported",
+        "native": "supported",
         "opt": "supported",
         "vm": "supported"
       },
-      "notes": "Hangs on interp/native (verified bug); avoid ..= INT64_MAX there."
+      "notes": "Terminates exactly at the bound on every backend (fixed 2026-12-13)."
     },
     {
       "feature": "Interfaces (static dispatch)",
@@ -237,12 +248,12 @@
       "feature": "https client",
       "support": {
         "freestanding": "unsupported",
-        "interp": "partial",
-        "native": "partial",
+        "interp": "supported",
+        "native": "supported",
         "opt": "partial",
-        "vm": "partial"
+        "vm": "supported"
       },
-      "notes": "Refused-path probed; successful TLS handshake unverified (opt uses OpenSSL in C runtime)."
+      "notes": "Go backends negotiate HTTP/2 over TLS; opt completes TLS via OpenSSL but is HTTP/1.1-only (see docs/http2.md)."
     },
     {
       "feature": "net (TCP listen/dial/accept/read/write)",

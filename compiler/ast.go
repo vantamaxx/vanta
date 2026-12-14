@@ -502,7 +502,19 @@ type TryStmt struct {
 	CatchPos  Span // span of the catch-variable token (semantic edits)
 	CatchBody []Stmt
 	Finally   []Stmt // may be nil
+	// HasCatch/HasFinally record whether the clause was present in the
+	// source, even when its block is empty (an empty block parses to a
+	// nil slice, indistinguishable from an absent clause otherwise).
+	HasCatch   bool
+	HasFinally bool
 }
+
+// HasCatchClause reports whether a catch clause is present (an empty
+// catch body still catches).
+func (d *TryStmt) HasCatchClause() bool { return d.HasCatch || d.CatchBody != nil }
+
+// HasFinallyClause reports whether a finally clause is present.
+func (d *TryStmt) HasFinallyClause() bool { return d.HasFinally || d.Finally != nil }
 
 type BlockStmt struct {
 	BaseStmt

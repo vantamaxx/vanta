@@ -612,7 +612,9 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 				panic(RtErr(d.GetSpan(), "range bounds must be int"))
 			}
 			inclusive := ve.Name == "__range_incl"
-			if d.Parallel {
+			// `..=INT64_MAX` cannot use hi+1 as an exclusive end; run it
+			// serially (the serial loop below terminates without wrapping).
+			if d.Parallel && !(inclusive && hi == math.MaxInt64) {
 				end := hi
 				if inclusive {
 					end = hi + 1
@@ -667,12 +669,25 @@ func (it *Interpreter) execFor(d *ForStmt, env *Env) {
 				}
 				return
 			}
-			for cur := lo; cur < hi || (inclusive && cur == hi); cur++ {
+			// Overflow-safe termination: for `lo..=INT64_MAX` a plain
+			// `cur <= hi; cur++` wraps cur to INT64_MIN and never ends.
+			for cur := lo; ; {
+				if inclusive {
+					if cur > hi {
+						break
+					}
+				} else if cur >= hi {
+					break
+				}
 				benv := newEnv(env)
 				benv.define(d.Var, cur)
 				if it.execLoopBodyEnv(d.Body, benv, d.Var) == loopBreak {
 					break
 				}
+				if inclusive && cur == hi {
+					break
+				}
+				cur++
 			}
 			return
 		}
@@ -814,7 +829,7 @@ func (it *Interpreter) execTry(d *TryStmt, env *Env) (result Value) {
 				if ve, ok := r.(*VantaError); ok {
 					// caught
 					cenv := newEnv(env)
-					if d.CatchBody != nil {
+					if d.HasCatchClause() {
 						cenv.define(d.CatchVar, ve.Val)
 						defer func() {
 							if r2 := recover(); r2 != nil {
@@ -832,7 +847,7 @@ func (it *Interpreter) execTry(d *TryStmt, env *Env) (result Value) {
 		}()
 		result = it.noTail(func() Value { return it.execBlock(d.Body, env) })
 	}()
-	if d.Finally != nil {
+	if d.HasFinallyClause() {
 		it.noTail(func() Value { return it.execBlock(d.Finally, env) })
 	}
 	if pending != nil {

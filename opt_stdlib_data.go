@@ -117,6 +117,9 @@ func (g *optCodegen) optDataTypeOf(e Expr) *VType {
 			}
 		}
 	}
+	// A heterogeneous list/map literal is a json value even before the
+	// data runtime is initialized (its type must not depend on whether
+	// some earlier expression happened to initialize it).
 	if g.data == nil {
 		return nil
 	}
@@ -588,7 +591,22 @@ func (g *optCodegen) optDataExpr(e Expr) (string, bool) {
 		}
 	}
 	if g.data == nil {
-		return "", false
+		// A heterogeneous list/map literal is a json value (its recorded
+		// type is json) even when no data module has initialized the
+		// runtime yet; initialize it here so the literal builds as a
+		// json value instead of falling through to the core typed-vec
+		// builder, whose VVec_T1 result mismatches the json type (e.g.
+		// `print([1, "a"])` generated `VJson t = vec;`).
+		switch e.(type) {
+		case *ListLit, *DictLit:
+			if g.dataDynLit(e) {
+				g.dataInit()
+			} else {
+				return "", false
+			}
+		default:
+			return "", false
+		}
 	}
 	span := e.GetSpan()
 	switch ex := e.(type) {
@@ -829,7 +847,7 @@ func (g *optCodegen) dataCall(ex *CallExpr, span Span) (string, bool) {
 		if at.Kind == "json" {
 			return "vj_len(" + ac + ")", true
 		}
-		return g.dataRaise("len expects string, list, map, or array, got datetime", "0LL"), true
+		return g.dataRaise("len expects string, list, map, set, or array, got datetime", "0LL"), true
 	case "int":
 		if at.Kind == "json" {
 			return "vj_to_int(" + ac + ")", true
@@ -1183,8 +1201,13 @@ func (g *optCodegen) optDataPrint(w *strings.Builder, code string, t *VType, quo
 // optDataFor: `for x in v` over a json list (elements), map (sorted keys) or
 // string (characters); the loop variable is a json value.
 func (g *optCodegen) optDataFor(d *ForStmt) bool {
-	if g.data == nil || !g.isJSON(d.Iter) {
+	if !g.isJSON(d.Iter) {
 		return false
+	}
+	if g.data == nil {
+		// A heterogeneous literal iterates as json even when nothing
+		// else initialized the data runtime (see optDataExpr).
+		g.dataInit()
 	}
 	it, idx := g.temp(), g.temp()
 	g.emit(fmt.Sprintf("    { VJArr* %s = vj_iter(%s);", it, g.genExpr(d.Iter)))

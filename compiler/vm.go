@@ -2522,13 +2522,19 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 						panic(RtErr(vm.spanAtIP(f, ip), "use after arena free"))
 					}
 					vm.stack[n] = vmInt(int64(len(t.B)))
+				case *VSet:
+					if t.arena != nil && t.arena.Freed {
+						f.IP = ip
+						panic(RtErr(vm.spanAtIP(f, ip), "use after arena free"))
+					}
+					vm.stack[n] = vmInt(int64(t.Len()))
 				default:
 					f.IP = ip
-					panic(RtErr(vm.spanAtIP(f, ip), "len expects string, list, or map, got %s", typeNameOf(v.obj)))
+					panic(RtErr(vm.spanAtIP(f, ip), "len expects string, list, map, set, or array, got %s", typeNameOf(v.obj)))
 				}
 			} else {
 				f.IP = ip
-				panic(RtErr(vm.spanAtIP(f, ip), "len expects string, list, or map, got %s", typeNameOf(v.toValue())))
+				panic(RtErr(vm.spanAtIP(f, ip), "len expects string, list, map, set, or array, got %s", typeNameOf(v.toValue())))
 			}
 		case OpIn:
 			b := vm.pop()
@@ -2796,6 +2802,10 @@ func (vm *VM) fastBuiltin1(b *VBuiltin, dst *vmVal, arg vmVal, f *callFrame, ip 
 			}
 			if lst, ok := arg.obj.(*VList); ok && noConc && lst.arena == nil {
 				storeScalar(dst, vmInt(int64(len(lst.Elems))))
+				return true
+			}
+			if st, ok := arg.obj.(*VSet); ok && st.arena == nil {
+				storeScalar(dst, vmInt(int64(st.Len())))
 				return true
 			}
 		}

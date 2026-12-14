@@ -179,7 +179,7 @@ func walkDecls(list []Stmt, f func(string), onFinally func()) {
 			f(d.Name)
 		case *TryStmt:
 			f(d.CatchVar)
-			if d.Finally != nil && onFinally != nil {
+			if d.HasFinallyClause() && onFinally != nil {
 				onFinally()
 			}
 		}

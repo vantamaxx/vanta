@@ -1715,8 +1715,8 @@ func (c *Compiler) compileFinallyBlock(stmts []Stmt, span Span) {
 }
 
 func (c *Compiler) compileTry(d *TryStmt, span Span) {
-	hasCatch := d.CatchBody != nil
-	hasFinally := d.Finally != nil
+	hasCatch := d.HasCatchClause()
+	hasFinally := d.HasFinallyClause()
 	if !hasCatch && !hasFinally {
 		c.beginScope()
 		c.compileStmts(d.Body)
@@ -2477,10 +2477,10 @@ func (t *armTransform) stmt(st Stmt, loops int) Stmt {
 	case *TryStmt:
 		cp := *d
 		cp.Body = t.stmts(d.Body, loops)
-		if d.CatchBody != nil {
+		if d.HasCatchClause() {
 			cp.CatchBody = t.stmts(d.CatchBody, loops)
 		}
-		if d.Finally != nil {
+		if d.HasFinallyClause() {
 			cp.Finally = t.stmts(d.Finally, loops)
 		}
 		return &cp
@@ -2756,9 +2756,27 @@ func (c *Compiler) compileMatch(ex *MatchExpr, span Span) {
 			}
 			stubBase := c.here()
 			nextAltIP := stubBase + 2*len(actx.failPop) + len(actx.failPlain)
+			// On the last alternative's failure path the arm's preallocated
+			// bind slots (below the pattern temporaries) must be popped too:
+			// the next arm (or OpMatchFail) expects the stack back at
+			// [scrutinee], and the compiler's slot bookkeeping already
+			// assumes the binds are gone. Leaving them shifts every later
+			// arm's locals (friction item 43).
+			popBinds := func() {
+				if lastAlt {
+					for i := bindsCount - 1; i >= 0; i-- {
+						if c.locals[matchBase+i].Captured {
+							c.emit(OpCloseUpvalue, matchBase+i, span)
+						} else {
+							c.emit(OpPop, 0, span)
+						}
+					}
+				}
+			}
 			for _, jf := range actx.failPop {
 				c.patchJumpTo(jf, c.here())
 				c.emit(OpPop, 0, span)
+				popBinds()
 				jj := c.emitJump(OpJump, span)
 				if lastAlt {
 					recordFail(jj)
@@ -2768,6 +2786,7 @@ func (c *Compiler) compileMatch(ex *MatchExpr, span Span) {
 			}
 			for _, jf := range actx.failPlain {
 				c.patchJumpTo(jf, c.here())
+				popBinds()
 				jj := c.emitJump(OpJump, span)
 				if lastAlt {
 					recordFail(jj)

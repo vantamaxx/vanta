@@ -443,6 +443,7 @@ func (p *Parser) parseStatement() Stmt {
 		s.Pos = t.Span
 		s.Body = p.parseBlock()
 		if p.match(T_CATCH) {
+			s.HasCatch = true
 			if p.at(T_IDENT) {
 				ct := p.next()
 				s.CatchVar = ct.Lit
@@ -453,6 +454,7 @@ func (p *Parser) parseStatement() Stmt {
 			s.CatchBody = p.parseBlock()
 		}
 		if p.match(T_FINALLY) {
+			s.HasFinally = true
 			s.Finally = p.parseBlock()
 		}
 		return s

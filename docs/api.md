@@ -13,9 +13,9 @@ marked ⚠ without reading the note.
 | Name | Signature | Notes |
 |---|---|---|
 | `print` / `eprint` | `print(...any) -> void` | Space-joined `str()` of args + newline; `eprint` → stderr |
-| `len` | `len(x) -> int` | string (runes), list, map, array, fixed array, rawbuf. ⚠ free `len(set)` only opt/native — use `s.len()` |
+| `len` | `len(x) -> int` | string (runes), list, map, array, fixed array, rawbuf, set |
 | `str` | `str(x) -> string` | `some(v)` prints as `v`; `none` as `none` |
-| `int` / `float` / `bool` | `int(x) -> int` etc. | Checked conversions; out-of-range throws `integer overflow`. ⚠ free `bool(x)` missing in `--opt` |
+| `int` / `float` / `bool` | `int(x) -> int` etc. | Checked conversions; out-of-range throws `integer overflow`; `bool(x)` is truthiness |
 | `type` | `type(x) -> string` | e.g. `"int"`, `"string"`, `"list"`, `"none"`. (No `typeof` — checker rejects it.) |
 | `bigint` / `decimal` | `bigint(x) -> bigint`, `decimal(x) -> decimal` | From string/int; exact arithmetic/comparison with `int` |
 | `int8`…`uint64` | `int8(x) -> int` (…16/32/64, uint8…64) | Wrap at width: `int8(200) == -56` |
@@ -25,11 +25,11 @@ marked ⚠ without reading the note.
 | `range` | `range(n)`, `range(a, b) -> list<int>` | `a..b` / `a..=b` ranges in loops do not build a list |
 | `map`, `filter`, `reduce` | `map(xs, f)`, `filter(xs, f)`, `reduce(xs, f, init)` | Also methods; `f` is `fn(x)=>…` lambda |
 | `sorted` | `sorted(xs) -> list` | New list, stable; elements must be comparable |
-| `keys`, `values` | `keys(m) -> list`, `values(m) -> list` | ⚠ free forms missing in `--opt` — use `m.keys()`/`m.values()` |
+| `keys`, `values` | `keys(m) -> list`, `values(m) -> list` | Sorted by key; same as `m.keys()`/`m.values()` |
 | `enumerate`, `zip` | `enumerate(xs)`, `zip(a, b)` | Lists of tuples; `zip` truncates to shorter |
 | `contains` | `contains(xs/s, v) -> bool` | Also `x in xs` |
-| `push`, `pop` | `push(xs, v)`, `pop(xs) -> v` | ⚠ free `pop` missing in `--opt` — use `xs.pop()`; both need `let mut xs` |
-| `join`, `split` | `join(list, sep) -> string`, `split(s, sep) -> list<string>` | ⚠ free `split` missing in `--opt` — use `s.split(sep)` |
+| `push`, `pop` | `push(xs, v)`, `pop(xs) -> v` | Both need `let mut xs`; same on every backend |
+| `join`, `split` | `join(list, sep) -> string`, `split(s, sep) -> list<string>` | Same on every backend |
 | `set` | `set(...values) -> set` / `set(list) -> set` | Duplicates dropped |
 | `copy` | `copy(x) -> deep copy` | Detaches arena tags |
 | `dbg` | `dbg(x) -> x` | Prints `[dbg] <x>` to stderr, returns `x` unchanged |
@@ -95,6 +95,7 @@ marked ⚠ without reading the note.
 
 ### math
 `sqrt(x) -> float`, `sin/cos/tan/exp/log/log10(x) -> float`,
+`tanh/sinh/cosh(x) -> float`,
 `pow(x, y) -> float` (same as `x ** y`), `floor/ceil/round(x) -> int`
 (checked), `abs(x)`, `atan2(y, x) -> float`, `max(...)`, `min(...)`,
 constants `pi`, `e`, `tau`.

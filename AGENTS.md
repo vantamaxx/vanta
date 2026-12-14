@@ -50,12 +50,14 @@ vanta fmt -w path/to/file.vt               # canonical format in place (multiple
 vanta doc path/to/file.vt                  # Markdown docs from `///` comments
 ```
 
-Exit codes (verified): `0` success · `1` parse/checker errors, uncaught
-`throw`/runtime errors, missing files, failing `vanta test` · `2` usage
-errors (unknown command, missing argument) and channel deadlock · `3`
-unsupported backend feature (explicit `--opt`/`--native` build or
-`run --opt`) · `4` toolchain failure (missing/failing C or Go compiler) ·
-`exit(n)`/`os.exit(n)` in a program propagates `n`.
+Exit codes (verified 2026-12-13): `0` success · `1` parse/checker errors,
+uncaught `throw`/runtime errors, missing files, failing `vanta test`,
+explicit-backend **compile** failures · `2` usage errors (unknown command,
+missing argument) and channel deadlock · `3` explicit-backend
+**unsupported-feature** failures (`--opt backend: … not yet supported`) ·
+`4` toolchain failures (missing/broken C compiler or Go build) ·
+`exit(n)`/`os.exit(n)` in a program propagates `n`. Plain `vanta build`
+fallback is not an error.
 
 ## Backend selection and fallback (verified)
 
@@ -110,47 +112,52 @@ unsupported backend feature (explicit `--opt`/`--native` build or
   `defer f()` runs LIFO on every exit; contracts `requires`/`ensures
   result …` throw catchable `contract violation in f: requires failed: …`.
 
-## Pitfalls (each verified — see docs/capability-matrix.md for the full list)
+## Pitfalls (each re-verified 2026-12-13 — see docs/capability-matrix.md)
+
+Fixed in the 2026-12-13 backend-consistency review (each covered by
+`TestP0*` in `backendparity_p0_test.go`): `--opt` free `keys`/`values`/
+`split`/`pop`/`bool`; `len(set)` on interp/VM; `..=INT64_MAX` ranges on
+interp/native; empty `catch`/`finally` blocks (and `vanta fmt` retaining
+them); freestanding struct/enum print helpers; `list.sort()` in-place
+semantics on all backends. Do not carry those workarounds forward.
 
 1. **`--no-check` does not apply to `--opt`/native**: `run --opt` ignores it
    and still type-checks; native/opt builds require a clean check.
-2. **Free-function gaps in `--opt`**: `keys(m)`, `values(m)`, `split(s, sep)`,
-   `pop(xs)`, `bool(x)` fail under `--opt` with `undefined variable`.
-   Use methods instead: `m.keys()`, `s.split(sep)`, `xs.pop()`.
-3. **`math.pow(x, y)` works on all backends** (checker fixed); the `**`
-   operator (`2.0 ** 10.0`) is equivalent.
-4. **`len(set)`** throws on interpreter/VM but works on `--native`/`--opt`;
-   use `s.len()` everywhere.
-5. **`random.choice`/`random.shuffle` are unsupported in `--opt`**
-   (clear error suggesting `--native`); plain `vanta build` falls back.
-6. **`vanta check` takes exactly one file**: extra arguments are silently
+2. **`math.pow(x, y)` works on all backends** (checker fixed); the `**`
+   operator (`2.0 ** 10.0`) is equivalent. (`math.tanh`/`sinh`/`cosh` too.)
+3. **`random.choice`/`random.shuffle` are unsupported in `--opt`**
+   (clean error, exit 3, suggesting `--native`); plain `vanta build`
+   falls back opt→native.
+4. **`vanta check` takes exactly one file**: extra arguments are silently
    ignored (`check good.vt bad.vt` exits 0). Loop over files yourself.
    (`vanta fmt` does accept multiple files.)
-7. **`for i in 0..=9223372036854775807` hangs** on the interpreter and
-   `--native` (verified); it completes on VM/`--opt`. Avoid `..=` ending at
-   `INT64_MAX` on those backends.
-8. **`simd.backend()` differs per backend** (`"go-runtime"` / `"native-go"` /
+5. **`simd.backend()` differs per backend** (`"go-runtime"` / `"native-go"` /
    `"llvm-simd"`) — never branch on its value for correctness.
-9. **Native rejects `return`/`break` inside an `if`/match expression used as
+6. **Native rejects `return`/`break` inside an `if`/match expression used as
    a call argument** (`native backend: return/break inside if expression is
    not supported … (use --fast)`). Hoist to a variable first.
-10. **Bodiless `extern fn`**: calls C under `--opt`; errors at run time on
-    VM/interpreter, and on `--native` builds without an `Ext_<name>` in a
-    project-local `ffi.go`. An `extern fn` **with a Vanta body** runs
-    everywhere. See docs/bindgen.md.
-11. **Freestanding (`--opt --freestanding`)** cleanly rejects generators,
-    fibers/channels, `defer`, `net`/`http`/`json`, case conversion, and
-    `bigint`/`decimal`; printing an enum value currently fails C
-    compilation (known bug — see capability matrix).
-12. **Deadlock prints a Go goroutine dump** after the `fatal error: all
-    goroutines are asleep - deadlock!` line on interpreter/VM (not `--opt`);
-    exit code is 2 everywhere.
-13. **HTTPS/`http2` under `--opt` is HTTP/1.1-only**: HTTPS is verified
+7. **Bodiless `extern fn`**: calls C under `--opt`; errors at run time on
+   VM/interpreter, and on `--native` builds without an `Ext_<name>` in a
+   project-local `ffi.go`. An `extern fn` **with a Vanta body** runs
+   everywhere. See docs/bindgen.md.
+8. **Freestanding (`--opt --freestanding`)** cleanly rejects generators,
+   fibers/channels, `defer`, `net`/`http`/`json`, case conversion, and
+   `bigint`/`decimal` (exit 3). Printing is elided (zero-libc objects);
+   struct/enum values build fine.
+9. **Deadlock prints a Go goroutine dump** after the `fatal error: all
+   goroutines are asleep - deadlock!` line on interpreter/VM (not `--opt`);
+   exit code is 2 everywhere.
+10. **HTTPS/`http2` under `--opt` is HTTP/1.1-only**: HTTPS is verified
     end-to-end when the build probe finds OpenSSL (connection-refused
     behaviour matches Go backends), but ALPN offers only `http/1.1` (no
     nghttp2), so h2-only servers fail the handshake. The Go backends
     (interp/VM/`--native`) negotiate HTTP/2 over TLS automatically;
     check `resp.proto`. See [docs/http2.md](docs/http2.md).
+11. **Matching `Some`/`Ok`/`Err` patterns on a dynamically typed
+    (`any`/json) value works on interp/VM/native but is a clean error
+    in `--opt`** (exit 3, "not supported in --opt (use --native)").
+    Typed option/result matching works everywhere; match loop values
+    by literal/`_` patterns under `--opt`, or annotate the option type.
 
 ## Pointers
 

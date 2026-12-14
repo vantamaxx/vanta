@@ -3435,6 +3435,28 @@
       }
     },
     {
+      "name": "cosh",
+      "qualified": "math.cosh",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.cosh(any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
       "name": "e",
       "qualified": "math.e",
       "kind": "module-value",
@@ -3692,6 +3714,28 @@
       }
     },
     {
+      "name": "sinh",
+      "qualified": "math.sinh",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.sinh(any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
       "name": "sqrt",
       "qualified": "math.sqrt",
       "kind": "module-function",
@@ -3720,6 +3764,28 @@
       "kind": "module-function",
       "module": "math",
       "signature": "math.tan(any) -\u003e float",
+      "params": [
+        {
+          "name": "arg1",
+          "type": "any"
+        }
+      ],
+      "return": "float",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "tanh",
+      "qualified": "math.tanh",
+      "kind": "module-function",
+      "module": "math",
+      "signature": "math.tanh(any) -\u003e float",
       "params": [
         {
           "name": "arg1",

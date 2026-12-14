@@ -6,8 +6,10 @@ catchable or compile-time error) · **◐ partial** (works with a documented
 restriction or divergence — see Notes) · **? unverified** (from docs/code
 only; not probed in this audit — do not rely on it) · **—** not applicable.
 
-Method: at this commit (HEAD `9010260`, module rows re-verified for
-`TestOptModulesRunBuildTestEntryPoints`) a locally built `vanta` binary ran
+Method: verified 2026-12-13 (backend-consistency review on `dac5a6a` plus
+the fixes it landed; regression coverage in `backendparity_p0_test.go`),
+and module rows re-verified at `9010260` for
+`TestOptModulesRunBuildTestEntryPoints`. A locally built `vanta` binary ran
 ~24 small probe programs plus targeted follow-ups under each backend:
 `--interp`, default VM (`run`), `build --native` + execute, `run --opt`,
 and `build --opt --freestanding` (object production only; freestanding
@@ -27,7 +29,7 @@ this stamp does not upgrade them.
 
 | Feature | interp | VM (`--fast`) | native (`--native`) | opt (`--opt`) | freestanding (`--opt --freestanding`) |
 |---|---|---|---|---|---|
-| Core language (functions, closures incl. mutating captures, enums+exhaustive match, tuples, comprehensions, pipes) | ✅ | ✅ | ✅ | ✅ | ◐ (arith/enum/simd build; printing an enum value fails C compile — bug, see Notes) |
+| Core language (functions, closures incl. mutating captures, enums+exhaustive match, tuples, comprehensions, pipes) | ✅ | ✅ | ✅ | ✅ | ◐ (arith/enum/simd/struct objects build; printing is elided zero-libc) |
 | Checked `int` arithmetic (overflow, div/mod by zero, shift range, `MinInt64/-1`, `int(float)` range) | ✅ | ✅ | ✅ | ✅ | ✅ (object builds; arithmetic probes compiled) |
 | `wrapping_add/sub/mul`, width constructors (`int8`…) | ✅ | ✅ | ✅ | ✅ | ? |
 | `bigint` / `decimal` (exact numerics) | ✅ | ✅ | ✅ | ✅ | ❌ (`bigint and decimal are not supported in --freestanding mode`) |
@@ -41,7 +43,7 @@ this stamp does not upgrade them.
 | `defer`, `try/catch/finally` | ✅ | ✅ | ✅ | ✅ | ❌ for `defer` (`defer is not supported in --freestanding mode`); `try` ? |
 | Contracts (`requires`/`ensures`), `memo fn`, `const fn` | ✅ | ✅ | ✅ | ✅ | ? |
 | Ownership: `drop`, moves, `&T`/`&mut T` borrows, arenas (`raw` buffers) | ✅ | ✅ | ✅ | ✅ | ◐ (`raw`/`arena` object builds; static rules shared via checker) |
-| Dynamic `any` containers (heterogeneous lists/maps, json values) | ✅ | ✅ | ✅ | ✅ except free `keys`/`values`/`split`/`pop`/`bool` (❌ `undefined variable`, see Notes) | ❌ (`module "json" is not supported in --freestanding mode`; `string.upper` likewise) |
+| Dynamic `any` containers (heterogeneous lists/maps, json values) | ✅ | ✅ | ✅ | ✅ incl. free `keys`/`values`/`split`/`pop`/`bool` (fixed 2026-12-13); ❌ `Some`/`Ok`/`Err` patterns on a dynamic value (clean error, see Notes) | ❌ (`module "json" is not supported in --freestanding mode`; `string.upper` likewise) |
 | `re` (regex module + regex methods) | ✅ | ✅ | ✅ | ✅ | ❌ (module rejected freestanding — by analogy with `net`/`json`; `re` itself ?) |
 | `net` (TCP listen/dial/accept/read/write) | ✅ | ✅ | ✅ | ✅ (POSIX sockets) | ❌ (`module "net" is not supported in --freestanding mode`) |
 | `http` client/server (plain HTTP) | ✅ | ✅ | ✅ | ✅ (serialized handlers; 64 MiB body cap) | ❌ (via `net` rejection) |
@@ -54,7 +56,7 @@ this stamp does not upgrade them.
 | FFI: bodiless `extern fn` (calls C) | ❌ runtime (`needs a compiled backend`) | ❌ runtime (same) | ◐ builds; runtime ❌ without `Ext_<name>` in `ffi.go` | ✅ (verified `hypot` → libm) | ? |
 | `vanta bindgen` (header → `.vt`) | — (CLI tool, backend-independent; verified on a small C header) | — | — | — | — |
 | User file imports (`import "./mod.vt"`, bare and vendored packages) | ✅ | ✅ | ✅ | ✅ at `run --opt`, `build --opt` and `test --opt` (verified byte-identical to interp/VM/native-build on a relative + vendored fixture with two-level chains; imports are flattened by `optFlattenImports` and the flattened program is checked) — restrictions in Notes | ◐ (same flattening; freestanding string-function bug below also applies) |
-| Inclusive range to `INT64_MAX` (`0..=9223372036854775807`) | ❌ hangs (verified timeout; **bug**) | ✅ | ❌ hangs (verified timeout; **bug**) | ✅ | ? |
+| Inclusive range to `INT64_MAX` (`0..=9223372036854775807`) | ✅ (fixed 2026-12-13; terminates without wrapping) | ✅ | ✅ (fixed) | ✅ | ? |
 | Deadlock detection (all fibers blocked → exit 2) | ✅ (+ Go goroutine dump on stderr) | ✅ (+ dump) | ? (not probed; shared runtime expected) | ✅ (clean one-line message) | — |
 | Native-only restrictions: `return`/`break` inside `if` expr as call arg | ✅ (allowed) | ✅ | ❌ compile error (`use --fast`) | ✅ | ? |
 
@@ -84,10 +86,12 @@ probed. Treat the whole wasm column as `?` unless a row says otherwise.
 
 ## Notes (divergences an agent must not trip over)
 
-- **`should use --native` set (opt only):** free `keys`/`values`/`split`/
-  `pop`/`bool`; `random.choice`, `random.shuffle`. Default `vanta build`
-  falls back opt→native for these (verified with `keys(m)`); explicit
-  `--opt` fails. Methods (`m.keys()`, `xs.pop()`, …) work everywhere.
+- **`should use --native` set (opt only):** `random.choice`,
+  `random.shuffle`; `Some`/`Ok`/`Err` patterns on a dynamically typed
+  (`any`/json) scrutinee. Default `vanta build` falls back opt→native for
+  these; explicit `--opt` fails cleanly (exit 3). Free
+  `keys`/`values`/`split`/`pop`/`bool` work under `--opt` since
+  2026-12-13 (previously `undefined variable`).
 - **`math.pow`:** fixed — the checker now declares both parameters, so
   `math.pow(x, y)` works on all backends (the `**` operator is equivalent).
 - **Stdlib completeness additions** (`os.stat`/`rename`/`walk`,
@@ -97,19 +101,19 @@ probed. Treat the whole wasm column as `?` unless a row says otherwise.
   native/opt, verified by `TestStdlib*` in `stdlib_completeness_test.go`;
   see [stdlib-completeness.md](stdlib-completeness.md) for per-API notes
   (incl. the few places where behavior is knowingly partial).
-- **`len(set)`:** works on `--native`/`--opt`, throws on interpreter/VM.
-  Use `s.len()`.
+- **`len(set)`:** works on every backend (fixed 2026-12-13; previously
+  threw on interpreter/VM).
 - **`simd.backend()`** returns `"go-runtime"` (interp/VM), `"native-go"`
   (native), `"llvm-simd"` (opt) — informational only.
-- **Freestanding enum printing bug:** `build --opt --freestanding` on a
-  program that prints an enum value fails C compilation
-  (`call to undeclared function 'fputs'`); likewise a function returning
-  `string` fails (`unknown type name 'VStr'`) — both reproduce in
-  single-file programs, so they are not module-specific.
-  Arithmetic/`simd`/`raw` objects build fine. This is a bug, not a clean
-  unsupported-feature error.
-- **`..=INT64_MAX` hang** on interp/native is a bug: the loop never
-  terminates (verified >8s on 2 iterations). VM/opt complete correctly.
+- **Freestanding enum/struct printing (fixed 2026-12-13):** previously
+  `build --opt --freestanding` on a program printing a struct/enum value
+  failed C compilation (`call to undeclared function 'fputs'`). The
+  `unknown type name 'VStr'` — that part is still open (single-file repro).
+  print helpers are now no-op stubs in freestanding mode (consistent
+  with all freestanding printing being elided), and the object builds.
+- **`..=INT64_MAX` (fixed 2026-12-13):** interp/native previously wrapped
+  past `INT64_MAX` and never terminated. All backends now terminate
+  exactly at the inclusive bound.
 - **`https`/`http2` (re-verified by `TestHTTP2Backends` in `http2_test.go`,
   server-side `r.Proto` capture against a local h2 TLS server):** the Go
   backends (interp/VM/native, stdlib `net/http` with default transport)

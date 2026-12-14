@@ -129,8 +129,11 @@ func builtinValues() map[string]Value {
 		case *VRawBuf:
 			checkArena(t.arena, Span{})
 			return int64(len(t.B)), nil
+		case *VSet:
+			checkArena(t.arena, Span{})
+			return int64(t.Len()), nil
 		}
-		return nil, RtErr(Span{}, "len expects string, list, map, or array, got %s", typeNameOf(args[0]))
+		return nil, RtErr(Span{}, "len expects string, list, map, set, or array, got %s", typeNameOf(args[0]))
 	})
 	m["str"] = bi("str", func(ctx *CallCtx, args []Value) (Value, error) {
 		if err := needArgs("str", args, 1); err != nil {
@@ -868,13 +871,32 @@ func rangeList(args []Value, inclusive bool) (Value, error) {
 		return nil, RtErr(Span{}, "range step cannot be zero")
 	}
 	out := &VList{}
+	// Break at the bound instead of `i += step` past it: for an
+	// inclusive INT64_MAX end (or a step that would overflow) the
+	// counter would wrap and the loop would never terminate.
 	if step > 0 {
-		for i := start; i < end || (inclusive && i == end); i += step {
+		for i := start; i < end || (inclusive && i == end); {
 			out.Elems = append(out.Elems, i)
+			if i == end {
+				break
+			}
+			next := i + step
+			if next < i { // overflowed past INT64_MAX
+				break
+			}
+			i = next
 		}
 	} else {
-		for i := start; i > end || (inclusive && i == end); i += step {
+		for i := start; i > end || (inclusive && i == end); {
 			out.Elems = append(out.Elems, i)
+			if i == end {
+				break
+			}
+			next := i + step
+			if next > i { // overflowed past INT64_MIN
+				break
+			}
+			i = next
 		}
 	}
 	return out, nil
@@ -2075,6 +2097,9 @@ func makeStdlibModule(name string, ctx *CallCtx) Value {
 		f1("exp", math.Exp)
 		f1("log", math.Log)
 		f1("log10", math.Log10)
+		f1("tanh", math.Tanh)
+		f1("sinh", math.Sinh)
+		f1("cosh", math.Cosh)
 		i1 := func(n string, f func(float64) float64) {
 			members[n] = bi("math."+n, func(c *CallCtx, args []Value) (Value, error) {
 				if err := needArgs(n, args, 1); err != nil {

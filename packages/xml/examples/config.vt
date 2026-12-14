@@ -1,0 +1,29 @@
+// Reads a config document, bumps the port, writes it back indented.
+// Run: vanta run examples/config.vt
+import "xml"
+
+let src = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<cfg name=\"app &amp; tools\"><host>localhost</host><port>8080</port><debug enabled=\"true\"/></cfg>\n"
+let doc = xml.parse(src).unwrap()
+let root = xml.find_first(doc, "cfg").unwrap()
+let old = int(xml.text_content(xml.child(root, "port").unwrap()))
+// nodes are values: rebuild the root (and the document) with the new port
+let mut new_kids: list<xml.Node> = []
+for ch in root.children {
+    if ch.tag == "port" {
+        new_kids.push(xml.element_with_text("port", ch.attrs, str(old + 1)))
+    } else {
+        new_kids.push(ch)
+    }
+}
+let new_root = xml.element("cfg", root.attrs, new_kids)
+let mut top: list<xml.Node> = []
+for ch in doc.children {
+    if ch.kind == "element" {
+        top.push(new_root)
+    } else if !(ch.kind == "text" && ch.text.trim() == "") {
+        top.push(ch)
+    }
+}
+print(xml.write_pretty(xml.document_node(top), "  "))
+let nhost = len(xml.children(new_root, "host"))
+print("port was ${old}, host children: ${nhost}")

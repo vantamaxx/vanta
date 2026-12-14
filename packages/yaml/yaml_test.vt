@@ -1,0 +1,220 @@
+import "yaml"
+
+fn must(text: string) -> any {
+    return match yaml.parse(text) {
+        Ok(v) => v,
+        Err(e) => { throw "unexpected parse error: " + yaml.error_string(e) },
+    }
+}
+fn err_of(text: string) -> string {
+    return match yaml.parse(text) {
+        Ok(_) => "no error",
+        Err(e) => yaml.error_string(e),
+    }
+}
+fn round_trip(v: any) {
+    let back = must(yaml.write(v))
+    assert_eq(back, v)
+}
+
+fn test_block_mapping_scalars() {
+    let v = must("host: localhost\nport: 8080\ndebug: true\nratio: 2.5\nname: \"app\"\nempty:\nmissing: null\n")
+    assert_eq(v["host"], "localhost")
+    assert_eq(v["port"], 8080)
+    assert_eq(v["debug"], true)
+    assert_eq(v["ratio"], 2.5)
+    assert_eq(type(v["ratio"]), "float")
+    assert_eq(v["empty"], none)
+    assert_eq(v["missing"], none)
+}
+
+fn test_nested_mapping_and_sequence() {
+    let v = must("server:\n  host: example.com\n  ports:\n    - 80\n    - 443\ntags:\n  - a\n  - b\n")
+    assert_eq(v["server"]["host"], "example.com")
+    assert_eq(v["server"]["ports"], [80, 443])
+    assert_eq(v["tags"], ["a", "b"])
+}
+
+fn test_sequence_at_key_indent() {
+    let v = must("items:\n- 1\n- 2\nother: x\n")
+    assert_eq(v["items"], [1, 2])
+    assert_eq(v["other"], "x")
+}
+
+fn test_sequence_of_mappings() {
+    let v = must("users:\n  - name: ada\n    age: 36\n  - name: bob\n    age: 41\n")
+    assert_eq(len(v["users"]), 2)
+    assert_eq(v["users"][0]["name"], "ada")
+    assert_eq(v["users"][0]["age"], 36)
+    assert_eq(v["users"][1]["name"], "bob")
+    let top = must("- name: x\n  v: 1\n- name: y\n  v: 2\n")
+    assert_eq(top[1]["v"], 2)
+}
+
+fn test_nested_sequences_and_dash_alone() {
+    let v = must("- - 1\n  - 2\n- - 3\n")
+    assert_eq(v, [[1, 2], [3]])
+    let w = must("-\n  a: 1\n-\n  - x\n  - y\n")
+    assert_eq(w[0]["a"], 1)
+    assert_eq(w[1], ["x", "y"])
+    let u = must("-\n- 5\n")
+    assert_eq(u, [none, 5])
+}
+
+fn test_flow_collections() {
+    let v = must("a: [1, 2.5, \"x\", true, null]\nb: {k: v, n: [1, {deep: yes}]}\nc: []\nd: {}\n")
+    assert_eq(v["a"], [1, 2.5, "x", true, none])
+    assert_eq(v["b"]["k"], "v")
+    assert_eq(v["b"]["n"][1]["deep"], "yes")
+    assert_eq(v["c"], [])
+    assert_eq(v["d"].keys(), [])
+    let top = must("[1, [2, 3], {a: b}]")
+    assert_eq(top, [1, [2, 3], {"a": "b"}])
+    let trail = must("{a: 1,}")
+    assert_eq(trail["a"], 1)
+}
+
+fn test_quoted_scalars_and_keys() {
+    let v = must("\"quoted key\": 'it''s'\nplain: \"a\\nb\\t\\\"c\\\" \\x42\\u20ac\"\n'single key': 1\n")
+    assert_eq(v["quoted key"], "it's")
+    assert_eq(v["plain"], "a\nb\t\"c\" B€")
+    assert_eq(v["single key"], 1)
+}
+
+fn test_plain_scalar_typing() {
+    let v = must("a: yes\nb: no\nc: on\nd: True\ne: FALSE\nf: ~\ng: Null\nh: 0x1F\ni: 0o17\nj: 0b101\nk: 1_000\nl: -42\nm: +7\nn: 1.5e3\no: .5\np: 2.\nq: 2024-01-15\nr: 0123\ns: 12:30\nt: 1_0.5\n")
+    assert_eq(v["a"], "yes")
+    assert_eq(v["b"], "no")
+    assert_eq(v["c"], "on")
+    assert_eq(v["d"], true)
+    assert_eq(v["e"], false)
+    assert_eq(v["f"], none)
+    assert_eq(v["g"], none)
+    assert_eq(v["h"], 31)
+    assert_eq(v["i"], 15)
+    assert_eq(v["j"], 5)
+    assert_eq(v["k"], 1000)
+    assert_eq(v["l"], -42)
+    assert_eq(v["m"], 7)
+    assert_eq(v["n"], 1500.0)
+    assert_eq(v["o"], 0.5)
+    assert_eq(v["p"], 2.0)
+    assert_eq(type(v["p"]), "float")
+    assert_eq(v["q"], "2024-01-15")
+    assert_eq(v["r"], "0123")
+    assert_eq(v["s"], "12:30")
+    assert_eq(v["t"], 10.5)
+    let infv = must("x: .inf\ny: -.inf\nz: .nan\n")
+    assert_eq(type(infv["x"]), "float")
+    assert(infv["x"] > 1.0e308)
+    assert(infv["y"] < -1.0e308)
+    assert_eq(type(infv["z"]), "float")
+    assert(infv["z"] != infv["z"])
+}
+
+fn test_comments() {
+    let v = must("# leading\na: 1 # trailing\nb: \"# not a comment\"\nc: '#x'\nd: value#notcomment\n# end\n")
+    assert_eq(v["a"], 1)
+    assert_eq(v["b"], "# not a comment")
+    assert_eq(v["c"], "#x")
+    assert_eq(v["d"], "value#notcomment")
+    assert_eq(len(v.keys()), 4)
+}
+
+fn test_block_scalars() {
+    let v = must("lit: |\n  line one\n  line two\nstrip: |-\n  no trailing\nafter: 1\nfold: >\n  folded\n  text here\n\n  new para\nkeep: |+\n  kept\n\n\nother: 2\n")
+    assert_eq(v["lit"], "line one\nline two\n")
+    assert_eq(v["strip"], "no trailing")
+    assert_eq(v["after"], 1)
+    assert_eq(v["fold"], "folded text here\nnew para\n")
+    assert_eq(v["keep"], "kept\n\n\n")
+    assert_eq(v["other"], 2)
+    let in_seq = must("- |\n  in seq\n- 2\n")
+    assert_eq(in_seq, ["in seq\n", 2])
+    let empty = must("e: |\nf: 1\n")
+    assert_eq(empty["e"], "")
+}
+
+fn test_plain_multiline_folding() {
+    let v = must("note: a long\n  wrapped value\nnext: 1\n")
+    assert_eq(v["note"], "a long wrapped value")
+    assert_eq(v["next"], 1)
+    let top = must("just some\n  plain text\n")
+    assert_eq(top, "just some plain text")
+}
+
+fn test_documents_and_empty() {
+    assert_eq(must(""), none)
+    assert_eq(must("# only a comment\n\n"), none)
+    assert_eq(must("---\na: 1\n"), {"a": 1})
+    assert_eq(must("--- [1, 2]\n"), [1, 2])
+    assert_eq(must("a: 1\n...\n"), {"a": 1})
+    assert_eq(must("---\n"), none)
+    assert_eq(must("42"), 42)
+    assert_eq(must("hello"), "hello")
+    assert_eq(must("- a\n- b\n"), ["a", "b"])
+}
+
+fn test_errors() {
+    assert(err_of("a: 1\na: 2\n").contains("duplicate mapping key"))
+    assert(err_of("a:\n\tb: 1\n").contains("tab used for indentation"))
+    assert(err_of("a: &anchor 1\n").contains("anchors"))
+    assert(err_of("a: *alias\n").contains("aliases"))
+    assert(err_of("a: !tag 1\n").contains("tags"))
+    assert(err_of("%YAML 1.2\n---\na: 1\n").contains("directives"))
+    assert(err_of("a: [1, 2\n").contains("unterminated flow"))
+    assert(err_of("a: 1\n---\nb: 2\n").contains("multiple documents"))
+    assert(err_of("a: \"unterminated\n").contains("unterminated double-quoted"))
+    assert(err_of("a: |x\n  t\n").contains("bad block scalar header"))
+    assert(err_of("? explicit\n: 1\n").contains("explicit keys"))
+    assert(err_of("- a\nb: 1\n").contains("unexpected content"))
+    assert(err_of("a: 1\n  b: 2\n").contains("unexpected indentation"))
+    assert(err_of("a: \"bad \\q escape\"\n").contains("unknown escape"))
+    assert(err_of("a: [1, 2]]\n").contains("trailing characters"))
+    let e = match yaml.parse("a: 1\na: 2\n") {
+        Ok(_) => yaml.YamlError(line: 0, message: ""),
+        Err(e2) => e2,
+    }
+    assert_eq(e.line, 2)
+}
+
+fn test_write_exact() {
+    let v: any = {"b": [1, 2], "a": {"z": true, "y": none}}
+    assert_eq(yaml.write(v), "a:\n  y: null\n  z: true\nb:\n  - 1\n  - 2\n")
+    let seq: any = [{"name": "ada"}, [1], "x", [], {}]
+    assert_eq(yaml.write(seq), "-\n  name: ada\n-\n  - 1\n- x\n- []\n- {}\n")
+    assert_eq(yaml.write("hello"), "hello\n")
+    assert_eq(yaml.write(42), "42\n")
+    assert_eq(yaml.write(none), "null\n")
+    assert_eq(yaml.write(3.0), "3.0\n")
+}
+
+fn test_write_quoting_round_trips() {
+    let cases: list<any> = [
+        {"k": "true"}, {"k": "123"}, {"k": "a: b"}, {"k": "- item"}, {"k": "2024-01-01"},
+        {"k": ""}, {"k": "  padded  "}, {"k": "line1\nline2\n"}, {"k": "say \"hi\""},
+        {"k": "#hash"}, {"k": "ends:"}, {"k": "[brackets]"}, {"k": "~"}, {"k": ".inf"},
+        {"a: b": 1}, {"true": 2}, {"k": 3.0}, {"k": -0.25}, {"k": 100000},
+        [{"nested": ["x", {"deep": [true, none]}]}], "plain string", "",
+        {"k": "tab\there"}, {"k": "trailing space "},
+    ]
+    for c in cases {
+        round_trip(c)
+    }
+}
+
+fn test_parse_write_parse_round_trip() {
+    let src = "name: app\nports: [80, 443]\nlimits:\n  cpu: 1.5\n  tags:\n    - web\n    - prod\ndebug: false\nnote: \"quoted: keep\"\n"
+    let v1 = must(src)
+    let v2 = must(yaml.write(v1))
+    assert_eq(v2, v1)
+}
+
+fn test_non_string_keys_stringified() {
+    let v = must("1: one\ntrue: yes-bool\n2.5: floatkey\n")
+    assert_eq(v["1"], "one")
+    assert_eq(v["true"], "yes-bool")
+    assert_eq(v["2.5"], "floatkey")
+    let f = must("{1: a, 2: b}")
+    assert_eq(f["2"], "b")
+}

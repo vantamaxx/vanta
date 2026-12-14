@@ -1,0 +1,16 @@
+// Bundles a few files into a stored ZIP and lists it back.
+// Run: vanta run examples/bundle.vt [out.zip]
+import "archive"
+import "os"
+
+let path = if len(os.args) > 0 { os.args[0] } else { "bundle.zip" }
+archive.write_file(path, [
+    archive.text_entry("hello.txt", "hello world\n"),
+    archive.dir_entry("docs"),
+    archive.text_entry("docs/readme.txt", "stored, not deflated\n"),
+    archive.entry("docs/blob.bin", [0, 1, 2, 250, 255]),
+])
+let entries = archive.read_file(path).unwrap()
+for e in entries {
+    print(e.name, len(e.data), archive.crc32(e.data))
+}

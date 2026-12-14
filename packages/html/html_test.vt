@@ -1,0 +1,73 @@
+import "html"
+fn test_structure_and_attrs() {
+    let doc = html.parse("<html><body><h1 id=\"t\" class=\"big\">Hi &amp; bye</h1><br><p>one</p></body></html>")
+    assert(doc.kind == "document")
+    let hs = html.find_all(doc, "h1")
+    assert(len(hs) == 1)
+    assert(html.attr(hs[0], "id") == "t")
+    assert(html.attr(hs[0], "missing") == "")
+    assert(len(html.find_all(doc, "br")) == 1)
+    assert(len(html.find_all(doc, "p")) == 1)
+}
+fn test_text_content() {
+    let doc = html.parse("<div><p>Hello <b>wor</b>ld</p><p>!</p></div>")
+    assert(html.text_content(doc) == "Hello world!")
+    let ps = html.find_all(doc, "p")
+    assert(html.own_text(ps[0]) == "Hello ld")
+}
+fn test_find_by_id_and_first() {
+    let doc = html.parse("<div><span id=\"x\">a</span><span>b</span></div>")
+    match html.find_by_id(doc, "x") {
+        Some(n) => {
+            assert(html.own_text(n) == "a")
+        },
+        none => {
+            throw "expected span#x"
+        },
+    }
+    match html.find_by_id(doc, "nope") {
+        Some(_) => {
+            throw "unexpected match"
+        },
+        none => {
+        },
+    }
+    match html.find_first(doc, "span") {
+        Some(n) => {
+            assert(html.own_text(n) == "a")
+        },
+        none => {
+            throw "expected first span"
+        },
+    }
+}
+fn test_forgiving_recovery() {
+    let doc = html.parse("<div><p>one<p>two</div><span>tail")
+    assert(len(html.find_all(doc, "p")) == 2)
+    assert(len(html.find_all(doc, "span")) == 1)
+    assert(html.text_content(doc).contains("tail"))
+    let doc2 = html.parse("</stray><p>x</p>")
+    assert(len(html.find_all(doc2, "p")) == 1)
+}
+fn test_entities_and_raw_text() {
+    let doc = html.parse("<p title=\"a &quot;b&quot;\">1 &lt; 2 &#65; &#x42; &nbsp;end</p><script>if (a<b) { go(); }</script>")
+    let ps = html.find_all(doc, "p")
+    assert(html.attr(ps[0], "title") == "a \"b\"")
+    assert(html.text_content(ps[0]).contains("1 < 2 A B"))
+    let ss = html.find_all(doc, "script")
+    assert(len(ss) == 1)
+    assert(html.text_content(ss[0]).contains("a<b"))
+}
+fn test_void_and_case() {
+    let doc = html.parse("<DIV><IMG SRC=\"x.png\"><BR><Input TYPE=\"text\"></DIV>")
+    assert(len(html.find_all(doc, "img")) == 1)
+    assert(html.attr(html.find_all(doc, "img")[0], "src") == "x.png")
+    assert(len(html.find_all(doc, "input")) == 1)
+}
+fn test_comments_doctype_and_unquoted_attrs() {
+    let doc = html.parse("<!DOCTYPE html><!-- hi --><a href=/path/page>link</a><input disabled>")
+    let as_ = html.find_all(doc, "a")
+    assert(len(as_) == 1)
+    assert(html.attr(as_[0], "href") == "/path/page")
+    assert(html.text_content(doc).contains("link"))
+}

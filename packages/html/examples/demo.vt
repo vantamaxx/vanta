@@ -1,0 +1,12 @@
+import "html"
+
+let page = "<!DOCTYPE html>\n<html><head><title>Demo</title></head>\n<body>\n  <h1 id=\"main\">News &amp; updates</h1>\n  <ul>\n    <li><a href=\"/a\">Alpha</a></li>\n    <li><a href=\"/b\">Beta</a></li>\n  </ul>\n  <script>if (a < b) { go(); }</script>\n</body></html>\n"
+let doc = html.parse(page)
+match html.find_by_id(doc, "main") {
+    Some(h) => { print("heading:", html.text_content(h)) },
+    none => { print("no heading") },
+}
+for a in html.find_all(doc, "a") {
+    print(html.attr(a, "href"), html.text_content(a))
+}
+print("scripts:", len(html.find_all(doc, "script")))

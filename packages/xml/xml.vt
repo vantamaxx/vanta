@@ -1,0 +1,806 @@
+// xml: a small XML parser and writer.
+//
+//   import "xml"
+//
+//   let doc = xml.parse("<root a=\"1\">hi<child>x</child></root>").unwrap()
+//   let kids = xml.find_all(doc, "child")          // descendants (incl. self)
+//   print(xml.attr(kids[0], "missing") ?? "none")   // attribute access
+//   print(xml.write_pretty(doc, "  "))              // writer with escaping
+//
+// Supported: an optional `<?xml ...?>` declaration, processing instructions,
+// a DOCTYPE (including an internal [ ... ] subset), elements with attributes
+// (single- or double-quoted), text with the five predefined entities plus
+// decimal/hex character references, CDATA sections and comments.
+// Namespaces are kept as part of tag/attribute names ("n:tag") — there is
+// no namespace resolution. `parse` enforces a single root element and no
+// non-whitespace text outside it; `parse_fragment` allows any top-level mix.
+//
+// Errors are `XmlError { line, col, message }` with 1-based positions.
+import "raw"
+/// One tree node. `kind` is "document", "element", "text", "cdata",
+/// "comment", "decl", "pi" or "doctype". For elements `tag` is the tag name
+/// and `attrs` its attributes; for text/cdata/comment `text` holds the
+/// (entity-decoded, for text) content; for a decl `text` is the verbatim
+/// inner content (e.g. `xml version="1.0"`); for a pi `tag` is the target
+/// and `text` the rest; for a doctype `text` is what followed `<!DOCTYPE`
+/// up to the closing `>`.
+struct Node {
+    kind: string,
+    tag: string,
+    attrs: map<string, string>,
+    children: list<Node>,
+    text: string,
+}
+/// A parse error with its 1-based line and column.
+struct XmlError { line: int, col: int, message: string }
+/// Renders an error as "line L, column C: message".
+fn error_string(e: XmlError) -> string {
+    return "line ${e.line}, column ${e.col}: ${e.message}"
+}
+// ----- constructors -------------------------------------------------------
+/// A document node wrapping top-level nodes (what `parse` returns).
+fn document_node(children: list<Node>) -> Node {
+    return Node(kind: "document", tag: "", attrs: {}, children: copy(children), text: "")
+}
+/// An element node.
+fn element(tag: string, attrs: map<string, string>, children: list<Node>) -> Node {
+    return Node(kind: "element", tag: tag, attrs: copy(attrs), children: copy(children), text: "")
+}
+/// An element whose only child is one text node.
+fn element_with_text(tag: string, attrs: map<string, string>, text: string) -> Node {
+    return Node(kind: "element", tag: tag, attrs: copy(attrs), children: [text_node(text)], text: "")
+}
+/// A text node (already decoded; the writer re-escapes it).
+fn text_node(s: string) -> Node {
+    return Node(kind: "text", tag: "", attrs: {}, children: [], text: s)
+}
+/// A CDATA node.
+fn cdata_node(s: string) -> Node {
+    return Node(kind: "cdata", tag: "", attrs: {}, children: [], text: s)
+}
+/// A comment node; `s` is the content between `<!--` and `-->`.
+fn comment_node(s: string) -> Node {
+    return Node(kind: "comment", tag: "", attrs: {}, children: [], text: s)
+}
+/// An XML declaration node; `inner` is verbatim, e.g. `xml version="1.0"`.
+fn decl_node(inner: string) -> Node {
+    return Node(kind: "decl", tag: "xml", attrs: {}, children: [], text: inner)
+}
+// ----- small helpers ------------------------------------------------------
+fn is_ws(c: string) -> bool {
+    return c == " " || c == "\t" || c == "\n" || c == "\r"
+}
+fn is_digit(c: string) -> bool {
+    return "0123456789".contains(c)
+}
+fn digit_val(c: string) -> int {
+    let ds = "0123456789".chars()
+    let mut i = 0
+    while i < len(ds) {
+        if ds[i] == c {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+fn hex_val(c: string) -> int {
+    let ds = "0123456789abcdef".chars()
+    let lc = c.lower()
+    let mut i = 0
+    while i < len(ds) {
+        if ds[i] == lc {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+/// The string for a Unicode code point, built as UTF-8 bytes (the stdlib
+/// has no chr()). Code points must be in 1..0x10FFFF.
+fn chr_cp(cp: int) -> string {
+    let mut b = raw.alloc(4)
+    let mut n = 0
+    if cp < 128 {
+        b[0] = cp
+        n = 1
+    } else if cp < 2048 {
+        b[0] = 192 + cp / 64
+        b[1] = 128 + cp % 64
+        n = 2
+    } else if cp < 65536 {
+        b[0] = 224 + cp / 4096
+        b[1] = 128 + (cp / 64) % 64
+        b[2] = 128 + cp % 64
+        n = 3
+    } else {
+        b[0] = 240 + cp / 262144
+        b[1] = 128 + (cp / 4096) % 64
+        b[2] = 128 + (cp / 64) % 64
+        b[3] = 128 + cp % 64
+        n = 4
+    }
+    let mut out = raw.alloc(n)
+    let mut i = 0
+    while i < n {
+        out[i] = b[i]
+        i += 1
+    }
+    return out.to_string()
+}
+fn trim(s: string) -> string {
+    return s.trim()
+}
+fn is_blank(s: string) -> bool {
+    let cs = s.chars()
+    let mut i = 0
+    while i < len(cs) {
+        if !is_ws(cs[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+/// Escapes text content: `&`, `<` and `>` become entities.
+fn escape_text(s: string) -> string {
+    let mut out = ""
+    for c in s.chars() {
+        if c == "&" {
+            out += "&amp;"
+        } else if c == "<" {
+            out += "&lt;"
+        } else if c == ">" {
+            out += "&gt;"
+        } else {
+            out += c
+        }
+    }
+    return out
+}
+/// Escapes an attribute value: `&`, `<` and both quote kinds.
+fn escape_attr(s: string) -> string {
+    let mut out = ""
+    for c in s.chars() {
+        if c == "&" {
+            out += "&amp;"
+        } else if c == "<" {
+            out += "&lt;"
+        } else if c == "\"" {
+            out += "&quot;"
+        } else if c == "'" {
+            out += "&apos;"
+        } else {
+            out += c
+        }
+    }
+    return out
+}
+// ----- parser -------------------------------------------------------------
+struct Parser {
+    cs: list<string>,
+    pos: int,
+    err_pos: int,
+    roots: int,
+    allow_multiple: bool,
+}
+fn fail(p: &mut Parser, msg: string) {
+    p.err_pos = p.pos
+    throw msg
+}
+fn starts_with_at(p: &mut Parser, pos: int, s: string) -> bool {
+    let sc = s.chars()
+    if pos + len(sc) > len(p.cs) {
+        return false
+    }
+    let mut i = 0
+    while i < len(sc) {
+        if p.cs[pos + i] != sc[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+fn skip_ws(p: &mut Parser) {
+    while p.pos < len(p.cs) && is_ws(p.cs[p.pos]) {
+        p.pos += 1
+    }
+}
+fn is_name_char(c: string) -> bool {
+    if is_ws(c) {
+        return false
+    }
+    return c != "<" && c != ">" && c != "/" && c != "=" && c != "?" && c != "!" && c != "\"" && c != "'" && c != "&"
+}
+fn parse_name(p: &mut Parser) -> string {
+    let start = p.pos
+    while p.pos < len(p.cs) && is_name_char(p.cs[p.pos]) {
+        p.pos += 1
+    }
+    if p.pos == start {
+        fail(p, "expected a name at offset ${start}")
+    }
+    let mut s = ""
+    let mut i = start
+    while i < p.pos {
+        s += p.cs[i]
+        i += 1
+    }
+    return s
+}
+/// Consumes one entity at `&` and returns the decoded character(s).
+fn parse_entity(p: &mut Parser) -> string {
+    let start = p.pos
+    p.pos += 1
+    let mut name = ""
+    while p.pos < len(p.cs) && p.cs[p.pos] != ";" {
+        let c = p.cs[p.pos]
+        if is_ws(c) || c == "<" || c == "&" || len(name) > 32 {
+            p.err_pos = start
+            throw "unterminated entity reference"
+        }
+        name += c
+        p.pos += 1
+    }
+    if p.pos >= len(p.cs) {
+        p.err_pos = start
+        throw "unterminated entity reference"
+    }
+    p.pos += 1
+    if name == "lt" {
+        return "<"
+    }
+    if name == "gt" {
+        return ">"
+    }
+    if name == "amp" {
+        return "&"
+    }
+    if name == "quot" {
+        return "\""
+    }
+    if name == "apos" {
+        return "'"
+    }
+    if name.starts_with("#x") || name.starts_with("#X") {
+        let hex = name[2:]
+        if len(hex) == 0 {
+            p.err_pos = start
+            throw "empty character reference"
+        }
+        let mut v = 0
+        for c in hex.chars() {
+            let d = hex_val(c)
+            if d < 0 {
+                p.err_pos = start
+                throw "bad hex digit in character reference &${name};"
+            }
+            if v > 1114111 {
+                p.err_pos = start
+                throw "character reference out of range"
+            }
+            v = v * 16 + d
+        }
+        if v < 1 || v > 1114111 {
+            p.err_pos = start
+            throw "character reference &${name}; out of range"
+        }
+        return chr_cp(v)
+    }
+    if name.starts_with("#") {
+        let dec = name[1:]
+        if len(dec) == 0 {
+            p.err_pos = start
+            throw "empty character reference"
+        }
+        let mut v = 0
+        for c in dec.chars() {
+            let d = digit_val(c)
+            if d < 0 {
+                p.err_pos = start
+                throw "bad digit in character reference &${name};"
+            }
+            if v > 1114111 {
+                p.err_pos = start
+                throw "character reference out of range"
+            }
+            v = v * 10 + d
+        }
+        if v < 1 || v > 1114111 {
+            p.err_pos = start
+            throw "character reference &${name}; out of range"
+        }
+        return chr_cp(v)
+    }
+    p.err_pos = start
+    throw "unknown entity &${name};"
+}
+fn parse_attr_value(p: &mut Parser, quote: string) -> string {
+    let mut out = ""
+    while p.pos < len(p.cs) {
+        let c = p.cs[p.pos]
+        if c == quote {
+            p.pos += 1
+            return out
+        }
+        if c == "<" {
+            fail(p, "'<' is not allowed in an attribute value")
+        }
+        if c == "&" {
+            out += parse_entity(p)
+        } else {
+            out += c
+            p.pos += 1
+        }
+    }
+    fail(p, "unterminated attribute value")
+    return out
+}
+fn parse_comment(p: &mut Parser) -> Node {
+    let start = p.pos
+    p.pos += 4
+    let mut text = ""
+    while p.pos < len(p.cs) {
+        if starts_with_at(p, p.pos, "-->") {
+            p.pos += 3
+            return comment_node(text)
+        }
+        text += p.cs[p.pos]
+        p.pos += 1
+    }
+    p.err_pos = start
+    throw "unterminated comment"
+}
+fn parse_cdata(p: &mut Parser) -> Node {
+    let start = p.pos
+    p.pos += 9
+    let mut text = ""
+    while p.pos < len(p.cs) {
+        if starts_with_at(p, p.pos, "]]>") {
+            p.pos += 3
+            return cdata_node(text)
+        }
+        text += p.cs[p.pos]
+        p.pos += 1
+    }
+    p.err_pos = start
+    throw "unterminated CDATA section"
+}
+fn parse_doctype(p: &mut Parser) -> Node {
+    let start = p.pos
+    p.pos += 9
+    let mut text = ""
+    let mut depth = 0
+    let mut quote = ""
+    while p.pos < len(p.cs) {
+        let c = p.cs[p.pos]
+        if quote != "" {
+            text += c
+            p.pos += 1
+            if c == quote {
+                quote = ""
+            }
+            continue
+        }
+        if c == "\"" || c == "'" {
+            quote = c
+            text += c
+            p.pos += 1
+            continue
+        }
+        if c == "[" {
+            depth += 1
+        } else if c == "]" {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if c == ">" && depth == 0 {
+            p.pos += 1
+            return Node(kind: "doctype", tag: "", attrs: {}, children: [], text: trim(text))
+        }
+        text += c
+        p.pos += 1
+    }
+    p.err_pos = start
+    throw "unterminated DOCTYPE"
+}
+fn parse_pi(p: &mut Parser) -> Node {
+    let start = p.pos
+    p.pos += 2
+    let target = parse_name(p)
+    let mut rest = ""
+    while p.pos < len(p.cs) {
+        if starts_with_at(p, p.pos, "?>") {
+            p.pos += 2
+            if target == "xml" {
+                let inner = if rest == "" { "xml" } else { "xml " + trim(rest) }
+                return decl_node(inner)
+            }
+            return Node(kind: "pi", tag: target, attrs: {}, children: [], text: trim(rest))
+        }
+        rest += p.cs[p.pos]
+        p.pos += 1
+    }
+    p.err_pos = start
+    throw "unterminated processing instruction"
+}
+fn parse_element(p: &mut Parser) -> Node {
+    let start = p.pos
+    p.pos += 1
+    let tag = parse_name(p)
+    let mut attrs: map<string, string> = {}
+    // attribute list, then '/'? '>'
+    while true {
+        skip_ws(p)
+        if p.pos >= len(p.cs) {
+            p.err_pos = start
+            throw "unterminated tag <${tag}>"
+        }
+        let c = p.cs[p.pos]
+        if c == "/" {
+            if p.pos + 1 < len(p.cs) && p.cs[p.pos + 1] == ">" {
+                p.pos += 2
+                return element(tag, attrs, [])
+            }
+            fail(p, "expected '/>' or an attribute in <${tag}>")
+        }
+        if c == ">" {
+            p.pos += 1
+            break
+        }
+        let aname = parse_name(p)
+        if attrs.has(aname) {
+            fail(p, "duplicate attribute \"${aname}\" on <${tag}>")
+        }
+        skip_ws(p)
+        if p.pos >= len(p.cs) || p.cs[p.pos] != "=" {
+            fail(p, "expected '=' after attribute \"${aname}\"")
+        }
+        p.pos += 1
+        skip_ws(p)
+        if p.pos >= len(p.cs) || (p.cs[p.pos] != "\"" && p.cs[p.pos] != "'") {
+            fail(p, "attribute \"${aname}\" needs a quoted value")
+        }
+        let q = p.cs[p.pos]
+        p.pos += 1
+        let val = parse_attr_value(p, q)
+        attrs[aname] = val
+    }
+    let mut children: list<Node> = []
+    while true {
+        if p.pos >= len(p.cs) {
+            p.err_pos = start
+            throw "unterminated element <${tag}>"
+        }
+        if starts_with_at(p, p.pos, "</") {
+            let close_start = p.pos
+            p.pos += 2
+            let cname = parse_name(p)
+            skip_ws(p)
+            if p.pos >= len(p.cs) || p.cs[p.pos] != ">" {
+                p.err_pos = close_start
+                throw "expected '>' to close </${cname}>"
+            }
+            p.pos += 1
+            if cname != tag {
+                p.err_pos = close_start
+                throw "mismatched closing tag </${cname}>, expected </${tag}>"
+            }
+            return element(tag, attrs, children)
+        }
+        if starts_with_at(p, p.pos, "<!--") {
+            children.push(parse_comment(p))
+        } else if starts_with_at(p, p.pos, "<![CDATA[") {
+            children.push(parse_cdata(p))
+        } else if starts_with_at(p, p.pos, "<?") {
+            children.push(parse_pi(p))
+        } else if starts_with_at(p, p.pos, "<!DOCTYPE") {
+            children.push(parse_doctype(p))
+        } else if p.cs[p.pos] == "<" {
+            if p.pos + 1 >= len(p.cs) {
+                fail(p, "unterminated tag inside <${tag}>")
+            }
+            children.push(parse_element(p))
+        } else {
+            let mut text = ""
+            while p.pos < len(p.cs) && p.cs[p.pos] != "<" {
+                if p.cs[p.pos] == "&" {
+                    text += parse_entity(p)
+                } else {
+                    text += p.cs[p.pos]
+                    p.pos += 1
+                }
+            }
+            if text != "" {
+                children.push(text_node(text))
+            }
+        }
+    }
+}
+fn parse_nodes(p: &mut Parser, top: bool) -> list<Node> {
+    let mut nodes: list<Node> = []
+    while p.pos < len(p.cs) {
+        if starts_with_at(p, p.pos, "<!--") {
+            nodes.push(parse_comment(p))
+        } else if starts_with_at(p, p.pos, "<![CDATA[") {
+            if top && !p.allow_multiple {
+                fail(p, "CDATA outside the root element")
+            }
+            nodes.push(parse_cdata(p))
+        } else if starts_with_at(p, p.pos, "<?") {
+            nodes.push(parse_pi(p))
+        } else if starts_with_at(p, p.pos, "<!DOCTYPE") {
+            nodes.push(parse_doctype(p))
+        } else if starts_with_at(p, p.pos, "</") {
+            fail(p, "unexpected closing tag")
+        } else if p.cs[p.pos] == "<" {
+            if p.pos + 1 >= len(p.cs) {
+                fail(p, "unterminated tag")
+            }
+            if p.cs[p.pos + 1] == "!" {
+                fail(p, "unsupported declaration (expected comment, CDATA or DOCTYPE)")
+            }
+            if top {
+                p.roots += 1
+                if !p.allow_multiple && p.roots > 1 {
+                    fail(p, "multiple root elements")
+                }
+            }
+            nodes.push(parse_element(p))
+        } else {
+            let tstart = p.pos
+            let mut text = ""
+            while p.pos < len(p.cs) && p.cs[p.pos] != "<" {
+                if p.cs[p.pos] == "&" {
+                    text += parse_entity(p)
+                } else {
+                    text += p.cs[p.pos]
+                    p.pos += 1
+                }
+            }
+            if top && !p.allow_multiple && !is_blank(text) {
+                p.err_pos = tstart
+                throw "text outside the root element"
+            }
+            if text != "" {
+                nodes.push(text_node(text))
+            }
+        }
+    }
+    return nodes
+}
+struct LineCol { line: int, col: int }
+fn line_col(cs: list<string>, pos: int) -> LineCol {
+    let mut line = 1
+    let mut col = 1
+    let mut i = 0
+    let lim = if pos < len(cs) { pos } else { len(cs) }
+    while i < lim {
+        if cs[i] == "\n" {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    return LineCol(line: line, col: col)
+}
+fn parse_doc(text: string, allow_multiple: bool) -> Result<Node, XmlError> {
+    let mut p = Parser(cs: text.chars(), pos: 0, err_pos: 0, roots: 0, allow_multiple: allow_multiple)
+    try {
+        let nodes = parse_nodes(&mut p, true)
+        if !allow_multiple && p.roots == 0 {
+            p.err_pos = 0
+            throw "no root element"
+        }
+        return ok(Node(kind: "document", tag: "", attrs: {}, children: nodes, text: ""))
+    } catch e {
+        let lc = line_col(p.cs, p.err_pos)
+        return err(XmlError(line: lc.line, col: lc.col, message: str(e)))
+    }
+}
+/// Parses a full XML document: single root element, only whitespace text
+/// outside it. Returns a "document" node whose children are the top-level
+/// nodes (decl, doctype, root element, comments, ...).
+fn parse(text: string) -> Result<Node, XmlError> {
+    return parse_doc(text, false)
+}
+/// Parses any sequence of top-level nodes (a fragment): multiple roots and
+/// top-level text are allowed. Still returns a "document" node.
+fn parse_fragment(text: string) -> Result<Node, XmlError> {
+    return parse_doc(text, true)
+}
+// ----- queries ------------------------------------------------------------
+/// The attribute `name` of `node`, or none when absent (or not an element).
+fn attr(node: Node, name: string) -> string? {
+    return node.attrs.get(name)
+}
+/// `node` itself (when it is an element with this tag) plus every descendant
+/// element with this tag, in document order.
+fn find_all(node: Node, tag: string) -> list<Node> {
+    let mut out: list<Node> = []
+    find_into(node, tag, &mut out)
+    return out
+}
+fn find_into(node: Node, tag: string, out: &mut list<Node>) {
+    if node.kind == "element" && node.tag == tag {
+        out.push(node)
+    }
+    for ch in node.children {
+        find_into(ch, tag, out)
+    }
+}
+/// The first element with `tag` in document order (including `node`
+/// itself), or none.
+fn find_first(node: Node, tag: string) -> Node? {
+    let all = find_all(node, tag)
+    if len(all) == 0 {
+        return none
+    }
+    return all[0]
+}
+/// Direct child elements with `tag`, in document order.
+fn children(node: Node, tag: string) -> list<Node> {
+    let mut out: list<Node> = []
+    for ch in node.children {
+        if ch.kind == "element" && ch.tag == tag {
+            out.push(ch)
+        }
+    }
+    return out
+}
+/// The first direct child element with `tag`, or none.
+fn child(node: Node, tag: string) -> Node? {
+    for ch in node.children {
+        if ch.kind == "element" && ch.tag == tag {
+            return ch
+        }
+    }
+    return none
+}
+/// All text under `node`: text and CDATA descendants concatenated in
+/// document order. Comments, PIs and decls contribute nothing. For a text
+/// or CDATA node this is its own content.
+fn text_content(node: Node) -> string {
+    if node.kind == "text" || node.kind == "cdata" {
+        return node.text
+    }
+    let mut out = ""
+    for ch in node.children {
+        out += text_content(ch)
+    }
+    return out
+}
+/// Concatenated direct text/CDATA children of `node` (no descendants).
+fn direct_text(node: Node) -> string {
+    let mut out = ""
+    for ch in node.children {
+        if ch.kind == "text" || ch.kind == "cdata" {
+            out += ch.text
+        }
+    }
+    return out
+}
+// ----- writer -------------------------------------------------------------
+fn attrs_string(node: Node) -> string {
+    let mut out = ""
+    for k in node.attrs.keys() {
+        out += " ${k}=\"${escape_attr(node.attrs[k])}\""
+    }
+    return out
+}
+/// Serializes `node` compactly (no added whitespace), escaping text and
+/// attribute values. Empty elements are written `<tag/>`. Throws when a
+/// comment contains `--` or a CDATA section contains `]]>`, since those
+/// cannot be represented.
+fn write(node: Node) -> string {
+    if node.kind == "document" {
+        let mut out = ""
+        for ch in node.children {
+            out += write(ch)
+        }
+        return out
+    }
+    if node.kind == "text" {
+        return escape_text(node.text)
+    }
+    if node.kind == "cdata" {
+        if node.text.contains("]]>") {
+            throw "xml: CDATA content contains ']]>'"
+        }
+        return "<![CDATA[${node.text}]]>"
+    }
+    if node.kind == "comment" {
+        if node.text.contains("--") {
+            throw "xml: comment content contains '--'"
+        }
+        return "<!--${node.text}-->"
+    }
+    if node.kind == "decl" {
+        return "<?${node.text}?>"
+    }
+    if node.kind == "pi" {
+        if node.text == "" {
+            return "<?${node.tag}?>"
+        }
+        return "<?${node.tag} ${node.text}?>"
+    }
+    if node.kind == "doctype" {
+        if node.text == "" {
+            return "<!DOCTYPE>"
+        }
+        return "<!DOCTYPE ${node.text}>"
+    }
+    // element
+    let a = attrs_string(node)
+    if len(node.children) == 0 {
+        return "<${node.tag}${a}/>"
+    }
+    let mut out = "<${node.tag}${a}>"
+    for ch in node.children {
+        out += write(ch)
+    }
+    out += "</${node.tag}>"
+    return out
+}
+fn indent_str(unit: string, depth: int) -> string {
+    let mut out = ""
+    let mut i = 0
+    while i < depth {
+        out += unit
+        i += 1
+    }
+    return out
+}
+fn write_pretty_node(node: Node, unit: string, depth: int) -> string {
+    if node.kind != "element" {
+        return write(node)
+    }
+    let a = attrs_string(node)
+    if len(node.children) == 0 {
+        return "<${node.tag}${a}/>"
+    }
+    let mut only_text = true
+    for ch in node.children {
+        if ch.kind != "text" && ch.kind != "cdata" {
+            only_text = false
+        }
+    }
+    if only_text {
+        return write(node)
+    }
+    let inner_indent = indent_str(unit, depth + 1)
+    let mut lines: list<string> = []
+    for ch in node.children {
+        if ch.kind == "text" && is_blank(ch.text) {
+            continue
+        }
+        lines.push(inner_indent + write_pretty_node(ch, unit, depth + 1))
+    }
+    if len(lines) == 0 {
+        return "<${node.tag}${a}/>"
+    }
+    let mut out = "<${node.tag}${a}>\n"
+    out += lines.join("\n")
+    out += "\n${indent_str(unit, depth)}</${node.tag}>"
+    return out
+}
+/// Serializes `node` indented by `indent` per level (e.g. `"  "`).
+/// Elements whose children are all text/CDATA stay on one line; whitespace-
+/// only text between element children is dropped (it is formatting). A
+/// document's top-level nodes are joined with newlines.
+fn write_pretty(node: Node, indent: string) -> string {
+    if node.kind == "document" {
+        let mut lines: list<string> = []
+        for ch in node.children {
+            if ch.kind == "text" && is_blank(ch.text) {
+                continue
+            }
+            lines.push(write_pretty_node(ch, indent, 0))
+        }
+        return lines.join("\n")
+    }
+    return write_pretty_node(node, indent, 0)
+}

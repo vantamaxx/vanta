@@ -1,0 +1,12 @@
+// A tiny hit counter against REDIS_URL (or 127.0.0.1:6379).
+// Run: vanta run examples/counter.vt
+import "redis"
+import "os"
+
+let url = os.getenv("REDIS_URL")
+let c = if url != "" { redis.connect_url(url) } else { redis.connect("127.0.0.1:6379") }
+print(c.ping())
+let n = c.incr("vanta:counter")
+print("hits:", n)
+print("stored:", c.get("vanta:counter") ?? "none")
+c.close()

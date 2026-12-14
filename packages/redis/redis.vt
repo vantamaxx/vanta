@@ -1,0 +1,580 @@
+// redis: a RESP2 client for Redis (and Redis-compatible servers).
+//
+//   import "redis"
+//
+//   let c = redis.connect("127.0.0.1:6379")
+//   print(c.ping())
+//   c.set("k", "v")
+//   print(c.get("k") ?? "missing")
+//   print(c.incr("n"))
+//   c.del(["k", "n"])
+//
+// The pure codec (encode_command / encode_value / decode_at) works on
+// list<int> byte values and is fully unit-tested without a server; live
+// tests run against a local fixture server and, when REDIS_URL is set,
+// against a real Redis.
+//
+// Honest limits: RESP2 only (no RESP3 maps/sets, no pub/sub streaming,
+// no pipelining API beyond decoding concatenated replies yourself, no
+// TLS — plain TCP via stdlib net), and no read timeouts (the stdlib
+// conn API has none, so reads block until the server replies or closes).
+// One Vanta stdlib quirk matters here: mixing conn.read_line() with
+// conn.read() loses buffered bytes, so this package reads exclusively
+// with read() (byte-wise line reader below) — never read_line().
+import "net"
+import "os"
+import "raw"
+/// A decoded RESP2 value. `kind` is "string" (simple or bulk; text in
+/// `text`), "error" (message in `text`), "int" (`int_val`), "array"
+/// (`items`), or "null" (null bulk/array).
+struct RespValue {
+    kind: string,
+    text: string,
+    int_val: int,
+    items: list<RespValue>,
+}
+/// A codec failure.
+struct RedisError { message: string }
+/// Renders an error as "redis: message".
+fn error_string(e: RedisError) -> string {
+    return "redis: ${e.message}"
+}
+fn str_value(s: string) -> RespValue {
+    return RespValue(kind: "string", text: s, int_val: 0, items: [])
+}
+fn int_value(i: int) -> RespValue {
+    return RespValue(kind: "int", text: str(i), int_val: i, items: [])
+}
+fn error_value(msg: string) -> RespValue {
+    return RespValue(kind: "error", text: msg, int_val: 0, items: [])
+}
+fn null_value() -> RespValue {
+    return RespValue(kind: "null", text: "", int_val: 0, items: [])
+}
+fn array_value(items: list<RespValue>) -> RespValue {
+    return RespValue(kind: "array", text: "", int_val: 0, items: copy(items))
+}
+/// Text of a string/error value; the decimal text of an int value;
+/// "" for null/array. Prefer checking `kind` first in real code.
+fn as_string(v: RespValue) -> string {
+    if v.kind == "int" {
+        return str(v.int_val)
+    }
+    if v.kind == "string" || v.kind == "error" {
+        return v.text
+    }
+    return ""
+}
+// ----- byte conversions ---------------------------------------------------------
+fn string_to_bytes(s: string) -> list<int> {
+    let buf = raw.from_string(s)
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < len(buf) {
+        out.push(buf.get(i))
+        i += 1
+    }
+    return out
+}
+fn bytes_to_string(bytes: list<int>) -> string {
+    let mut buf = raw.alloc(len(bytes))
+    let mut i = 0
+    while i < len(bytes) {
+        buf[i] = bytes[i] & 255
+        i += 1
+    }
+    return buf.to_string()
+}
+fn append_str_bytes(out: &mut list<int>, s: string) {
+    for b in string_to_bytes(s) {
+        out.push(b)
+    }
+}
+fn append_crlf(out: &mut list<int>) {
+    out.push(13)
+    out.push(10)
+}
+// ----- encoding -----------------------------------------------------------------
+/// Encodes a command as a RESP array of bulk strings (the wire form of
+/// every Redis command): `*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n`.
+fn encode_command(args: list<string>) -> list<int> {
+    let mut out: list<int> = []
+    append_str_bytes(&mut out, "*${len(args)}\r\n")
+    for a in args {
+        let b = string_to_bytes(a)
+        append_str_bytes(&mut out, "$${len(b)}\r\n")
+        for x in b {
+            out.push(x)
+        }
+        append_crlf(&mut out)
+    }
+    return out
+}
+fn encode_value_into(v: any, out: &mut list<int>) {
+    let t = type(v)
+    if t == "string" {
+        let b = string_to_bytes(str(v))
+        append_str_bytes(out, "$${len(b)}\r\n")
+        for x in b {
+            out.push(x)
+        }
+        append_crlf(out)
+        return
+    }
+    if t == "int" {
+        append_str_bytes(out, ":${str(int(v))}\r\n")
+        return
+    }
+    if t == "float" {
+        // RESP2 has no float type; floats go as bulk strings.
+        let s = str(float(v))
+        let b = string_to_bytes(s)
+        append_str_bytes(out, "$${len(b)}\r\n")
+        for x in b {
+            out.push(x)
+        }
+        append_crlf(out)
+        return
+    }
+    if t == "bool" {
+        if v == true {
+            append_str_bytes(out, ":1\r\n")
+        } else {
+            append_str_bytes(out, ":0\r\n")
+        }
+        return
+    }
+    if t == "none" {
+        append_str_bytes(out, "$-1\r\n")
+        return
+    }
+    if t == "list" {
+        append_str_bytes(out, "*${len(v)}\r\n")
+        for item in v {
+            encode_value_into(item, out)
+        }
+        return
+    }
+    throw "redis: cannot RESP-encode a value of type ${t} (maps have no RESP2 encoding; use a list)"
+}
+/// Encodes any supported value (string/int/float/bool/none/list).
+fn encode_value(v: any) -> list<int> {
+    let mut out: list<int> = []
+    encode_value_into(v, &mut out)
+    return out
+}
+// ----- decoding -------------------------------------------------------------------
+struct DecodeHit { value: RespValue, next: int }
+struct LineHit { text: string, next: int }
+fn decode_line_at(bytes: list<int>, pos: int) -> LineHit {
+    let mut i = pos
+    let mut s = ""
+    while i < len(bytes) {
+        let b = bytes[i] & 255
+        if b == 13 {
+            if i + 1 < len(bytes) && (bytes[i + 1] & 255) == 10 {
+                return LineHit(text: s, next: i + 2)
+            }
+            throw "RESP: bare CR in line"
+        }
+        if b == 10 {
+            throw "RESP: bare LF in line (expected CRLF)"
+        }
+        s += chr_byte(b)
+        i += 1
+    }
+    throw "RESP: unterminated line"
+}
+fn chr_byte(b: int) -> string {
+    let mut buf = raw.alloc(1)
+    buf[0] = b & 255
+    return buf.to_string()
+}
+fn parse_resp_int(s: string) -> int {
+    if s == "" {
+        throw "RESP: empty integer"
+    }
+    let mut v = 0
+    try {
+        v = int(s)
+    } catch e {
+        throw "RESP: invalid integer \"${s}\""
+    }
+    return v
+}
+/// Decodes one RESP value starting at `pos`; `next` is the offset just
+/// past it (for pipelined replies). Throws a message string on bad input.
+fn decode_at(bytes: list<int>, pos: int) -> DecodeHit {
+    if pos < 0 || pos >= len(bytes) {
+        throw "RESP: unexpected end of input at offset ${pos}"
+    }
+    let prefix = bytes[pos] & 255
+    let pc = chr_byte(prefix)
+    if pc == "+" {
+        let hit = decode_line_at(bytes, pos + 1)
+        return DecodeHit(value: str_value(hit.text), next: hit.next)
+    }
+    if pc == "-" {
+        let hit = decode_line_at(bytes, pos + 1)
+        return DecodeHit(value: error_value(hit.text), next: hit.next)
+    }
+    if pc == ":" {
+        let hit = decode_line_at(bytes, pos + 1)
+        let iv = parse_resp_int(hit.text)
+        return DecodeHit(value: int_value(iv), next: hit.next)
+    }
+    if pc == "$" {
+        let hit = decode_line_at(bytes, pos + 1)
+        let n = parse_resp_int(hit.text)
+        let start = hit.next
+        if n == -1 {
+            return DecodeHit(value: null_value(), next: start)
+        }
+        if n < -1 {
+            throw "RESP: invalid bulk length ${n}"
+        }
+        if start + n + 2 > len(bytes) {
+            throw "RESP: truncated bulk string"
+        }
+        if (bytes[start + n] & 255) != 13 || (bytes[start + n + 1] & 255) != 10 {
+            throw "RESP: bulk string not terminated by CRLF"
+        }
+        let mut data: list<int> = []
+        let mut i = 0
+        while i < n {
+            data.push(bytes[start + i] & 255)
+            i += 1
+        }
+        return DecodeHit(value: str_value(bytes_to_string(data)), next: start + n + 2)
+    }
+    if pc == "*" {
+        let hit = decode_line_at(bytes, pos + 1)
+        let n = parse_resp_int(hit.text)
+        let mut cur = hit.next
+        if n == -1 {
+            return DecodeHit(value: null_value(), next: cur)
+        }
+        if n < -1 {
+            throw "RESP: invalid array length ${n}"
+        }
+        let mut items: list<RespValue> = []
+        let mut i = 0
+        while i < n {
+            let sub = decode_at(bytes, cur)
+            items.push(sub.value)
+            cur = sub.next
+            i += 1
+        }
+        return DecodeHit(value: array_value(items), next: cur)
+    }
+    throw "RESP: unknown type prefix '${pc}' at offset ${pos}"
+}
+/// Decodes exactly one value covering all of `bytes` (trailing bytes
+/// are an error; use `decode_at` for pipelined replies).
+fn decode(bytes: list<int>) -> Result<RespValue, RedisError> {
+    try {
+        let hit = decode_at(bytes, 0)
+        if hit.next != len(bytes) {
+            return err(RedisError(message: "trailing bytes after RESP value"))
+        }
+        return ok(hit.value)
+    } catch e {
+        return err(RedisError(message: str(e)))
+    }
+}
+// ----- connection reading (read() only; see header note) ------------------------------
+/// Reads exactly n bytes from a stdlib conn, looping over short reads.
+/// Throws when the connection closes first. Public so servers/tests can
+/// reuse it without the stdlib read_line mixing bug.
+fn read_exact(conn: any, n: int) -> string {
+    let mut out = ""
+    let mut got = 0
+    while got < n {
+        let chunk = conn.read(n - got)
+        if len(chunk) == 0 {
+            throw "redis: connection closed after ${got} of ${n} bytes"
+        }
+        out += chunk
+        // NOTE: len() on a string counts runes, not bytes; bulk data can
+        // contain valid UTF-8 sequences, so count raw bytes instead.
+        got += len(raw.from_string(chunk))
+    }
+    return out
+}
+/// Reads one CRLF/LF-terminated line byte by byte via conn.read(1)
+/// (never conn.read_line — see the header note) and returns it without
+/// the terminator. Public for the same reason as read_exact.
+fn read_line_from_conn(conn: any) -> string {
+    let mut out = ""
+    while true {
+        let ch = conn.read(1)
+        if len(ch) == 0 {
+            throw "redis: connection closed while reading a line"
+        }
+        if ch == "\n" {
+            break
+        }
+        out += ch
+    }
+    if out.ends_with("\r") {
+        out = out[0:len(out) - 1]
+    }
+    return out
+}
+fn read_response(conn: any) -> RespValue {
+    let first = read_exact(conn, 1)
+    if first == "+" {
+        return str_value(read_line_from_conn(conn))
+    }
+    if first == "-" {
+        return error_value(read_line_from_conn(conn))
+    }
+    if first == ":" {
+        return int_value(parse_resp_int(read_line_from_conn(conn)))
+    }
+    if first == "$" {
+        let n = parse_resp_int(read_line_from_conn(conn))
+        if n == -1 {
+            return null_value()
+        }
+        if n < -1 {
+            throw "redis: protocol error: invalid bulk length ${n}"
+        }
+        let data = read_exact(conn, n)
+        let crlf = read_exact(conn, 2)
+        if crlf != "\r\n" {
+            throw "redis: protocol error: bulk string not terminated by CRLF"
+        }
+        return str_value(data)
+    }
+    if first == "*" {
+        let n = parse_resp_int(read_line_from_conn(conn))
+        if n == -1 {
+            return null_value()
+        }
+        if n < -1 {
+            throw "redis: protocol error: invalid array length ${n}"
+        }
+        let mut items: list<RespValue> = []
+        let mut i = 0
+        while i < n {
+            items.push(read_response(conn))
+            i += 1
+        }
+        return array_value(items)
+    }
+    throw "redis: protocol error: unknown reply prefix '${first}'"
+}
+// ----- client ---------------------------------------------------------------------------
+/// A connected Redis client. `conn` is a stdlib net connection.
+struct Client { conn: any, addr: string }
+/// Dials `addr` ("host:port") over plain TCP.
+fn connect(addr: string) -> Client {
+    return Client(conn: net.dial(addr), addr: addr)
+}
+fn hex_val(c: string) -> int {
+    let ds = "0123456789abcdef".chars()
+    let lc = c.lower()
+    let mut i = 0
+    while i < len(ds) {
+        if ds[i] == lc {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+fn index_of_char(cs: list<string>, target: string) -> int {
+    let mut i = 0
+    while i < len(cs) {
+        if cs[i] == target {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+fn pct_decode(s: string) -> string {
+    let cs = s.chars()
+    let mut outb: list<int> = []
+    let mut i = 0
+    while i < len(cs) {
+        if cs[i] == "%" && i + 2 < len(cs) {
+            let hi = hex_val(cs[i + 1])
+            let lo = hex_val(cs[i + 2])
+            if hi >= 0 && lo >= 0 {
+                outb.push(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        for b in string_to_bytes(cs[i]) {
+            outb.push(b)
+        }
+        i += 1
+    }
+    return bytes_to_string(outb)
+}
+/// Connects from a redis:// URL: `redis://[:password@]host[:port][/db]`
+/// (userinfo may also be `user:password@`; %-escapes are decoded).
+/// Sends AUTH/SELECT when the URL carries a password/db.
+fn connect_url(url: string) -> Client {
+    let mut rest = url
+    if rest.starts_with("redis://") {
+        rest = rest[8:]
+    } else if rest.starts_with("rediss://") {
+        throw "redis: rediss:// (TLS) is not supported — the stdlib net module is plain TCP"
+    } else {
+        throw "redis: expected a redis:// URL, got \"${url}\""
+    }
+    let mut user = ""
+    let mut pass = ""
+    let mut has_auth = false
+    // split userinfo at the LAST '@' (passwords may contain encoded @)
+    let mut at = -1
+    let mut i = 0
+    let rcs = rest.chars()
+    while i < len(rcs) {
+        if rcs[i] == "@" {
+            at = i
+        }
+        i += 1
+    }
+    if at >= 0 {
+        let userinfo = rest[0:at]
+        rest = rest[at + 1:]
+        let colon = index_of_char(userinfo.chars(), ":")
+        let ulen = len(userinfo.chars())
+        if colon >= 0 && colon < ulen {
+            user = pct_decode(userinfo[0:colon])
+            pass = pct_decode(userinfo[colon + 1:])
+        } else {
+            pass = pct_decode(userinfo)
+        }
+        has_auth = true
+    }
+    let mut db = -1
+    let slash = index_of_char(rest.chars(), "/")
+    let mut hostport = rest
+    if slash >= 0 {
+        hostport = rest[0:slash]
+        let dbs = rest[slash + 1:]
+        if dbs != "" {
+            try {
+                db = int(dbs)
+            } catch e {
+                throw "redis: invalid db number \"${dbs}\" in URL"
+            }
+        }
+    }
+    if hostport == "" {
+        hostport = "localhost:6379"
+    } else if index_of_char(hostport.chars(), ":") < 0 {
+        hostport = hostport + ":6379"
+    }
+    let c = connect(hostport)
+    if has_auth {
+        if user != "" && user != "default" {
+            let r = call(c, ["AUTH", user, pass])
+            if r.kind == "error" {
+                throw "redis: AUTH failed: ${r.text}"
+            }
+        } else {
+            let r = call(c, ["AUTH", pass])
+            if r.kind == "error" {
+                throw "redis: AUTH failed: ${r.text}"
+            }
+        }
+    }
+    if db > 0 {
+        let r = call(c, ["SELECT", str(db)])
+        if r.kind == "error" {
+            throw "redis: SELECT failed: ${r.text}"
+        }
+    }
+    return c
+}
+/// Connects using the REDIS_URL environment variable. Throws when unset.
+fn connect_env() -> Client {
+    let url = os.getenv("REDIS_URL")
+    if url == "" {
+        throw "redis: REDIS_URL environment variable is not set"
+    }
+    return connect_url(url)
+}
+/// Sends one command and returns the raw reply (an error reply comes
+/// back as a RespValue of kind "error", not a throw).
+fn call(c: Client, args: list<string>) -> RespValue {
+    c.conn.write(bytes_to_string(encode_command(args)))
+    return read_response(c.conn)
+}
+fn call_ok(c: Client, args: list<string>) -> RespValue {
+    let r = call(c, args)
+    if r.kind == "error" {
+        throw "redis: ${r.text}"
+    }
+    return r
+}
+impl Client {
+    /// Closes the connection.
+    fn close(self) {
+        self.conn.close()
+    }
+    /// PING; returns the server's reply text ("PONG").
+    fn ping(self) -> string {
+        let r = call_ok(self, ["PING"])
+        if r.kind != "string" {
+            throw "redis: unexpected PING reply (${r.kind})"
+        }
+        return r.text
+    }
+    /// AUTH with a password (default user).
+    fn auth(self, password: string) -> string {
+        let r = call_ok(self, ["AUTH", password])
+        return r.text
+    }
+    /// SELECT a database index.
+    fn select(self, db: int) -> string {
+        let r = call_ok(self, ["SELECT", str(db)])
+        return r.text
+    }
+    /// SET key value; returns the reply ("OK").
+    fn set(self, key: string, value: string) -> string {
+        let r = call_ok(self, ["SET", key, value])
+        if r.kind != "string" {
+            throw "redis: unexpected SET reply (${r.kind})"
+        }
+        return r.text
+    }
+    /// GET key; none when the key does not exist.
+    fn get(self, key: string) -> string? {
+        let r = call_ok(self, ["GET", key])
+        if r.kind == "null" {
+            return none
+        }
+        if r.kind != "string" {
+            throw "redis: unexpected GET reply (${r.kind})"
+        }
+        return r.text
+    }
+    /// DEL one or more keys; returns how many were removed.
+    fn del(self, keys: list<string>) -> int {
+        let mut args: list<string> = ["DEL"]
+        for k in keys {
+            args.push(k)
+        }
+        let r = call_ok(self, args)
+        if r.kind != "int" {
+            throw "redis: unexpected DEL reply (${r.kind})"
+        }
+        return r.int_val
+    }
+    /// INCR key; returns the new value.
+    fn incr(self, key: string) -> int {
+        let r = call_ok(self, ["INCR", key])
+        if r.kind != "int" {
+            throw "redis: unexpected INCR reply (${r.kind})"
+        }
+        return r.int_val
+    }
+}

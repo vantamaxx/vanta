@@ -1,0 +1,228 @@
+import "files"
+import "io"
+import "os"
+import "raw"
+
+fn tmp_root() -> string {
+    return os.join(os.cwd(), ".vt_files_pkg_test")
+}
+fn setup() -> string {
+    let root = tmp_root()
+    if os.exists(root) {
+        os.remove(root)
+    }
+    os.mkdir_all(root)
+    return root
+}
+fn cleanup(root: string) {
+    if os.exists(root) {
+        os.remove(root)
+    }
+}
+fn write(path: string, text: string) {
+    let dir = os.dirname(path)
+    if dir != "" {
+        os.mkdir_all(dir)
+    }
+    io.write_file(path, text)
+}
+fn make_tree(root: string) {
+    write(os.join(root, "a.txt"), "hello\nworld hello\n")
+    write(os.join(root, "sub", "b.vt"), "fn main() { print(1) }\n// TODO fix\n")
+    write(os.join(root, "sub", "deep", "c.txt"), "deep hello\n")
+    write(os.join(root, "z.log"), "noise\n")
+}
+fn paths_of(entries: list<files.Entry>) -> list<string> {
+    let mut out: list<string> = []
+    for e in entries {
+        out.push(e.path)
+    }
+    return out
+}
+
+fn test_glob_match_pure() {
+    assert(files.glob_match("*.txt", "a.txt"))
+    assert(!files.glob_match("*.txt", "a/b.txt"))
+    assert(files.glob_match("**/*.txt", "a.txt"))
+    assert(files.glob_match("**/*.txt", "a/b/c.txt"))
+    assert(!files.glob_match("**/*.txt", "a/b/c.vt"))
+    assert(files.glob_match("src/**/*.vt", "src/main.vt"))
+    assert(files.glob_match("src/**/*.vt", "src/a/b/main.vt"))
+    assert(!files.glob_match("src/**/*.vt", "other/main.vt"))
+    assert(files.glob_match("a?c", "abc"))
+    assert(!files.glob_match("a?c", "ac"))
+    assert(!files.glob_match("a?c", "abbc"))
+    assert(files.glob_match("file[0-9].txt", "file7.txt"))
+    assert(!files.glob_match("file[0-9].txt", "filex.txt"))
+    assert(files.glob_match("file[!0-9].txt", "filex.txt"))
+    assert(!files.glob_match("file[!0-9].txt", "file7.txt"))
+    assert(files.glob_match("[abc]x", "bx"))
+    assert(!files.glob_match("[abc]x", "dx"))
+    assert(files.glob_match("a/*/c", "a/b/c"))
+    assert(!files.glob_match("a/*/c", "a/b/d/c"))
+    assert(files.glob_match("**", "any/thing/at/all"))
+    assert(files.glob_match("lit[eral", "lit[eral"))
+    assert(files.glob_match("", ""))
+    assert(!files.glob_match("", "x"))
+    assert(files.glob_match("a/**", "a"))
+    assert(files.glob_match("a/**", "a/b/c"))
+    assert(files.glob_match("*.txt", ".txt"))
+}
+
+fn test_human_size() {
+    assert_eq(files.human_size(0), "0 B")
+    assert_eq(files.human_size(999), "999 B")
+    assert_eq(files.human_size(1024), "1 KiB")
+    assert_eq(files.human_size(1536), "1.5 KiB")
+    assert_eq(files.human_size(1048576), "1 MiB")
+    assert_eq(files.human_size(1572864), "1.5 MiB")
+    assert_eq(files.human_size(1073741824), "1 GiB")
+}
+
+fn test_walk_and_summary() {
+    let root = setup()
+    make_tree(root)
+    let entries = files.walk(root)
+    // depth-first sorted: a.txt, sub, sub/b.vt, sub/deep, sub/deep/c.txt, z.log
+    assert_eq(len(entries), 6)
+    assert_eq(entries[0].name, "a.txt")
+    assert(!entries[0].is_dir)
+    assert_eq(entries[0].size, 18)
+    assert(entries[1].is_dir)
+    assert_eq(entries[1].size, 0)
+    assert_eq(entries[2].name, "b.vt")
+    assert_eq(len(files.walk_files(root)), 4)
+    assert_eq(len(files.walk_dirs(root)), 2)
+    let s = files.summary(root)
+    assert_eq(s.files, 4)
+    assert_eq(s.dirs, 2)
+    assert_eq(s.bytes, 18 + 6 + 35 + len("deep hello\n"))
+    // walking a single file yields just it
+    let one = files.walk(os.join(root, "a.txt"))
+    assert_eq(len(one), 1)
+    assert_eq(one[0].name, "a.txt")
+    cleanup(root)
+}
+
+fn test_glob_on_tree() {
+    let root = setup()
+    make_tree(root)
+    let txts = files.glob(root, root + "/**/*.txt")
+    assert_eq(len(txts), 2)
+    let all_vt = files.glob(root, root + "/**/*.vt")
+    assert_eq(all_vt, [os.join(root, "sub", "b.vt")])
+    let top = files.glob(root, root + "/*.log")
+    assert_eq(top, [os.join(root, "z.log")])
+    assert_eq(files.glob(root, root + "/nope/**"), [])
+    cleanup(root)
+}
+
+fn test_grep() {
+    let root = setup()
+    make_tree(root)
+    let hits = files.grep(root, "hello")
+    assert_eq(len(hits), 3)
+    assert_eq(hits[0].line, 1)
+    assert_eq(hits[1].line, 2)
+    assert_eq(hits[1].text, "world hello")
+    assert(hits[2].path.ends_with("c.txt"))
+    let todos = files.grep(root, "TODO")
+    assert_eq(len(todos), 1)
+    assert_eq(todos[0].line, 2)
+    assert_eq(files.grep(root, "absent"), [])
+    let re_hits = files.grep_re(root, "TODO|noise")
+    assert_eq(len(re_hits), 2)
+    let single = files.grep(os.join(root, "a.txt"), "world")
+    assert_eq(len(single), 1)
+    assert_eq(single[0].line, 2)
+    let fh = files.grep_file(os.join(root, "sub", "deep", "c.txt"), "deep")
+    assert_eq(len(fh), 1)
+    cleanup(root)
+}
+
+fn test_tree_rendering() {
+    let root = setup()
+    make_tree(root)
+    let t = files.tree(root)
+    let base = os.basename(root)
+    let expect = "${base}/\n  a.txt (18 B)\n  sub/\n    b.vt (35 B)\n    deep/\n      c.txt (11 B)\n  z.log (6 B)"
+    assert_eq(t, expect)
+    assert_eq(files.tree(os.join(root, "a.txt")), "a.txt (18 B)")
+    cleanup(root)
+}
+
+fn test_copy_move_real() {
+    let root = setup()
+    let src = os.join(root, "src")
+    make_tree(src)
+    let dst = os.join(root, "dst")
+    let n = files.copy_tree(src, dst)
+    assert_eq(n, 4)
+    assert_eq(io.read_file(os.join(dst, "sub", "b.vt")), "fn main() { print(1) }\n// TODO fix\n")
+    assert_eq(files.summary(dst).files, 4)
+    // copy_file creates parents
+    files.copy_file(os.join(src, "a.txt"), os.join(root, "new", "nested", "a.txt"))
+    assert_eq(io.read_file(os.join(root, "new", "nested", "a.txt")), "hello\nworld hello\n")
+    // move a file
+    files.move_file(os.join(dst, "z.log"), os.join(root, "moved.log"))
+    assert(!os.exists(os.join(dst, "z.log")))
+    assert(os.exists(os.join(root, "moved.log")))
+    // move a tree
+    let moved = os.join(root, "moved_tree")
+    let m = files.move_tree(dst, moved)
+    assert_eq(m, 3)
+    assert(!os.exists(dst))
+    assert_eq(io.read_file(os.join(moved, "a.txt")), "hello\nworld hello\n")
+    // guards
+    let mut caught = ""
+    try {
+        let _ = files.copy_tree(src, os.join(src, "inside"))
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("inside the source"))
+    caught = ""
+    try {
+        files.copy_file(os.join(src, "sub"), os.join(root, "x"))
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("directory"))
+    caught = ""
+    try {
+        let _ = files.walk(os.join(root, "missing_xyz"))
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("no such path"))
+    cleanup(root)
+}
+
+fn test_binary_size_and_copy() {
+    let root = setup()
+    let path = os.join(root, "bin.dat")
+    let mut buf = raw.alloc(4)
+    buf[0] = 0
+    buf[1] = 255
+    buf[2] = 10
+    buf[3] = 65
+    io.write_file(path, buf.to_string())
+    let entries = files.walk_files(root)
+    assert_eq(len(entries), 1)
+    assert_eq(entries[0].size, 4)
+    let dst = os.join(root, "bin2.dat")
+    files.copy_file(path, dst)
+    let back = raw.from_string(io.read_file(dst))
+    assert_eq(len(back), 4)
+    assert_eq(back.get(1), 255)
+    cleanup(root)
+}
+
+fn test_empty_dir() {
+    let root = setup()
+    assert_eq(files.walk(root), [])
+    assert_eq(files.summary(root).files, 0)
+    assert_eq(files.tree(root), os.basename(root) + "/")
+    assert_eq(files.grep(root, "x"), [])
+    cleanup(root)
+}

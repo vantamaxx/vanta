@@ -1,0 +1,16 @@
+// Prints a nested config with per-environment ports.
+// Run: vanta run examples/config.vt
+import "yaml"
+
+let src = "app: demo\nserver:\n  host: localhost\n  ports: [8080, 8443]\nfeatures:\n  beta: true\n  notes: |\n    multi\n    line\n"
+let cfg = yaml.parse(src).unwrap()
+let server: any = cfg["server"]
+print("host:", server["host"])
+for p in server["ports"] {
+    print("port:", p)
+}
+let features: any = cfg["features"]
+print("beta:", features["beta"])
+print("notes:", features["notes"])
+print("--- rewritten ---")
+print(yaml.write(cfg))

@@ -1,0 +1,148 @@
+import "archive"
+import "os"
+
+fn must(bytes: list<int>) -> list<archive.ZipEntry> {
+    return match archive.read_zip(bytes) {
+        Ok(entries) => entries,
+        Err(e) => { throw "unexpected read error: " + archive.error_string(e) },
+    }
+}
+fn err_of(bytes: list<int>) -> string {
+    return match archive.read_zip(bytes) {
+        Ok(_) => "no error",
+        Err(e) => archive.error_string(e),
+    }
+}
+// A stored-method zip of hi.txt = "hello world\n" made by Python's
+// zipfile module (fixed 1980 timestamps), and the same with deflate.
+fn python_stored() -> list<int> {
+    return [80, 75, 3, 4, 20, 0, 0, 0, 0, 0, 227, 137, 139, 93, 45, 59, 8, 175, 12, 0, 0, 0, 12, 0, 0, 0, 6, 0, 0, 0, 104, 105, 46, 116, 120, 116, 104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 10, 80, 75, 1, 2, 20, 3, 20, 0, 0, 0, 0, 0, 227, 137, 139, 93, 45, 59, 8, 175, 12, 0, 0, 0, 12, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 104, 105, 46, 116, 120, 116, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 52, 0, 0, 0, 48, 0, 0, 0, 0, 0]
+}
+fn python_deflated() -> list<int> {
+    return [80, 75, 3, 4, 20, 0, 0, 0, 8, 0, 227, 137, 139, 93, 45, 59, 8, 175, 14, 0, 0, 0, 12, 0, 0, 0, 6, 0, 0, 0, 104, 105, 46, 116, 120, 116, 203, 72, 205, 201, 201, 87, 40, 207, 47, 202, 73, 225, 2, 0, 80, 75, 1, 2, 20, 3, 20, 0, 0, 0, 8, 0, 227, 137, 139, 93, 45, 59, 8, 175, 14, 0, 0, 0, 12, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 104, 105, 46, 116, 120, 116, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 52, 0, 0, 0, 50, 0, 0, 0, 0, 0]
+}
+
+fn test_crc32_vectors() {
+    assert_eq(archive.crc32([]), 0)
+    assert_eq(archive.crc32(archive.string_to_bytes("hello")), 0x3610A686)
+    assert_eq(archive.crc32(archive.string_to_bytes("123456789")), 0xCBF43926)
+    assert_eq(archive.crc32([0, 255, 10, 65]), 1692955261)
+    assert_eq(archive.crc32(archive.string_to_bytes("hello world\n")), 0xAF083B2D)
+}
+
+fn test_round_trip() {
+    let entries = [
+        archive.text_entry("hello.txt", "hello world\n"),
+        archive.dir_entry("docs"),
+        archive.entry("docs/raw.bin", [0, 1, 2, 250, 255]),
+        archive.text_entry("empty.txt", ""),
+        archive.text_entry("café.txt", "unicode name"),
+    ]
+    let bytes = archive.write_zip(entries)
+    let back = must(bytes)
+    assert_eq(archive.names(back), ["hello.txt", "docs/", "docs/raw.bin", "empty.txt", "café.txt"])
+    assert_eq(archive.entry_text(back[0]), "hello world\n")
+    assert(back[1].is_dir)
+    assert_eq(back[1].data, [])
+    assert_eq(back[2].data, [0, 1, 2, 250, 255])
+    assert_eq(archive.entry_text(back[4]), "unicode name")
+    assert_eq(archive.find(back, "docs/raw.bin").unwrap().data, [0, 1, 2, 250, 255])
+    assert(archive.find(back, "missing").is_none())
+}
+
+fn test_layout_and_determinism() {
+    let entries = [archive.text_entry("a.txt", "hello")]
+    let b1 = archive.write_zip(entries)
+    let b2 = archive.write_zip(entries)
+    assert_eq(b1, b2)
+    // local header 30 + name 5 + data 5 = 40; central 46 + 5 = 51; EOCD 22
+    assert_eq(len(b1), 40 + 51 + 22)
+    assert_eq([b1[0], b1[1]], [80, 75])
+    assert_eq(archive.write_zip([]), archive.write_zip([]))
+    assert_eq(len(archive.write_zip([])), 22)
+    assert_eq(must(archive.write_zip([])), [])
+}
+
+fn test_reads_python_stored() {
+    let entries = must(python_stored())
+    assert_eq(archive.names(entries), ["hi.txt"])
+    assert_eq(archive.entry_text(entries[0]), "hello world\n")
+}
+
+fn test_deflated_is_honest_error() {
+    assert(err_of(python_deflated()).contains("method 8"))
+}
+
+fn test_corruption_errors() {
+    assert(err_of([]).contains("end of central directory"))
+    assert(err_of([1, 2, 3]).contains("end of central directory"))
+    assert(err_of(archive.string_to_bytes("not a zip at all, nope")).contains("end of central directory"))
+    let good = archive.write_zip([archive.text_entry("a.txt", "hello")])
+    let mut flipped = copy(good)
+    flipped[36] = flipped[36] ^ 255
+    assert(err_of(flipped).contains("CRC mismatch"))
+    let mut truncated: list<int> = []
+    let mut i = 0
+    while i < len(good) - 10 {
+        truncated.push(good[i])
+        i += 1
+    }
+    assert(err_of(truncated) != "no error")
+    let mut bad_sig = copy(good)
+    bad_sig[0] = 0
+    assert(err_of(bad_sig) != "no error")
+}
+
+fn test_file_round_trip() {
+    let path = os.join(os.cwd(), ".vt_archive_pkg_test.zip")
+    if os.exists(path) {
+        os.remove(path)
+    }
+    archive.write_file(path, [
+        archive.text_entry("x.txt", "content"),
+        archive.entry("bin.dat", [0, 255, 10]),
+    ])
+    let entries = match archive.read_file(path) {
+        Ok(es) => es,
+        Err(e) => { throw "read_file failed: " + archive.error_string(e) },
+    }
+    assert_eq(archive.names(entries), ["x.txt", "bin.dat"])
+    assert_eq(entries[1].data, [0, 255, 10])
+    os.remove(path)
+    let missing = archive.read_file(path)
+    assert(match missing {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+}
+
+fn test_entry_constructors() {
+    let d = archive.dir_entry("docs")
+    assert_eq(d.name, "docs/")
+    assert(d.is_dir)
+    let d2 = archive.dir_entry("docs/")
+    assert_eq(d2.name, "docs/")
+    let f = archive.entry("a/b.txt", [65])
+    assert(!f.is_dir)
+    assert_eq(archive.entry_text(f), "A")
+    let mut caught = ""
+    try {
+        let _ = archive.write_zip([archive.text_entry("", "x")])
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("empty name"))
+}
+
+fn test_many_entries() {
+    let mut entries: list<archive.ZipEntry> = []
+    let mut i = 0
+    while i < 50 {
+        entries.push(archive.text_entry("f${i}.txt", "data ${i}"))
+        i += 1
+    }
+    let back = must(archive.write_zip(entries))
+    assert_eq(len(back), 50)
+    assert_eq(archive.entry_text(back[49]), "data 49")
+    assert_eq(back[0].name, "f0.txt")
+}

@@ -1,0 +1,1232 @@
+// toml: a TOML parser and writer (subset, documented below).
+//
+//   import "toml"
+//
+//   let v = toml.parse("title = \"demo\"\n[server]\nport = 8080\n").unwrap()
+//   // v == {"title": "demo", "server": {"port": 8080}}
+//   print(toml.write(v))
+//
+// Values are plain Vanta values: map<string, any> tables, list<any>
+// arrays, string / int / float / bool scalars. Datetimes are returned
+// as strings exactly as written (e.g. "1979-05-27T07:32:00Z") — there is
+// no datetime type in this package, deliberately.
+//
+// Supported: key/value lines, bare and quoted keys, dotted keys,
+// [table] and [[array-of-tables]] headers (including out-of-order
+// supertable definition), basic/literal strings, multiline basic/literal
+// strings (with line-ending backslash), decimal/hex/octal/binary
+// integers (underscores), floats (exponents, inf, nan), booleans,
+// arrays (multi-line, comments inside, trailing commas) and inline
+// tables. Duplicate keys, duplicate/redefined tables, extending inline
+// tables, and redefining dotted-key tables in a later block are errors.
+// Newlines inside inline tables are accepted (TOML 1.1 style).
+//
+// The writer emits scalar/array entries first (sorted keys), then
+// [table] and [[array]] sections. A list of tables becomes [[array]]
+// entries; a mixed list stays an inline array. Strings are always basic
+// strings with escapes (multiline strings become \n escapes on one
+// line). none/null cannot be represented and throws.
+import "raw"
+/// A parse error with its 1-based line and column.
+struct TomlError { line: int, col: int, message: string }
+/// Renders an error as "line L, column C: message".
+fn error_string(e: TomlError) -> string {
+    return "line ${e.line}, column ${e.col}: ${e.message}"
+}
+// ----- character helpers ------------------------------------------------------
+fn is_ws(c: string) -> bool {
+    return c == " " || c == "\t"
+}
+fn is_newline(c: string) -> bool {
+    return c == "\n" || c == "\r"
+}
+fn is_digit(c: string) -> bool {
+    return "0123456789".contains(c)
+}
+fn digit_val(c: string) -> int {
+    let ds = "0123456789".chars()
+    let mut i = 0
+    while i < len(ds) {
+        if ds[i] == c {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+fn hex_val(c: string) -> int {
+    let ds = "0123456789abcdef".chars()
+    let lc = c.lower()
+    let mut i = 0
+    while i < len(ds) {
+        if ds[i] == lc {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+/// UTF-8 string for a code point (`raw` bytes; stdlib has no chr()).
+fn chr_cp(cp: int) -> string {
+    let mut b = raw.alloc(4)
+    let mut n = 0
+    if cp < 128 {
+        b[0] = cp
+        n = 1
+    } else if cp < 2048 {
+        b[0] = 192 + cp / 64
+        b[1] = 128 + cp % 64
+        n = 2
+    } else if cp < 65536 {
+        b[0] = 224 + cp / 4096
+        b[1] = 128 + (cp / 64) % 64
+        b[2] = 128 + cp % 64
+        n = 3
+    } else {
+        b[0] = 240 + cp / 262144
+        b[1] = 128 + (cp / 4096) % 64
+        b[2] = 128 + (cp / 64) % 64
+        b[3] = 128 + cp % 64
+        n = 4
+    }
+    let mut out = raw.alloc(n)
+    let mut i = 0
+    while i < n {
+        out[i] = b[i]
+        i += 1
+    }
+    return out.to_string()
+}
+fn controls_string() -> string {
+    return "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f"
+}
+fn control_value(c: string) -> int {
+    if c == "\x7f" {
+        return 127
+    }
+    let cs = controls_string().chars()
+    let mut i = 0
+    while i < len(cs) {
+        if cs[i] == c {
+            if i <= 8 {
+                return i
+            }
+            if i == 9 {
+                return 11
+            }
+            if i == 10 {
+                return 12
+            }
+            return i + 3
+        }
+        i += 1
+    }
+    return -1
+}
+fn hex2(v: int) -> string {
+    let d = "0123456789abcdef".chars()
+    return "" + d[v / 16] + d[v % 16]
+}
+fn basic_quote(s: string) -> string {
+    let mut out = "\""
+    for c in s.chars() {
+        if c == "\"" {
+            out += "\\\""
+        } else if c == "\\" {
+            out += "\\\\"
+        } else if c == "\n" {
+            out += "\\n"
+        } else if c == "\r" {
+            out += "\\r"
+        } else if c == "\t" {
+            out += "\\t"
+        } else if c == "\x08" {
+            out += "\\b"
+        } else if c == "\x0c" {
+            out += "\\f"
+        } else if control_value(c) >= 0 {
+            out += "\\u00" + hex2(control_value(c))
+        } else {
+            out += c
+        }
+    }
+    out += "\""
+    return out
+}
+fn format_float(f: float) -> string {
+    if f != f {
+        return "nan"
+    }
+    let s = str(f)
+    if s == "inf" {
+        return "inf"
+    }
+    if s == "-inf" {
+        return "-inf"
+    }
+    if s.contains(".") || s.contains("e") || s.contains("E") {
+        return s
+    }
+    return s + ".0"
+}
+// ----- parser state -------------------------------------------------------------
+struct TP {
+    cs: list<string>,
+    pos: int,
+    err_pos: int,
+    last_inline: bool,
+}
+struct Rules {
+    defined: map<string, bool>,
+    dotted: map<string, int>,
+    sealed: map<string, bool>,
+    aot: map<string, bool>,
+    block_seq: int,
+}
+fn fail(p: &mut TP, msg: string) {
+    p.err_pos = p.pos
+    throw msg
+}
+fn peek(p: &mut TP) -> string {
+    if p.pos < len(p.cs) {
+        return p.cs[p.pos]
+    }
+    return ""
+}
+fn starts_with_at(p: &mut TP, pos: int, s: string) -> bool {
+    let sc = s.chars()
+    if pos + len(sc) > len(p.cs) {
+        return false
+    }
+    let mut i = 0
+    while i < len(sc) {
+        if p.cs[pos + i] != sc[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+fn skip_ws(p: &mut TP) {
+    while p.pos < len(p.cs) && is_ws(p.cs[p.pos]) {
+        p.pos += 1
+    }
+}
+fn skip_ws_newlines_comments(p: &mut TP) {
+    while p.pos < len(p.cs) {
+        let c = p.cs[p.pos]
+        if is_ws(c) || is_newline(c) {
+            p.pos += 1
+            continue
+        }
+        if c == "#" {
+            while p.pos < len(p.cs) && p.cs[p.pos] != "\n" {
+                p.pos += 1
+            }
+            continue
+        }
+        break
+    }
+}
+/// After a value/header on a line: spaces, optional comment, then a
+/// newline or EOF must follow.
+fn expect_line_end(p: &mut TP) {
+    skip_ws(p)
+    if p.pos < len(p.cs) && p.cs[p.pos] == "#" {
+        while p.pos < len(p.cs) && p.cs[p.pos] != "\n" {
+            p.pos += 1
+        }
+    }
+    if p.pos >= len(p.cs) {
+        return
+    }
+    if p.cs[p.pos] == "\n" {
+        p.pos += 1
+        return
+    }
+    if p.cs[p.pos] == "\r" && p.pos + 1 < len(p.cs) && p.cs[p.pos + 1] == "\n" {
+        p.pos += 2
+        return
+    }
+    fail(p, "expected a newline after the value")
+}
+fn enc_path(path: list<string>) -> string {
+    let mut out = ""
+    for k in path {
+        out += "${len(k)}:${k};"
+    }
+    return out
+}
+fn append_path(path: list<string>, seg: string) -> list<string> {
+    let mut out: list<string> = []
+    for k in path {
+        out.push(k)
+    }
+    out.push(seg)
+    return out
+}
+fn concat_paths(a: list<string>, b: list<string>) -> list<string> {
+    let mut out: list<string> = []
+    for k in a {
+        out.push(k)
+    }
+    for k in b {
+        out.push(k)
+    }
+    return out
+}
+// ----- strings ----------------------------------------------------------------
+fn parse_escape(p: &mut TP) -> string {
+    // current char is '\\'
+    p.pos += 1
+    if p.pos >= len(p.cs) {
+        fail(p, "unterminated escape at end of input")
+    }
+    let e = p.cs[p.pos]
+    p.pos += 1
+    if e == "b" {
+        return "\x08"
+    }
+    if e == "t" {
+        return "\t"
+    }
+    if e == "n" {
+        return "\n"
+    }
+    if e == "f" {
+        return "\x0c"
+    }
+    if e == "r" {
+        return "\r"
+    }
+    if e == "\"" {
+        return "\""
+    }
+    if e == "\\" {
+        return "\\"
+    }
+    if e == "u" || e == "U" {
+        let mut ndig = 4
+        if e == "U" {
+            ndig = 8
+        }
+        let mut v = 0
+        let mut k = 0
+        while k < ndig {
+            if p.pos >= len(p.cs) {
+                fail(p, "unterminated \\${e} escape")
+            }
+            let d = hex_val(p.cs[p.pos])
+            if d < 0 {
+                fail(p, "bad hex digit in \\${e} escape")
+            }
+            v = v * 16 + d
+            p.pos += 1
+            k += 1
+        }
+        if v > 1114111 || (v >= 55296 && v <= 57343) {
+            fail(p, "escape \\${e}... is not a Unicode scalar value")
+        }
+        return chr_cp(v)
+    }
+    fail(p, "unknown escape \\${e} in basic string")
+    return ""
+}
+fn parse_basic_string(p: &mut TP) -> string {
+    p.pos += 1
+    let mut out = ""
+    while p.pos < len(p.cs) {
+        let c = p.cs[p.pos]
+        if c == "\"" {
+            p.pos += 1
+            return out
+        }
+        if c == "\n" || c == "\r" {
+            fail(p, "newline in a single-line basic string (use \"\"\" for multiline)")
+        }
+        if c == "\\" {
+            out += parse_escape(p)
+            continue
+        }
+        if control_value(c) >= 0 && c != "\t" {
+            fail(p, "control character in string")
+        }
+        out += c
+        p.pos += 1
+    }
+    fail(p, "unterminated basic string")
+    return out
+}
+fn parse_literal_string(p: &mut TP) -> string {
+    p.pos += 1
+    let mut out = ""
+    while p.pos < len(p.cs) {
+        let c = p.cs[p.pos]
+        if c == "'" {
+            p.pos += 1
+            return out
+        }
+        if c == "\n" || c == "\r" {
+            fail(p, "newline in a single-line literal string (use ''' for multiline)")
+        }
+        out += c
+        p.pos += 1
+    }
+    fail(p, "unterminated literal string")
+    return out
+}
+fn quote_run(p: &mut TP, pos: int, q: string) -> int {
+    let mut n = 0
+    while pos + n < len(p.cs) && p.cs[pos + n] == q {
+        n += 1
+    }
+    return n
+}
+fn skip_one_newline(p: &mut TP) {
+    if p.pos < len(p.cs) && p.cs[p.pos] == "\r" && p.pos + 1 < len(p.cs) && p.cs[p.pos + 1] == "\n" {
+        p.pos += 2
+    } else if p.pos < len(p.cs) && p.cs[p.pos] == "\n" {
+        p.pos += 1
+    }
+}
+fn parse_ml_basic(p: &mut TP) -> string {
+    p.pos += 3
+    skip_one_newline(p)
+    let mut out = ""
+    while p.pos < len(p.cs) {
+        let c = p.cs[p.pos]
+        if c == "\"" {
+            let n = quote_run(p, p.pos, "\"")
+            if n >= 3 {
+                let take = if n > 5 { 5 } else { n }
+                let mut k = 3
+                while k < take {
+                    out += "\""
+                    k += 1
+                }
+                p.pos += take
+                return out
+            }
+            out += "\"".repeat(n)
+            p.pos += n
+            continue
+        }
+        if c == "\\" {
+            // line-ending backslash? \ ws* newline -> trim following ws
+            let mut j = p.pos + 1
+            while j < len(p.cs) && is_ws(p.cs[j]) {
+                j += 1
+            }
+            let mut is_le = false
+            if j < len(p.cs) && p.cs[j] == "\n" {
+                is_le = true
+            }
+            if j + 1 < len(p.cs) && p.cs[j] == "\r" && p.cs[j + 1] == "\n" {
+                is_le = true
+            }
+            if is_le {
+                p.pos = j
+                while p.pos < len(p.cs) && (is_ws(p.cs[p.pos]) || is_newline(p.cs[p.pos])) {
+                    p.pos += 1
+                }
+                continue
+            }
+            out += parse_escape(p)
+            continue
+        }
+        out += c
+        p.pos += 1
+    }
+    fail(p, "unterminated multiline basic string")
+    return out
+}
+fn parse_ml_literal(p: &mut TP) -> string {
+    p.pos += 3
+    skip_one_newline(p)
+    let mut out = ""
+    while p.pos < len(p.cs) {
+        let c = p.cs[p.pos]
+        if c == "'" {
+            let n = quote_run(p, p.pos, "'")
+            if n >= 3 {
+                let take = if n > 5 { 5 } else { n }
+                let mut k = 3
+                while k < take {
+                    out += "'"
+                    k += 1
+                }
+                p.pos += take
+                return out
+            }
+            out += "'".repeat(n)
+            p.pos += n
+            continue
+        }
+        out += c
+        p.pos += 1
+    }
+    fail(p, "unterminated multiline literal string")
+    return out
+}
+// ----- bare tokens: numbers, booleans, datetimes-as-strings ---------------------
+fn underscore_ok(s: string) -> bool {
+    let cs = s.chars()
+    let mut i = 0
+    while i < len(cs) {
+        if cs[i] == "_" {
+            if i == 0 || i + 1 >= len(cs) {
+                return false
+            }
+            let pv = cs[i - 1]
+            let nx = cs[i + 1]
+            let prev_ok = is_digit(pv) || ("abcdefABCDEF").contains(pv)
+            let next_ok = is_digit(nx) || ("abcdefABCDEF").contains(nx)
+            if !prev_ok || !next_ok {
+                return false
+            }
+        }
+        i += 1
+    }
+    return true
+}
+fn digits_only(s: string, alphabet: string) -> bool {
+    if len(s) == 0 {
+        return false
+    }
+    let mut any = false
+    for c in s.chars() {
+        if c == "_" {
+            continue
+        }
+        if !alphabet.contains(c) {
+            return false
+        }
+        any = true
+    }
+    return any
+}
+fn is_date_token(s: string) -> bool {
+    let cs = s.chars()
+    if len(cs) >= 10 && is_digit(cs[0]) && is_digit(cs[1]) && is_digit(cs[2]) && is_digit(cs[3]) && cs[4] == "-" && is_digit(cs[5]) && is_digit(cs[6]) && cs[7] == "-" && is_digit(cs[8]) && is_digit(cs[9]) {
+        return true
+    }
+    if len(cs) >= 8 && is_digit(cs[0]) && is_digit(cs[1]) && cs[2] == ":" && is_digit(cs[3]) && is_digit(cs[4]) && cs[5] == ":" && is_digit(cs[6]) && is_digit(cs[7]) {
+        return true
+    }
+    return false
+}
+fn interpret_bare(token: string) -> any {
+    if token == "true" {
+        return true
+    }
+    if token == "false" {
+        return false
+    }
+    if token == "inf" || token == "+inf" {
+        return float("inf")
+    }
+    if token == "-inf" {
+        let v = float("inf")
+        return -v
+    }
+    if token == "nan" || token == "+nan" || token == "-nan" {
+        return float("NaN")
+    }
+    if is_date_token(token) {
+        return token
+    }
+    if !underscore_ok(token) {
+        throw "invalid underscore placement in number \"${token}\""
+    }
+    let mut body = token
+    let mut sign: string = ""
+    if body.starts_with("+") || body.starts_with("-") {
+        sign = body[0]
+        body = body[1:]
+    }
+    // radix integers (unsigned in TOML)
+    if sign == "" && (body.starts_with("0x") || body.starts_with("0X") || body.starts_with("0o") || body.starts_with("0O") || body.starts_with("0b") || body.starts_with("0B")) {
+        let mut base = 16
+        let mut digits = body[2:]
+        let mut alphabet = "0123456789abcdefABCDEF"
+        if body.starts_with("0o") || body.starts_with("0O") {
+            base = 8
+            alphabet = "01234567"
+        } else if body.starts_with("0b") || body.starts_with("0B") {
+            base = 2
+            alphabet = "01"
+        }
+        if !digits_only(digits, alphabet) {
+            throw "invalid integer \"${token}\""
+        }
+        digits = digits.replace("_", "")
+        let mut acc = 0
+        try {
+            for c in digits.chars() {
+                let mut d = digit_val(c)
+                if base == 16 {
+                    d = hex_val(c)
+                }
+                acc = acc * base + d
+            }
+        } catch e {
+            throw "integer \"${token}\" is out of range"
+        }
+        return acc
+    }
+    if sign != "" && (body.starts_with("0x") || body.starts_with("0X") || body.starts_with("0o") || body.starts_with("0O") || body.starts_with("0b") || body.starts_with("0B")) {
+        throw "radix integers (0x/0o/0b) cannot have a sign in TOML: \"${token}\""
+    }
+    // float? scan digits [frac] [exp]
+    let cs = body.chars()
+    let mut i = 0
+    let mut intpart = ""
+    while i < len(cs) && (is_digit(cs[i]) || cs[i] == "_") {
+        intpart += cs[i]
+        i += 1
+    }
+    if intpart == "" {
+        throw "invalid value \"${token}\""
+    }
+    let intclean = intpart.replace("_", "")
+    if len(intclean) > 1 && intclean.starts_with("0") {
+        throw "leading zeros are not allowed in TOML numbers: \"${token}\""
+    }
+    let mut is_float = false
+    let mut fracpart = ""
+    if i < len(cs) && cs[i] == "." {
+        is_float = true
+        i += 1
+        while i < len(cs) && (is_digit(cs[i]) || cs[i] == "_") {
+            fracpart += cs[i]
+            i += 1
+        }
+        let fracclean = fracpart.replace("_", "")
+        if fracclean == "" {
+            throw "digits are required after the decimal point in \"${token}\""
+        }
+    }
+    let mut exppart = ""
+    if i < len(cs) && (cs[i] == "e" || cs[i] == "E") {
+        is_float = true
+        i += 1
+        let mut esign = ""
+        if i < len(cs) && (cs[i] == "+" || cs[i] == "-") {
+            esign = cs[i]
+            i += 1
+        }
+        let mut edigits = ""
+        while i < len(cs) && (is_digit(cs[i]) || cs[i] == "_") {
+            edigits += cs[i]
+            i += 1
+        }
+        if edigits.replace("_", "") == "" {
+            throw "digits are required in the exponent of \"${token}\""
+        }
+        exppart = "e" + esign + edigits
+    }
+    if i != len(cs) {
+        throw "invalid value \"${token}\""
+    }
+    let mut clean = sign + intclean
+    if is_float && fracpart != "" {
+        clean += "." + fracpart.replace("_", "")
+    }
+    clean += exppart
+    if is_float {
+        let mut fv = 0.0
+        try {
+            fv = float(clean)
+        } catch e {
+            throw "invalid float \"${token}\""
+        }
+        return fv
+    }
+    let mut iv = 0
+    try {
+        iv = int(clean)
+    } catch e {
+        throw "integer \"${token}\" is out of range"
+    }
+    return iv
+}
+// ----- keys ---------------------------------------------------------------------
+fn is_bare_key_char(c: string) -> bool {
+    return ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-").contains(c)
+}
+fn parse_key(p: &mut TP) -> string {
+    skip_ws(p)
+    if p.pos >= len(p.cs) {
+        fail(p, "expected a key but reached end of input")
+    }
+    let c = p.cs[p.pos]
+    if c == "\"" {
+        if starts_with_at(p, p.pos, "\"\"\"") {
+            fail(p, "multiline strings cannot be keys")
+        }
+        return parse_basic_string(p)
+    }
+    if c == "'" {
+        if starts_with_at(p, p.pos, "'''") {
+            fail(p, "multiline strings cannot be keys")
+        }
+        return parse_literal_string(p)
+    }
+    let mut out = ""
+    while p.pos < len(p.cs) && is_bare_key_char(p.cs[p.pos]) {
+        out += p.cs[p.pos]
+        p.pos += 1
+    }
+    if out == "" {
+        fail(p, "expected a key")
+    }
+    return out
+}
+fn parse_key_path(p: &mut TP) -> list<string> {
+    let mut path: list<string> = []
+    while true {
+        path.push(parse_key(p))
+        skip_ws(p)
+        if p.pos < len(p.cs) && p.cs[p.pos] == "." {
+            p.pos += 1
+            continue
+        }
+        break
+    }
+    return path
+}
+// ----- values -------------------------------------------------------------------
+fn is_token_delim(c: string) -> bool {
+    return c == " " || c == "\t" || c == "\n" || c == "\r" || c == "," || c == "]" || c == "}" || c == "#"
+}
+fn parse_value_into(p: &mut TP, out: &mut list<any>) {
+    p.last_inline = false
+    skip_ws(p)
+    if p.pos >= len(p.cs) {
+        fail(p, "expected a value but reached end of input")
+    }
+    let c = p.cs[p.pos]
+    if c == "\"" {
+        if starts_with_at(p, p.pos, "\"\"\"") {
+            out.push(parse_ml_basic(p))
+        } else {
+            out.push(parse_basic_string(p))
+        }
+        return
+    }
+    if c == "'" {
+        if starts_with_at(p, p.pos, "'''") {
+            out.push(parse_ml_literal(p))
+        } else {
+            out.push(parse_literal_string(p))
+        }
+        return
+    }
+    if c == "[" {
+        p.pos += 1
+        let mut items: list<any> = []
+        while true {
+            skip_ws_newlines_comments(p)
+            if p.pos >= len(p.cs) {
+                fail(p, "unterminated array")
+            }
+            if p.cs[p.pos] == "]" {
+                p.pos += 1
+                break
+            }
+            let mut sub: list<any> = []
+            parse_value_into(p, &mut sub)
+            items.push(sub[0])
+            skip_ws_newlines_comments(p)
+            if p.pos < len(p.cs) && p.cs[p.pos] == "," {
+                p.pos += 1
+                continue
+            }
+            if p.pos < len(p.cs) && p.cs[p.pos] == "]" {
+                p.pos += 1
+                break
+            }
+            if p.pos >= len(p.cs) {
+                fail(p, "unterminated array")
+            }
+            fail(p, "expected ',' or ']' in array")
+        }
+        p.last_inline = false
+        out.push(items)
+        return
+    }
+    if c == "{" {
+        p.pos += 1
+        let mut m: map<string, any> = {}
+        skip_ws_newlines_comments(p)
+        if p.pos < len(p.cs) && p.cs[p.pos] == "}" {
+            p.pos += 1
+            p.last_inline = true
+            out.push(m)
+            return
+        }
+        while true {
+            skip_ws_newlines_comments(p)
+            let kpath = parse_key_path(p)
+            skip_ws(p)
+            if p.pos >= len(p.cs) || p.cs[p.pos] != "=" {
+                fail(p, "expected '=' in inline table")
+            }
+            p.pos += 1
+            skip_ws(p)
+            let mut sub: list<any> = []
+            parse_value_into(p, &mut sub)
+            let stmt_pos = p.pos
+            let lr = Rules(defined: {}, dotted: {}, sealed: {}, aot: {}, block_seq: 0)
+            try {
+                m = insert_rec(lr, m, kpath, [], sub[0], false)
+            } catch e {
+                p.err_pos = stmt_pos
+                throw str(e)
+            }
+            skip_ws_newlines_comments(p)
+            if p.pos < len(p.cs) && p.cs[p.pos] == "," {
+                p.pos += 1
+                continue
+            }
+            if p.pos < len(p.cs) && p.cs[p.pos] == "}" {
+                p.pos += 1
+                break
+            }
+            fail(p, "expected ',' or '}' in inline table")
+        }
+        p.last_inline = true
+        out.push(m)
+        return
+    }
+    // bare token: bool / number / datetime-as-string
+    let tok_start = p.pos
+    let mut token = ""
+    while p.pos < len(p.cs) && !is_token_delim(p.cs[p.pos]) {
+        token += p.cs[p.pos]
+        p.pos += 1
+    }
+    if token == "" {
+        fail(p, "expected a value")
+    }
+    // datetime with a space separator: 1979-05-27 07:32:00
+    let tcs = token.chars()
+    let is_date_only = len(tcs) == 10 && is_digit(tcs[0]) && is_digit(tcs[1]) && is_digit(tcs[2]) && is_digit(tcs[3]) && tcs[4] == "-" && is_digit(tcs[5]) && is_digit(tcs[6]) && tcs[7] == "-" && is_digit(tcs[8]) && is_digit(tcs[9])
+    if is_date_only && p.pos < len(p.cs) && p.cs[p.pos] == " " {
+        let j = p.pos + 1
+        if j + 2 < len(p.cs) && is_digit(p.cs[j]) && is_digit(p.cs[j + 1]) && p.cs[j + 2] == ":" {
+            p.pos += 1
+            let mut timepart = ""
+            while p.pos < len(p.cs) && !is_token_delim(p.cs[p.pos]) {
+                timepart += p.cs[p.pos]
+                p.pos += 1
+            }
+            token = token + " " + timepart
+        }
+    }
+    let mut v: any = none
+    try {
+        v = interpret_bare(token)
+    } catch e {
+        p.err_pos = tok_start
+        throw str(e)
+    }
+    out.push(v)
+}
+// ----- insertion with TOML table rules --------------------------------------------
+// Inserts `value` into a copy of `tbl` at segs below `tbl`; `prefix` is the
+// path of `tbl` itself from the root (for sealed/dotted/AoT checks).
+// Throws a message string on rule violations; callers fix up positions.
+fn insert_rec(r: Rules, tbl: map<string, any>, segs: list<string>, prefix: list<string>, value: any, top_level: bool) -> map<string, any> {
+    let mut out = copy(tbl)
+    let seg = segs[0]
+    let here = append_path(prefix, seg)
+    let enc = enc_path(here)
+    if len(segs) == 1 {
+        if out.has(seg) {
+            throw "duplicate key \"${seg}\""
+        }
+        out[seg] = value
+        return out
+    }
+    if top_level && r.sealed.get(enc) == true {
+        throw "cannot extend the inline table at \"${seg}\" (inline tables are sealed)"
+    }
+    let existing: any = out.get(seg) ?? none
+    if type(existing) == "none" && !out.has(seg) {
+        let child: map<string, any> = {}
+        out[seg] = insert_rec(r, child, segs[1:], here, value, top_level)
+        return out
+    }
+    if type(existing) == "map" {
+        if top_level {
+            let db: int = r.dotted.get(enc) ?? -1
+            if db >= 0 && db != r.block_seq {
+                throw "key \"${seg}\" was defined by dotted keys in an earlier table and cannot be extended here"
+            }
+        }
+        let child: map<string, any> = existing
+        out[seg] = insert_rec(r, child, segs[1:], here, value, top_level)
+        return out
+    }
+    if type(existing) == "list" {
+        if !(r.aot.get(enc) == true) {
+            throw "key \"${seg}\" is an array value and cannot be extended as a table"
+        }
+        let arr: list<any> = existing
+        if len(arr) == 0 {
+            throw "array of tables \"${seg}\" has no element to extend"
+        }
+        let last: any = arr[len(arr) - 1]
+        if type(last) != "map" {
+            throw "array of tables \"${seg}\" element is not a table"
+        }
+        let new_last = insert_rec(r, last, segs[1:], here, value, top_level)
+        let mut new_arr: list<any> = []
+        let mut i = 0
+        while i < len(arr) - 1 {
+            new_arr.push(arr[i])
+            i += 1
+        }
+        new_arr.push(new_last)
+        out[seg] = new_arr
+        return out
+    }
+    throw "key \"${seg}\" conflicts with an existing non-table value"
+}
+fn ensure_rec(r: Rules, tbl: map<string, any>, segs: list<string>, prefix: list<string>, is_aot: bool) -> map<string, any> {
+    let mut out = copy(tbl)
+    let seg = segs[0]
+    let here = append_path(prefix, seg)
+    let enc = enc_path(here)
+    if len(segs) > 1 {
+        if r.sealed.get(enc) == true {
+            throw "cannot define a table inside the inline table \"${seg}\" (inline tables are sealed)"
+        }
+        let existing: any = out.get(seg) ?? none
+        if type(existing) == "none" && !out.has(seg) {
+            let child: map<string, any> = {}
+            out[seg] = ensure_rec(r, child, segs[1:], here, is_aot)
+            return out
+        }
+        if type(existing) == "map" {
+            let child: map<string, any> = existing
+            out[seg] = ensure_rec(r, child, segs[1:], here, is_aot)
+            return out
+        }
+        if type(existing) == "list" && r.aot.get(enc) == true {
+            let arr: list<any> = existing
+            if len(arr) == 0 {
+                throw "array of tables \"${seg}\" has no element to extend"
+            }
+            let last: any = arr[len(arr) - 1]
+            let new_last = ensure_rec(r, last, segs[1:], here, is_aot)
+            let mut new_arr: list<any> = []
+            let mut i = 0
+            while i < len(arr) - 1 {
+                new_arr.push(arr[i])
+                i += 1
+            }
+            new_arr.push(new_last)
+            out[seg] = new_arr
+            return out
+        }
+        throw "table path conflicts with an existing non-table value at \"${seg}\""
+    }
+    // final segment
+    if is_aot {
+        let existing: any = out.get(seg) ?? none
+        if type(existing) == "none" && !out.has(seg) {
+            let first: map<string, any> = {}
+            out[seg] = [first]
+            return out
+        }
+        if type(existing) == "list" && r.aot.get(enc) == true {
+            let arr: list<any> = existing
+            let mut new_arr: list<any> = []
+            for item in arr {
+                new_arr.push(item)
+            }
+            new_arr.push({})
+            out[seg] = new_arr
+            return out
+        }
+        throw "\"${seg}\" is already defined as a non-array-of-tables value"
+    }
+    let existing2: any = out.get(seg) ?? none
+    if type(existing2) == "none" && !out.has(seg) {
+        let child: map<string, any> = {}
+        out[seg] = child
+        return out
+    }
+    if type(existing2) == "map" {
+        return out
+    }
+    throw "\"${seg}\" is already defined as a non-table value"
+}
+// ----- document -------------------------------------------------------------------
+struct LineCol { line: int, col: int }
+fn line_col(cs: list<string>, pos: int) -> LineCol {
+    let mut line = 1
+    let mut col = 1
+    let mut i = 0
+    let lim = if pos < len(cs) { pos } else { len(cs) }
+    while i < lim {
+        if cs[i] == "\n" {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    return LineCol(line: line, col: col)
+}
+/// Parses TOML text into a table (map<string, any>). See the file header
+/// for the supported subset and the datetime-as-string rule.
+fn parse(text: string) -> Result<any, TomlError> {
+    let mut p = TP(cs: text.chars(), pos: 0, err_pos: 0, last_inline: false)
+    let mut rules = Rules(defined: {}, dotted: {}, sealed: {}, aot: {}, block_seq: 0)
+    let mut root: map<string, any> = {}
+    let mut current: list<string> = []
+    try {
+        while true {
+            skip_ws_newlines_comments(&mut p)
+            if p.pos >= len(p.cs) {
+                break
+            }
+            let stmt_pos = p.pos
+            if p.cs[p.pos] == "[" {
+                let is_aot = starts_with_at(&mut p, p.pos, "[[")
+                if is_aot {
+                    p.pos += 2
+                } else {
+                    p.pos += 1
+                }
+                let path = parse_key_path(&mut p)
+                skip_ws(&mut p)
+                if is_aot {
+                    if !(p.pos + 1 < len(p.cs) && p.cs[p.pos] == "]" && p.cs[p.pos + 1] == "]") {
+                        fail(&mut p, "expected ']]' to close an array-of-tables header")
+                    }
+                    p.pos += 2
+                } else {
+                    if p.pos >= len(p.cs) || p.cs[p.pos] != "]" {
+                        fail(&mut p, "expected ']' to close a table header")
+                    }
+                    p.pos += 1
+                }
+                expect_line_end(&mut p)
+                rules.block_seq += 1
+                let enc = enc_path(path)
+                if is_aot {
+                    if rules.defined.get(enc) == true {
+                        throw "table \"${path.join(".")}\" was already defined as a table; cannot redefine it as an array of tables"
+                    }
+                    if rules.dotted.has(enc) {
+                        throw "array of tables \"${path.join(".")}\" conflicts with a dotted-key table"
+                    }
+                    if rules.sealed.get(enc) == true {
+                        throw "array of tables \"${path.join(".")}\" conflicts with an inline table"
+                    }
+                } else {
+                    if rules.defined.get(enc) == true {
+                        throw "duplicate table [${path.join(".")}]"
+                    }
+                    if rules.dotted.has(enc) {
+                        throw "table [${path.join(".")}] was created by dotted keys and cannot be redefined"
+                    }
+                    if rules.sealed.get(enc) == true {
+                        throw "table [${path.join(".")}] conflicts with an inline table"
+                    }
+                    if rules.aot.get(enc) == true {
+                        throw "[${path.join(".")}] is an array of tables; use [[${path.join(".")}]] to append"
+                    }
+                }
+                try {
+                    root = ensure_rec(rules, root, path, [], is_aot)
+                } catch e {
+                    p.err_pos = stmt_pos
+                    throw str(e)
+                }
+                if is_aot {
+                    rules.aot[enc] = true
+                } else {
+                    rules.defined[enc] = true
+                }
+                current = path
+                continue
+            }
+            // key = value
+            let kpath = parse_key_path(&mut p)
+            skip_ws(&mut p)
+            if p.pos >= len(p.cs) || p.cs[p.pos] != "=" {
+                fail(&mut p, "expected '=' after the key")
+            }
+            p.pos += 1
+            skip_ws(&mut p)
+            if p.pos < len(p.cs) && is_newline(p.cs[p.pos]) {
+                fail(&mut p, "expected a value after '='")
+            }
+            let mut tmp: list<any> = []
+            parse_value_into(&mut p, &mut tmp)
+            let was_inline = p.last_inline
+            let full = concat_paths(current, kpath)
+            try {
+                root = insert_rec(rules, root, full, [], tmp[0], true)
+            } catch e {
+                p.err_pos = stmt_pos
+                throw str(e)
+            }
+            if was_inline {
+                rules.sealed[enc_path(full)] = true
+            }
+            // mark dotted intermediates created/traversed by this statement
+            if len(kpath) > 1 {
+                let mut pref: list<string> = []
+                for seg in current {
+                    pref.push(seg)
+                }
+                let mut i = 0
+                while i < len(kpath) - 1 {
+                    pref.push(kpath[i])
+                    rules.dotted[enc_path(pref)] = rules.block_seq
+                    i += 1
+                }
+            }
+            expect_line_end(&mut p)
+        }
+        return ok(root)
+    } catch e {
+        let lc = line_col(p.cs, p.err_pos)
+        return err(TomlError(line: lc.line, col: lc.col, message: str(e)))
+    }
+}
+// ----- writer -----------------------------------------------------------------------
+fn is_bare_key(s: string) -> bool {
+    if s == "" {
+        return false
+    }
+    for c in s.chars() {
+        if !is_bare_key_char(c) {
+            return false
+        }
+    }
+    return true
+}
+fn emit_key(k: string) -> string {
+    if is_bare_key(k) {
+        return k
+    }
+    return basic_quote(k)
+}
+fn emit_path(path: list<string>) -> string {
+    let mut parts: list<string> = []
+    for k in path {
+        parts.push(emit_key(k))
+    }
+    return parts.join(".")
+}
+fn emit_value(v: any) -> string {
+    let t = type(v)
+    if t == "string" {
+        return basic_quote(str(v))
+    }
+    if t == "int" {
+        return str(int(v))
+    }
+    if t == "float" {
+        return format_float(float(v))
+    }
+    if t == "bool" {
+        if v == true {
+            return "true"
+        }
+        return "false"
+    }
+    if t == "none" {
+        throw "toml: null/none cannot be represented in TOML"
+    }
+    if t == "list" {
+        let mut parts: list<string> = []
+        for item in v {
+            parts.push(emit_value(item))
+        }
+        return "[" + parts.join(", ") + "]"
+    }
+    if t == "map" {
+        if len(v) == 0 {
+            return "{}"
+        }
+        let mut parts: list<string> = []
+        for k in v.keys() {
+            parts.push(emit_key(k) + " = " + emit_value(v[k]))
+        }
+        return "{" + parts.join(", ") + "}"
+    }
+    throw "toml: cannot represent a value of type ${t}"
+}
+fn is_table_value(v: any) -> bool {
+    let t = type(v)
+    if t == "map" {
+        return true
+    }
+    if t == "list" && len(v) > 0 {
+        for item in v {
+            if type(item) != "map" {
+                return false
+            }
+        }
+        return true
+    }
+    return false
+}
+fn emit_table(tbl: map<string, any>, path: list<string>, lines: &mut list<string>) {
+    for k in tbl.keys() {
+        let val: any = tbl[k]
+        if !is_table_value(val) {
+            lines.push(emit_key(k) + " = " + emit_value(val))
+        }
+    }
+    for k in tbl.keys() {
+        let val: any = tbl[k]
+        if type(val) == "map" {
+            let sub = append_path(path, k)
+            if len(lines) > 0 {
+                lines.push("")
+            }
+            lines.push("[" + emit_path(sub) + "]")
+            emit_table(val, sub, lines)
+        }
+    }
+    for k in tbl.keys() {
+        let val: any = tbl[k]
+        if type(val) == "list" && is_table_value(val) {
+            let sub = append_path(path, k)
+            for item in val {
+                if len(lines) > 0 {
+                    lines.push("")
+                }
+                lines.push("[[" + emit_path(sub) + "]]")
+                let item_tbl: map<string, any> = item
+                emit_table(item_tbl, sub, lines)
+            }
+        }
+    }
+}
+/// Serializes a table (map) as TOML: scalar/array entries first (sorted
+/// keys), then [table] / [[array-of-tables]] sections, blank-line
+/// separated, ending with a newline when non-empty. Throws for a
+/// non-map top level or a none value anywhere inside.
+fn write(v: any) -> string {
+    if type(v) != "map" {
+        throw "toml: write expects a top-level table (map), got ${type(v)}"
+    }
+    let tbl: map<string, any> = v
+    let mut lines: list<string> = []
+    emit_table(tbl, [], &mut lines)
+    if len(lines) == 0 {
+        return ""
+    }
+    return lines.join("\n") + "\n"
+}

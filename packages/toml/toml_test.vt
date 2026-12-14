@@ -1,0 +1,191 @@
+import "toml"
+
+fn must(text: string) -> any {
+    return match toml.parse(text) {
+        Ok(v) => v,
+        Err(e) => { throw "unexpected parse error: " + toml.error_string(e) },
+    }
+}
+fn err_of(text: string) -> string {
+    return match toml.parse(text) {
+        Ok(_) => "no error",
+        Err(e) => toml.error_string(e),
+    }
+}
+fn round_trip(text: string) {
+    let v1 = must(text)
+    let v2 = must(toml.write(v1))
+    assert_eq(v2, v1)
+}
+
+fn test_basic_scalars() {
+    let v = must("title = \"demo\"\ncount = 42\nneg = -7\nplus = +5\nratio = 3.5\nexp = 1e3\nbig = 1_000_000\nhex = 0xDEAD_BEEF\noct = 0o755\nbin = 0b1010\ntruth = true\nlies = false\n")
+    assert_eq(v["title"], "demo")
+    assert_eq(v["count"], 42)
+    assert_eq(v["neg"], -7)
+    assert_eq(v["plus"], 5)
+    assert_eq(v["ratio"], 3.5)
+    assert_eq(v["exp"], 1000.0)
+    assert_eq(type(v["exp"]), "float")
+    assert_eq(v["big"], 1000000)
+    assert_eq(v["hex"], 3735928559)
+    assert_eq(v["oct"], 493)
+    assert_eq(v["bin"], 10)
+    assert_eq(v["truth"], true)
+    assert_eq(v["lies"], false)
+}
+
+fn test_strings() {
+    let v = must("a = \"tab\\t nl\\n quote\\\" back\\\\ \\u20ac\\U0001F600\"\nb = 'literal \\n not escape'\nc = \"\"\nd = ''\n")
+    assert_eq(v["a"], "tab\t nl\n quote\" back\\ €😀")
+    assert_eq(v["b"], "literal \\n not escape")
+    assert_eq(v["c"], "")
+    assert_eq(v["d"], "")
+}
+
+fn test_multiline_strings() {
+    let v = must("a = \"\"\"\nfirst\nsecond\"\"\"\nb = '''raw \\ text'''\nc = \"\"\"one \\\n    two\"\"\"\nd = \"\"\"ends with quote\"\"\"\"\n")
+    assert_eq(v["a"], "first\nsecond")
+    assert_eq(v["b"], "raw \\ text")
+    assert_eq(v["c"], "one two")
+    assert_eq(v["d"], "ends with quote\"")
+}
+
+fn test_tables_and_dotted_keys() {
+    let v = must("name = \"app\"\n[server]\nhost = \"localhost\"\nport = 8080\n[server.tls]\nenabled = true\n")
+    assert_eq(v["server"]["host"], "localhost")
+    assert_eq(v["server"]["tls"]["enabled"], true)
+    let w = must("a.b.c = 1\na.b.d = 2\na.e = 3\n")
+    assert_eq(w, {"a": {"b": {"c": 1, "d": 2}, "e": 3}})
+    let u = must("[t]\na.b = 1\na.c = 2\n")
+    assert_eq(u["t"]["a"], {"b": 1, "c": 2})
+    let out_of_order = must("[x.y.z]\nv = 1\n[x]\nw = 2\n")
+    assert_eq(out_of_order["x"]["y"]["z"]["v"], 1)
+    assert_eq(out_of_order["x"]["w"], 2)
+    let quoted = must("\"a.b\" = 1\n'a c' = 2\n")
+    assert_eq(quoted["a.b"], 1)
+    assert_eq(quoted["a c"], 2)
+}
+
+fn test_arrays() {
+    let v = must("a = [1, 2, 3]\nb = [\n  \"x\", # comment\n  2.5,\n]\nc = [[1, 2], [3]]\nd = []\ne = [true, false]\n")
+    assert_eq(v["a"], [1, 2, 3])
+    assert_eq(v["b"], ["x", 2.5])
+    assert_eq(v["c"], [[1, 2], [3]])
+    assert_eq(v["d"], [])
+    assert_eq(v["e"], [true, false])
+}
+
+fn test_inline_tables() {
+    let v = must("point = {x = 1, y = 2}\nnested = {a = {b = 3}, list = [1, {c = 4}]}\nempty = {}\n")
+    assert_eq(v["point"], {"x": 1, "y": 2})
+    assert_eq(v["nested"]["a"]["b"], 3)
+    assert_eq(v["nested"]["list"][1]["c"], 4)
+    assert_eq(v["empty"].keys(), [])
+}
+
+fn test_array_of_tables() {
+    let v = must("[[fruit]]\nname = \"apple\"\n[fruit.physical]\ncolor = \"red\"\n[[fruit]]\nname = \"banana\"\n[[fruit.variety]]\nname = \"plantain\"\n")
+    assert_eq(len(v["fruit"]), 2)
+    assert_eq(v["fruit"][0]["physical"]["color"], "red")
+    assert_eq(v["fruit"][1]["name"], "banana")
+    assert_eq(v["fruit"][1]["variety"][0]["name"], "plantain")
+    let w = must("[[products]]\nname = \"a\"\n[[products]]\nname = \"b\"\n")
+    assert_eq(w["products"], [{"name": "a"}, {"name": "b"}])
+}
+
+fn test_datetimes_as_strings() {
+    let v = must("a = 1979-05-27T07:32:00Z\nb = 1979-05-27 07:32:00.999-08:00\nc = 1979-05-27\nd = 07:32:00\n")
+    assert_eq(v["a"], "1979-05-27T07:32:00Z")
+    assert_eq(v["b"], "1979-05-27 07:32:00.999-08:00")
+    assert_eq(v["c"], "1979-05-27")
+    assert_eq(v["d"], "07:32:00")
+    assert_eq(type(v["a"]), "string")
+}
+
+fn test_float_specials() {
+    let v = must("a = inf\nb = -inf\nc = nan\nd = +1.5\ne = 6.626e-34\n")
+    assert(v["a"] > 1.0e308)
+    assert(v["b"] < -1.0e308)
+    assert(v["c"] != v["c"])
+    assert_eq(v["d"], 1.5)
+    assert_eq(type(v["e"]), "float")
+}
+
+fn test_comments_and_crlf() {
+    let v = must("# top\r\na = 1 # trailing\r\nb = \"# kept\"\r\n")
+    assert_eq(v["a"], 1)
+    assert_eq(v["b"], "# kept")
+    assert_eq(len(must("").keys()), 0)
+    assert_eq(len(must("# only a comment\n").keys()), 0)
+}
+
+fn test_errors() {
+    assert(err_of("a = 1\na = 2\n").contains("duplicate key"))
+    assert(err_of("[t]\n[t]\n").contains("duplicate table"))
+    assert(err_of("a = 01\n").contains("leading zeros"))
+    assert(err_of("a = 1__000\n").contains("underscore"))
+    assert(err_of("a = _100\n").contains("underscore"))
+    assert(err_of("a = \"unterminated\n").contains("newline in a single-line basic string"))
+    assert(err_of("a = \"unterminated").contains("unterminated basic string"))
+    assert(err_of("a = \"bad \\q\"\n").contains("unknown escape"))
+    assert(err_of("a = [1, 2\n").contains("unterminated array"))
+    assert(err_of("a = {x = 1, x = 2}\n").contains("duplicate key"))
+    assert(err_of("a = {x = 1}\na.y = 2\n").contains("sealed"))
+    assert(err_of("a = {x = 1}\n[a]\ny = 2\n").contains("inline table"))
+    assert(err_of("a.b = 1\n[a]\nc = 2\n").contains("dotted keys"))
+    assert(err_of("a = 1 b = 2\n").contains("expected a newline"))
+    assert(err_of("a 1\n").contains("expected '='"))
+    assert(err_of("a.b = 1\na = 2\n").contains("duplicate key"))
+    assert(err_of("a = 1.\n").contains("decimal point"))
+    assert(err_of("a = .5\n").contains("invalid value"))
+    assert(err_of("[t\na = 1\n").contains("expected ']'"))
+    assert(err_of("a = 0x\n").contains("invalid integer"))
+    let e = match toml.parse("a = 1\nb = \"x\n") {
+        Ok(_) => toml.TomlError(line: 0, col: 0, message: ""),
+        Err(e2) => e2,
+    }
+    assert_eq(e.line, 2)
+}
+
+fn test_write_exact() {
+    let v: any = {"title": "demo", "server": {"port": 8080, "host": "localhost"}, "tags": ["a", "b"]}
+    assert_eq(toml.write(v), "tags = [\"a\", \"b\"]\ntitle = \"demo\"\n\n[server]\nhost = \"localhost\"\nport = 8080\n")
+    let aot: any = {"fruit": [{"name": "apple"}, {"name": "pear", "color": "green"}]}
+    assert_eq(toml.write(aot), "[[fruit]]\nname = \"apple\"\n\n[[fruit]]\ncolor = \"green\"\nname = \"pear\"\n")
+    assert_eq(toml.write({}), "")
+    let floats: any = {"a": 3.0, "b": 2.5, "c": 100}
+    assert_eq(toml.write(floats), "a = 3.0\nb = 2.5\nc = 100\n")
+}
+
+fn test_write_round_trips() {
+    round_trip("title = \"demo\"\ncount = 3\nratio = 1.25\nok = true\n[server]\nhost = \"localhost\"\nports = [80, 443]\n")
+    round_trip("[[fruit]]\nname = \"apple\"\n[[fruit]]\nname = \"pear\"\ncolor = \"green\"\n")
+    round_trip("point = {x = 1, y = 2}\nitems = [{a = 1}, {b = 2}]\nempty_tbl = {}\nempty_arr = []\n")
+    round_trip("when = 1979-05-27T07:32:00Z\ntext = \"a: b # c\"\nquoted_key = 1\n")
+    round_trip("\"weird key\" = \"v\"\n'a.b' = 2\n")
+    round_trip("a = \"line1\\nline2\\ttabbed\"\n")
+}
+
+fn test_write_errors() {
+    let mut caught = ""
+    try {
+        let _ = toml.write([1, 2])
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("top-level table"))
+    caught = ""
+    try {
+        let _s = toml.write({"a": none})
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("cannot be represented"))
+}
+
+fn test_deep_nesting() {
+    let v = must("[a.b.c]\nv = [1, [2, [3, {deep = true}]]]\n")
+    assert_eq(v["a"]["b"]["c"]["v"][1][1][1]["deep"], true)
+    round_trip("[a.b.c]\nv = [1, [2, [3, {deep = true}]]]\n")
+}

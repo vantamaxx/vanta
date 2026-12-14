@@ -1,0 +1,554 @@
+// html: a forgiving HTML tokenizer + DOM-lite tree.
+//
+//   import "html"
+//
+//   let doc = html.parse("<html><body><h1 id=\"t\">Hi &amp; bye</h1><br></body></html>")
+//   let h1 = html.find_first(doc, "h1")            // Node? (none when absent)
+//   print(html.text_content(doc))                  // all descendant text
+//   match h1 { Some(n) => { print(html.attr(n, "id")) }, none => { } }
+//
+// Forgiving by design (it never throws on malformed markup): void
+// elements need no close tag, unmatched end tags close the nearest
+// matching ancestor (or are ignored at document level), unclosed tags
+// are auto-closed by an ancestor's end tag or at EOF, comments and
+// doctypes are skipped, and <script>/<style> bodies are raw text. Tag
+// and attribute names are lowercased. Entities decoded in text and
+// attribute values: &amp; &lt; &gt; &quot; &apos; &#39; &nbsp; &#NN;
+// &#xHH;. This is not a browser-grade HTML5 parser: no table
+// foster-parenting, no adoption-agency algorithm, no implied
+// html/head/body insertion — the tree mirrors the source nesting.
+import "raw"
+struct Node {
+    kind: string,
+    tag: string,
+    attrs: map<string, string>,
+    children: list<Node>,
+    text: string,
+}
+struct Parser {
+    s: string,
+    i: int,
+    n: int,
+    pending: string,
+}
+fn elem_node(tag: string, attrs: map<string, string>) -> Node {
+    return Node(kind: "element", tag: tag, attrs: attrs, children: [], text: "")
+}
+fn text_node(t: string) -> Node {
+    return Node(kind: "text", tag: "", attrs: {}, children: [], text: t)
+}
+fn is_void(tag: string) -> bool {
+    return tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed" || tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta" || tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+}
+fn is_space(c: string) -> bool {
+    return c == " " || c == "\t" || c == "\n" || c == "\r"
+}
+fn starts_with(p: &Parser, prefix: string) -> bool {
+    let m = len(prefix)
+    if p.i + m > p.n {
+        return false
+    }
+    return p.s[p.i:p.i + m] == prefix
+}
+fn decode_entities(text: string) -> string {
+    let mut out = ""
+    let mut i = 0
+    let n = len(text)
+    while i < n {
+        let c = text[i]
+        if c != "&" {
+            out += c
+            i += 1
+            continue
+        }
+        let mut j = i + 1
+        while j < n && text[j] != ";" && j - i <= 10 {
+            j += 1
+        }
+        if j >= n || text[j] != ";" {
+            out += c
+            i += 1
+            continue
+        }
+        let ent = text[i + 1:j]
+        let rep = entity_value(ent)
+        if rep == "" && ent != "" {
+            out += text[i:j + 1]
+        } else {
+            out += rep
+        }
+        i = j + 1
+    }
+    return out
+}
+fn entity_value(ent: string) -> string {
+    match ent {
+        "amp" => {
+            return "&"
+        },
+        "lt" => {
+            return "<"
+        },
+        "gt" => {
+            return ">"
+        },
+        "quot" => {
+            return "\""
+        },
+        "apos" => {
+            return "'"
+        },
+        "nbsp" => {
+            return "u00a0"
+        },
+        _ => {
+        },
+    }
+    if len(ent) > 1 && ent[0] == "#" {
+        let mut code = 0
+        if len(ent) > 2 && (ent[1] == "x" || ent[1] == "X") {
+            let digits = ent[2:]
+            let mut k = 0
+            while k < len(digits) {
+                let d = hexval(digits[k])
+                if d < 0 {
+                    return ""
+                }
+                code = code * 16 + d
+                k += 1
+            }
+        } else {
+            let digits = ent[1:]
+            let mut k = 0
+            while k < len(digits) {
+                let d = digitval(digits[k])
+                if d < 0 {
+                    return ""
+                }
+                code = code * 10 + d
+                k += 1
+            }
+        }
+        if code > 0 && code <= 1114111 {
+            return chr_cp(code)
+        }
+    }
+    return ""
+}
+fn hexval(c: string) -> int {
+    match c {
+        "0" => {
+            return 0
+        },
+        "1" => {
+            return 1
+        },
+        "2" => {
+            return 2
+        },
+        "3" => {
+            return 3
+        },
+        "4" => {
+            return 4
+        },
+        "5" => {
+            return 5
+        },
+        "6" => {
+            return 6
+        },
+        "7" => {
+            return 7
+        },
+        "8" => {
+            return 8
+        },
+        "9" => {
+            return 9
+        },
+        "a" => {
+            return 10
+        },
+        "b" => {
+            return 11
+        },
+        "c" => {
+            return 12
+        },
+        "d" => {
+            return 13
+        },
+        "e" => {
+            return 14
+        },
+        "f" => {
+            return 15
+        },
+        "A" => {
+            return 10
+        },
+        "B" => {
+            return 11
+        },
+        "C" => {
+            return 12
+        },
+        "D" => {
+            return 13
+        },
+        "E" => {
+            return 14
+        },
+        "F" => {
+            return 15
+        },
+        _ => {
+            return -1
+        },
+    }
+}
+fn digitval(c: string) -> int {
+    match c {
+        "0" => {
+            return 0
+        },
+        "1" => {
+            return 1
+        },
+        "2" => {
+            return 2
+        },
+        "3" => {
+            return 3
+        },
+        "4" => {
+            return 4
+        },
+        "5" => {
+            return 5
+        },
+        "6" => {
+            return 6
+        },
+        "7" => {
+            return 7
+        },
+        "8" => {
+            return 8
+        },
+        "9" => {
+            return 9
+        },
+        _ => {
+            return -1
+        },
+    }
+}
+fn chr_cp(cp: int) -> string {
+    let mut b = raw.alloc(4)
+    let mut n = 0
+    if cp < 128 {
+        b[0] = cp
+        n = 1
+    } else if cp < 2048 {
+        b[0] = 192 + cp / 64
+        b[1] = 128 + cp % 64
+        n = 2
+    } else if cp < 65536 {
+        b[0] = 224 + cp / 4096
+        b[1] = 128 + cp / 64 % 64
+        b[2] = 128 + cp % 64
+        n = 3
+    } else {
+        b[0] = 240 + cp / 262144
+        b[1] = 128 + cp / 4096 % 64
+        b[2] = 128 + cp / 64 % 64
+        b[3] = 128 + cp % 64
+        n = 4
+    }
+    let mut out = raw.alloc(n)
+    let mut i = 0
+    while i < n {
+        out[i] = b[i]
+        i += 1
+    }
+    return out.to_string()
+}
+fn skip_space(p: &mut Parser) {
+    while p.i < p.n && is_space(p.s[p.i]) {
+        p.i += 1
+    }
+}
+fn read_name(p: &mut Parser) -> string {
+    let start = p.i
+    while p.i < p.n {
+        let c = p.s[p.i]
+        if is_space(c) || c == ">" || c == "/" || c == "=" {
+            break
+        }
+        p.i += 1
+    }
+    return p.s[start:p.i].lower()
+}
+fn read_attr_value(p: &mut Parser) -> string {
+    if p.i >= p.n {
+        return ""
+    }
+    let q = p.s[p.i]
+    if q == "\"" || q == "'" {
+        p.i += 1
+        let start = p.i
+        while p.i < p.n && p.s[p.i] != q {
+            p.i += 1
+        }
+        let v = p.s[start:p.i]
+        if p.i < p.n {
+            p.i += 1
+        }
+        return decode_entities(v)
+    }
+    let start = p.i
+    while p.i < p.n && !is_space(p.s[p.i]) && p.s[p.i] != ">" {
+        p.i += 1
+    }
+    return decode_entities(p.s[start:p.i])
+}
+fn find_raw_close(s: string, needle: string, from: int) -> int {
+    let hay = s.lower()
+    let nd = needle.lower()
+    let mut i = from
+    while i + len(nd) <= len(hay) {
+        if hay[i:i + len(nd)] == nd {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+fn parse_element(p: &mut Parser) -> Node {
+    p.i += 1
+    let tag = read_name(p)
+    let mut attrs: map<string, string> = {}
+    let mut self_close = false
+    while p.i < p.n {
+        skip_space(p)
+        if p.i >= p.n {
+            break
+        }
+        let c = p.s[p.i]
+        if c == ">" {
+            p.i += 1
+            break
+        }
+        if c == "/" {
+            p.i += 1
+            skip_space(p)
+            if p.i < p.n && p.s[p.i] == ">" {
+                self_close = true
+            }
+            continue
+        }
+        let aname = read_name(p)
+        skip_space(p)
+        let mut aval = ""
+        if p.i < p.n && p.s[p.i] == "=" {
+            p.i += 1
+            skip_space(p)
+            aval = read_attr_value(p)
+        }
+        if aname != "" {
+            attrs[aname] = aval
+        }
+    }
+    let mut node = elem_node(tag, attrs)
+    if tag == "script" || tag == "style" {
+        let close_at = find_raw_close(p.s, "</" + tag, p.i)
+        let raw_end = if close_at < 0 {
+            p.n
+        } else {
+            close_at
+        }
+        let raw = p.s[p.i:raw_end]
+        if len(raw) > 0 {
+            node.children.push(text_node(raw))
+        }
+        p.i = raw_end
+        if close_at >= 0 {
+            p.i += 2
+            read_name(p)
+            while p.i < p.n && p.s[p.i] != ">" {
+                p.i += 1
+            }
+            if p.i < p.n {
+                p.i += 1
+            }
+        }
+        return node
+    }
+    if self_close || is_void(tag) {
+        return node
+    }
+    node.children = parse_block(p, tag)
+    if p.pending == tag {
+        p.pending = ""
+    }
+    return node
+}
+fn parse_block(p: &mut Parser, closing: string) -> list<Node> {
+    let mut kids: list<Node> = []
+    while p.i < p.n {
+        if p.pending != "" {
+            if closing == "" {
+                p.pending = ""
+            } else if p.pending == closing {
+                p.pending = ""
+                return kids
+            } else {
+                return kids
+            }
+        }
+        if starts_with(p, "<!--") {
+            p.i += 4
+            while p.i < p.n && !starts_with(p, "-->") {
+                p.i += 1
+            }
+            if p.i < p.n {
+                p.i += 3
+            }
+            continue
+        }
+        if p.s[p.i] == "<" && p.i + 1 < p.n && (p.s[p.i + 1] == "!" || p.s[p.i + 1] == "?") {
+            while p.i < p.n && p.s[p.i] != ">" {
+                p.i += 1
+            }
+            if p.i < p.n {
+                p.i += 1
+            }
+            continue
+        }
+        if p.s[p.i] == "<" && p.i + 1 < p.n && p.s[p.i + 1] == "/" {
+            p.i += 2
+            let name = read_name(p)
+            while p.i < p.n && p.s[p.i] != ">" {
+                p.i += 1
+            }
+            if p.i < p.n {
+                p.i += 1
+            }
+            if closing == "" {
+                continue
+            }
+            if name == closing {
+                return kids
+            }
+            p.pending = name
+            return kids
+        }
+        if p.s[p.i] == "<" && p.i + 1 < p.n && !is_space(p.s[p.i + 1]) && p.s[p.i + 1] != ">" && p.s[p.i + 1] != "/" {
+            kids.push(parse_element(p))
+            continue
+        }
+        let start = p.i
+        while p.i < p.n && p.s[p.i] != "<" {
+            p.i += 1
+        }
+        if p.i == start {
+            p.i += 1
+            continue
+        }
+        let raw_text = decode_entities(p.s[start:p.i])
+        if raw_text.trim() != "" {
+            kids.push(text_node(raw_text))
+        }
+    }
+    return kids
+}
+/// Parses forgiving HTML into a document node (see header for rules).
+fn parse(text: string) -> Node {
+    let mut p = Parser(s: text, i: 0, n: len(text), pending: "")
+    let kids = parse_block(&mut p, "")
+    return Node(kind: "document", tag: "", attrs: {}, children: kids, text: "")
+}
+/// All descendant elements (including `node` itself) with the given
+/// tag, in document order. Tag matching is case-insensitive.
+fn find_all(node: Node, tag: string) -> list<Node> {
+    let want = tag.lower()
+    let mut out: list<Node> = []
+    if node.kind == "element" && node.tag == want {
+        out.push(node)
+    }
+    for c in node.children {
+        for f in find_all(c, want) {
+            out.push(f)
+        }
+    }
+    return out
+}
+/// First descendant element (including `node` itself) with the given
+/// tag, or `none`.
+fn find_first(node: Node, tag: string) -> Node? {
+    let want = tag.lower()
+    if node.kind == "element" && node.tag == want {
+        return node
+    }
+    for c in node.children {
+        match find_first(c, want) {
+            Some(n) => {
+                return n
+            },
+            none => {
+            },
+        }
+    }
+    return none
+}
+/// First element (including `node` itself) whose `id` attribute
+/// equals `id`, or `none`.
+fn find_by_id(node: Node, id: string) -> Node? {
+    if node.kind == "element" && attr(node, "id") == id {
+        return node
+    }
+    for c in node.children {
+        match find_by_id(c, id) {
+            Some(n) => {
+                return n
+            },
+            none => {
+            },
+        }
+    }
+    return none
+}
+/// Attribute value for `name` (case-insensitive), or "" when absent.
+fn attr(node: Node, name: string) -> string {
+    match node.attrs.get(name.lower()) {
+        Some(s) => {
+            return s
+        },
+        none => {
+            return ""
+        },
+    }
+}
+/// All descendant text concatenated (script/style text included).
+fn text_content(node: Node) -> string {
+    if node.kind == "text" {
+        return node.text
+    }
+    let mut out = ""
+    for c in node.children {
+        out += text_content(c)
+    }
+    return out
+}
+/// Direct text of an element (its own text-node children only).
+fn own_text(node: Node) -> string {
+    let mut out = ""
+    for c in node.children {
+        if c.kind == "text" {
+            out += c.text
+        }
+    }
+    return out
+}

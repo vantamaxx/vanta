@@ -1,0 +1,436 @@
+// files: recursive walks, glob matching, grep, tree summaries and
+// copy/move helpers on top of the stdlib `os`/`io` modules only — no
+// shelling out to cp/mv/grep, so every operation goes through the same
+// sandbox checks as any other os/io use in a Vanta program.
+//
+//   import "files"
+//
+//   for e in files.walk_files("src") { print(e.path, files.human_size(e.size)) }
+//   print(files.glob_match("src/**/*.vt", "src/a/b.vt"))
+//   for h in files.grep("src", "TODO") { print("${h.path}:${h.line}: ${h.text}") }
+//   print(files.tree("."))
+//   files.move_tree("old", "new")
+//
+// Notes: the stdlib has no stat(), so a file's `size` is its byte length
+// measured by reading it (binary-safe) — walking a huge tree therefore
+// reads every file once. There is no rename in stdlib os, so moves are
+// copy + remove (not atomic, but cross-device safe); symlinks are
+// followed like directories and are not specially detected.
+import "io"
+import "os"
+import "raw"
+import "re"
+/// One filesystem entry. `size` is the byte length for files, 0 for
+/// directories. `name` is the basename of `path`.
+struct Entry { path: string, name: string, is_dir: bool, size: int }
+/// One grep match: 1-based `line` in `path`, the line text (no newline).
+struct GrepHit { path: string, line: int, text: string }
+/// Counts below a root (the root itself is not counted).
+struct Summary { files: int, dirs: int, bytes: int }
+fn byte_len(path: string) -> int {
+    let text = io.read_file(path)
+    let buf = raw.from_string(text)
+    return len(buf)
+}
+fn entry_for(path: string) -> Entry {
+    let dir = os.is_dir(path)
+    let mut size = 0
+    if !dir {
+        size = byte_len(path)
+    }
+    return Entry(path: path, name: os.basename(path), is_dir: dir, size: size)
+}
+fn check_exists(path: string) {
+    if !os.exists(path) {
+        throw "files: no such path: ${path}"
+    }
+}
+fn walk_into(path: string, out: &mut list<Entry>, depth: int) {
+    if depth > 100 {
+        throw "files: walk deeper than 100 levels at ${path} (symlink loop?)"
+    }
+    if !os.is_dir(path) {
+        out.push(entry_for(path))
+        return
+    }
+    for name in os.list_dir(path) {
+        let child = os.join(path, name)
+        out.push(entry_for(child))
+        if os.is_dir(child) {
+            walk_into(child, out, depth + 1)
+        }
+    }
+}
+/// Every entry below `root` (not including root itself), depth-first in
+/// sorted order at each level: a directory is followed immediately by
+/// its contents. If `root` is a file, the result is that one entry.
+/// Throws when `root` does not exist.
+fn walk(root: string) -> list<Entry> {
+    check_exists(root)
+    let mut out: list<Entry> = []
+    walk_into(root, &mut out, 0)
+    return out
+}
+/// Files below `root` only (see `walk`).
+fn walk_files(root: string) -> list<Entry> {
+    let mut out: list<Entry> = []
+    for e in walk(root) {
+        if !e.is_dir {
+            out.push(e)
+        }
+    }
+    return out
+}
+/// Directories below `root` only (see `walk`).
+fn walk_dirs(root: string) -> list<Entry> {
+    let mut out: list<Entry> = []
+    for e in walk(root) {
+        if e.is_dir {
+            out.push(e)
+        }
+    }
+    return out
+}
+/// Counts and total byte size of the files below `root`.
+fn summary(root: string) -> Summary {
+    let mut s = Summary(files: 0, dirs: 0, bytes: 0)
+    for e in walk(root) {
+        if e.is_dir {
+            s.dirs += 1
+        } else {
+            s.files += 1
+            s.bytes += e.size
+        }
+    }
+    return s
+}
+/// "123 B", "1.5 KiB", "2 MiB" — 1024-based, one decimal when needed.
+fn human_size(n: int) -> string {
+    if n < 1024 {
+        return "${n} B"
+    }
+    let units = ["KiB", "MiB", "GiB", "TiB"]
+    let mut v = float(n)
+    let mut u = -1
+    while v >= 1024.0 && u < 3 {
+        v /= 1024.0
+        u += 1
+    }
+    let tenths = int(v * 10.0 + 0.5)
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if frac == 0 {
+        return "${whole} ${units[u]}"
+    }
+    return "${whole}.${frac} ${units[u]}"
+}
+// ----- glob ---------------------------------------------------------------------
+struct ClassHit { matched: bool, next: int }
+fn class_match(pat: list<string>, start: int, ch: string) -> ClassHit {
+    let mut i = start + 1
+    let mut neg = false
+    if i < len(pat) && (pat[i] == "!" || pat[i] == "^") {
+        neg = true
+        i += 1
+    }
+    let mut mem: list<string> = []
+    let mut closed = false
+    let mut j = i
+    while j < len(pat) {
+        let c = pat[j]
+        if c == "]" && len(mem) > 0 {
+            closed = true
+            break
+        }
+        mem.push(c)
+        j += 1
+    }
+    if !closed {
+        return ClassHit(matched: false, next: -1)
+    }
+    let mut matched = false
+    let mut k = 0
+    while k < len(mem) {
+        if k + 2 < len(mem) && mem[k + 1] == "-" {
+            if ch >= mem[k] && ch <= mem[k + 2] {
+                matched = true
+            }
+            k += 3
+            continue
+        }
+        if mem[k] == ch {
+            matched = true
+        }
+        k += 1
+    }
+    if neg {
+        matched = !matched
+    }
+    return ClassHit(matched: matched, next: j + 1)
+}
+fn seg_match_at(pat: list<string>, pi: int, s: list<string>, si: int) -> bool {
+    if pi >= len(pat) {
+        return si >= len(s)
+    }
+    let c = pat[pi]
+    if c == "*" {
+        let mut k = si
+        while k <= len(s) {
+            if seg_match_at(pat, pi + 1, s, k) {
+                return true
+            }
+            k += 1
+        }
+        return false
+    }
+    if si >= len(s) {
+        return false
+    }
+    if c == "?" {
+        return seg_match_at(pat, pi + 1, s, si + 1)
+    }
+    if c == "[" {
+        let hit = class_match(pat, pi, s[si])
+        if hit.next < 0 {
+            if s[si] != "[" {
+                return false
+            }
+            return seg_match_at(pat, pi + 1, s, si + 1)
+        }
+        if !hit.matched {
+            return false
+        }
+        return seg_match_at(pat, hit.next, s, si + 1)
+    }
+    if c != s[si] {
+        return false
+    }
+    return seg_match_at(pat, pi + 1, s, si + 1)
+}
+fn seg_match(pat: string, s: string) -> bool {
+    return seg_match_at(pat.chars(), 0, s.chars(), 0)
+}
+fn path_match_at(pats: list<string>, pi: int, parts: list<string>, si: int) -> bool {
+    if pi >= len(pats) {
+        return si >= len(parts)
+    }
+    if pats[pi] == "**" {
+        let mut k = si
+        while k <= len(parts) {
+            if path_match_at(pats, pi + 1, parts, k) {
+                return true
+            }
+            k += 1
+        }
+        return false
+    }
+    if si >= len(parts) {
+        return false
+    }
+    if !seg_match(pats[pi], parts[si]) {
+        return false
+    }
+    return path_match_at(pats, pi + 1, parts, si + 1)
+}
+/// Matches a `/`-separated path against a glob pattern. `*` and `?` and
+/// `[...]` (with ranges and `[!...]` negation) work within one path
+/// segment; a `**` segment matches zero or more whole segments.
+/// Matching is against the path exactly as given (no leading `./`
+/// removal — patterns should include it if wanted).
+fn glob_match(pattern: string, path: string) -> bool {
+    let pats = pattern.split("/")
+    let parts = path.split("/")
+    return path_match_at(pats, 0, parts, 0)
+}
+/// Paths below `root` (files and directories) matching `pattern`, in
+/// walk order. Patterns are matched against the full joined path, so
+/// include the root prefix in the pattern (e.g. `glob("src", "src/**/*.vt")`).
+fn glob(root: string, pattern: string) -> list<string> {
+    let mut out: list<string> = []
+    for e in walk(root) {
+        if glob_match(pattern, e.path) {
+            out.push(e.path)
+        }
+    }
+    return out
+}
+// ----- grep -----------------------------------------------------------------------
+fn lines_of(text: string) -> list<string> {
+    let mut parts = text.split("\n")
+    let mut out: list<string> = []
+    for part in parts {
+        let mut line = part
+        if line.ends_with("\r") {
+            line = line[0:len(line) - 1]
+        }
+        out.push(line)
+    }
+    return out
+}
+/// Lines of one file containing the literal substring `needle`
+/// (empty needle matches every line). Unreadable files throw (from io).
+fn grep_file(path: string, needle: string) -> list<GrepHit> {
+    let mut out: list<GrepHit> = []
+    let text = io.read_file(path)
+    let mut i = 0
+    for line in lines_of(text) {
+        i += 1
+        if line.contains(needle) {
+            out.push(GrepHit(path: path, line: i, text: line))
+        }
+    }
+    return out
+}
+fn read_or_skip(path: string, out: &mut list<string>) -> bool {
+    try {
+        out.push(io.read_file(path))
+        return true
+    } catch e {
+        return false
+    }
+}
+fn grep_walk(root: string, needle: string, use_re: bool, pattern: string) -> list<GrepHit> {
+    check_exists(root)
+    let mut targets: list<string> = []
+    if os.is_dir(root) {
+        for e in walk_files(root) {
+            targets.push(e.path)
+        }
+    } else {
+        targets.push(root)
+    }
+    let mut out: list<GrepHit> = []
+    if use_re {
+        let rx = re.compile(pattern)
+        for path in targets {
+            let mut tmp: list<string> = []
+            if !read_or_skip(path, &mut tmp) {
+                continue
+            }
+            let mut i = 0
+            for line in lines_of(tmp[0]) {
+                i += 1
+                if rx.match(line) {
+                    out.push(GrepHit(path: path, line: i, text: line))
+                }
+            }
+        }
+        return out
+    }
+    for path in targets {
+        let mut tmp: list<string> = []
+        if !read_or_skip(path, &mut tmp) {
+            continue
+        }
+        let mut i = 0
+        for line in lines_of(tmp[0]) {
+            i += 1
+            if line.contains(needle) {
+                out.push(GrepHit(path: path, line: i, text: line))
+            }
+        }
+    }
+    return out
+}
+/// Literal-substring search over every file below `root` (or `root`
+/// itself when it is a file), in walk order. Files that cannot be read
+/// are skipped; text is read as-is, so binary files can produce odd
+/// lines — search text files.
+fn grep(root: string, needle: string) -> list<GrepHit> {
+    return grep_walk(root, needle, false, "")
+}
+/// Like `grep`, but `pattern` is a regular expression (Go RE2 syntax via
+/// the stdlib `re` module; no backreferences). An invalid pattern throws
+/// from `re.compile` before any searching.
+fn grep_re(root: string, pattern: string) -> list<GrepHit> {
+    return grep_walk(root, "", true, pattern)
+}
+// ----- tree rendering -----------------------------------------------------------------
+fn render_into(path: string, display: string, depth: int, lines: &mut list<string>) {
+    let mut line = "  ".repeat(depth) + display
+    if os.is_dir(path) {
+        line += "/"
+        lines.push(line)
+        for name in os.list_dir(path) {
+            render_into(os.join(path, name), name, depth + 1, lines)
+        }
+        return
+    }
+    lines.push(line + " (" + human_size(byte_len(path)) + ")")
+}
+/// A `tree`-style rendering: the root's basename, then sorted children
+/// indented two spaces per level, directories suffixed `/`, files with
+/// their human-readable size. Throws when `root` does not exist.
+fn tree(root: string) -> string {
+    check_exists(root)
+    let mut lines: list<string> = []
+    render_into(root, os.basename(root), 0, &mut lines)
+    return lines.join("\n")
+}
+// ----- copy / move ----------------------------------------------------------------------
+fn trim_trailing_slashes(s: string) -> string {
+    let mut out = s
+    while len(out) > 1 && out.ends_with("/") {
+        out = out[0:len(out) - 1]
+    }
+    return out
+}
+fn check_not_inside(src: string, dst: string) {
+    let s = trim_trailing_slashes(src)
+    let d = trim_trailing_slashes(dst)
+    if d == s || d.starts_with(s + "/") {
+        throw "files: destination \"${dst}\" is inside the source \"${src}\""
+    }
+}
+/// Copies one file (binary-safe), creating parent directories as needed.
+fn copy_file(src: string, dst: string) {
+    check_exists(src)
+    if os.is_dir(src) {
+        throw "files: copy_file source is a directory: ${src} (use copy_tree)"
+    }
+    let dir = os.dirname(dst)
+    if dir != "" {
+        os.mkdir_all(dir)
+    }
+    let data = io.read_file(src)
+    io.write_file(dst, data)
+}
+fn copy_tree_into(src: string, dst: string) -> int {
+    check_exists(src)
+    check_not_inside(src, dst)
+    if !os.is_dir(src) {
+        copy_file(src, dst)
+        return 1
+    }
+    os.mkdir_all(dst)
+    let mut total = 0
+    for name in os.list_dir(src) {
+        total += copy_tree_into(os.join(src, name), os.join(dst, name))
+    }
+    return total
+}
+/// Copies a file or a whole tree (merging into `dst` if it exists).
+/// Returns the number of files copied. Throws when `dst` is inside `src`.
+fn copy_tree(src: string, dst: string) -> int {
+    return copy_tree_into(src, dst)
+}
+/// Moves one file: copy, then remove the source (stdlib os has no
+/// rename; this is not atomic, but works across filesystems). If the
+/// copy fails the source is left untouched.
+fn move_file(src: string, dst: string) {
+    copy_file(src, dst)
+    os.remove(src)
+    if os.exists(src) {
+        throw "files: copied ${src} to ${dst} but could not remove the source"
+    }
+}
+/// Moves a file or tree: copy_tree, then remove the source tree.
+/// Returns the number of files moved.
+fn move_tree(src: string, dst: string) -> int {
+    let n = copy_tree(src, dst)
+    os.remove(src)
+    if os.exists(src) {
+        throw "files: copied ${src} to ${dst} but could not remove the source"
+    }
+    return n
+}

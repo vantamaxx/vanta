@@ -1,0 +1,13 @@
+// Prints each [[server]] entry and rewrites the document.
+// Run: vanta run examples/config.vt
+import "toml"
+
+let src = "title = \"demo\"\ndebug = true\n\n[[server]]\nhost = \"localhost\"\nport = 8080\n\n[[server]]\nhost = \"example.com\"\nport = 443\ntls = true\n"
+let cfg = toml.parse(src).unwrap()
+print("title:", cfg["title"])
+for s in cfg["server"] {
+    let extra: any = s["tls"] ?? false
+    print("server:", s["host"], s["port"], "tls:", extra)
+}
+print("--- rewritten ---")
+print(toml.write(cfg))

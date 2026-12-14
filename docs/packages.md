@@ -358,6 +358,31 @@ without importing it). Fixtures in `testdata/` are real pyarrow
 output (`tools/gen_fixtures.py`); the writer's output was read back
 by pyarrow. See `packages/parquet/README.md`.
 
+## xml / yaml / toml
+
+Document parsers: `xml` (tree + query + writer with escaping), `yaml`
+(block/flow subset, no anchors/tags), `toml` (tables, values, dates as
+strings). See each package README for the exact supported subset.
+
+## files / archive
+
+`files`: recursive walk, glob, grep-lines, tree summaries, batch
+copy/move. `archive`: zip read/write (stored + deflate via stdlib
+compression where available).
+
+## redis / websocket
+
+`redis`: RESP2 client (PING/SET/GET/DEL/INCR/EXPIRE) with pure-protocol
+unit tests and a `REDIS_URL`-gated live test. `websocket`: RFC6455
+client (handshake, masked frames, ping/pong, close) with codec tests
+and gated live echo.
+
+## html
+
+Forgiving HTML tokenizer + DOM-lite tree (`find_all`, `find_by_id`,
+`text_content`, `attr`); never throws on malformed markup. See
+`packages/html/README.md`.
+
 ## inference (documentation only, not registered)
 
 There is no `import "inference"` module. `packages/inference/README.md`

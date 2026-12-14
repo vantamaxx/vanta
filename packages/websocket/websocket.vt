@@ -1,0 +1,661 @@
+// websocket: an RFC 6455 WebSocket client (ws:// only) with a pure,
+// unit-tested frame codec, plus minimal server-handshake helpers for
+// writing test fixtures.
+//
+//   import "websocket"
+//
+//   let c = websocket.connect("ws://127.0.0.1:8080/chat")
+//   websocket.send_text(&mut c, "hello")
+//   let msg = websocket.recv_message(&mut c)   // ping -> pong handled
+//   print(msg.opcode, websocket.bytes_to_string(msg.payload))
+//   websocket.close(&mut c)
+//
+// Frames are list<int> byte values in the pure codec (binary-safe on
+// every backend). Client frames are always masked with a fresh random
+// mask; read_frame accepts both masked and unmasked input (servers
+// must not mask, but decoding is permissive). recv_message assembles
+// fragmented messages, answers pings with pongs automatically, and
+// skips pongs; close frames are returned to the caller.
+//
+// Limits (honest): ws:// only (no TLS — stdlib net is plain TCP, so
+// wss:// URLs throw), no extensions/subprotocols, no read timeouts,
+// and one message at a time (no concurrent send/recv on one Client).
+// Like the redis package, socket reading uses conn.read() exclusively
+// (byte-wise lines), never conn.read_line(): mixing the two loses
+// buffered bytes in the current stdlib.
+import "crypto"
+import "net"
+import "raw"
+/// Opcodes (RFC 6455 §5.2).
+const OP_CONT = 0
+const OP_TEXT = 1
+const OP_BINARY = 2
+const OP_CLOSE = 8
+const OP_PING = 9
+const OP_PONG = 10
+/// One decoded frame (payload already unmasked).
+struct Frame { fin: bool, opcode: int, payload: list<int> }
+/// A codec/handshake failure.
+struct WsError { message: string }
+/// Renders an error as "websocket: message".
+fn error_string(e: WsError) -> string {
+    return "websocket: ${e.message}"
+}
+// ----- byte conversions -----------------------------------------------------------
+fn string_to_bytes(s: string) -> list<int> {
+    let buf = raw.from_string(s)
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < len(buf) {
+        out.push(buf.get(i))
+        i += 1
+    }
+    return out
+}
+fn bytes_to_string(bytes: list<int>) -> string {
+    let mut buf = raw.alloc(len(bytes))
+    let mut i = 0
+    while i < len(bytes) {
+        buf[i] = bytes[i] & 255
+        i += 1
+    }
+    return buf.to_string()
+}
+fn random_bytes(n: int) -> list<int> {
+    let buf = crypto.random_bytes(n)
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < n {
+        out.push(buf.get(i))
+        i += 1
+    }
+    return out
+}
+// ----- base64 (RFC 4648, padded; stdlib has none) --------------------------------------
+fn b64_alphabet() -> string {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+}
+fn b64_val(c: string) -> int {
+    let cs = b64_alphabet().chars()
+    let mut i = 0
+    while i < len(cs) {
+        if cs[i] == c {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+fn base64_encode(bytes: list<int>) -> string {
+    let alpha = b64_alphabet().chars()
+    let mut out = ""
+    let mut i = 0
+    while i < len(bytes) {
+        let rem = len(bytes) - i
+        let b0 = bytes[i] & 255
+        let b1 = if rem > 1 { bytes[i + 1] & 255 } else { 0 }
+        let b2 = if rem > 2 { bytes[i + 2] & 255 } else { 0 }
+        out += alpha[b0 / 4]
+        out += alpha[(b0 % 4) * 16 + b1 / 16]
+        if rem > 1 {
+            out += alpha[(b1 % 16) * 4 + b2 / 64]
+        } else {
+            out += "="
+        }
+        if rem > 2 {
+            out += alpha[b2 % 64]
+        } else {
+            out += "="
+        }
+        i += 3
+    }
+    return out
+}
+fn base64_decode(s: string) -> list<int> {
+    let cs = s.chars()
+    if len(cs) % 4 != 0 {
+        throw "websocket: invalid base64 length ${len(cs)}"
+    }
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < len(cs) {
+        let mut vals: list<int> = []
+        let mut pad = 0
+        let mut k = 0
+        while k < 4 {
+            let c = cs[i + k]
+            if c == "=" {
+                pad += 1
+                vals.push(0)
+            } else {
+                if pad > 0 {
+                    throw "websocket: base64 data after padding"
+                }
+                let v = b64_val(c)
+                if v < 0 {
+                    throw "websocket: invalid base64 character '${c}'"
+                }
+                vals.push(v)
+            }
+            k += 1
+        }
+        if pad > 2 {
+            throw "websocket: invalid base64 padding"
+        }
+        if pad > 0 && i + 4 < len(cs) {
+            throw "websocket: base64 padding before the end"
+        }
+        out.push(vals[0] * 4 + vals[1] / 16)
+        if pad < 2 {
+            out.push((vals[1] % 16) * 16 + vals[2] / 4)
+        }
+        if pad < 1 {
+            out.push((vals[2] % 4) * 64 + vals[3])
+        }
+        i += 4
+    }
+    return out
+}
+fn hex_val(c: string) -> int {
+    let ds = "0123456789abcdef".chars()
+    let lc = c.lower()
+    let mut i = 0
+    while i < len(ds) {
+        if ds[i] == lc {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+fn hex_decode(s: string) -> list<int> {
+    let cs = s.chars()
+    if len(cs) % 2 != 0 {
+        throw "websocket: odd-length hex string"
+    }
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < len(cs) {
+        let hi = hex_val(cs[i])
+        let lo = hex_val(cs[i + 1])
+        if hi < 0 || lo < 0 {
+            throw "websocket: invalid hex character"
+        }
+        out.push(hi * 16 + lo)
+        i += 2
+    }
+    return out
+}
+/// The Sec-WebSocket-Accept value for a client key (RFC 6455 §4.2.2).
+fn accept_key(client_key: string) -> string {
+    let digest = crypto.sha1_hex(client_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    return base64_encode(hex_decode(digest))
+}
+/// A fresh Sec-WebSocket-Key: base64 of 16 random bytes.
+fn make_key() -> string {
+    return base64_encode(random_bytes(16))
+}
+// ----- pure frame codec ----------------------------------------------------------------------
+fn check_opcode(opcode: int) {
+    if opcode < 0 || opcode > 15 {
+        throw "websocket: opcode ${opcode} out of range 0..15"
+    }
+}
+/// Encodes one frame. `mask_key` is [] (unmasked, server style) or
+/// exactly 4 bytes (masked, client style — the only legal client form).
+fn encode_frame(payload: list<int>, opcode: int, fin: bool, mask_key: list<int>) -> list<int> {
+    check_opcode(opcode)
+    if len(mask_key) != 0 && len(mask_key) != 4 {
+        throw "websocket: mask key must be empty or 4 bytes, got ${len(mask_key)}"
+    }
+    let mut out: list<int> = []
+    let mut b0 = opcode & 15
+    if fin {
+        b0 = b0 | 128
+    }
+    out.push(b0)
+    let masked_bit = if len(mask_key) == 4 { 128 } else { 0 }
+    let n = len(payload)
+    if n < 126 {
+        out.push(masked_bit | n)
+    } else if n <= 65535 {
+        out.push(masked_bit | 126)
+        out.push((n / 256) & 255)
+        out.push(n & 255)
+    } else {
+        out.push(masked_bit | 127)
+        let mut shift = 56
+        while shift >= 0 {
+            out.push((n >> shift) & 255)
+            shift -= 8
+        }
+    }
+    if len(mask_key) == 4 {
+        for m in mask_key {
+            out.push(m & 255)
+        }
+        let mut i = 0
+        while i < n {
+            out.push((payload[i] & 255) ^ (mask_key[i % 4] & 255))
+            i += 1
+        }
+        return out
+    }
+    for b in payload {
+        out.push(b & 255)
+    }
+    return out
+}
+/// Encodes a text frame (fin=true, unmasked unless mask_key given).
+fn encode_text(text: string, mask_key: list<int>) -> list<int> {
+    return encode_frame(string_to_bytes(text), OP_TEXT, true, mask_key)
+}
+/// Encodes a binary frame (fin=true).
+fn encode_binary(data: list<int>, mask_key: list<int>) -> list<int> {
+    return encode_frame(data, OP_BINARY, true, mask_key)
+}
+struct FrameHit { frame: Frame, next: int }
+fn need_bytes(bytes: list<int>, pos: int, n: int) {
+    if pos < 0 || pos + n > len(bytes) {
+        throw "websocket: truncated frame at offset ${pos} (need ${n} bytes, have ${len(bytes) - pos})"
+    }
+}
+/// Decodes one frame starting at `pos` (masked or not); `next` is just
+/// past it. Throws a message string on protocol errors.
+fn decode_frame_at(bytes: list<int>, pos: int) -> FrameHit {
+    need_bytes(bytes, pos, 2)
+    let b0 = bytes[pos] & 255
+    let b1 = bytes[pos + 1] & 255
+    if (b0 & 112) != 0 {
+        throw "websocket: reserved bits set in frame header"
+    }
+    let fin = (b0 & 128) != 0
+    let opcode = b0 & 15
+    let masked = (b1 & 128) != 0
+    let mut n = b1 & 127
+    let mut cur = pos + 2
+    if n == 126 {
+        need_bytes(bytes, cur, 2)
+        n = (bytes[cur] & 255) * 256 + (bytes[cur + 1] & 255)
+        cur += 2
+    } else if n == 127 {
+        need_bytes(bytes, cur, 8)
+        if (bytes[cur] & 128) != 0 {
+            throw "websocket: frame length has the high bit set (too large)"
+        }
+        if (bytes[cur] & 255) != 0 {
+            throw "websocket: frame too large (length exceeds 2^56)"
+        }
+        let mut v = 0
+        let mut k = 1
+        while k < 8 {
+            v = v * 256 + (bytes[cur + k] & 255)
+            k += 1
+        }
+        if v > 2147483647 {
+            throw "websocket: frame too large (${v} bytes)"
+        }
+        n = v
+        cur += 8
+    }
+    let mut mask_key: list<int> = []
+    if masked {
+        need_bytes(bytes, cur, 4)
+        let mut i = 0
+        while i < 4 {
+            mask_key.push(bytes[cur + i] & 255)
+            i += 1
+        }
+        cur += 4
+    }
+    if opcode >= 8 {
+        if !fin {
+            throw "websocket: fragmented control frame (opcode ${opcode})"
+        }
+        if n > 125 {
+            throw "websocket: control frame payload too long (${n} > 125)"
+        }
+    }
+    need_bytes(bytes, cur, n)
+    let mut payload: list<int> = []
+    let mut i = 0
+    while i < n {
+        let mut b = bytes[cur + i] & 255
+        if masked {
+            b = b ^ mask_key[i % 4]
+        }
+        payload.push(b)
+        i += 1
+    }
+    return FrameHit(frame: Frame(fin: fin, opcode: opcode, payload: payload), next: cur + n)
+}
+/// Decodes exactly one frame covering all of `bytes`.
+fn decode_frame(bytes: list<int>) -> Result<Frame, WsError> {
+    try {
+        let hit = decode_frame_at(bytes, 0)
+        if hit.next != len(bytes) {
+            return err(WsError(message: "trailing bytes after frame"))
+        }
+        return ok(hit.frame)
+    } catch e {
+        return err(WsError(message: str(e)))
+    }
+}
+/// The close code of a close-frame payload, or -1 when it has none.
+fn close_code(payload: list<int>) -> int {
+    if len(payload) < 2 {
+        return -1
+    }
+    return (payload[0] & 255) * 256 + (payload[1] & 255)
+}
+/// The close reason (UTF-8 text after the 2-byte code).
+fn close_reason(payload: list<int>) -> string {
+    if len(payload) <= 2 {
+        return ""
+    }
+    let mut rest: list<int> = []
+    let mut i = 2
+    while i < len(payload) {
+        rest.push(payload[i])
+        i += 1
+    }
+    return bytes_to_string(rest)
+}
+fn close_payload(code: int, reason: string) -> list<int> {
+    let mut out: list<int> = [((code / 256) & 255), code & 255]
+    for b in string_to_bytes(reason) {
+        out.push(b)
+    }
+    return out
+}
+// ----- socket reading (read() only; see header note) -----------------------------------------
+/// Reads exactly n bytes from a stdlib conn. Throws on early close.
+/// Public for server fixtures.
+fn read_exact(conn: any, n: int) -> string {
+    let mut out = ""
+    let mut got = 0
+    while got < n {
+        let chunk = conn.read(n - got)
+        if len(chunk) == 0 {
+            throw "websocket: connection closed after ${got} of ${n} bytes"
+        }
+        out += chunk
+        // NOTE: len() on a string counts runes, not bytes; masked frame
+        // bytes can form valid UTF-8, so count raw bytes instead.
+        got += len(raw.from_string(chunk))
+    }
+    return out
+}
+/// Reads one line byte-wise via conn.read(1) (never conn.read_line).
+/// Public for server fixtures.
+fn read_line_from_conn(conn: any) -> string {
+    let mut out = ""
+    while true {
+        let ch = conn.read(1)
+        if len(ch) == 0 {
+            throw "websocket: connection closed while reading a line"
+        }
+        if ch == "\n" {
+            break
+        }
+        out += ch
+    }
+    if out.ends_with("\r") {
+        out = out[0:len(out) - 1]
+    }
+    return out
+}
+fn read_exact_bytes(conn: any, n: int) -> list<int> {
+    if n == 0 {
+        return []
+    }
+    return string_to_bytes(read_exact(conn, n))
+}
+/// Reads one frame from a connection (masked or unmasked), applying
+/// the same protocol checks as decode_frame_at. Public for fixtures.
+fn read_frame(conn: any) -> Frame {
+    let hb = read_exact_bytes(conn, 2)
+    let b0 = hb[0]
+    let b1 = hb[1]
+    if (b0 & 112) != 0 {
+        throw "websocket: reserved bits set in frame header"
+    }
+    let fin = (b0 & 128) != 0
+    let opcode = b0 & 15
+    let masked = (b1 & 128) != 0
+    let mut n = b1 & 127
+    if n == 126 {
+        let eb = read_exact_bytes(conn, 2)
+        n = eb[0] * 256 + eb[1]
+    } else if n == 127 {
+        let eb = read_exact_bytes(conn, 8)
+        if (eb[0] & 128) != 0 {
+            throw "websocket: frame length has the high bit set (too large)"
+        }
+        let mut v = 0
+        let mut k = 0
+        while k < 8 {
+            v = v * 256 + eb[k]
+            k += 1
+        }
+        if v > 2147483647 {
+            throw "websocket: frame too large (${v} bytes)"
+        }
+        n = v
+    }
+    let mut mask_key: list<int> = []
+    if masked {
+        mask_key = read_exact_bytes(conn, 4)
+    }
+    if opcode >= 8 {
+        if !fin {
+            throw "websocket: fragmented control frame (opcode ${opcode})"
+        }
+        if n > 125 {
+            throw "websocket: control frame payload too long (${n} > 125)"
+        }
+    }
+    let mut payload = read_exact_bytes(conn, n)
+    if masked {
+        let mut i = 0
+        while i < n {
+            payload[i] = payload[i] ^ mask_key[i % 4]
+            i += 1
+        }
+    }
+    return Frame(fin: fin, opcode: opcode, payload: payload)
+}
+/// Writes one frame to a connection. Client code should write masked
+/// frames (masked=true); the flag exists for server fixtures.
+fn write_frame(conn: any, payload: list<int>, opcode: int, fin: bool, masked: bool) {
+    let mk: list<int> = if masked { random_bytes(4) } else { [] }
+    conn.write(bytes_to_string(encode_frame(payload, opcode, fin, mk)))
+}
+fn read_headers_into(conn: any, headers: &mut map<string, string>) {
+    while true {
+        let line = read_line_from_conn(conn)
+        if line == "" {
+            return
+        }
+        let colon = index_of_str(line, ":")
+        if colon < 0 {
+            continue
+        }
+        let name = line[0:colon].trim().lower()
+        let value = line[colon + 1:].trim()
+        headers[name] = value
+    }
+}
+fn index_of_str(s: string, sub: string) -> int {
+    let cs = s.chars()
+    let ss = sub.chars()
+    if len(ss) == 0 {
+        return 0
+    }
+    let mut i = 0
+    while i + len(ss) <= len(cs) {
+        let mut ok = true
+        let mut k = 0
+        while k < len(ss) {
+            if cs[i + k] != ss[k] {
+                ok = false
+            }
+            k += 1
+        }
+        if ok {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+/// Minimal server handshake for fixtures: reads the HTTP request head,
+/// replies 101 with the correct Sec-WebSocket-Accept, and returns the
+/// request path. Throws when the key header is missing.
+fn accept_handshake(conn: any) -> string {
+    let req_line = read_line_from_conn(conn)
+    let mut headers: map<string, string> = {}
+    read_headers_into(conn, &mut headers)
+    let key = headers.get("sec-websocket-key") ?? ""
+    if key == "" {
+        throw "websocket: handshake request has no Sec-WebSocket-Key"
+    }
+    let parts = req_line.split(" ")
+    let mut path = "/"
+    if len(parts) >= 2 {
+        path = parts[1]
+    }
+    conn.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept_key(key) + "\r\n\r\n")
+    return path
+}
+// ----- client ----------------------------------------------------------------------------------
+/// A connected client plus fragmentation state for recv_message.
+struct Client {
+    conn: any,
+    addr: string,
+    frag: list<int>,
+    frag_opcode: int,
+}
+struct UrlParts { hostport: string, path: string }
+fn parse_ws_url(url: string) -> UrlParts {
+    let mut rest = url
+    if rest.starts_with("ws://") {
+        rest = rest[5:]
+    } else if rest.starts_with("wss://") {
+        throw "websocket: wss:// (TLS) is not supported — stdlib net is plain TCP; use ws://"
+    } else {
+        throw "websocket: expected a ws:// URL, got \"${url}\""
+    }
+    let slash = index_of_str(rest, "/")
+    let mut hostport = rest
+    let mut path = "/"
+    if slash >= 0 {
+        hostport = rest[0:slash]
+        path = rest[slash:]
+    }
+    if hostport == "" {
+        throw "websocket: URL has no host: \"${url}\""
+    }
+    if index_of_str(hostport, ":") < 0 {
+        hostport = hostport + ":80"
+    }
+    return UrlParts(hostport: hostport, path: path)
+}
+/// Connects to a ws:// URL, performs the RFC 6455 opening handshake
+/// (validating the 101 status and Sec-WebSocket-Accept), and returns
+/// the client. Throws on any handshake failure.
+fn connect(url: string) -> Client {
+    let parts = parse_ws_url(url)
+    let conn = net.dial(parts.hostport)
+    let key = make_key()
+    let req = "GET ${parts.path} HTTP/1.1\r\nHost: ${parts.hostport}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    conn.write(req)
+    let status = read_line_from_conn(conn)
+    if !status.contains("101") {
+        conn.close()
+        throw "websocket: handshake failed, expected 101, got \"${status}\""
+    }
+    let mut headers: map<string, string> = {}
+    read_headers_into(conn, &mut headers)
+    let want = accept_key(key)
+    let got = headers.get("sec-websocket-accept") ?? ""
+    if got != want {
+        conn.close()
+        throw "websocket: handshake failed, Sec-WebSocket-Accept mismatch (want ${want}, got ${got})"
+    }
+    return Client(conn: conn, addr: parts.hostport, frag: [], frag_opcode: -1)
+}
+fn write_masked(c: &mut Client, payload: list<int>, opcode: int, fin: bool) {
+    c.conn.write(bytes_to_string(encode_frame(payload, opcode, fin, random_bytes(4))))
+}
+/// Sends a text message (one fin frame, masked).
+fn send_text(c: &mut Client, text: string) {
+    write_masked(c, string_to_bytes(text), OP_TEXT, true)
+}
+/// Sends a binary message (one fin frame, masked).
+fn send_binary(c: &mut Client, data: list<int>) {
+    write_masked(c, data, OP_BINARY, true)
+}
+/// Sends a ping with the given payload (<=125 bytes).
+fn send_ping(c: &mut Client, payload: list<int>) {
+    write_masked(c, payload, OP_PING, true)
+}
+/// Sends a pong with the given payload (<=125 bytes).
+fn send_pong(c: &mut Client, payload: list<int>) {
+    write_masked(c, payload, OP_PONG, true)
+}
+/// Receives the next complete message: assembles fragments, answers
+/// pings automatically, skips pongs, and returns close frames as-is
+/// (opcode OP_CLOSE; see close_code/close_reason). The returned frame
+/// has fin=true and the opcode of the first fragment.
+fn recv_message(c: &mut Client) -> Frame {
+    while true {
+        let f = read_frame(c.conn)
+        if f.opcode == OP_PING {
+            write_masked(c, f.payload, OP_PONG, true)
+            continue
+        }
+        if f.opcode == OP_PONG {
+            continue
+        }
+        if f.opcode == OP_CLOSE {
+            return Frame(fin: true, opcode: OP_CLOSE, payload: f.payload)
+        }
+        if f.opcode == OP_CONT {
+            if c.frag_opcode < 0 {
+                throw "websocket: continuation frame without a preceding data frame"
+            }
+            for b in f.payload {
+                c.frag.push(b)
+            }
+            if f.fin {
+                let done = Frame(fin: true, opcode: c.frag_opcode, payload: c.frag)
+                c.frag = []
+                c.frag_opcode = -1
+                return done
+            }
+            continue
+        }
+        // text or binary
+        if f.fin {
+            return Frame(fin: true, opcode: f.opcode, payload: f.payload)
+        }
+        c.frag = f.payload
+        c.frag_opcode = f.opcode
+    }
+}
+/// Sends a close frame (code + reason) and closes the connection.
+/// Best-effort: does not wait for the server's close reply (there are
+/// no read timeouts in stdlib net to bound that wait).
+fn close(c: &mut Client) {
+    close_with(c, 1000, "")
+}
+/// close() with an explicit code and reason.
+fn close_with(c: &mut Client, code: int, reason: string) {
+    try {
+        write_masked(c, close_payload(code, reason), OP_CLOSE, true)
+    } catch e {
+        // best effort: still close the socket below
+    }
+    c.conn.close()
+}

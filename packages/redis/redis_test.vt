@@ -1,0 +1,256 @@
+import "redis"
+import "net"
+import "os"
+
+fn must(bytes: list<int>) -> redis.RespValue {
+    return match redis.decode(bytes) {
+        Ok(v) => v,
+        Err(e) => { throw "unexpected decode error: " + redis.error_string(e) },
+    }
+}
+fn err_of(bytes: list<int>) -> string {
+    return match redis.decode(bytes) {
+        Ok(_) => "no error",
+        Err(e) => redis.error_string(e),
+    }
+}
+fn wire(bytes: list<int>) -> string {
+    return redis.bytes_to_string(bytes)
+}
+
+fn test_encode_command() {
+    assert_eq(wire(redis.encode_command(["PING"])), "*1\r\n$4\r\nPING\r\n")
+    assert_eq(wire(redis.encode_command(["SET", "k", "v"])), "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+    assert_eq(wire(redis.encode_command([])), "*0\r\n")
+    // byte lengths, not rune counts: "€" is 3 bytes
+    assert_eq(wire(redis.encode_command(["ECHO", "€"])), "*2\r\n$4\r\nECHO\r\n$3\r\n€\r\n")
+}
+
+fn test_encode_value() {
+    assert_eq(wire(redis.encode_value("hi")), "$2\r\nhi\r\n")
+    assert_eq(wire(redis.encode_value(42)), ":42\r\n")
+    assert_eq(wire(redis.encode_value(-7)), ":-7\r\n")
+    assert_eq(wire(redis.encode_value(true)), ":1\r\n")
+    assert_eq(wire(redis.encode_value(false)), ":0\r\n")
+    assert_eq(wire(redis.encode_value(none)), "$-1\r\n")
+    assert_eq(wire(redis.encode_value([1, "x", none])), "*3\r\n:1\r\n$1\r\nx\r\n$-1\r\n")
+    assert_eq(wire(redis.encode_value(2.5)), "$3\r\n2.5\r\n")
+    let mut caught = ""
+    try {
+        let _ = redis.encode_value({"a": 1})
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("cannot RESP-encode"))
+}
+
+fn test_decode_scalars() {
+    let okv = must(redis.string_to_bytes("+OK\r\n"))
+    assert_eq(okv.kind, "string")
+    assert_eq(okv.text, "OK")
+    let errv = must(redis.string_to_bytes("-ERR broken\r\n"))
+    assert_eq(errv.kind, "error")
+    assert_eq(errv.text, "ERR broken")
+    let iv = must(redis.string_to_bytes(":1234\r\n"))
+    assert_eq(iv.kind, "int")
+    assert_eq(iv.int_val, 1234)
+    assert_eq(redis.as_string(iv), "1234")
+    let neg = must(redis.string_to_bytes(":-99\r\n"))
+    assert_eq(neg.int_val, -99)
+    let bulk = must(redis.string_to_bytes("$5\r\nhello\r\n"))
+    assert_eq(bulk.text, "hello")
+    let empty = must(redis.string_to_bytes("$0\r\n\r\n"))
+    assert_eq(empty.text, "")
+    assert_eq(must(redis.string_to_bytes("$-1\r\n")).kind, "null")
+    assert_eq(must(redis.string_to_bytes("*-1\r\n")).kind, "null")
+    let utf = must(redis.encode_command(["ECHO", "héllo €"]))
+    assert_eq(utf.kind, "array")
+    assert_eq(utf.items[1].text, "héllo €")
+}
+
+fn test_decode_arrays_and_pipeline() {
+    let v = must(redis.string_to_bytes("*3\r\n$3\r\nSET\r\n:7\r\n*2\r\n$1\r\na\r\n$-1\r\n"))
+    assert_eq(v.kind, "array")
+    assert_eq(v.items[0].text, "SET")
+    assert_eq(v.items[1].int_val, 7)
+    assert_eq(v.items[2].items[0].text, "a")
+    assert_eq(v.items[2].items[1].kind, "null")
+    assert_eq(must(redis.string_to_bytes("*0\r\n")).items, [])
+    let both = redis.string_to_bytes("+OK\r\n:42\r\n")
+    let h1 = redis.decode_at(both, 0)
+    assert_eq(h1.value.text, "OK")
+    assert_eq(h1.next, 5)
+    let h2 = redis.decode_at(both, h1.next)
+    assert_eq(h2.value.int_val, 42)
+    assert_eq(h2.next, len(both))
+    assert(err_of(both).contains("trailing"))
+}
+
+fn test_decode_errors() {
+    assert(err_of(redis.string_to_bytes("?x\r\n")).contains("unknown type prefix"))
+    assert(err_of(redis.string_to_bytes("$5\r\nhel")).contains("truncated"))
+    assert(err_of(redis.string_to_bytes("$3\r\nabcXX")).contains("CRLF"))
+    assert(err_of(redis.string_to_bytes(":zz\r\n")).contains("invalid integer"))
+    assert(err_of(redis.string_to_bytes("+OK\n")).contains("bare LF"))
+    assert(err_of(redis.string_to_bytes("$-2\r\n")).contains("invalid bulk length"))
+    assert(err_of(redis.string_to_bytes("")).contains("unexpected end"))
+    assert(err_of(redis.string_to_bytes("*2\r\n$1\r\na\r\n")).contains("unexpected end"))
+    assert(err_of(redis.string_to_bytes("+OK\r\njunk")).contains("trailing"))
+}
+
+fn test_encode_decode_round_trip() {
+    let args = ["SET", "key with spaces", "value\r\nwith:crlf"]
+    let v = must(redis.encode_command(args))
+    assert_eq(v.kind, "array")
+    assert_eq(len(v.items), 3)
+    assert_eq(v.items[1].text, "key with spaces")
+    assert_eq(v.items[2].text, "value\r\nwith:crlf")
+}
+
+// A minimal in-process RESP server (PING/SET/GET/DEL/INCR/AUTH/SELECT)
+// so the client tests exercise real sockets without a Redis install.
+fn fake_server(conn: any) {
+    let mut store: map<string, string> = {}
+    while true {
+        let mut args: list<string> = []
+        try {
+            let head = redis.read_line_from_conn(conn)
+            if !head.starts_with("*") {
+                return
+            }
+            let n = int(head[1:])
+            let mut i = 0
+            while i < n {
+                let lh = redis.read_line_from_conn(conn)
+                let blen = int(lh[1:])
+                let data = redis.read_exact(conn, blen)
+                let _crlf = redis.read_exact(conn, 2)
+                args.push(data)
+                i += 1
+            }
+        } catch e {
+            return
+        }
+        if len(args) == 0 {
+            return
+        }
+        let cmd = args[0].upper()
+        if cmd == "PING" {
+            conn.write("+PONG\r\n")
+        } else if cmd == "SET" {
+            store[args[1]] = args[2]
+            conn.write("+OK\r\n")
+        } else if cmd == "GET" {
+            let v: string = store.get(args[1]) ?? ""
+            if store.has(args[1]) {
+                conn.write(redis.bytes_to_string(redis.encode_value(v)))
+            } else {
+                conn.write("$-1\r\n")
+            }
+        } else if cmd == "INCR" {
+            let cur = int(store.get(args[1]) ?? "0")
+            let nv = cur + 1
+            store[args[1]] = str(nv)
+            conn.write(":${nv}\r\n")
+        } else if cmd == "DEL" {
+            let mut removed = 0
+            let mut i = 1
+            while i < len(args) {
+                if store.has(args[i]) {
+                    store.delete(args[i])
+                    removed += 1
+                }
+                i += 1
+            }
+            conn.write(":${removed}\r\n")
+        } else if cmd == "AUTH" || cmd == "SELECT" {
+            conn.write("+OK\r\n")
+        } else {
+            conn.write("-ERR unknown command\r\n")
+        }
+    }
+}
+
+fn test_live_fake_server() {
+    let srv = net.listen("127.0.0.1:0")
+    spawn {
+        fake_server(srv.accept())
+    }
+    let c = redis.connect(srv.addr())
+    assert_eq(c.ping(), "PONG")
+    assert_eq(c.set("k", "v"), "OK")
+    assert_eq(c.get("k") ?? "?", "v")
+    assert(c.get("missing").is_none())
+    assert_eq(c.incr("n"), 1)
+    assert_eq(c.incr("n"), 2)
+    assert_eq(c.del(["k", "n", "missing"]), 2)
+    assert(c.get("k").is_none())
+    let raw = redis.call(c, ["BOGUS"])
+    assert_eq(raw.kind, "error")
+    assert(raw.text.contains("unknown command"))
+    let mut caught = ""
+    try {
+        let _ = redis.call_ok(c, ["BOGUS"])
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("unknown command"))
+    // binary-safe values through the live socket
+    c.set("bin", "\x00\xff")
+    assert_eq(c.get("bin") ?? "?", "\x00\xff")
+    c.close()
+    srv.close()
+}
+
+fn test_connect_url_against_fake() {
+    let srv = net.listen("127.0.0.1:0")
+    spawn {
+        fake_server(srv.accept())
+    }
+    let c = redis.connect_url("redis://" + srv.addr() + "/2")
+    assert_eq(c.ping(), "PONG")
+    c.close()
+    srv.close()
+    let mut caught = ""
+    try {
+        let _ = redis.connect_url("rediss://127.0.0.1:6379")
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("not supported"))
+    caught = ""
+    try {
+        let _ = redis.connect_url("http://x")
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("redis://"))
+}
+
+fn test_live_real_redis_if_configured() {
+    let url = os.getenv("REDIS_URL")
+    if url == "" {
+        return
+    }
+    let c = redis.connect_url(url)
+    assert_eq(c.ping(), "PONG")
+    assert_eq(c.set("vanta:redis:test", "42"), "OK")
+    assert_eq(c.get("vanta:redis:test") ?? "?", "42")
+    assert_eq(c.incr("vanta:redis:test:n"), 1)
+    assert_eq(c.del(["vanta:redis:test", "vanta:redis:test:n"]), 2)
+    assert(c.get("vanta:redis:test").is_none())
+    c.close()
+}
+
+fn test_connect_env_unset_throws() {
+    if os.getenv("REDIS_URL") != "" {
+        return
+    }
+    let mut caught = ""
+    try {
+        let _ = redis.connect_env()
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("REDIS_URL"))
+}

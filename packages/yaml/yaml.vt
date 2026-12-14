@@ -1,0 +1,1451 @@
+// yaml: a documented YAML subset — parser and emitter.
+//
+//   import "yaml"
+//
+//   let v = yaml.parse("host: localhost\nport: 8080\n").unwrap()
+//   // v == {"host": "localhost", "port": 8080}   (map<string, any>)
+//   print(yaml.write(v))
+//
+// Values are plain Vanta values: map<string, any> for mappings (keys are
+// stringified when they are not strings), list<any> for sequences, and
+// string / int / float / bool / none (null) for scalars.
+//
+// Supported subset (YAML 1.2 core-ish):
+//   * block mappings and block sequences by indentation (tabs may not be
+//     used for indentation; a block sequence under a mapping key may sit
+//     at the same indent as the key),
+//   * flow mappings/sequences `[1, 2]` / `{a: 1}` on one line,
+//   * plain, single-quoted and double-quoted scalars (plain scalars may
+//     continue on deeper-indented lines, folded with a space),
+//   * literal `|` and folded `>` block scalars with -, + and digit
+//     indentation indicators,
+//   * comments (`#` at line start or after whitespace, outside quotes),
+//   * one document: an optional leading `---` line and a trailing `...`
+//     line are accepted; a second document is an error.
+// Scalar typing follows the YAML 1.2 core schema: null (`~`, `null`
+// spellings), booleans (`true`/`false` spellings only — `yes`/`no` are
+// strings), decimal/hex/octal/binary integers, floats (including
+// `.inf`/`.nan`). Timestamps are deliberately strings.
+//
+// NOT supported (all fail with a clear error rather than guessing):
+// anchors, aliases and merge keys (`&a`, `*a`, `<<`), tags (`!tag`),
+// directives (`%YAML ...`), explicit keys (`? key`), multi-line flow
+// collections, multiple documents, and non-scalar mapping keys.
+//
+// The emitter writes block style with two-space indents, sorted mapping
+// keys, and double-quotes strings that would not read back as themselves
+// (including multiline strings, which therefore round-trip on one line).
+import "raw"
+/// A parse error with its 1-based line. `line` is 0 when no line applies.
+struct YamlError { line: int, message: string }
+/// Renders an error as "line L: message".
+fn error_string(e: YamlError) -> string {
+    if e.line > 0 {
+        return "line ${e.line}: ${e.message}"
+    }
+    return e.message
+}
+// ----- character helpers ----------------------------------------------------
+fn is_ws(c: string) -> bool {
+    return c == " " || c == "\t"
+}
+fn is_digit(c: string) -> bool {
+    return "0123456789".contains(c)
+}
+fn digit_val(c: string) -> int {
+    let ds = "0123456789".chars()
+    let mut i = 0
+    while i < len(ds) {
+        if ds[i] == c {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+fn hex_val(c: string) -> int {
+    let ds = "0123456789abcdef".chars()
+    let lc = c.lower()
+    let mut i = 0
+    while i < len(ds) {
+        if ds[i] == lc {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+/// UTF-8 string for a code point (`raw` bytes; stdlib has no chr()).
+fn chr_cp(cp: int) -> string {
+    let mut b = raw.alloc(4)
+    let mut n = 0
+    if cp < 128 {
+        b[0] = cp
+        n = 1
+    } else if cp < 2048 {
+        b[0] = 192 + cp / 64
+        b[1] = 128 + cp % 64
+        n = 2
+    } else if cp < 65536 {
+        b[0] = 224 + cp / 4096
+        b[1] = 128 + (cp / 64) % 64
+        b[2] = 128 + cp % 64
+        n = 3
+    } else {
+        b[0] = 240 + cp / 262144
+        b[1] = 128 + (cp / 4096) % 64
+        b[2] = 128 + (cp / 64) % 64
+        b[3] = 128 + cp % 64
+        n = 4
+    }
+    let mut out = raw.alloc(n)
+    let mut i = 0
+    while i < n {
+        out[i] = b[i]
+        i += 1
+    }
+    return out.to_string()
+}
+fn trim(s: string) -> string {
+    return s.trim()
+}
+fn rtrim(s: string) -> string {
+    let cs = s.chars()
+    let mut end = len(cs)
+    while end > 0 && (cs[end - 1] == " " || cs[end - 1] == "\t") {
+        end -= 1
+    }
+    if end == len(cs) {
+        return s
+    }
+    return s[0:end]
+}
+fn spaces(n: int) -> string {
+    return " ".repeat(n)
+}
+// ----- scalar interpretation --------------------------------------------------
+fn inf_value() -> float {
+    return float("inf")
+}
+fn nan_value() -> float {
+    return float("NaN")
+}
+struct SignHit { body: string, sign: int }
+fn strip_sign(s: string) -> SignHit {
+    if s.starts_with("-") {
+        return SignHit(body: s[1:], sign: -1)
+    }
+    if s.starts_with("+") {
+        return SignHit(body: s[1:], sign: 1)
+    }
+    return SignHit(body: s, sign: 1)
+}
+fn digits_ok(s: string, alphabet: string) -> bool {
+    if len(s) == 0 {
+        return false
+    }
+    let mut any_digit = false
+    for c in s.chars() {
+        if c == "_" {
+            continue
+        }
+        if !alphabet.contains(c) {
+            return false
+        }
+        any_digit = true
+    }
+    return any_digit
+}
+struct IntHit { ok: bool, value: any }
+/// Parses an integer token (decimal/0x/0o/0b, underscores allowed).
+/// Magnitudes beyond 2^53 come back as float (documented approximation);
+/// the int64-exact range is preserved while the float accumulator is exact.
+fn try_int_token(s: string) -> IntHit {
+    let sh = strip_sign(s)
+    let body = sh.body
+    let sign = sh.sign
+    let mut base = 10
+    let mut digits = body
+    if body.starts_with("0x") || body.starts_with("0X") {
+        base = 16
+        digits = body[2:]
+        if !digits_ok(digits, "0123456789abcdefABCDEF") {
+            return IntHit(ok: false, value: none)
+        }
+    } else if body.starts_with("0o") || body.starts_with("0O") {
+        base = 8
+        digits = body[2:]
+        if !digits_ok(digits, "01234567") {
+            return IntHit(ok: false, value: none)
+        }
+    } else if body.starts_with("0b") || body.starts_with("0B") {
+        base = 2
+        digits = body[2:]
+        if !digits_ok(digits, "01") {
+            return IntHit(ok: false, value: none)
+        }
+    } else {
+        if !digits_ok(body, "0123456789") {
+            return IntHit(ok: false, value: none)
+        }
+        // YAML 1.2 core: no leading zeros (except "0" itself)
+        let clean = body.replace("_", "")
+        if len(clean) > 1 && clean.starts_with("0") {
+            return IntHit(ok: false, value: none)
+        }
+        digits = clean
+    }
+    let hexd = "0123456789abcdef"
+    let mut f = 0.0
+    let mut exact = true
+    for c in digits.chars() {
+        if c == "_" {
+            continue
+        }
+        let mut d = 0
+        if base == 16 {
+            d = hex_val(c)
+        } else {
+            d = digit_val(c)
+        }
+        if f > 9007199254740991.0 {
+            exact = false
+        }
+        f = f * float(base) + float(d)
+    }
+    let v = f * float(sign)
+    if exact && v <= 9007199254740991.0 && v >= -9007199254740991.0 {
+        return IntHit(ok: true, value: int(v))
+    }
+    return IntHit(ok: true, value: v)
+}
+/// True when `s` matches the float shape: digits with a `.` or an exponent.
+fn is_float_token(s: string) -> bool {
+    let body = strip_sign(s).body
+    if len(body) == 0 {
+        return false
+    }
+    let cs = body.chars()
+    let mut i = 0
+    let mut int_digits = 0
+    while i < len(cs) && (is_digit(cs[i]) || cs[i] == "_") {
+        if is_digit(cs[i]) {
+            int_digits += 1
+        }
+        i += 1
+    }
+    let mut has_dot = false
+    let mut frac_digits = 0
+    if i < len(cs) && cs[i] == "." {
+        has_dot = true
+        i += 1
+        while i < len(cs) && (is_digit(cs[i]) || cs[i] == "_") {
+            if is_digit(cs[i]) {
+                frac_digits += 1
+            }
+            i += 1
+        }
+    }
+    let mut has_exp = false
+    if i < len(cs) && (cs[i] == "e" || cs[i] == "E") {
+        has_exp = true
+        i += 1
+        if i < len(cs) && (cs[i] == "+" || cs[i] == "-") {
+            i += 1
+        }
+        let mut exp_digits = 0
+        while i < len(cs) && is_digit(cs[i]) {
+            exp_digits += 1
+            i += 1
+        }
+        if exp_digits == 0 {
+            return false
+        }
+    }
+    if i != len(cs) {
+        return false
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return false
+    }
+    if int_digits == 0 && !has_dot {
+        return false
+    }
+    return has_dot || has_exp
+}
+fn parse_float_token(s: string) -> float {
+    return float(s.replace("_", ""))
+}
+/// Interprets a plain scalar per the documented core-schema subset.
+fn interpret_plain(s: string) -> any {
+    if s == "" || s == "~" || s == "null" || s == "Null" || s == "NULL" {
+        return none
+    }
+    if s == "true" || s == "True" || s == "TRUE" {
+        return true
+    }
+    if s == "false" || s == "False" || s == "FALSE" {
+        return false
+    }
+    if s == ".inf" || s == ".Inf" || s == ".INF" || s == "+.inf" || s == "+.Inf" || s == "+.INF" {
+        return inf_value()
+    }
+    if s == "-.inf" || s == "-.Inf" || s == "-.INF" {
+        let v = inf_value()
+        return -v
+    }
+    if s == ".nan" || s == ".NaN" || s == ".NAN" {
+        return nan_value()
+    }
+    let iv = try_int_token(s)
+    if iv.ok {
+        return iv.value
+    }
+    if is_float_token(s) {
+        return parse_float_token(s)
+    }
+    return s
+}
+/// Formats a float for output (YAML/ TOML-style decimal point kept).
+fn format_float(f: float) -> string {
+    if f != f {
+        return ".nan"
+    }
+    let s = str(f)
+    if s == "inf" {
+        return ".inf"
+    }
+    if s == "-inf" {
+        return "-.inf"
+    }
+    if s.contains(".") || s.contains("e") || s.contains("E") {
+        return s
+    }
+    return s + ".0"
+}
+fn key_string(v: any) -> string {
+    let t = type(v)
+    if t == "string" {
+        return str(v)
+    }
+    if t == "int" {
+        return str(int(v))
+    }
+    if t == "float" {
+        return format_float(float(v))
+    }
+    if t == "bool" {
+        if v == true {
+            return "true"
+        }
+        return "false"
+    }
+    if t == "none" {
+        return "null"
+    }
+    throw "mapping keys must be scalars in this subset (got a ${t})"
+}
+// ----- quoted / flow parsing --------------------------------------------------
+struct FlowP { cs: list<string>, pos: int }
+fn flow_skip_ws(p: &mut FlowP) {
+    while p.pos < len(p.cs) && is_ws(p.cs[p.pos]) {
+        p.pos += 1
+    }
+}
+fn parse_double(p: &mut FlowP) -> string {
+    p.pos += 1
+    let mut out = ""
+    while p.pos < len(p.cs) {
+        let c = p.cs[p.pos]
+        p.pos += 1
+        if c == "\"" {
+            return out
+        }
+        if c == "\\" {
+            if p.pos >= len(p.cs) {
+                throw "unterminated double-quoted string"
+            }
+            let e = p.cs[p.pos]
+            p.pos += 1
+            if e == "0" {
+                out += chr_cp(0)
+            } else if e == "a" {
+                out += chr_cp(7)
+            } else if e == "b" {
+                out += chr_cp(8)
+            } else if e == "t" || e == "\t" {
+                out += "\t"
+            } else if e == "n" {
+                out += "\n"
+            } else if e == "v" {
+                out += chr_cp(11)
+            } else if e == "f" {
+                out += chr_cp(12)
+            } else if e == "r" {
+                out += "\r"
+            } else if e == "e" {
+                out += chr_cp(27)
+            } else if e == " " {
+                out += " "
+            } else if e == "\"" {
+                out += "\""
+            } else if e == "/" {
+                out += "/"
+            } else if e == "\\" {
+                out += "\\"
+            } else if e == "N" {
+                out += chr_cp(133)
+            } else if e == "_" {
+                out += chr_cp(160)
+            } else if e == "L" {
+                out += chr_cp(8232)
+            } else if e == "P" {
+                out += chr_cp(8229)
+            } else if e == "x" || e == "u" || e == "U" {
+                let mut ndig = 2
+                if e == "u" {
+                    ndig = 4
+                } else if e == "U" {
+                    ndig = 8
+                }
+                let mut v = 0
+                let mut k = 0
+                while k < ndig {
+                    if p.pos >= len(p.cs) {
+                        throw "unterminated \\${e} escape in double-quoted string"
+                    }
+                    let d = hex_val(p.cs[p.pos])
+                    if d < 0 {
+                        throw "bad hex digit in \\${e} escape"
+                    }
+                    v = v * 16 + d
+                    p.pos += 1
+                    k += 1
+                }
+                if v > 1114111 {
+                    throw "escape code point out of range"
+                }
+                out += chr_cp(v)
+            } else {
+                throw "unknown escape \\${e} in double-quoted string"
+            }
+            continue
+        }
+        out += c
+    }
+    throw "unterminated double-quoted string"
+}
+fn parse_single(p: &mut FlowP) -> string {
+    p.pos += 1
+    let mut out = ""
+    while p.pos < len(p.cs) {
+        let c = p.cs[p.pos]
+        if c == "'" {
+            if p.pos + 1 < len(p.cs) && p.cs[p.pos + 1] == "'" {
+                out += "'"
+                p.pos += 2
+                continue
+            }
+            p.pos += 1
+            return out
+        }
+        out += c
+        p.pos += 1
+    }
+    throw "unterminated single-quoted string"
+}
+fn flow_plain(p: &mut FlowP) -> any {
+    let start = p.pos
+    while p.pos < len(p.cs) {
+        let c = p.cs[p.pos]
+        if c == "," || c == "]" || c == "}" {
+            break
+        }
+        if c == "[" || c == "{" {
+            throw "unexpected '${c}' inside a plain scalar in flow context"
+        }
+        if c == ":" {
+            let mut is_sep = false
+            if p.pos + 1 >= len(p.cs) {
+                is_sep = true
+            } else {
+                let nx = p.cs[p.pos + 1]
+                if is_ws(nx) || nx == "," || nx == "]" || nx == "}" {
+                    is_sep = true
+                }
+            }
+            if is_sep {
+                break
+            }
+        }
+        if c == "#" && p.pos > start && is_ws(p.cs[p.pos - 1]) {
+            break
+        }
+        p.pos += 1
+    }
+    let mut text = ""
+    let mut i = start
+    while i < p.pos {
+        text += p.cs[i]
+        i += 1
+    }
+    return interpret_plain(trim(text))
+}
+fn flow_value_into(p: &mut FlowP, out: &mut list<any>) {
+    flow_skip_ws(p)
+    if p.pos >= len(p.cs) {
+        throw "unexpected end of flow value"
+    }
+    let c = p.cs[p.pos]
+    if c == "[" {
+        p.pos += 1
+        let mut items: list<any> = []
+        flow_skip_ws(p)
+        if p.pos < len(p.cs) && p.cs[p.pos] == "]" {
+            p.pos += 1
+            out.push(items)
+            return
+        }
+        while true {
+            let mut sub: list<any> = []
+            flow_value_into(p, &mut sub)
+            items.push(sub[0])
+            flow_skip_ws(p)
+            if p.pos >= len(p.cs) {
+                throw "unterminated flow sequence"
+            }
+            if p.cs[p.pos] == "," {
+                p.pos += 1
+                flow_skip_ws(p)
+                if p.pos < len(p.cs) && p.cs[p.pos] == "]" {
+                    p.pos += 1
+                    out.push(items)
+                    return
+                }
+                continue
+            }
+            if p.cs[p.pos] == "]" {
+                p.pos += 1
+                out.push(items)
+                return
+            }
+            throw "expected ',' or ']' in flow sequence"
+        }
+    }
+    if c == "{" {
+        p.pos += 1
+        let mut m: map<string, any> = {}
+        flow_skip_ws(p)
+        if p.pos < len(p.cs) && p.cs[p.pos] == "}" {
+            p.pos += 1
+            out.push(m)
+            return
+        }
+        while true {
+            let mut ksub: list<any> = []
+            flow_value_into(p, &mut ksub)
+            let ks = key_string(ksub[0])
+            if m.has(ks) {
+                throw "duplicate key \"${ks}\" in flow mapping"
+            }
+            flow_skip_ws(p)
+            let mut vsub: list<any> = []
+            if p.pos < len(p.cs) && p.cs[p.pos] == ":" {
+                p.pos += 1
+                flow_skip_ws(p)
+                if p.pos < len(p.cs) && p.cs[p.pos] != "," && p.cs[p.pos] != "}" {
+                    flow_value_into(p, &mut vsub)
+                }
+            }
+            if len(vsub) == 0 {
+                m[ks] = none
+            } else {
+                m[ks] = vsub[0]
+            }
+            flow_skip_ws(p)
+            if p.pos >= len(p.cs) {
+                throw "unterminated flow mapping"
+            }
+            if p.cs[p.pos] == "," {
+                p.pos += 1
+                flow_skip_ws(p)
+                if p.pos < len(p.cs) && p.cs[p.pos] == "}" {
+                    p.pos += 1
+                    out.push(m)
+                    return
+                }
+                continue
+            }
+            if p.cs[p.pos] == "}" {
+                p.pos += 1
+                out.push(m)
+                return
+            }
+            throw "expected ',' or '}' in flow mapping"
+        }
+    }
+    if c == "\"" {
+        out.push(parse_double(p))
+        return
+    }
+    if c == "'" {
+        out.push(parse_single(p))
+        return
+    }
+    if c == "&" {
+        throw "anchors (&name) are not supported in this YAML subset"
+    }
+    if c == "*" {
+        throw "aliases (*name) are not supported in this YAML subset"
+    }
+    if c == "!" {
+        throw "tags (!tag) are not supported in this YAML subset"
+    }
+    if c == "|" || c == ">" {
+        throw "block scalars cannot appear inside a flow collection on one line"
+    }
+    out.push(flow_plain(p))
+}
+// ----- block parsing ----------------------------------------------------------
+struct Parser {
+    lines: list<string>,
+    raws: list<string>,
+    pos: int,
+    err_line: int,
+}
+struct KeyHit { found: bool, key_text: string, rest: string }
+struct BlockHeader { folded: bool, chomp: string, digit: int }
+fn cur_line_no(p: &mut Parser) -> int {
+    if p.pos + 1 > len(p.lines) {
+        return len(p.lines)
+    }
+    return p.pos + 1
+}
+fn fail(p: &mut Parser, msg: string) {
+    p.err_line = cur_line_no(p)
+    throw msg
+}
+fn fail_at(p: &mut Parser, line1: int, msg: string) {
+    p.err_line = line1
+    throw msg
+}
+fn indent_of(p: &mut Parser, line: string) -> int {
+    let cs = line.chars()
+    let mut n = 0
+    while n < len(cs) && cs[n] == " " {
+        n += 1
+    }
+    if n < len(cs) && cs[n] == "\t" {
+        fail(p, "tab used for indentation (indent with spaces)")
+    }
+    return n
+}
+fn is_blank(s: string) -> bool {
+    return trim(s) == ""
+}
+fn skip_blank(p: &mut Parser) {
+    while p.pos < len(p.lines) && is_blank(p.lines[p.pos]) {
+        p.pos += 1
+    }
+}
+fn peek_nonblank(p: &mut Parser) -> int {
+    let mut i = p.pos
+    while i < len(p.lines) && is_blank(p.lines[i]) {
+        i += 1
+    }
+    return i
+}
+fn is_seq_item(content: string) -> bool {
+    return content == "-" || content.starts_with("- ")
+}
+fn starts_block_scalar(s: string) -> bool {
+    if s == "" {
+        return false
+    }
+    let c = s[0]
+    return c == "|" || c == ">"
+}
+fn parse_block_header(p: &mut Parser, s: string) -> BlockHeader {
+    let t = trim(s)
+    let cs = t.chars()
+    if len(cs) == 0 || (cs[0] != "|" && cs[0] != ">") {
+        fail(p, "bad block scalar header \"${t}\"")
+    }
+    let mut folded = cs[0] == ">"
+    let mut chomp = "clip"
+    let mut digit = -1
+    let mut i = 1
+    while i < len(cs) {
+        let c = cs[i]
+        if c == "-" {
+            chomp = "strip"
+        } else if c == "+" {
+            chomp = "keep"
+        } else if is_digit(c) {
+            digit = digit_val(c)
+            if digit == 0 {
+                fail(p, "block scalar indentation indicator 0 is invalid")
+            }
+        } else if c == " " || c == "\t" {
+            break
+        } else {
+            fail(p, "bad block scalar header \"${t}\"")
+        }
+        i += 1
+    }
+    while i < len(cs) {
+        if cs[i] != " " && cs[i] != "\t" {
+            fail(p, "bad block scalar header \"${t}\"")
+        }
+        i += 1
+    }
+    return BlockHeader(folded: folded, chomp: chomp, digit: digit)
+}
+fn parse_block_scalar(p: &mut Parser, parent_indent: int, h: BlockHeader) -> string {
+    let mut block_indent = -1
+    if h.digit >= 0 {
+        block_indent = parent_indent + h.digit
+    } else {
+        let mut j = p.pos
+        while j < len(p.raws) {
+            let raw = p.raws[j]
+            if is_blank(raw) {
+                j += 1
+                continue
+            }
+            let ind = indent_of(p, raw)
+            if ind > parent_indent {
+                block_indent = ind
+            }
+            break
+        }
+        if block_indent < 0 {
+            return ""
+        }
+    }
+    let mut collected: list<string> = []
+    while p.pos < len(p.raws) {
+        let raw = p.raws[p.pos]
+        if is_blank(raw) {
+            collected.push("")
+            p.pos += 1
+            continue
+        }
+        let ind = indent_of(p, raw)
+        if ind < block_indent {
+            break
+        }
+        collected.push(raw[block_indent:])
+        p.pos += 1
+    }
+    let mut trailing = 0
+    let mut k = len(collected) - 1
+    while k >= 0 && collected[k] == "" {
+        trailing += 1
+        k -= 1
+    }
+    if trailing > 0 {
+        let keep_n = len(collected) - trailing
+        let mut trimmed: list<string> = []
+        let mut i = 0
+        while i < keep_n {
+            trimmed.push(collected[i])
+            i += 1
+        }
+        collected = trimmed
+        p.pos -= trailing
+    }
+    if len(collected) == 0 {
+        return ""
+    }
+    let mut body = ""
+    if !h.folded {
+        body = collected.join("\n")
+    } else {
+        let mut prev_blank = true
+        let mut prev_more = false
+        let mut i = 0
+        while i < len(collected) {
+            let ln = collected[i]
+            if ln == "" {
+                body += "\n"
+                prev_blank = true
+                prev_more = false
+            } else {
+                let more = ln.starts_with(" ") || ln.starts_with("\t")
+                if i == 0 {
+                    body += ln
+                } else if prev_blank {
+                    body += ln
+                } else if more || prev_more {
+                    body += "\n" + ln
+                } else {
+                    body += " " + ln
+                }
+                prev_blank = false
+                prev_more = more
+            }
+            i += 1
+        }
+    }
+    if h.chomp == "strip" {
+        return body
+    }
+    if h.chomp == "keep" {
+        return body + "\n".repeat(trailing + 1)
+    }
+    return body + "\n"
+}
+/// Finds a block mapping key in `content`: a plain key ends at the first
+/// `:` followed by whitespace/EOL; a quoted key must be followed by that
+/// colon. Returns found=false when the line is not a key line.
+fn find_key(content: string) -> KeyHit {
+    let cs = content.chars()
+    if len(cs) == 0 {
+        return KeyHit(found: false, key_text: "", rest: "")
+    }
+    let c0 = cs[0]
+    if c0 == "\"" || c0 == "'" {
+        let mut i = 1
+        let mut closed = false
+        while i < len(cs) {
+            let c = cs[i]
+            if c0 == "\"" && c == "\\" {
+                i += 2
+                continue
+            }
+            if c == c0 {
+                if c0 == "'" && i + 1 < len(cs) && cs[i + 1] == "'" {
+                    i += 2
+                    continue
+                }
+                closed = true
+                i += 1
+                break
+            }
+            i += 1
+        }
+        if !closed {
+            return KeyHit(found: false, key_text: "", rest: "")
+        }
+        let mut j = i
+        while j < len(cs) && is_ws(cs[j]) {
+            j += 1
+        }
+        if j < len(cs) && cs[j] == ":" && (j + 1 >= len(cs) || is_ws(cs[j + 1])) {
+            return KeyHit(found: true, key_text: content[0:i], rest: content[j + 1:])
+        }
+        return KeyHit(found: false, key_text: "", rest: "")
+    }
+    if ",[]{}#&*!|>'\"%@`".contains(c0) {
+        return KeyHit(found: false, key_text: "", rest: "")
+    }
+    let mut i = 0
+    while i < len(cs) {
+        let c = cs[i]
+        if c == ":" && (i + 1 >= len(cs) || is_ws(cs[i + 1])) {
+            let key_text = trim(content[0:i])
+            if key_text == "" || key_text.contains("[") || key_text.contains("]") || key_text.contains("{") || key_text.contains("}") || key_text.contains(",") {
+                return KeyHit(found: false, key_text: "", rest: "")
+            }
+            return KeyHit(found: true, key_text: key_text, rest: content[i + 1:])
+        }
+        if c == "#" && i > 0 && is_ws(cs[i - 1]) {
+            break
+        }
+        i += 1
+    }
+    return KeyHit(found: false, key_text: "", rest: "")
+}
+fn parse_key(p: &mut Parser, key_text: string) -> string {
+    let kt = trim(key_text)
+    if kt.starts_with("\"") || kt.starts_with("'") {
+        let mut tmp: list<any> = []
+        parse_inline_into(p, kt, &mut tmp)
+        return key_string(tmp[0])
+    }
+    return key_string(interpret_plain(kt))
+}
+/// Parses one inline (single-line) value into `out` (exactly one element
+/// on success): flow, quoted, or plain scalar. Out-parameter style is
+/// required by the ownership checker for values derived from a parser.
+fn parse_inline_into(p: &mut Parser, s: string, out: &mut list<any>) {
+    p.err_line = cur_line_no(p)
+    let t = trim(s)
+    if t == "" {
+        out.push(none)
+        return
+    }
+    if t == "-" || t.starts_with("- ") {
+        fail(p, "a block sequence entry ('- ...') cannot be a mapping value on the same line in this subset")
+    }
+    if t.starts_with("? ") {
+        fail(p, "explicit keys ('? key') are not supported in this YAML subset")
+    }
+    if t.starts_with("&") {
+        fail(p, "anchors (&name) are not supported in this YAML subset")
+    }
+    if t.starts_with("*") {
+        fail(p, "aliases (*name) are not supported in this YAML subset")
+    }
+    if t.starts_with("!") {
+        fail(p, "tags (!tag) are not supported in this YAML subset")
+    }
+    let mut fp = FlowP(cs: t.chars(), pos: 0)
+    let mut tmp: list<any> = []
+    try {
+        flow_value_into(&mut fp, &mut tmp)
+    } catch e {
+        fail(p, str(e))
+    }
+    flow_skip_ws(&mut fp)
+    if fp.pos < len(fp.cs) {
+        let rest = t[fp.pos:]
+        fail(p, "unexpected trailing characters after value: \"${rest}\"")
+    }
+    out.push(tmp[0])
+}
+fn is_plain_start(s: string) -> bool {
+    if s == "" {
+        return false
+    }
+    let c = s[0]
+    if "\"'[]{}|>*&!%@`".contains(c) {
+        return false
+    }
+    return true
+}
+/// Folds following deeper-indented plain lines into `first` with spaces.
+fn plain_fold(p: &mut Parser, parent_indent: int, first: string) -> string {
+    let mut text = first
+    while p.pos < len(p.lines) {
+        let line = p.lines[p.pos]
+        if is_blank(line) {
+            break
+        }
+        let ind = indent_of(p, line)
+        if ind <= parent_indent {
+            break
+        }
+        let cont = line[ind:]
+        if is_seq_item(cont) || find_key(cont).found {
+            break
+        }
+        text += " " + trim(cont)
+        p.pos += 1
+    }
+    return text
+}
+fn parse_node_into(p: &mut Parser, min_indent: int, out: &mut list<any>) {
+    skip_blank(p)
+    if p.pos >= len(p.lines) {
+        out.push(none)
+        return
+    }
+    let line = p.lines[p.pos]
+    let ind = indent_of(p, line)
+    if ind < min_indent {
+        out.push(none)
+        return
+    }
+    let content = line[ind:]
+    if is_seq_item(content) {
+        parse_sequence_into(p, ind, out)
+        return
+    }
+    if content.starts_with("? ") || content == "?" {
+        fail(p, "explicit keys ('? key') are not supported in this YAML subset")
+    }
+    if content.starts_with("%") {
+        fail(p, "directives (%YAML ...) are not supported in this YAML subset")
+    }
+    let kh = find_key(content)
+    if kh.found {
+        parse_mapping_into(p, ind, out)
+        return
+    }
+    let t = trim(content)
+    if starts_block_scalar(t) {
+        let h = parse_block_header(p, t)
+        p.pos += 1
+        out.push(parse_block_scalar(p, ind, h))
+        return
+    }
+    p.pos += 1
+    if is_plain_start(t) {
+        let folded = plain_fold(p, ind, t)
+        out.push(interpret_plain(folded))
+        return
+    }
+    parse_inline_into(p, t, out)
+}
+fn parse_sequence_into(p: &mut Parser, indent: int, out: &mut list<any>) {
+    let mut items: list<any> = []
+    while true {
+        skip_blank(p)
+        if p.pos >= len(p.lines) {
+            break
+        }
+        let line = p.lines[p.pos]
+        let ind = indent_of(p, line)
+        if ind < indent {
+            break
+        }
+        if ind > indent {
+            fail(p, "unexpected indentation in sequence (expected ${indent} spaces)")
+        }
+        let content = line[ind:]
+        if !is_seq_item(content) {
+            break
+        }
+        let mut off = 1
+        let cs = content.chars()
+        while off < len(cs) && cs[off] == " " {
+            off += 1
+        }
+        let item_text = content[off:]
+        let it = trim(item_text)
+        if it == "" {
+            p.pos += 1
+            let nx = peek_nonblank(p)
+            if nx >= len(p.lines) {
+                items.push(none)
+            } else {
+                let nind = indent_of(p, p.lines[nx])
+                if nind > indent {
+                    let mut sub: list<any> = []
+                    parse_node_into(p, nind, &mut sub)
+                    items.push(sub[0])
+                } else {
+                    items.push(none)
+                }
+            }
+            continue
+        }
+        if is_seq_item(it) || find_key(it).found {
+            let item_col = indent + off
+            p.lines[p.pos] = spaces(item_col) + it
+            let mut sub: list<any> = []
+            if is_seq_item(it) {
+                parse_sequence_into(p, item_col, &mut sub)
+            } else {
+                parse_mapping_into(p, item_col, &mut sub)
+            }
+            items.push(sub[0])
+            continue
+        }
+        if starts_block_scalar(it) {
+            let h = parse_block_header(p, it)
+            p.pos += 1
+            items.push(parse_block_scalar(p, indent, h))
+            continue
+        }
+        p.pos += 1
+        if is_plain_start(it) {
+            let folded = plain_fold(p, indent, it)
+            items.push(interpret_plain(folded))
+        } else {
+            let mut sub: list<any> = []
+            parse_inline_into(p, it, &mut sub)
+            items.push(sub[0])
+        }
+    }
+    out.push(items)
+}
+fn parse_mapping_into(p: &mut Parser, indent: int, out: &mut list<any>) {
+    let mut m: map<string, any> = {}
+    while true {
+        skip_blank(p)
+        if p.pos >= len(p.lines) {
+            break
+        }
+        let line = p.lines[p.pos]
+        let ind = indent_of(p, line)
+        if ind < indent {
+            break
+        }
+        if ind > indent {
+            fail(p, "unexpected indentation (expected ${indent} spaces for a mapping key)")
+        }
+        let content = line[ind:]
+        if ind == 0 && (content == "..." || content == "---" || content.starts_with("--- ")) {
+            break
+        }
+        if is_seq_item(content) {
+            break
+        }
+        if content.starts_with("? ") || content == "?" {
+            fail(p, "explicit keys ('? key') are not supported in this YAML subset")
+        }
+        let kh = find_key(content)
+        if !kh.found {
+            fail(p, "expected a mapping key followed by ':'")
+        }
+        let key = parse_key(p, kh.key_text)
+        if m.has(key) {
+            fail(p, "duplicate mapping key \"${key}\"")
+        }
+        let rest = trim(kh.rest)
+        if rest == "" {
+            p.pos += 1
+            let nx = peek_nonblank(p)
+            let mut handled = false
+            if nx < len(p.lines) {
+                let nline = p.lines[nx]
+                let nind = indent_of(p, nline)
+                let ncontent = nline[nind:]
+                if nind > indent {
+                    let mut sub: list<any> = []
+                    parse_node_into(p, nind, &mut sub)
+                    m[key] = sub[0]
+                    handled = true
+                } else if nind == indent && is_seq_item(ncontent) {
+                    let mut sub: list<any> = []
+                    parse_sequence_into(p, indent, &mut sub)
+                    m[key] = sub[0]
+                    handled = true
+                }
+            }
+            if !handled {
+                m[key] = none
+            }
+        } else if starts_block_scalar(rest) {
+            let h = parse_block_header(p, rest)
+            p.pos += 1
+            m[key] = parse_block_scalar(p, indent, h)
+        } else {
+            p.pos += 1
+            if is_plain_start(rest) {
+                let folded = plain_fold(p, indent, rest)
+                m[key] = interpret_plain(folded)
+            } else {
+                let mut sub: list<any> = []
+                parse_inline_into(p, rest, &mut sub)
+                m[key] = sub[0]
+            }
+        }
+    }
+    out.push(m)
+}
+fn strip_comment(line: string) -> string {
+    let cs = line.chars()
+    let mut in_single = false
+    let mut in_double = false
+    let mut i = 0
+    while i < len(cs) {
+        let c = cs[i]
+        if in_double {
+            if c == "\\" {
+                i += 2
+                continue
+            }
+            if c == "\"" {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if in_single {
+            if c == "'" {
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if c == "\"" || c == "'" {
+            let mut at_boundary = i == 0
+            if i > 0 {
+                let pv = cs[i - 1]
+                if is_ws(pv) || pv == ":" || pv == "," || pv == "[" || pv == "{" || pv == "-" {
+                    at_boundary = true
+                }
+            }
+            if at_boundary {
+                if c == "\"" {
+                    in_double = true
+                } else {
+                    in_single = true
+                }
+            }
+            i += 1
+            continue
+        }
+        if c == "#" && (i == 0 || is_ws(cs[i - 1])) {
+            return rtrim(line[0:i])
+        }
+        i += 1
+    }
+    return rtrim(line)
+}
+fn split_lines(text: string) -> list<string> {
+    let parts = text.split("\n")
+    let mut out: list<string> = []
+    for part in parts {
+        let mut line = part
+        if line.ends_with("\r") {
+            line = line[0:len(line) - 1]
+        }
+        out.push(line)
+    }
+    return out
+}
+/// Parses one YAML document (the subset in the file header) into plain
+/// Vanta values. Empty/comment-only input parses to none (null).
+fn parse(text: string) -> Result<any, YamlError> {
+    let raws = split_lines(text)
+    let mut lines: list<string> = []
+    for raw in raws {
+        lines.push(strip_comment(raw))
+    }
+    let mut p = Parser(lines: lines, raws: raws, pos: 0, err_line: 0)
+    try {
+        skip_blank(&mut p)
+        if p.pos >= len(p.lines) {
+            return ok(none)
+        }
+        let first = trim(p.lines[p.pos])
+        if first.starts_with("%") {
+            fail(&mut p, "directives (%YAML ...) are not supported in this YAML subset")
+        }
+        if first == "---" {
+            p.pos += 1
+            skip_blank(&mut p)
+            if p.pos >= len(p.lines) {
+                return ok(none)
+            }
+        } else if first.starts_with("--- ") {
+            p.lines[p.pos] = trim(first[4:])
+        } else if first == "..." {
+            return ok(none)
+        }
+        let first_ind = indent_of(&mut p, p.lines[p.pos])
+        let mut tmp: list<any> = []
+        parse_node_into(&mut p, first_ind, &mut tmp)
+        let value = tmp[0]
+        skip_blank(&mut p)
+        if p.pos < len(p.lines) {
+            let tail = trim(p.lines[p.pos])
+            if tail == "..." {
+                p.pos += 1
+                skip_blank(&mut p)
+                if p.pos < len(p.lines) {
+                    let tail2 = trim(p.lines[p.pos])
+                    if tail2 == "---" || tail2.starts_with("--- ") {
+                        fail(&mut p, "multiple documents are not supported (parse returns one document)")
+                    }
+                    fail(&mut p, "unexpected content after the document end ('...')")
+                }
+            } else if tail == "---" || tail.starts_with("--- ") {
+                fail(&mut p, "multiple documents are not supported (parse returns one document)")
+            } else {
+                fail(&mut p, "unexpected content after the parsed value")
+            }
+        }
+        return ok(value)
+    } catch e {
+        let mut ln = p.err_line
+        if ln == 0 {
+            ln = cur_line_no(&mut p)
+        }
+        return err(YamlError(line: ln, message: str(e)))
+    }
+}
+// ----- emitter ------------------------------------------------------------------
+fn controls_string() -> string {
+    return "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f"
+}
+fn control_value(c: string) -> int {
+    if c == "\x7f" {
+        return 127
+    }
+    let cs = controls_string().chars()
+    let mut i = 0
+    while i < len(cs) {
+        if cs[i] == c {
+            if i <= 8 {
+                return i
+            }
+            if i == 9 {
+                return 11
+            }
+            if i == 10 {
+                return 12
+            }
+            return i + 3
+        }
+        i += 1
+    }
+    return -1
+}
+fn hex2(v: int) -> string {
+    let d = "0123456789abcdef".chars()
+    return "" + d[v / 16] + d[v % 16]
+}
+fn double_quote(s: string) -> string {
+    let mut out = "\""
+    for c in s.chars() {
+        if c == "\"" {
+            out += "\\\""
+        } else if c == "\\" {
+            out += "\\\\"
+        } else if c == "\n" {
+            out += "\\n"
+        } else if c == "\r" {
+            out += "\\r"
+        } else if c == "\t" {
+            out += "\\t"
+        } else if control_value(c) >= 0 {
+            out += "\\x" + hex2(control_value(c))
+        } else {
+            out += c
+        }
+    }
+    out += "\""
+    return out
+}
+fn date_like(s: string) -> bool {
+    if len(s) < 10 {
+        return false
+    }
+    let cs = s.chars()
+    return is_digit(cs[0]) && is_digit(cs[1]) && is_digit(cs[2]) && is_digit(cs[3]) && cs[4] == "-" && is_digit(cs[5]) && is_digit(cs[6]) && cs[7] == "-" && is_digit(cs[8]) && is_digit(cs[9])
+}
+fn plain_safe(s: string) -> bool {
+    if s == "" || trim(s) != s {
+        return false
+    }
+    let cs = s.chars()
+    let c0 = cs[0]
+    if c0 == ":" || c0 == "," || c0 == "[" || c0 == "]" || c0 == "{" || c0 == "}" || c0 == "#" || c0 == "&" || c0 == "*" || c0 == "!" || c0 == "|" || c0 == ">" || c0 == "'" || c0 == "\"" || c0 == "%" || c0 == "@" || c0 == "`" {
+        return false
+    }
+    if (c0 == "-" || c0 == "?") && (len(cs) == 1 || is_ws(cs[1])) {
+        return false
+    }
+    if s == "---" || s == "..." {
+        return false
+    }
+    if s.contains(": ") || s.ends_with(":") || s.contains(" #") {
+        return false
+    }
+    if s.contains("[") || s.contains("]") || s.contains("{") || s.contains("}") {
+        return false
+    }
+    for c in cs {
+        if c == "\n" || c == "\r" || c == "\t" {
+            return false
+        }
+        if control_value(c) >= 0 {
+            return false
+        }
+    }
+    if date_like(s) {
+        return false
+    }
+    let v = interpret_plain(s)
+    return type(v) == "string"
+}
+fn emit_string(s: string) -> string {
+    if plain_safe(s) {
+        return s
+    }
+    return double_quote(s)
+}
+fn emit_inline(v: any) -> string {
+    let t = type(v)
+    if t == "none" {
+        return "null"
+    }
+    if t == "bool" {
+        if v == true {
+            return "true"
+        }
+        return "false"
+    }
+    if t == "int" {
+        return str(int(v))
+    }
+    if t == "float" {
+        return format_float(float(v))
+    }
+    if t == "string" {
+        return emit_string(str(v))
+    }
+    if t == "list" {
+        if len(v) == 0 {
+            return "[]"
+        }
+        let mut parts: list<string> = []
+        for item in v {
+            parts.push(emit_inline(item))
+        }
+        return "[" + parts.join(", ") + "]"
+    }
+    if t == "map" {
+        if len(v) == 0 {
+            return "{}"
+        }
+        let mut parts: list<string> = []
+        for k in v.keys() {
+            parts.push(emit_string(k) + ": " + emit_inline(v[k]))
+        }
+        return "{" + parts.join(", ") + "}"
+    }
+    return emit_string(str(v))
+}
+fn is_inline_value(v: any) -> bool {
+    let t = type(v)
+    if t == "list" || t == "map" {
+        return len(v) == 0
+    }
+    return true
+}
+fn emit_block_lines(v: any, level: int) -> list<string> {
+    let ind = spaces(level * 2)
+    let t = type(v)
+    if t == "map" {
+        if len(v) == 0 {
+            return [ind + "{}"]
+        }
+        let mut lines: list<string> = []
+        for k in v.keys() {
+            let val: any = v[k]
+            let ks = emit_string(k)
+            if is_inline_value(val) {
+                lines.push(ind + ks + ": " + emit_inline(val))
+            } else {
+                lines.push(ind + ks + ":")
+                for ln in emit_block_lines(val, level + 1) {
+                    lines.push(ln)
+                }
+            }
+        }
+        return lines
+    }
+    if t == "list" {
+        if len(v) == 0 {
+            return [ind + "[]"]
+        }
+        let mut lines: list<string> = []
+        for item in v {
+            if is_inline_value(item) {
+                lines.push(ind + "- " + emit_inline(item))
+            } else {
+                lines.push(ind + "-")
+                for ln in emit_block_lines(item, level + 1) {
+                    lines.push(ln)
+                }
+            }
+        }
+        return lines
+    }
+    return [ind + emit_inline(v)]
+}
+/// Serializes a value (map/list/scalar as produced by `parse`) in block
+/// style with two-space indents and sorted mapping keys, ending with a
+/// newline. Strings that would not read back as themselves are
+/// double-quoted (multiline strings become one quoted line with `\n`).
+fn write(v: any) -> string {
+    let lines = emit_block_lines(v, 0)
+    return lines.join("\n") + "\n"
+}

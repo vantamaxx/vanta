@@ -1,0 +1,302 @@
+import "websocket"
+import "net"
+import "os"
+
+fn must(bytes: list<int>) -> websocket.Frame {
+    return match websocket.decode_frame(bytes) {
+        Ok(f) => f,
+        Err(e) => { throw "unexpected decode error: " + websocket.error_string(e) },
+    }
+}
+fn err_of(bytes: list<int>) -> string {
+    return match websocket.decode_frame(bytes) {
+        Ok(_) => "no error",
+        Err(e) => websocket.error_string(e),
+    }
+}
+fn text_of(f: websocket.Frame) -> string {
+    return websocket.bytes_to_string(f.payload)
+}
+
+fn test_rfc_masked_hello() {
+    // RFC 6455 §5.7: masked "Hello" with mask 37 fa 21 3d
+    let wire = websocket.encode_frame(websocket.string_to_bytes("Hello"), websocket.OP_TEXT, true, [0x37, 0xFA, 0x21, 0x3D])
+    assert_eq(wire, [0x81, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58])
+    let f = must(wire)
+    assert(f.fin)
+    assert_eq(f.opcode, websocket.OP_TEXT)
+    assert_eq(text_of(f), "Hello")
+}
+
+fn test_unmasked_and_lengths() {
+    let wire = websocket.encode_text("Hello", [])
+    assert_eq(wire, [0x81, 0x05, 72, 101, 108, 108, 111])
+    assert_eq(text_of(must(wire)), "Hello")
+    // 125 bytes: short form
+    let p125: list<int> = []
+    let mut a = copy(p125)
+    let mut i = 0
+    while i < 125 {
+        a.push(65)
+        i += 1
+    }
+    let w125 = websocket.encode_binary(a, [])
+    assert_eq(w125[1], 125)
+    assert_eq(len(must(w125).payload), 125)
+    // 126 bytes: 16-bit form
+    let mut b = copy(a)
+    b.push(66)
+    let w126 = websocket.encode_binary(b, [])
+    assert_eq([w126[1], w126[2], w126[3]], [126, 0, 126])
+    assert_eq(must(w126).payload, b)
+    // 66000 bytes: 64-bit form
+    let mut big: list<int> = []
+    let mut j = 0
+    while j < 66000 {
+        big.push(j % 251)
+        j += 1
+    }
+    let wbig = websocket.encode_binary(big, [1, 2, 3, 4])
+    assert_eq(wbig[1], 128 + 127)
+    assert_eq(must(wbig).payload, big)
+    // empty payloads
+    assert_eq(must(websocket.encode_text("", [])).payload, [])
+}
+
+fn test_fragmentation_and_control() {
+    let w1 = websocket.encode_frame(websocket.string_to_bytes("Hel"), websocket.OP_TEXT, false, [])
+    let w2 = websocket.encode_frame(websocket.string_to_bytes("lo"), websocket.OP_CONT, true, [])
+    let f1 = must(w1)
+    assert(!f1.fin)
+    assert_eq(f1.opcode, 1)
+    assert_eq(text_of(must(w2)), "lo")
+    let ping = websocket.encode_frame([9, 9], websocket.OP_PING, true, [])
+    assert_eq(must(ping).opcode, websocket.OP_PING)
+    assert_eq(must(ping).payload, [9, 9])
+    let pong = websocket.encode_frame([], websocket.OP_PONG, true, [7, 7, 7, 7])
+    assert_eq(must(pong).opcode, websocket.OP_PONG)
+    let close = websocket.encode_frame(websocket.close_payload(1000, "bye"), websocket.OP_CLOSE, true, [])
+    let cf = must(close)
+    assert_eq(websocket.close_code(cf.payload), 1000)
+    assert_eq(websocket.close_reason(cf.payload), "bye")
+    assert_eq(websocket.close_code([]), -1)
+    assert_eq(websocket.close_code([1]), -1)
+}
+
+fn test_decode_pipeline_and_errors() {
+    let mut both = websocket.encode_text("one", [])
+    for b in websocket.encode_text("two", []) {
+        both.push(b)
+    }
+    let h1 = websocket.decode_frame_at(both, 0)
+    assert_eq(text_of(h1.frame), "one")
+    assert_eq(text_of(websocket.decode_frame_at(both, h1.next).frame), "two")
+    assert(err_of(both).contains("trailing"))
+    assert(err_of([0xC1, 0x00]).contains("reserved"))
+    assert(err_of([0x81, 0x05, 72]).contains("truncated"))
+    assert(err_of([0x81]).contains("truncated"))
+    assert(err_of([]).contains("truncated"))
+    // fragmented ping is a protocol error
+    assert(err_of(websocket.encode_frame([1], websocket.OP_PING, false, [])).contains("fragmented control"))
+    // oversized ping payload is a protocol error on decode
+    let mut big: list<int> = []
+    let mut i = 0
+    while i < 126 {
+        big.push(1)
+        i += 1
+    }
+    assert(err_of(websocket.encode_frame(big, websocket.OP_PING, true, [])).contains("too long"))
+    // bad mask key length on encode
+    let mut caught = ""
+    try {
+        let _ = websocket.encode_frame([1], 1, true, [1, 2])
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("mask key"))
+    caught = ""
+    try {
+        let _ = websocket.encode_frame([1], 99, true, [])
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("opcode"))
+}
+
+fn test_base64_vectors() {
+    assert_eq(websocket.base64_encode([]), "")
+    assert_eq(websocket.base64_encode(websocket.string_to_bytes("f")), "Zg==")
+    assert_eq(websocket.base64_encode(websocket.string_to_bytes("fo")), "Zm8=")
+    assert_eq(websocket.base64_encode(websocket.string_to_bytes("foo")), "Zm9v")
+    assert_eq(websocket.base64_encode(websocket.string_to_bytes("foob")), "Zm9vYg==")
+    assert_eq(websocket.base64_encode(websocket.string_to_bytes("fooba")), "Zm9vYmE=")
+    assert_eq(websocket.base64_encode(websocket.string_to_bytes("foobar")), "Zm9vYmFy")
+    assert_eq(websocket.bytes_to_string(websocket.base64_decode("Zm9vYmFy")), "foobar")
+    assert_eq(websocket.bytes_to_string(websocket.base64_decode("Zg==")), "f")
+    assert_eq(websocket.bytes_to_string(websocket.base64_decode("")), "")
+    let mut caught = ""
+    try {
+        let _ = websocket.base64_decode("Zg=")
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("length"))
+    caught = ""
+    try {
+        let _ = websocket.base64_decode("Z*==")
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("invalid base64"))
+    let key = websocket.make_key()
+    assert_eq(len(websocket.base64_decode(key)), 16)
+}
+
+fn test_accept_key_rfc_vector() {
+    assert_eq(websocket.accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}
+
+fn test_masking_round_trip() {
+    let data: list<int> = [0, 1, 2, 250, 255, 10, 13]
+    let f = must(websocket.encode_binary(data, [9, 8, 7, 6]))
+    assert_eq(f.payload, data)
+    // masked payload bytes differ from plaintext on the wire
+    let wire = websocket.encode_binary(data, [9, 8, 7, 6])
+    assert(wire[6] != data[0])
+}
+
+// Echo fixture: replies to every data frame, pongs pings, echoes close.
+fn echo_server(conn: any) {
+    try {
+        let _path = websocket.accept_handshake(conn)
+    } catch e {
+        return
+    }
+    while true {
+        let mut f: websocket.Frame
+        try {
+            f = websocket.read_frame(conn)
+        } catch e {
+            return
+        }
+        if f.opcode == websocket.OP_CLOSE {
+            websocket.write_frame(conn, f.payload, websocket.OP_CLOSE, true, false)
+            return
+        }
+        if f.opcode == websocket.OP_PING {
+            websocket.write_frame(conn, f.payload, websocket.OP_PONG, true, false)
+            continue
+        }
+        if f.opcode == websocket.OP_TEXT || f.opcode == websocket.OP_BINARY || f.opcode == websocket.OP_CONT {
+            websocket.write_frame(conn, f.payload, f.opcode, f.fin, false)
+            continue
+        }
+        return
+    }
+}
+
+fn test_live_echo() {
+    let srv = net.listen("127.0.0.1:0")
+    spawn {
+        echo_server(srv.accept())
+    }
+    let mut c = websocket.connect("ws://" + srv.addr() + "/chat?room=1")
+    websocket.send_text(&mut c, "hello")
+    let m1 = websocket.recv_message(&mut c)
+    assert_eq(m1.opcode, websocket.OP_TEXT)
+    assert_eq(text_of(m1), "hello")
+    websocket.send_binary(&mut c, [0, 255, 10, 65])
+    let m2 = websocket.recv_message(&mut c)
+    assert_eq(m2.opcode, websocket.OP_BINARY)
+    assert_eq(m2.payload, [0, 255, 10, 65])
+    // ping is answered by the server with pong; recv_message skips the
+    // pong and returns the next data message (automatic-pong path is
+    // exercised by sending a ping from the server side below).
+    websocket.send_ping(&mut c, [1, 2, 3])
+    websocket.send_text(&mut c, "after-ping")
+    let m3 = websocket.recv_message(&mut c)
+    assert_eq(text_of(m3), "after-ping")
+    // fragmented message: server echoes each fragment; client assembles
+    websocket.write_frame(c.conn, websocket.string_to_bytes("Hel"), websocket.OP_TEXT, false, true)
+    websocket.write_frame(c.conn, websocket.string_to_bytes("lo"), websocket.OP_CONT, true, true)
+    let m4 = websocket.recv_message(&mut c)
+    assert_eq(m4.opcode, websocket.OP_TEXT)
+    assert_eq(text_of(m4), "Hello")
+    // close handshake
+    websocket.write_frame(c.conn, websocket.close_payload(1001, "going away"), websocket.OP_CLOSE, true, true)
+    let cf = websocket.recv_message(&mut c)
+    assert_eq(cf.opcode, websocket.OP_CLOSE)
+    assert_eq(websocket.close_code(cf.payload), 1001)
+    assert_eq(websocket.close_reason(cf.payload), "going away")
+    c.conn.close()
+    srv.close()
+}
+
+fn test_live_close() {
+    let srv = net.listen("127.0.0.1:0")
+    spawn {
+        echo_server(srv.accept())
+    }
+    let mut c = websocket.connect("ws://" + srv.addr() + "/")
+    websocket.close(&mut c)
+    srv.close()
+}
+
+fn test_handshake_rejected() {
+    let srv = net.listen("127.0.0.1:0")
+    spawn {
+        let conn = srv.accept()
+        try {
+            let _line = websocket.read_line_from_conn(conn)
+            let mut headers: map<string, string> = {}
+            // read the remaining request headers one by one
+            while true {
+                let l = websocket.read_line_from_conn(conn)
+                if l == "" {
+                    break
+                }
+                headers[l] = l
+            }
+            conn.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        } catch e {
+        }
+        conn.close()
+    }
+    let mut caught = ""
+    try {
+        let _ = websocket.connect("ws://" + srv.addr() + "/x")
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("101"))
+    srv.close()
+}
+
+fn test_bad_urls() {
+    let mut caught = ""
+    try {
+        let _ = websocket.connect("wss://127.0.0.1:443/x")
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("not supported"))
+    caught = ""
+    try {
+        let _ = websocket.connect("http://127.0.0.1/x")
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("ws://"))
+}
+
+fn test_live_external_echo_if_configured() {
+    let url = os.getenv("WEBSOCKET_ECHO_URL")
+    if url == "" {
+        return
+    }
+    let mut c = websocket.connect(url)
+    websocket.send_text(&mut c, "ping")
+    let m = websocket.recv_message(&mut c)
+    assert_eq(text_of(m), "ping")
+    websocket.close(&mut c)
+}

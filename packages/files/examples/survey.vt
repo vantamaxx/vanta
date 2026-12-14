@@ -1,0 +1,22 @@
+// Survey a directory (default: the csv package next door): tree,
+// summary, largest file, and TODO lines.
+// Run: vanta run examples/survey.vt [root]
+import "files"
+import "os"
+
+let root = if len(os.args) > 0 { os.args[0] } else { "../csv" }
+print(files.tree(root))
+let s = files.summary(root)
+print("files: ${s.files}  dirs: ${s.dirs}  bytes: ${s.bytes}")
+let mut biggest_name = ""
+let mut biggest_size = -1
+for e in files.walk_files(root) {
+    if e.size > biggest_size {
+        biggest_size = e.size
+        biggest_name = e.name
+    }
+}
+print("biggest: ${biggest_name} ${files.human_size(biggest_size)}")
+for h in files.grep(root, "TODO") {
+    print("todo: ${h.path}:${h.line}")
+}

@@ -1,0 +1,3 @@
+name = "html"
+version = "0.1.0"
+description = "Forgiving HTML tokenizer and DOM-lite tree (find/text/attrs)"

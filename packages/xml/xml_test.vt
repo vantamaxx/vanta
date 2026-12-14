@@ -1,0 +1,169 @@
+import "xml"
+
+fn must(text: string) -> xml.Node {
+    return match xml.parse(text) {
+        Ok(d) => d,
+        Err(e) => { throw "unexpected parse error: " + xml.error_string(e) },
+    }
+}
+fn root_of(text: string) -> xml.Node {
+    let doc = must(text)
+    let roots = xml.children(doc, "")
+    // the single element child, whatever its tag
+    for ch in doc.children {
+        if ch.kind == "element" {
+            return ch
+        }
+    }
+    throw "no root element in test input"
+    return doc
+}
+fn err_of(text: string) -> string {
+    return match xml.parse(text) {
+        Ok(_) => "no error",
+        Err(e) => xml.error_string(e),
+    }
+}
+
+fn test_simple_tree() {
+    let r = root_of("<root><a>1</a><b x=\"2\">two</b></root>")
+    assert_eq(r.tag, "root")
+    assert_eq(len(r.children), 2)
+    assert_eq(r.children[0].tag, "a")
+    assert_eq(xml.text_content(r.children[0]), "1")
+    assert_eq(xml.attr(r.children[1], "x") ?? "?", "2")
+    assert_eq(xml.text_content(r), "1two")
+}
+
+fn test_declaration_doctype_comment_pi() {
+    let doc = must("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE root [ <!ENTITY x \"y\"> ]>\n<!-- hi -->\n<?pi data?>\n<root/>")
+    assert_eq(doc.kind, "document")
+    assert_eq(doc.children[0].kind, "decl")
+    assert_eq(doc.children[0].text, "xml version=\"1.0\" encoding=\"UTF-8\"")
+    assert_eq(doc.children[2].kind, "doctype")
+    assert_eq(doc.children[4].kind, "comment")
+    assert_eq(doc.children[4].text, " hi ")
+    assert_eq(doc.children[6].kind, "pi")
+    assert_eq(doc.children[6].tag, "pi")
+    assert_eq(doc.children[6].text, "data")
+    assert_eq(doc.children[8].tag, "root")
+}
+
+fn test_entities_and_char_refs() {
+    let r = root_of("<r a=\"&lt;&amp;&#65;&#x42;\">x &lt; y &gt; &quot;q&quot; &apos;a&apos; &#8364;</r>")
+    assert_eq(xml.attr(r, "a") ?? "?", "<&AB")
+    assert_eq(xml.text_content(r), "x < y > \"q\" 'a' €")
+}
+
+fn test_cdata_and_mixed() {
+    let r = root_of("<r>pre<![CDATA[<raw> & stuff]]>post<b>in</b>tail</r>")
+    assert_eq(len(r.children), 5)
+    assert_eq(r.children[1].kind, "cdata")
+    assert_eq(r.children[1].text, "<raw> & stuff")
+    assert_eq(xml.text_content(r), "pre<raw> & stuffpostintail")
+    assert_eq(xml.direct_text(r), "pre<raw> & stuffposttail")
+}
+
+fn test_self_closing_and_namespaces() {
+    let r = root_of("<n:root xmlns:n=\"urn:x\"><n:empty/><br/></n:root>")
+    assert_eq(r.tag, "n:root")
+    assert_eq(xml.attr(r, "xmlns:n") ?? "?", "urn:x")
+    let kids = xml.children(r, "n:empty")
+    assert_eq(len(kids), 1)
+    assert_eq(len(kids[0].children), 0)
+    assert_eq(xml.write(r), "<n:root xmlns:n=\"urn:x\"><n:empty/><br/></n:root>")
+}
+
+fn test_find_all_and_child() {
+    let doc = must("<root><item id=\"1\"><item id=\"2\"/></item><item id=\"3\"/></root>")
+    let all = xml.find_all(doc, "item")
+    assert_eq(len(all), 3)
+    assert_eq(xml.attr(all[0], "id") ?? "?", "1")
+    assert_eq(xml.attr(all[2], "id") ?? "?", "3")
+    let r = root_of("<root><item id=\"1\"><item id=\"2\"/></item><item id=\"3\"/></root>")
+    assert_eq(len(xml.children(r, "item")), 2)
+    assert_eq(xml.attr(xml.child(r, "item").unwrap(), "id") ?? "?", "1")
+    assert(xml.find_first(doc, "missing").is_none())
+    // find_all includes the node itself when it matches
+    assert_eq(len(xml.find_all(r, "root")), 1)
+}
+
+fn test_attr_missing_is_none() {
+    let r = root_of("<r a=\"1\"/>")
+    assert(xml.attr(r, "zz").is_none())
+    assert_eq(r.attrs["zz"] ?? "dflt", "dflt")
+}
+
+fn test_write_escapes() {
+    let n = xml.element_with_text("r", {"a": "x<&\"'"}, "a<b>&\"q\"")
+    assert_eq(xml.write(n), "<r a=\"x&lt;&amp;&quot;&apos;\">a&lt;b&gt;&amp;\"q\"</r>")
+    assert_eq(xml.escape_text("a&b<c>"), "a&amp;b&lt;c&gt;")
+    assert_eq(xml.escape_attr("a\"b"), "a&quot;b")
+}
+
+fn test_write_round_trip() {
+    let src = "<?xml version=\"1.0\"?><!--c--><root a=\"1\"><kid>text &amp; more</kid><![CDATA[raw <>]]></root>"
+    let doc = must(src)
+    let out = xml.write(doc)
+    assert_eq(out, src)
+    let doc2 = must(out)
+    assert_eq(xml.text_content(doc2), "text & moreraw <>")
+}
+
+fn test_write_pretty() {
+    let doc = must("<root><a>1</a><b><c>x</c><c>y</c></b><empty/></root>")
+    assert_eq(xml.write_pretty(doc, "  "), "<root>\n  <a>1</a>\n  <b>\n    <c>x</c>\n    <c>y</c>\n  </b>\n  <empty/>\n</root>")
+    // pretty output parses back to the same content
+    let again = root_of(xml.write_pretty(doc, "  "))
+    assert(xml.text_content(again).contains("x"))
+    assert_eq(len(xml.find_all(again, "c")), 2)
+    assert_eq(xml.text_content(again).replace("\n", "").replace(" ", "").replace("  ", ""), "1xy")
+}
+
+fn test_parse_errors() {
+    assert(err_of("<a><b></a></b>").contains("mismatched closing tag </a>"))
+    assert(err_of("<a>").contains("unterminated element <a>"))
+    assert(err_of("<a x=1>hi</a>").contains("needs a quoted value"))
+    assert(err_of("<a x=\"1\" x=\"2\"/>").contains("duplicate attribute"))
+    assert(err_of("<a>&bogus;</a>").contains("unknown entity &bogus;"))
+    assert(err_of("<a>&amp</a>").contains("unterminated entity"))
+    assert(err_of("text<a/>").contains("text outside the root element"))
+    assert(err_of("<a/><b/>").contains("multiple root elements"))
+    assert(err_of("").contains("no root element"))
+    assert(err_of("<a><!-- oops</a>").contains("unterminated comment"))
+    assert(err_of("<a><![CDATA[oops</a>").contains("unterminated CDATA"))
+    assert(err_of("<a b=\"<\"/>").contains("not allowed in an attribute value"))
+    assert(err_of("<a>\n<b></c></a>").starts_with("line 2"))
+}
+
+fn test_fragment() {
+    let doc = xml.parse_fragment("hi <b>1</b><b>2</b>").unwrap()
+    assert_eq(len(xml.find_all(doc, "b")), 2)
+    assert_eq(xml.text_content(doc), "hi 12")
+}
+
+fn test_writer_rejects_unrepresentable() {
+    let mut caught = ""
+    try {
+        let _ = xml.write(xml.comment_node("a--b"))
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("comment content contains '--'"))
+    caught = ""
+    try {
+        let _ = xml.write(xml.cdata_node("a]]>b"))
+    } catch e {
+        caught = str(e)
+    }
+    assert(caught.contains("CDATA content contains"))
+}
+
+fn test_constructed_tree() {
+    let tree = xml.element("cfg", {}, [
+        xml.element_with_text("host", {}, "localhost"),
+        xml.element("port", {"ssl": "no"}, [xml.text_node("8080")]),
+    ])
+    assert_eq(xml.write(tree), "<cfg><host>localhost</host><port ssl=\"no\">8080</port></cfg>")
+    assert_eq(xml.attr(xml.child(tree, "port").unwrap(), "ssl") ?? "?", "no")
+}

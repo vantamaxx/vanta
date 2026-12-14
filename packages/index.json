@@ -9,6 +9,15 @@
         }
       }
     },
+    "archive": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/archive",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
     "autodiff": {
       "latest": "0.1.0",
       "versions": {
@@ -63,11 +72,29 @@
         }
       }
     },
+    "files": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/files",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
     "graph": {
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
           "dir": "packages/graph",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "html": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/html",
           "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
@@ -198,6 +225,15 @@
         }
       }
     },
+    "redis": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/redis",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
     "router": {
       "latest": "0.1.0",
       "versions": {
@@ -270,11 +306,47 @@
         }
       }
     },
+    "toml": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/toml",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
     "vector": {
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
           "dir": "packages/vector",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "websocket": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/websocket",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "xml": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/xml",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "yaml": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/yaml",
           "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }

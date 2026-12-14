@@ -6,13 +6,23 @@ catchable or compile-time error) · **◐ partial** (works with a documented
 restriction or divergence — see Notes) · **? unverified** (from docs/code
 only; not probed in this audit — do not rely on it) · **—** not applicable.
 
-Method: at this commit (HEAD `4819e32`) a locally built `vanta` binary ran
+Method: at HEAD `4819e32` a locally built `vanta` binary ran
 ~24 small probe programs plus targeted follow-ups under each backend:
 `--interp`, default VM (`run`), `build --native` + execute, `run --opt`,
 and `build --opt --freestanding` (object production only; freestanding
 objects are not runnable programs). Anything not probed is marked `?`.
 Re-running the probes is part of `go test -run TestAgentBundleExamples .`
 for the checkable subset (see `agent_bundle_test.go`).
+
+**Verified 2026-12-13 by `TestCapabilityMatrixVerified`** (at HEAD
+`9010260`, plus the doc fixes in that change): the bounded probe set
+below re-probes the load-bearing claims per backend and fails CI on
+drift — freestanding rejections, `--opt` free-function gaps, `math.pow`/
+`**` parity, `len(set)`, `random.choice`/`shuffle` on `--opt`, HTTP/2
+status, `simd.backend()` strings, `sort()`/`sorted()` semantics,
+`--no-check` scope, and `check` single-file handling. Cells not listed
+under *Probe coverage* keep their earlier-audit status (`?` included);
+this stamp does not upgrade them.
 
 | Feature | interp | VM (`--fast`) | native (`--native`) | opt (`--opt`) | freestanding (`--opt --freestanding`) |
 |---|---|---|---|---|---|
@@ -116,7 +126,28 @@ probed. Treat the whole wasm column as `?` unless a row says otherwise.
   needs system `libsqlite3` + header, so portability is `?`).
 - **Checker must pass for native/opt builds:** there is no `--no-check`
   equivalent for `build --native`/`--opt` or `run --opt` (verified:
-  `run --opt --no-check` still reports the type error).
+  `run --opt --no-check` still reports the type error; the flag only
+  skips checking on VM/interp). Exit codes on these paths: checker
+  errors exit 1, unsupported-backend-feature errors exit 3, toolchain
+  failures exit 4 (see VANTA_SPEC.md).
+- **`sort()` vs `sorted()`:** `xs.sort()` sorts the receiver in place
+  and returns it (all backends); `sorted(xs)` / `xs.sorted()` return a
+  new sorted list and leave the receiver unchanged. (Fixed in
+  `c0b5355`; previously `sort()` shared the copy implementation.)
+- **Probe coverage (`TestCapabilityMatrixVerified`, verified
+  2026-12-13):** `math.pow`/`**` parity, `simd.backend()` strings,
+  `len(set)` per backend, `sort()`/`sorted()` semantics, `random`
+  seed/`randint` → `AllBackendParity`; freestanding generator/fiber/
+  `defer`/`bigint`/`decimal` rejections + arithmetic control →
+  `FreestandingRejections`; freestanding enum-print C-compile bug →
+  `FreestandingEnumPrintBug`; free `keys`/`values`/`split`/`pop`/`bool`
+  `--opt` gaps (methods work), explicit-`--opt` exit 3 vs checker
+  exit 1, default-build opt→native fallback → `OptFreeFunctionGaps`;
+  `random.choice`/`shuffle` (✓ interp/VM/native, ❌ `--opt`) →
+  `RandomChoiceShuffleOpt`; HTTP/1.1-only `--opt` vs `HTTP/2.0` Go
+  backends (server-side `r.Proto`/ALPN, `resp.proto`) →
+  `HTTP2Status`; `--no-check` scope → `NoCheckScope`; `check`
+  single-file handling → `CheckSingleFile`.
 - **WebAssembly (`build --wasm`):** transpiles like `--native` and then
   builds with `GOOS=js GOARCH=wasm`; `--wasm` is mutually exclusive with
   `--opt`/`--native`/`--bytecode` (usage error, exit 2) and never falls

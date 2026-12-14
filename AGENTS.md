@@ -51,9 +51,11 @@ vanta doc path/to/file.vt                  # Markdown docs from `///` comments
 ```
 
 Exit codes (verified): `0` success · `1` parse/checker errors, uncaught
-`throw`/runtime errors, missing files, failing `vanta test`, explicit-backend
-build failures · `2` usage errors (unknown command, missing argument) and
-channel deadlock · `exit(n)`/`os.exit(n)` in a program propagates `n`.
+`throw`/runtime errors, missing files, failing `vanta test` · `2` usage
+errors (unknown command, missing argument) and channel deadlock · `3`
+unsupported backend feature (explicit `--opt`/`--native` build or
+`run --opt`) · `4` toolchain failure (missing/failing C or Go compiler) ·
+`exit(n)`/`os.exit(n)` in a program propagates `n`.
 
 ## Backend selection and fallback (verified)
 
@@ -68,9 +70,9 @@ channel deadlock · `exit(n)`/`os.exit(n)` in a program propagates `n`.
   back to --native` on stderr when it falls back. Use this unless you need a
   specific backend.
 - Explicit `build --opt`, `build --native`, or `build --bytecode` **never**
-  falls back: unsupported features fail with exit 1 and a `--opt backend: …`
-  (or `native backend: …`) diagnostic. The output binary never overwrites
-  its own source file.
+  falls back: unsupported features fail with exit 3 and a `--opt backend: …`
+  (or `native backend: …`) diagnostic (checker errors exit 1, toolchain
+  failures exit 4). The output binary never overwrites its own source file.
 - `--opt` = zero-GC C11→Clang `-O3` (fastest; `--debug` adds DWARF;
   `--lib` emits a C-ABI `.a`+header; `--freestanding` emits a zero-libc `.o`;
   measured tuning flags `--lto`/`--vec`/`--pgo-generate=<dir>`/

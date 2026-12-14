@@ -45,7 +45,8 @@ marked ⚠ without reading the note.
 - **list**: `push(v)`/`append(v)`, `pop() -> v`, `len() -> int`,
   `map(f)`, `filter(f)`, `reduce(f, init)`, `sum()`, `join(sep)`,
   `contains(v)`, `index(v)` (first index or `none`), `slice(lo, hi)`
-  (end-exclusive), `reverse()`, `sort()` (in place), `sorted()`,
+  (end-exclusive), `reverse()`, `sort()` (in place; returns the receiver
+  list), `sorted()` (new list),
   `first() -> T?`, `last() -> T?`.
 - **string**: `upper()`, `lower()`, `trim()`, `trim_left()`/`ltrim()`,
   `trim_right()`/`rtrim()`, `split(sep)`, `contains(sub)`,

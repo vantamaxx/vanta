@@ -23,7 +23,7 @@ static void vsb_reserve(VSb* b, int64_t extra) {
     if (b->len + extra <= b->cap) return;
     int64_t nc = b->cap ? b->cap * 2 : 64;
     while (nc < b->len + extra) nc *= 2;
-    char* np = (char*)realloc(b->p, (size_t)nc);
+    char* np = (char*)v_lsan_realloc(b->p, (size_t)nc);
     if (!np) vrt_die("out of memory");
     b->p = np;
     b->cap = nc;

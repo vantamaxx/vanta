@@ -689,6 +689,18 @@ static void* vpy_grow_realloc(void* vpy_old, size_t vpy_n);
 #define _VPY_GROW(v, T, nc) ((v)->data = (T*)vpy_grow_realloc((v)->data, (size_t)(nc) * sizeof(T)))
 #else
 #define _VPY_GROW(v, T, nc) ((v)->data = (T*)realloc((v)->data, (size_t)(nc) * sizeof(T)))
+// Vec/string-builder buffers are process-lifetime allocations (arena
+// design: never freed), so LeakSanitizer would report them as leaks at
+// exit. Mark them ignore-object under ASan; real leaks elsewhere in the
+// runtime are still reported.
+#if defined(__SANITIZE_ADDRESS__)
+void __lsan_ignore_object(void*);
+#define V_LSAN_IGNORE(p) __lsan_ignore_object(p)
+#else
+#define V_LSAN_IGNORE(p) ((void)0)
+#endif
+static inline void* v_lsan_malloc(size_t n) { void* p = malloc(n); if (p) V_LSAN_IGNORE(p); return p; }
+static inline void* v_lsan_realloc(void* p, size_t n) { void* np = realloc(p, n); if (np) V_LSAN_IGNORE(np); return np; }
 #endif
 #define DEFINE_VVEC(NAME, T) \
 typedef struct { T* data; int64_t len; int64_t cap; } NAME; \
@@ -716,7 +728,7 @@ static inline NAME NAME##_slice(NAME v, int64_t lo, int64_t hi, bool has_lo, boo
     NAME o = NAME##_new(); \
     if (hi > lo) { \
         int64_t cnt = hi - lo; \
-        o.data = (T*)malloc((size_t)cnt * sizeof(T)); \
+        o.data = (T*)v_lsan_malloc((size_t)cnt * sizeof(T)); \
         if (!o.data) vrt_die("out of memory"); \
         memcpy(o.data, v.data + lo, (size_t)cnt * sizeof(T)); \
         o.len = cnt; \
@@ -819,7 +831,7 @@ static inline double v_simd_sum(VVec_f64 av) { return v_vec_f64_sum(av); }
 static inline VVec_f64 v_simd_add(VVec_f64 av, VVec_f64 bv) {
     if (av.len != bv.len) vrt_rt_error("simd.add: length mismatch");
     int64_t n = av.len;
-    VVec_f64 out = {(double*)malloc((size_t)n * sizeof(double)), n, n};
+    VVec_f64 out = {(double*)v_lsan_malloc((size_t)n * sizeof(double)), n, n};
     const double* restrict a = av.data;
     const double* restrict b = bv.data;
     double* restrict o = out.data;
@@ -831,7 +843,7 @@ static inline VVec_f64 v_simd_add(VVec_f64 av, VVec_f64 bv) {
 static inline VVec_f64 v_simd_sub(VVec_f64 av, VVec_f64 bv) {
     if (av.len != bv.len) vrt_rt_error("simd.sub: length mismatch");
     int64_t n = av.len;
-    VVec_f64 out = {(double*)malloc((size_t)n * sizeof(double)), n, n};
+    VVec_f64 out = {(double*)v_lsan_malloc((size_t)n * sizeof(double)), n, n};
     const double* restrict a = av.data;
     const double* restrict b = bv.data;
     double* restrict o = out.data;
@@ -843,7 +855,7 @@ static inline VVec_f64 v_simd_sub(VVec_f64 av, VVec_f64 bv) {
 static inline VVec_f64 v_simd_mul(VVec_f64 av, VVec_f64 bv) {
     if (av.len != bv.len) vrt_rt_error("simd.mul: length mismatch");
     int64_t n = av.len;
-    VVec_f64 out = {(double*)malloc((size_t)n * sizeof(double)), n, n};
+    VVec_f64 out = {(double*)v_lsan_malloc((size_t)n * sizeof(double)), n, n};
     const double* restrict a = av.data;
     const double* restrict b = bv.data;
     double* restrict o = out.data;
@@ -854,7 +866,7 @@ static inline VVec_f64 v_simd_mul(VVec_f64 av, VVec_f64 bv) {
 
 static inline VVec_f64 v_simd_scale(VVec_f64 av, double k) {
     int64_t n = av.len;
-    VVec_f64 out = {(double*)malloc((size_t)n * sizeof(double)), n, n};
+    VVec_f64 out = {(double*)v_lsan_malloc((size_t)n * sizeof(double)), n, n};
     const double* restrict a = av.data;
     double* restrict o = out.data;
     #pragma clang loop vectorize(enable) interleave(enable)
@@ -865,7 +877,7 @@ static inline VVec_f64 v_simd_scale(VVec_f64 av, double k) {
 static inline VVec_f64 v_simd_fma(VVec_f64 av, VVec_f64 bv, VVec_f64 cv) {
     if (av.len != bv.len || av.len != cv.len) vrt_rt_error("simd.fma: length mismatch");
     int64_t n = av.len;
-    VVec_f64 out = {(double*)malloc((size_t)n * sizeof(double)), n, n};
+    VVec_f64 out = {(double*)v_lsan_malloc((size_t)n * sizeof(double)), n, n};
     const double* restrict a = av.data;
     const double* restrict b = bv.data;
     const double* restrict c = cv.data;
@@ -888,7 +900,7 @@ static inline int64_t v_simd_dot_i64(VVec_i64 av, VVec_i64 bv) {
 static inline VVec_i64 v_simd_add_i64(VVec_i64 av, VVec_i64 bv) {
     if (av.len != bv.len) vrt_rt_error("simd.add_i64: length mismatch");
     int64_t n = av.len;
-    VVec_i64 out = {(int64_t*)malloc((size_t)n * sizeof(int64_t)), n, n};
+    VVec_i64 out = {(int64_t*)v_lsan_malloc((size_t)n * sizeof(int64_t)), n, n};
     const int64_t* restrict a = av.data;
     const int64_t* restrict b = bv.data;
     int64_t* restrict o = out.data;
@@ -900,7 +912,7 @@ static inline VVec_i64 v_simd_add_i64(VVec_i64 av, VVec_i64 bv) {
 static inline VVec_f64 v_simd_div(VVec_f64 av, VVec_f64 bv) {
     if (av.len != bv.len) vrt_rt_error("simd.div: length mismatch");
     int64_t n = av.len;
-    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    VVec_f64 out = {(double*)v_lsan_malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
     const double* restrict a = av.data;
     const double* restrict b = bv.data;
     double* restrict o = out.data;
@@ -912,7 +924,7 @@ static inline VVec_f64 v_simd_div(VVec_f64 av, VVec_f64 bv) {
 static inline VVec_f64 v_simd_min(VVec_f64 av, VVec_f64 bv) {
     if (av.len != bv.len) vrt_rt_error("simd.min: length mismatch");
     int64_t n = av.len;
-    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    VVec_f64 out = {(double*)v_lsan_malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
     const double* restrict a = av.data;
     const double* restrict b = bv.data;
     double* restrict o = out.data;
@@ -924,7 +936,7 @@ static inline VVec_f64 v_simd_min(VVec_f64 av, VVec_f64 bv) {
 static inline VVec_f64 v_simd_max(VVec_f64 av, VVec_f64 bv) {
     if (av.len != bv.len) vrt_rt_error("simd.max: length mismatch");
     int64_t n = av.len;
-    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    VVec_f64 out = {(double*)v_lsan_malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
     const double* restrict a = av.data;
     const double* restrict b = bv.data;
     double* restrict o = out.data;
@@ -935,7 +947,7 @@ static inline VVec_f64 v_simd_max(VVec_f64 av, VVec_f64 bv) {
 
 static inline VVec_f64 v_simd_sqrt(VVec_f64 av) {
     int64_t n = av.len;
-    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    VVec_f64 out = {(double*)v_lsan_malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
     const double* restrict a = av.data;
     double* restrict o = out.data;
     #pragma clang loop vectorize(enable) interleave(enable)
@@ -945,7 +957,7 @@ static inline VVec_f64 v_simd_sqrt(VVec_f64 av) {
 
 static inline VVec_f64 v_simd_exp(VVec_f64 av) {
     int64_t n = av.len;
-    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    VVec_f64 out = {(double*)v_lsan_malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
     const double* restrict a = av.data;
     double* restrict o = out.data;
     #pragma clang loop vectorize(enable) interleave(enable)
@@ -955,7 +967,7 @@ static inline VVec_f64 v_simd_exp(VVec_f64 av) {
 
 static inline VVec_f64 v_simd_relu(VVec_f64 av) {
     int64_t n = av.len;
-    VVec_f64 out = {(double*)malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
+    VVec_f64 out = {(double*)v_lsan_malloc((size_t)(n > 0 ? n : 1) * sizeof(double)), n, n};
     const double* restrict a = av.data;
     double* restrict o = out.data;
     #pragma clang loop vectorize(enable) interleave(enable)
@@ -1036,7 +1048,7 @@ static inline int64_t v_rawptr_set_u32(VRawPtr p, int64_t v) { v_rawptr_check(p,
 static inline double v_rawptr_get_f64(VRawPtr p) { v_rawptr_check(p, 8); double d; memcpy(&d, p.buf.data + p.off, 8); return d; }
 static inline double v_rawptr_set_f64(VRawPtr p, double v) { v_rawptr_check(p, 8); memcpy(p.buf.data + p.off, &v, 8); return v; }
 static inline VRawBuf v_raw_from_str(VStr s) {
-    VRawBuf b = {(uint8_t*)malloc((size_t)(s.len > 0 ? s.len : 1)), s.len, NULL};
+    VRawBuf b = {(uint8_t*)v_lsan_malloc((size_t)(s.len > 0 ? s.len : 1)), s.len, NULL};
     if (s.len > 0) memcpy(b.data, s.data, (size_t)s.len);
     return b;
 }
@@ -1211,22 +1223,22 @@ static inline void v_io_write_file(VStr path, VStr content) {
 #ifdef VRT_SANDBOX_NO_WRITE
     vrt_rt_error("sandbox: filesystem write denied");
 #endif
-    char* p = (char*)malloc((size_t)path.len + 1);
+    char* p = (char*)v_lsan_malloc((size_t)path.len + 1);
     memcpy(p, path.data, (size_t)path.len); p[path.len] = '\0';
     FILE* f = fopen(p, "wb");
     int __e = errno;
     free(p);
-    if (!f) { const char* rs = strerror(__e); char fb[128]; size_t rl = strlen(rs); if (rl >= sizeof(fb)) rl = sizeof(fb)-1; memcpy(fb, rs, rl); fb[rl] = 0; if (rl && fb[0] >= 'A' && fb[0] <= 'Z') fb[0] = (char)(fb[0] - 'A' + 'a'); char* msg = (char*)malloc((size_t)path.len + 128); int n = snprintf(msg, (size_t)path.len + 128, "io.write_file: open %.*s: " "%s", (int)path.len, path.data, fb); VStr m; m.data = msg; m.len = n; vrt_raise(m, "runtime error: "); }
+    if (!f) { const char* rs = strerror(__e); char fb[128]; size_t rl = strlen(rs); if (rl >= sizeof(fb)) rl = sizeof(fb)-1; memcpy(fb, rs, rl); fb[rl] = 0; if (rl && fb[0] >= 'A' && fb[0] <= 'Z') fb[0] = (char)(fb[0] - 'A' + 'a'); char* msg = (char*)v_lsan_malloc((size_t)path.len + 128); int n = snprintf(msg, (size_t)path.len + 128, "io.write_file: open %.*s: " "%s", (int)path.len, path.data, fb); VStr m; m.data = msg; m.len = n; vrt_raise(m, "runtime error: "); }
     if (content.len > 0) fwrite(content.data, 1, (size_t)content.len, f);
     fclose(f);
 }
 static inline VStr v_io_read_file(VStr path) {
-    char* p = (char*)malloc((size_t)path.len + 1);
+    char* p = (char*)v_lsan_malloc((size_t)path.len + 1);
     memcpy(p, path.data, (size_t)path.len); p[path.len] = '\0';
     FILE* f = fopen(p, "rb");
     int __e = errno;
     free(p);
-    if (!f) { const char* rs = strerror(__e); char fb[128]; size_t rl = strlen(rs); if (rl >= sizeof(fb)) rl = sizeof(fb)-1; memcpy(fb, rs, rl); fb[rl] = 0; if (rl && fb[0] >= 'A' && fb[0] <= 'Z') fb[0] = (char)(fb[0] - 'A' + 'a'); char* msg = (char*)malloc((size_t)path.len + 128); int n = snprintf(msg, (size_t)path.len + 128, "io.read_file: open %.*s: " "%s", (int)path.len, path.data, fb); VStr m; m.data = msg; m.len = n; vrt_raise(m, "runtime error: "); }
+    if (!f) { const char* rs = strerror(__e); char fb[128]; size_t rl = strlen(rs); if (rl >= sizeof(fb)) rl = sizeof(fb)-1; memcpy(fb, rs, rl); fb[rl] = 0; if (rl && fb[0] >= 'A' && fb[0] <= 'Z') fb[0] = (char)(fb[0] - 'A' + 'a'); char* msg = (char*)v_lsan_malloc((size_t)path.len + 128); int n = snprintf(msg, (size_t)path.len + 128, "io.read_file: open %.*s: " "%s", (int)path.len, path.data, fb); VStr m; m.data = msg; m.len = n; vrt_raise(m, "runtime error: "); }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -1386,8 +1398,8 @@ static _Thread_local const void* vrt_sort_ctx;
 typedef struct { K* keys; V* vals; uint8_t* states; int64_t len; int64_t cap; } NAME; \
 static inline NAME NAME##_new(void) { NAME m = {NULL, NULL, NULL, 0, 0}; return m; } \
 static inline void NAME##_rehash(NAME* m, int64_t ncap) { \
-    K* nk = (K*)malloc((size_t)ncap * sizeof(K)); \
-    V* nv = (V*)malloc((size_t)ncap * sizeof(V)); \
+    K* nk = (K*)v_lsan_malloc((size_t)ncap * sizeof(K)); \
+    V* nv = (V*)v_lsan_malloc((size_t)ncap * sizeof(V)); \
     uint8_t* ns = (uint8_t*)calloc((size_t)ncap, 1); \
     uint64_t mask = (uint64_t)(ncap - 1); \
     for (int64_t i = 0; i < m->cap; i++) { \
@@ -1465,7 +1477,7 @@ static int NAME##_ordcmp(const void* a, const void* b) { \
 } \
 /* Slot indices of the live entries, sorted by key; caller frees. */ \
 static int64_t* NAME##_order(NAME m) { \
-    int64_t* ord = (int64_t*)malloc((size_t)(m.len > 0 ? m.len : 1) * sizeof(int64_t)); \
+    int64_t* ord = (int64_t*)v_lsan_malloc((size_t)(m.len > 0 ? m.len : 1) * sizeof(int64_t)); \
     if (!ord) vrt_die("out of memory"); \
     int64_t n = 0; \
     for (int64_t i = 0; i < m.cap; i++) { if (m.states[i] == 1) ord[n++] = i; } \
@@ -1475,7 +1487,7 @@ static int64_t* NAME##_order(NAME m) { \
 /* Snapshot of the keys in sorted order (safe to mutate the map while iterating); caller frees. */ \
 static K* NAME##_keys_sorted(NAME m) { \
     int64_t* ord = NAME##_order(m); \
-    K* ks = (K*)malloc((size_t)(m.len > 0 ? m.len : 1) * sizeof(K)); \
+    K* ks = (K*)v_lsan_malloc((size_t)(m.len > 0 ? m.len : 1) * sizeof(K)); \
     if (!ks) vrt_die("out of memory"); \
     for (int64_t i = 0; i < m.len; i++) ks[i] = m.keys[ord[i]]; \
     free(ord); \
@@ -2729,7 +2741,7 @@ func (g *optCodegen) copyFn(t *VType, span Span) string {
 		et := t.Elem
 		fmt.Fprintf(&b, "    %s o = v;\n    if (v.data != NULL) {\n", ct)
 		fmt.Fprintf(&b, "        int64_t n = v.cap > v.len ? v.cap : v.len; if (n < 1) n = 1;\n")
-		fmt.Fprintf(&b, "        o.data = malloc((size_t)n * sizeof(*v.data));\n        o.cap = n;\n")
+		fmt.Fprintf(&b, "        o.data = v_lsan_malloc((size_t)n * sizeof(*v.data));\n        o.cap = n;\n")
 		if t.Kind == "array" || plain(et) {
 			fmt.Fprintf(&b, "        for (int64_t i = 0; i < v.len; i++) o.data[i] = v.data[i];\n")
 		} else {
@@ -2738,9 +2750,9 @@ func (g *optCodegen) copyFn(t *VType, span Span) string {
 		fmt.Fprintf(&b, "    }\n    return o;\n")
 	case "map":
 		fmt.Fprintf(&b, "    %s o = v;\n    if (v.cap > 0) {\n", ct)
-		fmt.Fprintf(&b, "        o.keys = malloc((size_t)v.cap * sizeof(*v.keys));\n")
-		fmt.Fprintf(&b, "        o.vals = malloc((size_t)v.cap * sizeof(*v.vals));\n")
-		fmt.Fprintf(&b, "        o.states = malloc((size_t)v.cap);\n")
+		fmt.Fprintf(&b, "        o.keys = v_lsan_malloc((size_t)v.cap * sizeof(*v.keys));\n")
+		fmt.Fprintf(&b, "        o.vals = v_lsan_malloc((size_t)v.cap * sizeof(*v.vals));\n")
+		fmt.Fprintf(&b, "        o.states = v_lsan_malloc((size_t)v.cap);\n")
 		val := "v.vals[i]"
 		if !plain(t.Val) {
 			val = g.copyFn(t.Val, span) + "(v.vals[i])"

@@ -795,3 +795,38 @@ func TestBLASPackage(t *testing.T) {
 		t.Fatalf("example: rc=%d\n%s\nstderr: %s", rc, out.String(), errb.String())
 	}
 }
+
+// GCC's preprocessor injects stdc-predef.h as the first file entered
+// from the synthetic input.c; mainFile must latch onto the real target
+// header entered after it, not the predef header (regression: bindgen
+// produced 0 functions on Linux/gcc while working on macOS/clang).
+func TestBindgenPredefMainFileSelection(t *testing.T) {
+	pp := `# 1 "/tmp/in.c"
+# 1 "<built-in>" 1
+# 1 "<command-line>" 1
+# 1 "/tmp/in.c"
+# 1 "/usr/include/stdc-predef.h" 1 3 4
+#define __STDC_PREDEF_H 1
+# 2 "/tmp/in.c" 2
+# 1 "/proj/fixture.h" 1
+int vx_add(int a, int b);
+# 2 "/tmp/in.c" 2
+int vx_other(void);
+`
+	g := newBindgen(bindgenOpts{header: "fixture.h"})
+	if err := g.parsePreprocessed(pp, "/tmp/in.c"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(g.mainFile, "fixture.h") {
+		t.Fatalf("mainFile=%q, want .../fixture.h", g.mainFile)
+	}
+	found := false
+	for _, f := range g.funcs {
+		if f.name == "vx_add" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("vx_add not collected from main file: %v", g.funcs)
+	}
+}

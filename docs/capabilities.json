@@ -192,9 +192,9 @@
       "notes": "simd.backend() is llvm-simd under opt; freestanding verified for simd arithmetic (object builds)."
     },
     {
-      "feature": "User file imports (import \"./mod.vt\", packages)",
+      "feature": "User file imports (`import \"./mod.vt\"`, bare and vendored packages)",
       "support": {
-        "freestanding": "unverified",
+        "freestanding": "partial",
         "interp": "supported",
         "native": "supported",
         "opt": "supported",

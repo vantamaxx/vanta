@@ -156,7 +156,7 @@ func (r *bindgenResult) skippedTotal() int {
 // ---- C preprocessor ----
 
 func findCPreprocessor() (string, error) {
-	for _, c := range []string{"cc", "clang", "gcc"} {
+	for _, c := range []string{"clang", "cc", "gcc"} {
 		if p, err := exec.LookPath(c); err == nil {
 			return p, nil
 		}
@@ -499,7 +499,12 @@ func (g *bindgen) parsePreprocessed(pp, inputFile string) error {
 		if strings.HasPrefix(f, "<") {
 			return // <built-in>, <command line>
 		}
-		if g.mainFile == "" && entering && sameFile(prevFile, inputAbs) {
+		// The main header is the last file entered directly from the
+		// synthetic input.c. GCC first enters stdc-predef.h from it,
+		// which must not latch mainFile (it contains no declarations
+		// we want); overwriting on each entry makes the actual target
+		// header (entered last from input.c) win on both gcc/clang.
+		if entering && sameFile(prevFile, inputAbs) && !strings.HasSuffix(f, "stdc-predef.h") {
 			g.mainFile = f
 		}
 		prevFile = f

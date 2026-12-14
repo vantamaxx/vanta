@@ -228,3 +228,43 @@ fn test_custom_color_and_legend_toggle() {
     g = plot.set_legend(g, 0, true)
     assert(plot.svg(g).contains("class=\"legend\""))
 }
+
+fn test_pdf_structure() {
+    let mut f = plot.with_title(plot.figure(400, 300), "My (Title) \\ test")
+    f = plot.set_panel(f, 0, "Panel", "x", "y")
+    f = plot.add_line(f, 0, [0.0, 1.0], [1.0, 0.0], "s")
+    let doc = plot.pdf(f)
+    assert(doc.starts_with("%PDF-1.4\n"))
+    assert(doc.contains("/MediaBox [0 0 400"))
+    assert(doc.contains("/BaseFont /Helvetica"))
+    assert(doc.contains("/BaseFont /Helvetica-Bold"))
+    assert(doc.contains("%%EOF"))
+    assert(doc.contains("My \\(Title\\)"))
+    assert(doc.contains("\\\\"))
+    let xi = doc.find("xref\n")
+    assert(xi >= 0)
+    let after = doc[xi + 5:]
+    assert(after.starts_with("0 7\n"))
+}
+
+fn test_pdf_deterministic() {
+    let f = plot.figure_grid(500, 300, 1, 2)
+    let a = plot.pdf(f)
+    let b = plot.pdf(f)
+    assert(a == b)
+    assert(a.contains("/MediaBox"))
+}
+
+fn test_pdf_multipanel_content() {
+    let mut f = plot.figure_grid(600, 300, 1, 2)
+    f = plot.set_panel(f, 0, "Left", "x", "y")
+    f = plot.add_scatter(f, 0, [0.0, 1.0], [2.0, 3.0], "pts")
+    f = plot.set_panel(f, 1, "Right", "x", "y")
+    f = plot.add_line(f, 1, [0.0, 1.0], [1.0, 1.0], "ln")
+    let doc = plot.pdf(f)
+    assert(doc.contains("(Left)"))
+    assert(doc.contains("(Right)"))
+    assert(doc.contains("(pts)"))
+    assert(doc.contains("(ln)"))
+    assert(doc.contains(" re f"))
+}

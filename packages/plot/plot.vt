@@ -1967,3 +1967,402 @@ fn animated_html(frames: list<Figure>, title: string, fps: int) -> string {
 fn write_animated_html(frames: list<Figure>, path: string, title: string, fps: int) -> void {
     io.write_file(path, animated_html(frames, title, fps))
 }
+// ------------------------------------------------------------------ PDF
+// Vector PDF export: same geometry as the SVG renderer (panel_rect,
+// panel_ranges, ticks), emitted as PDF operators with the y axis
+// flipped (PDF origin is bottom-left). Text uses the built-in
+// Helvetica / Helvetica-Bold fonts; strings are ASCII-sanitized
+// (non-ASCII becomes '?') with PDF escaping. Centered/right-aligned
+// text uses an average-width approximation (0.55em per character) —
+// documented here because exact Helvetica metrics are not embedded.
+fn pdf_escape(s: string) -> string {
+    let mut out = ""
+    for c in s.chars() {
+        if c == "\\" {
+            out += "\\\\"
+        } else if c == "(" {
+            out += "\\("
+        } else if c == ")" {
+            out += "\\)"
+        } else if c == "\n" || c == "\r" || c == "\t" {
+            out += " "
+        } else if len(c) == 1 && c >= " " && c <= "~" {
+            out += c
+        } else {
+            out += "?"
+        }
+    }
+    return out
+}
+fn pdf_y(f: Figure, y: float) -> float {
+    return float(f.height) - y
+}
+fn pdf_stroke_op(hex: string, width: float) -> string {
+    let rgb = hex_rgb(hex)
+    return fmt2(float(rgb[0]) / 255.0) + " " + fmt2(float(rgb[1]) / 255.0) + " " + fmt2(float(rgb[2]) / 255.0) + " RG"
+}
+fn pdf_fill_op(hex: string) -> string {
+    let rgb = hex_rgb(hex)
+    return fmt2(float(rgb[0]) / 255.0) + " " + fmt2(float(rgb[1]) / 255.0) + " " + fmt2(float(rgb[2]) / 255.0) + " rg"
+}
+fn pdf_text_op(x: float, y_svg: float, size: float, bold: bool, align: string, hex: string, text: string, f: Figure) -> string {
+    let w = float(len(text.chars())) * size * 0.55
+    let mut sx = x
+    if align == "middle" {
+        sx = x - w / 2.0
+    } else if align == "end" {
+        sx = x - w
+    }
+    let font = if bold { "F2" } else { "F1" }
+    return "BT /" + font + " " + fmt2(size) + " Tf " + pdf_fill_op(hex) + " 1 0 0 1 " + fmt2(sx) + " " + fmt2(pdf_y(f, y_svg)) + " Tm (" + pdf_escape(text) + ") Tj ET"
+}
+fn pdf_line(ops: &mut list<string>, x0: float, y0: float, x1: float, y1: float, f: Figure) {
+    ops.push(fmt2(x0) + " " + fmt2(pdf_y(f, y0)) + " m " + fmt2(x1) + " " + fmt2(pdf_y(f, y1)) + " l S")
+}
+fn pdf_rect_stroke(ops: &mut list<string>, x: float, y_top: float, w: float, h: float, f: Figure) {
+    ops.push(fmt2(x) + " " + fmt2(pdf_y(f, y_top + h)) + " " + fmt2(w) + " " + fmt2(h) + " re S")
+}
+fn pdf_rect_fill(ops: &mut list<string>, x: float, y_top: float, w: float, h: float, f: Figure) {
+    ops.push(fmt2(x) + " " + fmt2(pdf_y(f, y_top + h)) + " " + fmt2(w) + " " + fmt2(h) + " re f")
+}
+fn pdf_circle(ops: &mut list<string>, cx: float, cy: float, r: float, f: Figure) {
+    let k = 0.5523 * r
+    let y = pdf_y(f, cy)
+    ops.push(fmt2(cx - r) + " " + fmt2(y) + " m " + fmt2(cx - r) + " " + fmt2(y + k) + " " + fmt2(cx - k) + " " + fmt2(y + r) + " " + fmt2(cx) + " " + fmt2(y + r) + " c " + fmt2(cx + k) + " " + fmt2(y + r) + " " + fmt2(cx + r) + " " + fmt2(y + k) + " " + fmt2(cx + r) + " " + fmt2(y) + " c " + fmt2(cx + r) + " " + fmt2(y - k) + " " + fmt2(cx + k) + " " + fmt2(y - r) + " " + fmt2(cx) + " " + fmt2(y - r) + " c " + fmt2(cx - k) + " " + fmt2(y - r) + " " + fmt2(cx - r) + " " + fmt2(y - k) + " " + fmt2(cx - r) + " " + fmt2(y) + " c f")
+}
+fn pdf_series(s: Series, rect: Rect, xr: list<float>, yr: list<float>, local_idx: int, f: Figure, ops: &mut list<string>) {
+    let color = series_color(s, local_idx)
+    if s.kind == "line" {
+        let n = seq_len2(s.xs, s.ys)
+        let mut seg: list<float> = []
+        let flush = fn() {
+            if len(seg) >= 4 {
+                let mut d = fmt2(seg[0]) + " " + fmt2(pdf_y(f, seg[1])) + " m"
+                let mut i = 2
+                while i < len(seg) {
+                    d += " " + fmt2(seg[i]) + " " + fmt2(pdf_y(f, seg[i + 1])) + " l"
+                    i += 2
+                }
+                ops.push(pdf_stroke_op(color, 2.0) + " 2 w " + d + " S")
+            } else if len(seg) == 2 {
+                ops.push(pdf_fill_op(color))
+                pdf_circle(ops, seg[0], seg[1], 2.5, f)
+            }
+            seg = []
+        }
+        for i in 0..n {
+            let x = s.xs[i]
+            let y = s.ys[i]
+            if finite(x) && finite(y) {
+                seg.push(map_x(rect, xr, x))
+                seg.push(map_y(rect, yr, y))
+            } else {
+                flush()
+            }
+        }
+        flush()
+    } else if s.kind == "scatter" {
+        let n = seq_len2(s.xs, s.ys)
+        for i in 0..n {
+            let x = s.xs[i]
+            let y = s.ys[i]
+            if finite(x) && finite(y) {
+                ops.push(pdf_fill_op(color))
+                pdf_circle(ops, map_x(rect, xr, x), map_y(rect, yr, y), 3.0, f)
+            }
+        }
+    } else if s.kind == "bar" {
+        let n = seq_len2(s.xs, s.ys)
+        let bw = bar_width(s.xs, xr)
+        let base_y = map_y(rect, yr, yr[0])
+        for i in 0..n {
+            let x = s.xs[i]
+            let y = s.ys[i]
+            if finite(x) && finite(y) {
+                let xpix = map_x(rect, xr, x)
+                let half = bw / 2.0 * (rect.x1 - rect.x0) / fmax(xr[1] - xr[0], 1e-300)
+                let yv = map_y(rect, yr, y)
+                let top = fmin(yv, base_y)
+                let hgt = fmax(fabs(base_y - yv), 0.0)
+                ops.push(pdf_fill_op(color))
+                pdf_rect_fill(ops, xpix - half, top, half * 2.0, hgt, f)
+                ops.push(pdf_stroke_op("#333333", 0.6) + " 0.6 w")
+                pdf_rect_stroke(ops, xpix - half, top, half * 2.0, hgt, f)
+            }
+        }
+    } else if s.kind == "hist" {
+        let counts = hist_counts(s.xs, s.bins)
+        let vals = finite_vals(s.xs)
+        let lo = if len(vals) > 0 { vmin(vals) } else { 0.0 }
+        let hi = if len(vals) > 0 { vmax(vals) } else { 1.0 }
+        let mut width = (hi - lo) / float(len(counts))
+        let mut base = lo
+        if width == 0.0 {
+            width = 1.0
+            base = lo - float(len(counts)) / 2.0
+        }
+        let base_y = map_y(rect, yr, yr[0])
+        for i in 0..len(counts) {
+            let c = counts[i]
+            if c > 0 {
+                let x0d = base + float(i) * width
+                let x1d = x0d + width
+                let xp0 = map_x(rect, xr, x0d)
+                let xp1 = map_x(rect, xr, x1d)
+                let yv = map_y(rect, yr, float(c))
+                let top = fmin(yv, base_y)
+                let hgt = fmax(fabs(base_y - yv), 0.0)
+                ops.push(pdf_fill_op(color))
+                pdf_rect_fill(ops, xp0, top, fmax(xp1 - xp0 - 1.0, 0.5), hgt, f)
+                ops.push(pdf_stroke_op("#333333", 0.6) + " 0.6 w")
+                pdf_rect_stroke(ops, xp0, top, fmax(xp1 - xp0 - 1.0, 0.5), hgt, f)
+            }
+        }
+    } else if s.kind == "box" {
+        let ng = len(s.groups)
+        for gi in 0..ng {
+            let st = box_stats(s.groups[gi])
+            let center = float(gi)
+            let wpix = 0.3 * (rect.x1 - rect.x0) / fmax(xr[1] - xr[0], 1e-300) * fmax((xr[1] - xr[0]) / fmax(float(ng), 1.0), 0.0)
+            let cxp = map_x(rect, xr, center)
+            let half = fmax(wpix / 2.0, 3.0)
+            let y_q1 = map_y(rect, yr, st.q1)
+            let y_q3 = map_y(rect, yr, st.q3)
+            let y_lo = map_y(rect, yr, st.whisk_lo)
+            let y_hi = map_y(rect, yr, st.whisk_hi)
+            ops.push(pdf_stroke_op(color, 1.4) + " 1.4 w")
+            pdf_line(ops, cxp, y_lo, cxp, y_hi, f)
+            pdf_line(ops, cxp - half / 2.0, y_lo, cxp + half / 2.0, y_lo, f)
+            pdf_line(ops, cxp - half / 2.0, y_hi, cxp + half / 2.0, y_hi, f)
+            let top = fmin(y_q1, y_q3)
+            let hgt = fmax(fabs(y_q1 - y_q3), 1.0)
+            let rgb = hex_rgb(color)
+            let light = rgb_hex(int(float(rgb[0]) * 0.45 + 255.0 * 0.55), int(float(rgb[1]) * 0.45 + 255.0 * 0.55), int(float(rgb[2]) * 0.45 + 255.0 * 0.55))
+            ops.push(pdf_fill_op(light))
+            pdf_rect_fill(ops, cxp - half, top, half * 2.0, hgt, f)
+            ops.push(pdf_stroke_op(color, 1.4) + " 1.4 w")
+            pdf_rect_stroke(ops, cxp - half, top, half * 2.0, hgt, f)
+        }
+    } else if s.kind == "quiver" {
+        let n = seq_len3(s)
+        ops.push(pdf_stroke_op(color, 1.2) + " 1.2 w")
+        for i in 0..n {
+            let x = s.xs[i]
+            let y = s.ys[i]
+            let u = s.us[i]
+            let v = s.vs[i]
+            if finite(x) && finite(y) && finite(u) && finite(v) {
+                let x0p = map_x(rect, xr, x)
+                let y0p = map_y(rect, yr, y)
+                let x1p = map_x(rect, xr, x + u)
+                let y1p = map_y(rect, yr, y + v)
+                pdf_line(ops, x0p, y0p, x1p, y1p, f)
+                let ang = math.atan2(pdf_y(f, y0p) - pdf_y(f, y1p), x1p - x0p)
+                let hl = 7.0
+                pdf_line(ops, x1p, y1p, x1p + hl * math.cos(ang + 2.618), y1p + hl * math.sin(ang + 2.618), f)
+                pdf_line(ops, x1p, y1p, x1p + hl * math.cos(ang - 2.618), y1p + hl * math.sin(ang - 2.618), f)
+            }
+        }
+    } else if s.kind == "surface" || s.kind == "wireframe" {
+        let nx = len(s.xs)
+        let ny = len(s.ys)
+        if nx >= 2 && ny >= 2 && len(s.zs) == nx * ny {
+            let zvals = finite_vals(s.zs)
+            let zmin = if len(zvals) > 0 { vmin(zvals) } else { 0.0 }
+            let zmax = if len(zvals) > 0 { vmax(zvals) } else { 1.0 }
+            let zr = [vmin(s.xs), vmax(s.xs), zmin, zmax]
+            let ygrid = [vmin(s.ys), vmax(s.ys)]
+            let mut faces: list<Face> = []
+            let zspan = zmax - zmin
+            for iy in 0..ny - 1 {
+                for ix in 0..nx - 1 {
+                    let corners = surf_corners(s, ix, iy, rect, zr, ygrid)
+                    let zavg = (surf_z(s, ix, iy) + surf_z(s, ix + 1, iy) + surf_z(s, ix, iy + 1) + surf_z(s, ix + 1, iy + 1)) / 4.0
+                    let mut zn = 0.5
+                    if zspan != 0.0 && finite(zavg) {
+                        zn = (zavg - zmin) / zspan
+                    }
+                    faces.push(Face(pts: corners, depth: avg_depth(s, ix, iy, zr, ygrid), zn: zn))
+                }
+            }
+            faces = sort_faces(faces)
+            for fc in faces {
+                let mut d = ""
+                let mut k = 0
+                while k < len(fc.pts) {
+                    let px = fc.pts[k]
+                    let py = fc.pts[k + 1]
+                    if k == 0 {
+                        d = fmt2(px) + " " + fmt2(pdf_y(f, py)) + " m"
+                    } else {
+                        d += " " + fmt2(px) + " " + fmt2(pdf_y(f, py)) + " l"
+                    }
+                    k += 2
+                }
+                d += " h"
+                if s.kind == "surface" {
+                    ops.push(pdf_fill_op(shade_color(color, 0.75 * fc.zn)) + " " + pdf_stroke_op(color, 0.6) + " 0.6 w " + d + " B")
+                } else {
+                    ops.push(pdf_stroke_op(color, 0.6) + " 0.6 w " + d + " S")
+                }
+            }
+        }
+    }
+}
+fn pdf_legend(p: Panel, rect: Rect, f: Figure, ops: &mut list<string>) {
+    if !p.legend {
+        return
+    }
+    let mut labeled: list<Series> = []
+    for s in p.series {
+        if s.label != "" {
+            labeled.push(s)
+        }
+    }
+    if len(labeled) == 0 {
+        return
+    }
+    let mut maxw = 0.0
+    for s in labeled {
+        let w = float(len(s.label)) * 6.0 + 34.0
+        if w > maxw {
+            maxw = w
+        }
+    }
+    let box_w = maxw
+    let box_h = float(len(labeled)) * 17.0 + 10.0
+    let bx = rect.x1 - box_w - 8.0
+    let by = rect.y0 + 8.0
+    ops.push(pdf_fill_op("#ffffff"))
+    pdf_rect_fill(ops, bx, by, box_w, box_h, f)
+    ops.push(pdf_stroke_op("#999999", 0.8) + " 0.8 w")
+    pdf_rect_stroke(ops, bx, by, box_w, box_h, f)
+    let mut i = 0
+    for li0 in 0..len(p.series) {
+        let s = p.series[li0]
+        if s.label == "" {
+            continue
+        }
+        let color = series_color(s, li0)
+        let ly = by + 11.0 + float(i) * 17.0
+        if s.kind == "line" {
+            ops.push(pdf_stroke_op(color, 2.0) + " 2 w")
+            pdf_line(ops, bx + 6.0, ly + 4.0, bx + 22.0, ly + 4.0, f)
+        } else if s.kind == "scatter" {
+            ops.push(pdf_fill_op(color))
+            pdf_circle(ops, bx + 14.0, ly + 4.0, 3.0, f)
+        } else {
+            ops.push(pdf_fill_op(color))
+            pdf_rect_fill(ops, bx + 6.0, ly, 16.0, 9.0, f)
+            ops.push(pdf_stroke_op("#333333", 0.6) + " 0.6 w")
+            pdf_rect_stroke(ops, bx + 6.0, ly, 16.0, 9.0, f)
+        }
+        ops.push(pdf_text_op(bx + 27.0, ly + 8.0, 10.0, false, "start", "#222222", s.label, f))
+        i += 1
+    }
+}
+fn pdf_panel(f: Figure, idx: int, ops: &mut list<string>) {
+    let p = f.panels[idx]
+    let rect = panel_rect(f, idx)
+    let ranges = panel_ranges(p)
+    let xr = ranges[0]
+    let yr = ranges[1]
+    ops.push(pdf_stroke_op("#e3e6ea", 1.0) + " 1 w")
+    for tv in tick_values(xr) {
+        let gx = map_x(rect, xr, tv)
+        pdf_line(ops, gx, rect.y0, gx, rect.y1, f)
+    }
+    for tv in tick_values(yr) {
+        let gy = map_y(rect, yr, tv)
+        pdf_line(ops, rect.x0, gy, rect.x1, gy, f)
+    }
+    let mut li = 0
+    for s in p.series {
+        pdf_series(s, rect, xr, yr, li, f, ops)
+        li += 1
+    }
+    for a in p.annotations {
+        let ax = clamp(map_x(rect, xr, a.x), rect.x0, rect.x1)
+        let ay = clamp(map_y(rect, yr, a.y), rect.y0, rect.y1)
+        ops.push(pdf_text_op(ax, ay, 11.0, false, "middle", "#222222", a.text, f))
+    }
+    ops.push(pdf_stroke_op("#333333", 1.0) + " 1 w")
+    pdf_rect_stroke(ops, rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0, f)
+    for tv in tick_values(xr) {
+        let gx = map_x(rect, xr, tv)
+        pdf_line(ops, gx, rect.y1, gx, rect.y1 + 4.0, f)
+        ops.push(pdf_text_op(gx, rect.y1 + 15.0, 9.5, false, "middle", "#333333", fmt_tick(tv, xr[2]), f))
+    }
+    for tv in tick_values(yr) {
+        let gy = map_y(rect, yr, tv)
+        pdf_line(ops, rect.x0 - 4.0, gy, rect.x0, gy, f)
+        ops.push(pdf_text_op(rect.x0 - 7.0, gy + 3.0, 9.5, false, "end", "#333333", fmt_tick(tv, yr[2]), f))
+    }
+    for s in p.series {
+        if s.kind == "box" && len(s.cats) > 0 {
+            for ci in 0..len(s.cats) {
+                if ci < len(s.groups) {
+                    let gx = map_x(rect, xr, float(ci))
+                    ops.push(pdf_text_op(gx, rect.y1 + 29.0, 9.5, false, "middle", "#333333", s.cats[ci], f))
+                }
+            }
+        }
+    }
+    if p.title != "" {
+        let cxp = (rect.x0 + rect.x1) / 2.0
+        ops.push(pdf_text_op(cxp, rect.y0 - 9.0, 12.0, true, "middle", "#111111", p.title, f))
+    }
+    if p.xlabel != "" {
+        let cxp = (rect.x0 + rect.x1) / 2.0
+        ops.push(pdf_text_op(cxp, rect.y1 + 42.0, 11.0, false, "middle", "#111111", p.xlabel, f))
+    }
+    if p.ylabel != "" {
+        let cyp = (rect.y0 + rect.y1) / 2.0
+        let lx = rect.x0 - 44.0
+        let w = float(len(p.ylabel.chars())) * 11.0 * 0.55
+        ops.push("BT /F1 11 Tf " + pdf_fill_op("#111111") + " 0 -1 1 0 " + fmt2(lx + w / 2.0) + " " + fmt2(pdf_y(f, cyp + w / 2.0)) + " Tm (" + pdf_escape(p.ylabel) + ") Tj ET")
+    }
+    pdf_legend(p, rect, f, ops)
+}
+/// Renders the figure as a deterministic single-page PDF document.
+fn pdf(f: Figure) -> string {
+    let mut ops: list<string> = []
+    ops.push(pdf_fill_op("#ffffff"))
+    ops.push("0 0 " + fmt2(float(f.width)) + " " + fmt2(float(f.height)) + " re f")
+    if f.title != "" {
+        ops.push(pdf_text_op(float(f.width) / 2.0, 26.0, 16.0, true, "middle", "#111111", f.title, f))
+    }
+    for idx in 0..len(f.panels) {
+        pdf_panel(f, idx, &mut ops)
+    }
+    let content = ops.join("\n") + "\n"
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + fmt2(float(f.width)) + " " + fmt2(float(f.height)) + "] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
+        "<< /Length " + str(len(content)) + " >>\nstream\n" + content + "endstream",
+    ]
+    let mut out = "%PDF-1.4\n"
+    let mut offsets: list<int> = []
+    for i in 0..len(objs) {
+        offsets.push(len(out))
+        out += str(i + 1) + " 0 obj\n" + objs[i] + "\nendobj\n"
+    }
+    let xref_pos = len(out)
+    out += "xref\n0 7\n0000000000 65535 f \n"
+    for off in offsets {
+        let mut os = str(off)
+        while len(os) < 10 {
+            os = "0" + os
+        }
+        out += os + " 00000 n \n"
+    }
+    out += "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n" + str(xref_pos) + "\n%%EOF\n"
+    return out
+}
+/// Writes the PDF document to `path`.
+fn write_pdf(f: Figure, path: string) -> void {
+    io.write_file(path, pdf(f))
+}

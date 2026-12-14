@@ -69,7 +69,7 @@ overflowing.
 | Function | Output |
 | --- | --- |
 | `svg(f)` | Deterministic SVG document (`write_svg` convenience). Primary, paper-ready export. |
-| `png(f)` | PNG bytes as a string (`write_png`). Valid RGB PNG; see Limits. |
+| `png(f)` | PNG bytes as a string (`write_png`, `write_pdf` (vector PDF, Helvetica, ASCII-sanitized text)). Valid RGB PNG; see Limits. |
 | `html(f)` | Standalone page: inline SVG, hover tooltips (`data-tip`, native `<title>` in SVG too), series groups carry `data-series` ids. |
 | `dashboard_html(f, title)` | `html` plus a toolbar: one checkbox per series toggling its SVG group, and a Download-SVG button. Static JS wiring — the page never talks to a server. |
 | `animated_html(frames, title, fps)` | Steps precomputed `Figure`s in the browser with `requestAnimationFrame`, with play/pause and a scrub slider. Frames are computed by the *caller* in Vanta (e.g. a simulation loop); the browser only cycles visibility. |

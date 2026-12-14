@@ -39,3 +39,53 @@ jobs:
           ./vanta completion zsh > /dev/null
           ./vanta completion fish > /dev/null
           ./vanta run --opt examples/modern.vt
+
+  # Compiler-correctness job (Roadmap P0: "Fuzzing, differential tests and
+  # sanitizer checks in CI"). Independent of the `test` matrix above (no
+  # `needs:` — it runs in parallel and does not gate that job), Ubuntu-only
+  # to keep the added wall time bounded; the same steps run locally via
+  # src/bootstrap/ci-checks.sh (see docs/ci.md). Every step is seeded and
+  # count-bounded so the job stays well under its 20-minute ceiling
+  # (expected: a few minutes). Sanitizer suites are env-gated in the tests
+  # themselves (opt_sanitizer_test.go) and self-skip on platforms whose
+  # compiler cannot build them; on this runner clang is installed below so
+  # they really run. Note ASan already implies UBSan
+  # (-fsanitize=address,undefined in optASanArgs) and TSan takes priority
+  # over both in optSanitizerArgs, hence one sanitizer per `go test` call.
+  correctness:
+    name: Correctness (fuzz / differential / sanitizers / race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Ensure Clang (for --opt sanitizer builds)
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang
+          fi
+          clang --version | head -1
+      - name: Fuzz smoke (invalid programs + regression corpus)
+        run: |
+          VANTA_FUZZ_INVALID_N=150 go test -run '^TestFuzzInvalidPrograms$' -count=1 -timeout 10m .
+          go test -run '^TestFuzzRegressionCorpus$' -count=1 -timeout 10m .
+      - name: Differential fuzz (seeded, TestFuzzDiffBackends)
+        run: |
+          VANTA_FUZZ_N=60 VANTA_FUZZ_OPT_EVERY=8 VANTA_FUZZ_NAT_EVERY=16 \
+            go test -run '^TestFuzzDiffBackends$' -count=1 -timeout 10m .
+      - name: ASan+UBSan smoke (--opt sanitizer corpus)
+        run: |
+          VANTA_OPT_ASAN=1 go test -run '^TestOptSanitizerASan$' -count=1 -timeout 10m .
+          VANTA_OPT_UBSAN=1 go test -run '^TestOptSanitizerUBSan$' -count=1 -timeout 10m .
+      - name: TSan smoke (--opt sanitizer corpus, bounded)
+        run: |
+          VANTA_OPT_TSAN=1 go test -run '^TestOptSanitizerTSan$' -count=1 -timeout 10m .
+      - name: TSan fiber corpus (--opt, TestFiberOptTSan)
+        run: |
+          VANTA_OPT_TSAN=1 go test -run '^TestFiberOptTSan$' -count=1 -timeout 10m .
+      - name: Race detector (concurrency tests, scoped)
+        run: |
+          go test -race -short -run '^(TestConcurrencyStress|TestFiberPrograms|TestFiberConcurrentPrints)$' -count=1 -timeout 10m .

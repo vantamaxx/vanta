@@ -694,11 +694,14 @@ static void* vpy_grow_realloc(void* vpy_old, size_t vpy_n);
 #ifdef VPY_TRACK_GROW
 #define _VPY_GROW(v, T, nc) ((v)->data = (T*)vpy_grow_realloc((v)->data, (size_t)(nc) * sizeof(T)))
 #else
-#define _VPY_GROW(v, T, nc) ((v)->data = (T*)realloc((v)->data, (size_t)(nc) * sizeof(T)))
+#define _VPY_GROW(v, T, nc) ((v)->data = (T*)v_lsan_realloc((v)->data, (size_t)(nc) * sizeof(T)))
+#endif
 // Vec/string-builder buffers are process-lifetime allocations (arena
 // design: never freed), so LeakSanitizer would report them as leaks at
 // exit. Mark them ignore-object under ASan; real leaks elsewhere in the
-// runtime are still reported.
+// runtime are still reported. Defined outside the VPY_TRACK_GROW
+// conditional: pyext builds include the vec sections (their slice/simd
+// mallocs use v_lsan_malloc) without this grow branch.
 #if defined(__SANITIZE_ADDRESS__)
 void __lsan_ignore_object(void*);
 #define V_LSAN_IGNORE(p) __lsan_ignore_object(p)
@@ -707,7 +710,6 @@ void __lsan_ignore_object(void*);
 #endif
 static inline void* v_lsan_malloc(size_t n) { void* p = malloc(n); if (p) V_LSAN_IGNORE(p); return p; }
 static inline void* v_lsan_realloc(void* p, size_t n) { void* np = realloc(p, n); if (np) V_LSAN_IGNORE(np); return np; }
-#endif
 #define DEFINE_VVEC(NAME, T) \
 typedef struct { T* data; int64_t len; int64_t cap; } NAME; \
 static inline NAME NAME##_new(void) { NAME v = {NULL, 0, 0}; return v; } \

@@ -1,0 +1,17 @@
+// Sums a table over a live PostgreSQL connection.
+// Run with POSTGRES_URL set, e.g.
+//   POSTGRES_URL=postgres://alice:wonder@127.0.0.1:5432/shop \
+//     vanta run examples/demo.vt
+import "postgres"
+
+let mut db = postgres.connect_from_env()
+let tag = db.exec("create temp table scores (name text, points int)")
+print(tag)
+print(db.exec("insert into scores values ('ada', 12), ('grace', 30), ('linus', null)"))
+print("total:", db.query_int("select sum(points) from scores"))
+for row in db.query_maps("select name, points from scores order by points desc nulls last") {
+    print(row["name"] ?? "?", row["points"] ?? "")
+}
+let r = db.run("select name from scores where points is null")
+print("null rows:", r.rows, "tag:", r.tag)
+db.close()

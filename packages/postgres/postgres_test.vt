@@ -1,0 +1,349 @@
+// Tests for the postgres package. The protocol encode/decode tests are
+// pure and always run; the fake-server test exercises a full round trip
+// over loopback TCP with an in-process scripted server; the live test
+// runs only when POSTGRES_URL is set.
+import "net"
+import "os"
+import "postgres"
+import "raw"
+
+fn be32_bytes(v: int) -> list<int> {
+    let mut out: list<int> = []
+    postgres.append_be32(&mut out, v)
+    return out
+}
+
+fn cstr_bytes(s: string) -> list<int> {
+    let mut out = postgres.string_to_bytes(s)
+    out.push(0)
+    return out
+}
+
+fn cat(parts: list<list<int>>) -> list<int> {
+    let mut out: list<int> = []
+    for p in parts {
+        let mut i = 0
+        while i < len(p) {
+            out.push(p[i])
+            i += 1
+        }
+    }
+    return out
+}
+
+fn test_startup_encoding() {
+    let bs = postgres.encode_startup("u", "d", {})
+    assert_eq(len(bs), 27)
+    assert_eq([bs[0], bs[1], bs[2], bs[3]], [0, 0, 0, 27])
+    assert_eq([bs[4], bs[5], bs[6], bs[7]], [0, 3, 0, 0])  // protocol 3.0 = 196608
+    let body = postgres.bytes_to_string(postgres.slice_bytes(bs, 8, len(bs)))
+    assert_eq(body, "user" + chr0() + "u" + chr0() + "database" + chr0() + "d" + chr0() + chr0())
+}
+
+fn chr0() -> string {
+    return postgres.bytes_to_string([0])
+}
+
+fn test_query_and_password_encoding() {
+    let q = postgres.encode_query("select 1")
+    assert_eq(q[0], 81)  // 'Q'
+    assert_eq(postgres.be32_at(q, 1), 13)  // 4 (length field) + 8 + NUL
+    assert_eq(postgres.bytes_to_string(postgres.slice_bytes(q, 5, len(q))), "select 1" + chr0())
+    let p = postgres.encode_password("pw")
+    assert_eq(p[0], 112)  // 'p'
+    assert_eq(postgres.be32_at(p, 1), 7)
+    let t = postgres.encode_terminate()
+    assert_eq(t, [88, 0, 0, 0, 4])
+}
+
+fn test_row_description_decode() {
+    let mut payload: list<int> = []
+    postgres.append_be16(&mut payload, 2)
+    // field "id": zeros after the name (table oid, attr, type oid,
+    // type len, type mod, format = 18 bytes)
+    let id_field = cat([cstr_bytes("id"), [0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0]])
+    let name_field = cat([cstr_bytes("name"), [0, 0, 0, 0, 0, 0, 0, 0, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0]])
+    let f1 = id_field
+    let f2 = name_field
+    let mut i = 0
+    while i < len(f1) {
+        payload.push(f1[i])
+        i += 1
+    }
+    i = 0
+    while i < len(f2) {
+        payload.push(f2[i])
+        i += 1
+    }
+    assert_eq(postgres.decode_row_description(payload), ["id", "name"])
+}
+
+fn test_data_row_decode() {
+    let mut payload: list<int> = []
+    postgres.append_be16(&mut payload, 3)
+    postgres.append_be32(&mut payload, 1)
+    payload.push(55)  // '7'
+    postgres.append_be32(&mut payload, 4294967295)  // NULL (-1)
+    postgres.append_be32(&mut payload, 2)
+    payload.push(97)  // 'a'
+    payload.push(98)  // 'b'
+    let row = postgres.decode_data_row(payload)
+    assert_eq(row.values, ["7", "", "ab"])
+    assert_eq(row.nulls, [false, true, false])
+}
+
+fn test_error_fields_and_format() {
+    // single-letter codes S, C, M then terminator byte
+    let mut p: list<int> = []
+    let parts = [postgres.string_to_bytes("S"), cstr_bytes("ERROR"), postgres.string_to_bytes("C"), cstr_bytes("42P01"), postgres.string_to_bytes("M"), cstr_bytes("relation \"x\" does not exist")]
+    let mut j = 0
+    while j < len(parts) {
+        let mut i = 0
+        while i < len(parts[j]) {
+            p.push(parts[j][i])
+            i += 1
+        }
+        j += 1
+    }
+    p.push(0)
+    let fields = postgres.decode_error_fields(p)
+    assert_eq(fields["C"] ?? "", "42P01")
+    assert_eq(fields["M"] ?? "", "relation \"x\" does not exist")
+    let text = postgres.format_error(fields)
+    assert(text.contains("postgres: ERROR: relation \"x\" does not exist (sqlstate 42P01)"), "got: ${text}")
+}
+
+fn test_md5_auth_response() {
+    // md5(md5("secret"+"alice") hex + salt 01 02 03 04), computed
+    // independently with Python hashlib.
+    assert_eq(postgres.md5_auth_response("secret", "alice", [1, 2, 3, 4]), "md598a0412b9c31436fc53776e863350083")
+}
+
+fn test_scram_exchange_vector() {
+    // Reference vector computed with Python hashlib/hmac (PBKDF2-HMAC-
+    // SHA256, password "pencil", salt "sodiumchloride", 4096 rounds).
+    let bare = "n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let server_first = "r=rOprNGfwEbeRWgbNEkqOWypYFR1EM1JPo6r6wT5u7m,s=c29kaXVtY2hsb3JpZGU=,i=4096"
+    let ex = postgres.scram_exchange("pencil", bare, server_first)
+    assert_eq(ex["client_final"] ?? "", "c=biws,r=rOprNGfwEbeRWgbNEkqOWypYFR1EM1JPo6r6wT5u7m,p=xt+saAOlH/KmzG7ZKz0gdoLHnD6stlBzpZDOeSNxrD0=")
+    assert_eq(ex["server_signature"] ?? "", "WsbrwV5f35997HY34O3o2NlHfLWUfwiuYllZT1dt2eU=")
+}
+
+fn test_scram_helpers() {
+    assert_eq(postgres.scram_client_first_bare("user", "NONCE"), "n=user,r=NONCE")
+    assert_eq(postgres.scram_client_first_bare("", "NONCE"), "n=,r=NONCE")
+    let attrs = postgres.scram_parse_attrs("r=abc,s=c2FsdA==,i=4096")
+    assert_eq(attrs["s"] ?? "", "c2FsdA==")
+    assert_eq(attrs["i"] ?? "", "4096")
+    assert_eq(postgres.xor_bytes([15, 240], [240, 15]), [255, 255])
+    let mut caught = ""
+    try {
+        let ignored_scram = postgres.scram_exchange("pw", "n=u,r=n", "e=invalid-proof")
+    } catch e {
+        caught = "${e}"
+    }
+    assert(caught.contains("SCRAM server error"), "got: ${caught}")
+}
+
+fn test_parse_postgres_url() {
+    let cfg = postgres.parse_postgres_url("postgres://alice:p%40ss@db.example.com:5544/shop?application_name=vt")
+    assert_eq(cfg.host, "db.example.com")
+    assert_eq(cfg.port, 5544)
+    assert_eq(cfg.user, "alice")
+    assert_eq(cfg.password, "p@ss")
+    assert_eq(cfg.database, "shop")
+    assert_eq(cfg.params["application_name"] ?? "", "vt")
+
+    let d = postgres.parse_postgres_url("postgresql://bob@[::1]/")
+    assert_eq(d.host, "::1")
+    assert_eq(d.port, 5432)
+    assert_eq(d.database, "bob")  // path empty -> database defaults to user
+    assert_eq(d.password, "")
+
+    let mut caught = ""
+    try {
+        let ignored_url = postgres.parse_postgres_url("mysql://x/y")
+    } catch e {
+        caught = "${e}"
+    }
+    assert(caught.contains("postgres://"), "got: ${caught}")
+}
+
+fn read_exact(sock: any, n: int) -> list<int> {
+    let mut out: list<int> = []
+    while len(out) < n {
+        let want = n - len(out)
+        let chunk = sock.read(want)
+        if chunk == "" {
+            throw "fake server: eof"
+        }
+        let bs = postgres.string_to_bytes(chunk)
+        let mut i = 0
+        while i < len(bs) {
+            out.push(bs[i])
+            i += 1
+        }
+    }
+    return out
+}
+
+fn send(sock: any, kind: string, payload: list<int>) {
+    sock.write(postgres.bytes_to_string(postgres.frame(kind, payload)))
+}
+
+fn test_fake_server_round_trip() {
+    let srv = net.listen("127.0.0.1:0")
+    let f = spawn {
+        let c = srv.accept()
+        // StartupMessage: length-prefixed, no type byte.
+        let lenb = read_exact(c, 4)
+        let total = postgres.be32_at(lenb, 0)
+        let startup_rest = read_exact(c, total - 4)
+        assert(len(startup_rest) > 0, "startup")
+        send(c, "R", be32_bytes(0))  // AuthenticationOk
+        send(c, "S", cat([cstr_bytes("server_version"), cstr_bytes("15.0")]))
+        send(c, "K", cat([be32_bytes(42), be32_bytes(99)]))
+        send(c, "Z", [73])  // 'I'
+        let mut done = false
+        while !done {
+            let mut header: list<int> = []
+            try {
+                header = read_exact(c, 5)
+            } catch e {
+                done = true
+            }
+            if done {
+                break
+            }
+            let kind = postgres.bytes_to_string([header[0]])
+            let length = postgres.be32_at(header, 1)
+            let payload = read_exact(c, length - 4)
+            if kind == "X" {
+                done = true
+            } else if kind == "Q" {
+                let sql = postgres.bytes_to_string(postgres.slice_bytes(payload, 0, len(payload) - 1))
+                if sql.contains("boom") {
+                    let mut ep: list<int> = []
+                    let parts = [postgres.string_to_bytes("S"), cstr_bytes("ERROR"), postgres.string_to_bytes("C"), cstr_bytes("42P01"), postgres.string_to_bytes("M"), cstr_bytes("relation \"boom\" does not exist")]
+                    let mut j = 0
+                    while j < len(parts) {
+                        let mut i = 0
+                        while i < len(parts[j]) {
+                            ep.push(parts[j][i])
+                            i += 1
+                        }
+                        j += 1
+                    }
+                    ep.push(0)
+                    send(c, "E", ep)
+                    send(c, "Z", [73])
+                } else if sql.contains("insert") {
+                    send(c, "C", cstr_bytes("INSERT 0 1"))
+                    send(c, "Z", [73])
+                } else {
+                    // RowDescription: id (oid 23), name (oid 25)
+                    let mut td: list<int> = []
+                    postgres.append_be16(&mut td, 2)
+                    let fa = cat([cstr_bytes("id"), [0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 255, 255, 255, 255, 0, 0]])
+                    let fb = cat([cstr_bytes("name"), [0, 0, 0, 0, 0, 0, 0, 0, 0, 25, 255, 255, 255, 255, 255, 255, 0, 0]])
+                    let mut i = 0
+                    while i < len(fa) {
+                        td.push(fa[i])
+                        i += 1
+                    }
+                    i = 0
+                    while i < len(fb) {
+                        td.push(fb[i])
+                        i += 1
+                    }
+                    send(c, "T", td)
+                    // DataRow: "1", "ada"
+                    let mut dr: list<int> = []
+                    postgres.append_be16(&mut dr, 2)
+                    postgres.append_be32(&mut dr, 1)
+                    dr.push(49)
+                    postgres.append_be32(&mut dr, 3)
+                    let nm = postgres.string_to_bytes("ada")
+                    let mut k = 0
+                    while k < len(nm) {
+                        dr.push(nm[k])
+                        k += 1
+                    }
+                    send(c, "D", dr)
+                    // DataRow: "2", NULL
+                    let mut dr2: list<int> = []
+                    postgres.append_be16(&mut dr2, 2)
+                    postgres.append_be32(&mut dr2, 1)
+                    dr2.push(50)
+                    postgres.append_be32(&mut dr2, 4294967295)
+                    send(c, "D", dr2)
+                    send(c, "C", cstr_bytes("SELECT 2"))
+                    send(c, "Z", [73])
+                }
+            }
+        }
+        c.close()
+        return "done"
+    }
+    let mut db = postgres.connect_url("postgres://u:p@" + srv.addr() + "/db")
+    assert_eq(db.parameters()["server_version"] ?? "", "15.0")
+    assert_eq(db.pid, 42)
+    let rows = db.query("select id, name from t")
+    assert_eq(rows, [["1", "ada"], ["2", ""]])
+    let maps = db.query_maps("select id, name from t")
+    assert_eq(len(maps), 2)
+    assert_eq(maps[0]["name"] ?? "", "ada")
+    assert_eq(maps[1]["id"] ?? "", "2")
+    let res = db.run("select id, name from t")
+    assert_eq(res.columns, ["id", "name"])
+    assert_eq(res.tag, "SELECT 2")
+    assert_eq(res.nulls, [[false, false], [false, true]])
+    assert_eq(db.query_int("select id from t"), 1)
+    assert_eq(db.exec("insert into t values (3, 'x')"), "INSERT 0 1")
+    let mut caught = ""
+    try {
+        let ignored_rows = db.query("select * from boom")
+    } catch e {
+        caught = "${e}"
+    }
+    assert(caught.contains("42P01"), "got: ${caught}")
+    assert(caught.contains("relation \"boom\" does not exist"), "got: ${caught}")
+    // connection stays usable after a server error
+    assert_eq(db.query("select id, name from t"), [["1", "ada"], ["2", ""]])
+    db.close()
+    assert(db.is_closed(), "closed")
+    assert_eq(f.join(), "done")
+    srv.close()
+}
+
+fn test_connect_refused_throws() {
+    let srv = net.listen("127.0.0.1:0")
+    let addr = srv.addr()
+    srv.close()
+    let mut caught = ""
+    try {
+        let ignored_conn = postgres.connect_url("postgres://u@" + addr + "/db")
+    } catch e {
+        caught = "${e}"
+    }
+    assert(caught.contains("cannot connect"), "got: ${caught}")
+}
+
+fn test_live_postgres_url() {
+    let url = os.getenv("POSTGRES_URL")
+    if url == "" {
+        print("skip live postgres test: POSTGRES_URL not set")
+        return
+    }
+    let mut db = postgres.connect_url(url)
+    let t1 = db.exec("create temp table vt_pg_probe (id int, name text)")
+    assert(t1.starts_with("CREATE TABLE"), "tag: ${t1}")
+    assert_eq(db.exec("insert into vt_pg_probe values (1, 'ada'), (2, null)"), "INSERT 0 2")
+    assert_eq(db.query_int("select count(*) from vt_pg_probe"), 2)
+    let maps = db.query_maps("select id, name from vt_pg_probe order by id")
+    assert_eq(len(maps), 2)
+    assert_eq(maps[0]["name"] ?? "", "ada")
+    let res = db.run("select name from vt_pg_probe order by id")
+    assert_eq(res.nulls, [[false], [true]])
+    db.close()
+}

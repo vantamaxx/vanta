@@ -327,6 +327,38 @@ detection, deterministic topological sort (throws on a cycle),
 cycle finding, and connected components of the underlying
 undirected graph. See `packages/graph/README.md`.
 
+## postgres
+
+A PostgreSQL wire-protocol client over stdlib `net` (plain TCP): v3
+startup, Simple Query protocol, text-format RowDescription/DataRow
+decoding, and trust/cleartext/MD5 plus SCRAM-SHA-256 authentication
+(server-signature verification included; `crypto` provides MD5,
+HMAC-SHA256 and PBKDF2). `query` returns rows of strings like the
+`sqlite` package (NULL as `""`), `query_maps` one map per row, and
+`run` a `QueryResult` with a null mask and command tag; server errors
+throw as `postgres: SEVERITY: message (sqlstate CODE)`. Connections
+come from `connect`, `connect_url` or `$POSTGRES_URL`
+(`connect_from_env`). No TLS (stdlib `net` has none — tunnel if the
+server requires `hostssl`), no extended-protocol parameters or COPY.
+The pure protocol tests and an in-process fake-server round trip
+always run; the live test is gated on `POSTGRES_URL`. Verified
+against PostgreSQL 17 (SCRAM, MD5, cleartext). See
+`packages/postgres/README.md`.
+
+## parquet
+
+An Apache Parquet reader plus a minimal PLAIN/uncompressed writer:
+Thrift Compact footer parsing (generic value tree), flat schemas,
+PLAIN and dictionary-encoded data pages v1, definition levels,
+multiple pages/row groups, and UNCOMPRESSED or SNAPPY compression
+(the Snappy decompressor is implemented in-package; stdlib has no
+codec). INT96, DECIMAL, repeated fields and DATA_PAGE_V2 throw
+naming the unsupported feature. Results are plain `Table` values
+(names/kinds/rows with `none` nulls, the dataframe conventions
+without importing it). Fixtures in `testdata/` are real pyarrow
+output (`tools/gen_fixtures.py`); the writer's output was read back
+by pyarrow. See `packages/parquet/README.md`.
+
 ## inference (documentation only, not registered)
 
 There is no `import "inference"` module. `packages/inference/README.md`

@@ -377,3 +377,48 @@ Backends: interp = `--interp`, VM = default, native = `--native`/`build
     import "math"
     print(math.tanh(0.5))   // checker: module math has no member 'tanh'
     ```
+
+43. **open — VM: a `let` declaration inside a match arm, after a call in
+    the same arm, can initialize to `none`.** Found in
+    `packages/parquet`'s thrift encoder (`let mut idx = 0` after a helper
+    call in the `TBytes` arm read back as none, so the loop threw
+    "cannot compare none with int"). Workaround used there: no `let`s in
+    match arms — arms are single calls into helper functions.
+    ```
+    enum E { A(bool), B(int), C(float), D(list<int>) }
+    fn sink(xs: list<int>, n: int) { print(n) }
+    fn f(v: E) {
+        match v {
+            E.A(_) => {},
+            E.B(n) => print(n),
+            E.C(x) => print(x),
+            E.D(xs) => {
+                sink(xs, len(xs))
+                let mut i = 0
+                print(i)          // VM: none
+            },
+        }
+    }
+    f(E.D([104, 105]))
+    ```
+
+44. **open — native: matching an enum inside a list-element helper can
+    assert the wrong payload type** ("type assertion failed: expected
+    *main.VList, got none") even though the same match is fine at top
+    level. Observed in `packages/parquet`'s thrift element encoder when
+    the enum has list/map payload variants; the workaround is to
+    dispatch on a type-code function (`value_type`) instead of matching.
+
+45. **open — native: `encoding.base64_encode`/`hex_decode` return `any`**,
+    so the results need `str(...)` (or an `: any` annotation) before they
+    can be stored in a `string` variable or concatenated:
+    `let s: string = encoding.base64_encode("hi")` fails the native Go
+    build ("cannot use ... (value of interface type any) as string").
+    `packages/postgres` wraps SCRAM/MD5 results in `str(...)`.
+
+46. **open — stdlib `net` conn `read(n)` is a single OS read**, so it may
+    return fewer than `n` bytes (and `""` at EOF); there is no
+    exact-read helper and no read-side buffering shared with
+    `read_line`. Binary protocols (`packages/postgres`) loop over
+    `read` with a byte accumulator (converting chunks through
+    `raw.from_string`, since `len(string)` counts runes, not bytes).

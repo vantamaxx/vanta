@@ -1,0 +1,22 @@
+// Writes a small table, reads it back, and prints a fixture summary.
+// Run: vanta run examples/demo.vt   (from the repo root or this directory)
+import "os"
+import "parquet"
+
+let mut rows: list<list<any>> = [
+    [1, "ada", 9.5],
+    [2, "grace", none],
+    [3, none, 7.25],
+]
+let t = parquet.table(["id", "name", "score"], ["int64", "byte_array", "double"], rows)
+let path = os.join(os.cwd(), "demo-out.parquet")
+parquet.write_file(path, t)
+let back = parquet.read_file(path)
+print(back.names, back.kinds, parquet.num_rows(back))
+print(back.rows)
+print(parquet.column(back, "name"))
+let removed = os.remove(path)
+print("cleaned up:", removed)
+
+let info = parquet.file_info("packages/parquet/testdata/dict.parquet")
+print(info["num_rows"] ?? -1, info["columns"] ?? [])

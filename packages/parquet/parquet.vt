@@ -1,0 +1,1519 @@
+// parquet — a reader (and minimal writer) for Apache Parquet files.
+//
+//   import "parquet"
+//
+//   let t = parquet.read_file("data.parquet")
+//   print(t.names, t.kinds, parquet.num_rows(t))
+//   print(t.rows)                       // [[1, "ada"], [2, none], ...]
+//   print(parquet.column(t, "name"))    // ["ada", none, ...]
+//
+//   parquet.write_file("out.parquet", parquet.table(
+//       ["id", "name"], ["int64", "byte_array"],
+//       [[1, "ada"], [2, none]]))
+//
+// Scope, honestly: flat schemas (no nested groups, no required/optional
+// complexity beyond definition levels on optional leaves), PLAIN
+// encoding plus dictionary-encoded pages (PLAIN_DICTIONARY /
+// RLE_DICTIONARY), data page v1 only, and UNCOMPRESSED or SNAPPY page
+// compression (the stdlib has no snappy codec, so the decompressor is
+// implemented here; the writer emits uncompressed PLAIN only). Physical
+// types: BOOLEAN, INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY and
+// FIXED_LEN_BYTE_ARRAY (read as strings). INT96, DECIMAL logical type,
+// repeated fields, DATA_PAGE_V2 and other codecs/encodings throw a
+// `parquet: ...` error naming the unsupported feature. Logical types
+// other than DECIMAL (UTF8, DATE, TIMESTAMP, ...) are reported by
+// physical kind with raw values: a TIMESTAMP column reads as int64
+// values of its stored unit, byte arrays as strings. This package is
+// self-contained and does not import `dataframe`; Table uses the same
+// names/kinds/null conventions in plain lists, rows as list<list<any>>
+// with `none` for nulls, ready to hand-convert.
+import "io"
+import "math"
+import "raw"
+
+// ------------------------------------------------------------ values
+/// Physical kinds, as strings, matching parquet.thrift Type names
+/// lower-cased: "boolean", "int32", "int64", "float", "double",
+/// "byte_array", "fixed_len_byte_array" (read-only).
+struct Table {
+    names: list<string>,
+    kinds: list<string>,
+    rows: list<list<any>>,
+}
+
+/// Builds a table, checking that names/kinds line up and every row has
+/// one cell per column. Kinds must be writer-supported kinds.
+fn table(names: list<string>, kinds: list<string>, rows: list<list<any>>) -> Table {
+    if len(names) != len(kinds) {
+        throw "parquet: table: names/kinds length mismatch"
+    }
+    let mut i = 0
+    while i < len(names) {
+        let p = kind_phys(kinds[i])
+        if p < 0 {
+            throw "parquet: unsupported kind ${kinds[i]}"
+        }
+        i += 1
+    }
+    let mut r = 0
+    while r < len(rows) {
+        if len(rows[r]) != len(names) {
+            throw "parquet: table: row ${r} has ${len(rows[r])} cells, want ${len(names)}"
+        }
+        r += 1
+    }
+    return Table(names: names, kinds: kinds, rows: rows)
+}
+
+fn num_rows(t: Table) -> int {
+    return len(t.rows)
+}
+
+/// The cells of one named column, in row order (none for nulls).
+fn column(t: Table, name: string) -> list<any> {
+    let mut idx = -1
+    let mut i = 0
+    while i < len(t.names) {
+        if t.names[i] == name {
+            idx = i
+        }
+        i += 1
+    }
+    if idx < 0 {
+        throw "parquet: no column named ${name}"
+    }
+    let mut out: list<any> = []
+    for row in t.rows {
+        out.push(row[idx])
+    }
+    return out
+}
+
+fn phys_kind(p: int) -> string {
+    if p == 0 {
+        return "boolean"
+    }
+    if p == 1 {
+        return "int32"
+    }
+    if p == 2 {
+        return "int64"
+    }
+    if p == 4 {
+        return "float"
+    }
+    if p == 5 {
+        return "double"
+    }
+    if p == 6 {
+        return "byte_array"
+    }
+    if p == 7 {
+        return "fixed_len_byte_array"
+    }
+    return "unknown_${p}"
+}
+
+fn kind_phys(k: string) -> int {
+    if k == "boolean" {
+        return 0
+    }
+    if k == "int32" {
+        return 1
+    }
+    if k == "int64" {
+        return 2
+    }
+    if k == "float" {
+        return 4
+    }
+    if k == "double" {
+        return 5
+    }
+    if k == "byte_array" {
+        return 6
+    }
+    return -1
+}
+
+// ------------------------------------------------------------ byte helpers
+fn string_to_bytes(s: string) -> list<int> {
+    let buf = raw.from_string(s)
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < len(buf) {
+        out.push(buf.get(i))
+        i += 1
+    }
+    return out
+}
+
+fn bytes_to_string(b: list<int>) -> string {
+    let mut buf = raw.alloc(len(b))
+    let mut i = 0
+    while i < len(b) {
+        buf.set(i, b[i] & 255)
+        i += 1
+    }
+    return buf.to_string()
+}
+
+fn slice_bytes(b: list<int>, lo: int, hi: int) -> list<int> {
+    if lo < 0 || hi < lo || hi > len(b) {
+        throw "parquet: corrupt offsets (slice ${lo}:${hi} of ${len(b)})"
+    }
+    let mut out: list<int> = []
+    let mut i = lo
+    while i < hi {
+        out.push(b[i])
+        i += 1
+    }
+    return out
+}
+
+fn cat_bytes(parts: list<list<int>>) -> list<int> {
+    let mut out: list<int> = []
+    for p in parts {
+        let mut i = 0
+        while i < len(p) {
+            out.push(p[i])
+            i += 1
+        }
+    }
+    return out
+}
+
+fn u32_at_le(b: list<int>, i: int) -> int {
+    return (b[i] & 255) | ((b[i + 1] & 255) << 8) | ((b[i + 2] & 255) << 16) | ((b[i + 3] & 255) << 24)
+}
+
+fn i32_at_le(b: list<int>, i: int) -> int {
+    let u = u32_at_le(b, i)
+    if u >= 2147483648 {
+        return u - 4294967296
+    }
+    return u
+}
+
+fn i64_at_le(b: list<int>, i: int) -> int {
+    let lo = u32_at_le(b, i)
+    let hi = i32_at_le(b, i + 4)
+    return lo + hi * 4294967296
+}
+
+fn append_i32le(out: &mut list<int>, v: int) {
+    let mut k = 0
+    while k < 4 {
+        out.push((v >> (8 * k)) & 255)
+        k += 1
+    }
+}
+
+fn append_i64le(out: &mut list<int>, v: int) {
+    let mut k = 0
+    while k < 8 {
+        out.push((v >> (8 * k)) & 255)
+        k += 1
+    }
+}
+
+fn f64_at_le(b: list<int>, i: int) -> float {
+    let mut buf = raw.alloc(8)
+    let mut k = 0
+    while k < 8 {
+        buf.set(k, b[i + k] & 255)
+        k += 1
+    }
+    return buf.f64_at(0)
+}
+
+fn f64_bytes(x: float) -> list<int> {
+    let mut buf = raw.alloc(8)
+    buf.put_f64(0, x)
+    let mut out: list<int> = []
+    let mut k = 0
+    while k < 8 {
+        out.push(buf.get(k))
+        k += 1
+    }
+    return out
+}
+
+/// Decodes IEEE-754 binary32 bits (as an unsigned int) to a float.
+fn f32_from_bits(bits: int) -> float {
+    let sign = (bits >> 31) & 1
+    let exp = (bits >> 23) & 255
+    let frac = bits & 8388607
+    let mut v = 0.0
+    if exp == 255 {
+        if frac == 0 {
+            v = 1.0 / 0.0
+        } else {
+            v = (1.0 / 0.0) - (1.0 / 0.0)
+        }
+    } else if exp == 0 {
+        v = float(frac) * math.pow(2.0, -149.0)
+    } else {
+        v = (1.0 + float(frac) / 8388608.0) * math.pow(2.0, float(exp - 127))
+    }
+    if sign == 1 {
+        return -v
+    }
+    return v
+}
+
+/// Encodes a float as IEEE-754 binary32 bits (round-to-nearest-even),
+/// for the PLAIN writer. Subnormal f64 values become f32 zero.
+fn f32_bits(x: float) -> int {
+    if x != x {
+        return 2143289344  // quiet NaN 0x7FC00000
+    }
+    let mut buf = raw.alloc(8)
+    buf.put_f64(0, x)
+    let bits = buf.u64_at(0)
+    let sign = if bits < 0 { 1 } else { 0 }
+    let exp64 = (bits >> 52) & 2047
+    let frac = bits & 4503599627370495
+    if exp64 == 2047 {
+        if frac == 0 {
+            return (sign << 31) | 2139095040
+        }
+        return (sign << 31) | 2143289344
+    }
+    if exp64 == 0 {
+        return sign << 31
+    }
+    let e = exp64 - 1023 + 127
+    if e >= 255 {
+        return (sign << 31) | 2139095040
+    }
+    if e <= 0 {
+        let sig = frac | 4503599627370496
+        let shift = (1 - e) + 29
+        if shift > 53 {
+            return sign << 31
+        }
+        let mut v = sig >> shift
+        let rem = sig & ((1 << shift) - 1)
+        let halfway = 1 << (shift - 1)
+        let up = rem > halfway || (rem == halfway && v % 2 == 1)
+        if up {
+            v += 1
+        }
+        return (sign << 31) | v
+    }
+    let mut expf = e
+    let mut fracf = frac >> 29
+    let rem = frac & 536870911
+    let halfway = 268435456
+    let up2 = rem > halfway || (rem == halfway && fracf % 2 == 1)
+    if up2 {
+        fracf += 1
+        if fracf == 8388608 {
+            fracf = 0
+            expf += 1
+            if expf >= 255 {
+                return (sign << 31) | 2139095040
+            }
+        }
+    }
+    return (sign << 31) | (expf << 23) | fracf
+}
+
+// ------------------------------------------------------------ byte cursor
+// Index-passing readers in the style of the onnx package: each returns
+// the value and the next index, so no mutable cursor state is shared.
+fn need(b: list<int>, pos: int, n: int, hi: int) {
+    if pos < 0 || n < 0 || pos + n > hi || hi > len(b) {
+        throw "parquet: corrupt offset (need ${n} bytes at ${pos}, bound ${hi})"
+    }
+}
+
+fn uvarint_at(b: list<int>, pos: int, hi: int) -> (int, int) {
+    let mut result = 0
+    let mut shift = 0
+    let mut p = pos
+    let mut count = 0
+    while true {
+        if p >= hi {
+            throw "parquet: unexpected end of data"
+        }
+        let byte = b[p] & 255
+        p += 1
+        if count >= 10 {
+            throw "parquet: varint too long"
+        }
+        result |= (byte & 127) << shift
+        count += 1
+        shift += 7
+        if byte < 128 {
+            return (result, p)
+        }
+    }
+}
+
+fn zigzag_at(b: list<int>, pos: int, hi: int) -> (int, int) {
+    let (u, next) = uvarint_at(b, pos, hi)
+    if u % 2 == 0 {
+        return (u / 2, next)
+    }
+    return (-((u + 1) / 2), next)
+}
+
+fn append_uvarint(out: &mut list<int>, v: int) {
+    if v < 0 {
+        throw "parquet: negative varint"
+    }
+    let mut n = v
+    while n >= 128 {
+        out.push((n % 128) + 128)
+        n = n / 128
+    }
+    out.push(n)
+}
+
+fn append_zigzag(out: &mut list<int>, v: int) {
+    if v >= 0 {
+        append_uvarint(out, v * 2)
+    } else {
+        append_uvarint(out, -v * 2 - 1)
+    }
+}
+
+// ------------------------------------------------------------ thrift compact
+/// Generic thrift-compact value tree. TInt is i64, TEnum is i32.
+enum TValue {
+    TBool(bool),
+    TInt(int),
+    TEnum(int),
+    TFloat(float),
+    TBytes(list<int>),
+    TList(list<TValue>),
+    TStruct(map<int, TValue>),
+}
+
+fn value_type(v: TValue) -> int {
+    return match v {
+        TValue.TBool(b) => if b { 1 } else { 2 },
+        TValue.TInt(_) => 6,
+        TValue.TEnum(_) => 5,
+        TValue.TFloat(_) => 7,
+        TValue.TBytes(_) => 8,
+        TValue.TList(_) => 9,
+        TValue.TStruct(_) => 12,
+    }
+}
+
+fn decode_struct_at(b: list<int>, pos: int, hi: int) -> (TValue, int) {
+    let mut fields: map<int, TValue> = {}
+    let mut last_id = 0
+    let mut p = pos
+    while true {
+        need(b, p, 1, hi)
+        let h = b[p] & 255
+        p += 1
+        if h == 0 {
+            break
+        }
+        let delta = h >> 4
+        let typ = h & 15
+        let mut fid = 0
+        if delta == 0 {
+            let (z, np) = zigzag_at(b, p, hi)
+            fid = z
+            p = np
+        } else {
+            fid = last_id + delta
+        }
+        last_id = fid
+        let (v, np2) = decode_value_at(b, p, hi, typ)
+        p = np2
+        fields[fid] = v
+    }
+    return (TValue.TStruct(fields), p)
+}
+
+fn decode_list_at(b: list<int>, pos: int, hi: int) -> (TValue, int) {
+    need(b, pos, 1, hi)
+    let hb = b[pos] & 255
+    let mut p = pos + 1
+    let mut size = hb >> 4
+    let et = hb & 15
+    if size == 15 {
+        let (s, np) = uvarint_at(b, p, hi)
+        size = s
+        p = np
+    }
+    if size < 0 || size > 10000000 {
+        throw "parquet: unreasonable list size ${size}"
+    }
+    let mut out: list<TValue> = []
+    if et == 1 || et == 2 {
+        let mut i = 0
+        while i < size {
+            need(b, p, 1, hi)
+            let eb = b[p] & 255
+            p += 1
+            if eb == 1 {
+                out.push(TValue.TBool(true))
+            } else if eb == 2 {
+                out.push(TValue.TBool(false))
+            } else {
+                throw "parquet: corrupt boolean list element ${eb}"
+            }
+            i += 1
+        }
+        return (TValue.TList(out), p)
+    }
+    let mut i = 0
+    while i < size {
+        let (v, np) = decode_value_at(b, p, hi, et)
+        p = np
+        out.push(v)
+        i += 1
+    }
+    return (TValue.TList(out), p)
+}
+
+fn decode_map_at(b: list<int>, pos: int, hi: int) -> (TValue, int) {
+    need(b, pos, 1, hi)
+    let b0 = b[pos] & 255
+    let mut p = pos + 1
+    let mut size = b0 >> 4
+    let mut types = b0
+    if size == 15 {
+        let (s, np) = uvarint_at(b, p, hi)
+        size = s
+        p = np
+        need(b, p, 1, hi)
+        types = b[p] & 255
+        p += 1
+    }
+    if size < 0 || size > 1000000 {
+        throw "parquet: unreasonable map size ${size}"
+    }
+    let kt = types >> 4
+    let vt = types & 15
+    let mut out: list<TValue> = []
+    let mut i = 0
+    while i < size {
+        let (k, np) = decode_value_at(b, p, hi, kt)
+        p = np
+        let (v, np2) = decode_value_at(b, p, hi, vt)
+        p = np2
+        out.push(TValue.TList([k, v]))
+        i += 1
+    }
+    return (TValue.TList(out), p)
+}
+
+fn decode_value_at(b: list<int>, pos: int, hi: int, typ: int) -> (TValue, int) {
+    if typ == 1 {
+        return (TValue.TBool(true), pos)
+    }
+    if typ == 2 {
+        return (TValue.TBool(false), pos)
+    }
+    if typ == 3 {
+        need(b, pos, 1, hi)
+        let byte = b[pos] & 255
+        if byte >= 128 {
+            return (TValue.TInt(byte - 256), pos + 1)
+        }
+        return (TValue.TInt(byte), pos + 1)
+    }
+    if typ == 4 || typ == 5 || typ == 6 {
+        let (n, next) = zigzag_at(b, pos, hi)
+        return (TValue.TInt(n), next)
+    }
+    if typ == 7 {
+        need(b, pos, 8, hi)
+        return (TValue.TFloat(f64_at_le(b, pos)), pos + 8)
+    }
+    if typ == 8 {
+        let (n, p2) = uvarint_at(b, pos, hi)
+        need(b, p2, n, hi)
+        return (TValue.TBytes(slice_bytes(b, p2, p2 + n)), p2 + n)
+    }
+    if typ == 9 || typ == 10 {
+        return decode_list_at(b, pos, hi)
+    }
+    if typ == 11 {
+        return decode_map_at(b, pos, hi)
+    }
+    if typ == 12 {
+        return decode_struct_at(b, pos, hi)
+    }
+    throw "parquet: corrupt thrift-compact type ${typ}"
+}
+
+fn bool_or_false(v: TValue) -> bool {
+    match v {
+        TValue.TBool(b) => b,
+        TValue.TInt(_) => false,
+        TValue.TEnum(_) => false,
+        TValue.TFloat(_) => false,
+        TValue.TBytes(_) => false,
+        TValue.TList(_) => false,
+        TValue.TStruct(_) => false,
+    }
+}
+
+fn encode_payload_elem(out: &mut list<int>, v: TValue) {
+    let t = value_type(v)
+    if t == 1 || t == 2 {
+        if bool_or_false(v) {
+            out.push(1)
+        } else {
+            out.push(2)
+        }
+        return
+    }
+    encode_payload(out, v)
+}
+
+fn encode_bytes_payload(out: &mut list<int>, payload_bytes: list<int>) {
+    append_uvarint(out, len(payload_bytes))
+    let mut idx = 0
+    while idx < len(payload_bytes) {
+        out.push(payload_bytes[idx] & 255)
+        idx += 1
+    }
+}
+
+fn encode_float_payload(out: &mut list<int>, f: float) {
+    let fbytes = f64_bytes(f)
+    let mut idx = 0
+    while idx < len(fbytes) {
+        out.push(fbytes[idx])
+        idx += 1
+    }
+}
+
+fn encode_list_payload(out: &mut list<int>, items: list<TValue>) {
+    let mut et = 12
+    if len(items) > 0 {
+        et = value_type(items[0])
+        if et == 1 || et == 2 {
+            et = 2
+        }
+    }
+    if len(items) < 15 {
+        out.push((len(items) << 4) | et)
+    } else {
+        out.push(240 | et)
+        append_uvarint(out, len(items))
+    }
+    for item in items {
+        encode_payload_elem(out, item)
+    }
+}
+
+fn encode_payload(out: &mut list<int>, v: TValue) {
+    match v {
+        TValue.TBool(_) => {},
+        TValue.TInt(n) => append_zigzag(out, n),
+        TValue.TEnum(n) => append_zigzag(out, n),
+        TValue.TFloat(f) => encode_float_payload(out, f),
+        TValue.TBytes(payload_bytes) => encode_bytes_payload(out, payload_bytes),
+        TValue.TList(items) => encode_list_payload(out, items),
+        TValue.TStruct(fields) => encode_struct_into(out, fields),
+    }
+}
+
+fn encode_struct_into(out: &mut list<int>, fields: map<int, TValue>) {
+    let mut prev = 0
+    for fid in fields.keys() {
+        let v = fields[fid] ?? TValue.TInt(0)
+        let typ = value_type(v)
+        let delta = fid - prev
+        if delta > 0 && delta <= 15 {
+            out.push((delta << 4) | typ)
+        } else {
+            out.push(typ)
+            append_zigzag(out, fid)
+        }
+        prev = fid
+        encode_payload(out, v)
+    }
+    out.push(0)
+}
+
+fn thrift_encode(v: TValue) -> list<int> {
+    let mut out: list<int> = []
+    encode_payload(&mut out, v)
+    return out
+}
+
+// ------------------------------------------------------------ tree access
+fn fail(msg: string) -> TValue {
+    throw msg
+}
+
+fn req_field(m: map<int, TValue>, id: int, what: string) -> TValue {
+    return match m.get(id) {
+        Some(v) => v,
+        none => fail("parquet: missing ${what} (field ${id})"),
+    }
+}
+
+fn as_struct(v: TValue, what: string) -> map<int, TValue> {
+    return match v {
+        TValue.TStruct(m) => m,
+        _ => {
+            throw "parquet: ${what} is not a struct"
+        },
+    }
+}
+
+fn as_list(v: TValue, what: string) -> list<TValue> {
+    return match v {
+        TValue.TList(xs) => xs,
+        _ => {
+            throw "parquet: ${what} is not a list"
+        },
+    }
+}
+
+fn as_int(v: TValue, what: string) -> int {
+    return match v {
+        TValue.TInt(n) => n,
+        TValue.TEnum(n) => n,
+        _ => {
+            throw "parquet: ${what} is not an integer"
+        },
+    }
+}
+
+fn as_text(v: TValue, what: string) -> string {
+    return match v {
+        TValue.TBytes(bs) => bytes_to_string(bs),
+        _ => {
+            throw "parquet: ${what} is not a string"
+        },
+    }
+}
+
+fn field_int(m: map<int, TValue>, id: int, def: int) -> int {
+    return match m.get(id) {
+        Some(v) => as_int(v, "field ${id}"),
+        none => def,
+    }
+}
+
+fn has_field(m: map<int, TValue>, id: int) -> bool {
+    return m.has(id)
+}
+
+// ------------------------------------------------------------ schema
+struct Leaf {
+    name: string,
+    phys: int,
+    type_length: int,
+    repetition: int,
+}
+
+fn parse_leaves(meta: map<int, TValue>) -> list<Leaf> {
+    let schema = as_list(req_field(meta, 2, "schema"), "schema")
+    if len(schema) == 0 {
+        throw "parquet: empty schema in metadata"
+    }
+    let root = as_struct(schema[0], "root schema element")
+    let children = field_int(root, 5, len(schema) - 1)
+    if children != len(schema) - 1 {
+        throw "parquet: nested schema elements are not supported (root has ${children} children, ${len(schema) - 1} follow)"
+    }
+    let mut leaves: list<Leaf> = []
+    let mut i = 1
+    while i < len(schema) {
+        let el = as_struct(schema[i], "schema element ${i}")
+        let nc = field_int(el, 5, 0)
+        if nc > 0 {
+            throw "parquet: nested schema elements are not supported (element ${i} has ${nc} children)"
+        }
+        if !has_field(el, 1) {
+            throw "parquet: leaf schema element ${i} has no type"
+        }
+        let phys = field_int(el, 1, -1)
+        if phys == 3 {
+            throw "parquet: INT96 columns are not supported"
+        }
+        if phys < 0 || phys > 7 {
+            throw "parquet: unknown physical type ${phys}"
+        }
+        let converted = field_int(el, 6, -1)
+        let mut decimal = converted == 5
+        if has_field(el, 10) {
+            let lt = as_struct(req_field(el, 10, "logicalType"), "logicalType")
+            if has_field(lt, 5) {
+                decimal = true
+            }
+        }
+        let name = as_text(req_field(el, 4, "column name"), "column name")
+        if decimal {
+            throw "parquet: DECIMAL columns are not supported (column ${name})"
+        }
+        let rep = field_int(el, 3, 1)
+        if rep == 2 {
+            throw "parquet: repeated fields are not supported (column ${name})"
+        }
+        if rep != 0 && rep != 1 {
+            throw "parquet: bad repetition type ${rep} (column ${name})"
+        }
+        leaves.push(Leaf(name: name, phys: phys, type_length: field_int(el, 2, 0), repetition: rep))
+        i += 1
+    }
+    return leaves
+}
+
+// ------------------------------------------------------------ snappy
+/// Decompresses one raw Snappy block (not the framing format).
+fn snappy_decompress(input: list<int>) -> list<int> {
+    let hi = len(input)
+    let (declared, np0) = uvarint_at(input, 0, hi)
+    let mut pos = np0
+    let mut out: list<int> = []
+    while pos < hi {
+        let tag = input[pos] & 255
+        pos += 1
+        let t = tag & 3
+        if t == 0 {
+            let code = tag >> 2
+            let mut litlen = 0
+            if code < 60 {
+                litlen = code + 1
+            } else {
+                let extra = code - 59
+                need(input, pos, extra, hi)
+                let mut v = 0
+                let mut k = extra - 1
+                while k >= 0 {
+                    v = (v << 8) | (input[pos + k] & 255)
+                    k -= 1
+                }
+                litlen = v + 1
+                pos += extra
+            }
+            need(input, pos, litlen, hi)
+            let mut i = 0
+            while i < litlen {
+                out.push(input[pos + i] & 255)
+                i += 1
+            }
+            pos += litlen
+        } else {
+            let mut clen = 0
+            let mut offset = 0
+            if t == 1 {
+                clen = ((tag >> 2) & 7) + 4
+                need(input, pos, 1, hi)
+                offset = ((tag >> 5) << 8) | (input[pos] & 255)
+                pos += 1
+            } else if t == 2 {
+                clen = (tag >> 2) + 1
+                need(input, pos, 2, hi)
+                offset = (input[pos] & 255) | ((input[pos + 1] & 255) << 8)
+                pos += 2
+            } else {
+                clen = (tag >> 2) + 1
+                need(input, pos, 4, hi)
+                offset = (input[pos] & 255) | ((input[pos + 1] & 255) << 8) | ((input[pos + 2] & 255) << 16) | ((input[pos + 3] & 255) << 24)
+                pos += 4
+            }
+            if offset <= 0 || offset > len(out) {
+                throw "parquet: corrupt snappy copy offset ${offset}"
+            }
+            let mut i = 0
+            while i < clen {
+                out.push(out[len(out) - offset])
+                i += 1
+            }
+        }
+    }
+    if len(out) != declared {
+        throw "parquet: snappy block decoded to ${len(out)} bytes, header says ${declared}"
+    }
+    return out
+}
+
+// ------------------------------------------------------------ hybrid levels
+/// Decodes an RLE / bit-packed hybrid segment (no length prefix) of
+/// `count` values with the given bit width.
+fn decode_hybrid(seg: list<int>, bitwidth: int, count: int) -> list<int> {
+    let mut out: list<int> = []
+    if count == 0 {
+        return out
+    }
+    if bitwidth == 0 {
+        let mut i = 0
+        while i < count {
+            out.push(0)
+            i += 1
+        }
+        return out
+    }
+    let hi = len(seg)
+    let mut pos = 0
+    let nbytes = (bitwidth + 7) / 8
+    while len(out) < count {
+        let (header, np) = uvarint_at(seg, pos, hi)
+        pos = np
+        if header & 1 == 0 {
+            let runlen = header >> 1
+            need(seg, pos, nbytes, hi)
+            let mut v = 0
+            let mut k = nbytes - 1
+            while k >= 0 {
+                v = (v << 8) | (seg[pos + k] & 255)
+                k -= 1
+            }
+            pos += nbytes
+            let take = if len(out) + runlen > count { count - len(out) } else { runlen }
+            let mut i = 0
+            while i < take {
+                out.push(v)
+                i += 1
+            }
+        } else {
+            let groups = header >> 1
+            let total = groups * 8
+            let packed_bytes = (total * bitwidth + 7) / 8
+            need(seg, pos, packed_bytes, hi)
+            let mask = (1 << bitwidth) - 1
+            let mut idx = 0
+            while idx < total && len(out) < count {
+                let bitpos = idx * bitwidth
+                let bi = bitpos / 8
+                let shift = bitpos % 8
+                let lo = seg[pos + bi] & 255
+                let mut v = lo >> shift
+                if shift + bitwidth > 8 && bi + 1 < packed_bytes {
+                    v = v | ((seg[pos + bi + 1] & 255) << (8 - shift))
+                }
+                out.push(v & mask)
+                idx += 1
+            }
+            pos += packed_bytes
+        }
+    }
+    return out
+}
+
+fn encode_levels(levels: list<int>) -> list<int> {
+    let mut hybrid: list<int> = []
+    let mut i = 0
+    while i < len(levels) {
+        let lvl = levels[i]
+        let mut j = i
+        while j < len(levels) && levels[j] == lvl {
+            j += 1
+        }
+        append_uvarint(&mut hybrid, (j - i) * 2)
+        hybrid.push(lvl & 255)
+        i = j
+    }
+    let mut out: list<int> = []
+    append_i32le(&mut out, len(hybrid))
+    let mut k = 0
+    while k < len(hybrid) {
+        out.push(hybrid[k])
+        k += 1
+    }
+    return out
+}
+
+// ------------------------------------------------------------ PLAIN codec
+fn decode_plain_at(leaf: Leaf, b: list<int>, pos: int, hi: int, count: int) -> (list<any>, int) {
+    let mut out: list<any> = []
+    let mut p = pos
+    if leaf.phys == 0 {
+        let nbytes = (count + 7) / 8
+        need(b, p, nbytes, hi)
+        let mut i = 0
+        while i < count {
+            let byte = b[p + i / 8] & 255
+            out.push((byte >> (i % 8)) & 1 == 1)
+            i += 1
+        }
+        return (out, p + nbytes)
+    }
+    if leaf.phys == 1 {
+        need(b, p, count * 4, hi)
+        let mut i = 0
+        while i < count {
+            out.push(i32_at_le(b, p))
+            p += 4
+            i += 1
+        }
+        return (out, p)
+    }
+    if leaf.phys == 2 {
+        need(b, p, count * 8, hi)
+        let mut i = 0
+        while i < count {
+            out.push(i64_at_le(b, p))
+            p += 8
+            i += 1
+        }
+        return (out, p)
+    }
+    if leaf.phys == 4 {
+        need(b, p, count * 4, hi)
+        let mut i = 0
+        while i < count {
+            out.push(f32_from_bits(u32_at_le(b, p)))
+            p += 4
+            i += 1
+        }
+        return (out, p)
+    }
+    if leaf.phys == 5 {
+        need(b, p, count * 8, hi)
+        let mut i = 0
+        while i < count {
+            out.push(f64_at_le(b, p))
+            p += 8
+            i += 1
+        }
+        return (out, p)
+    }
+    if leaf.phys == 6 {
+        let mut i = 0
+        while i < count {
+            need(b, p, 4, hi)
+            let n = i32_at_le(b, p)
+            p += 4
+            if n < 0 {
+                throw "parquet: corrupt byte-array length ${n} in column ${leaf.name}"
+            }
+            need(b, p, n, hi)
+            out.push(bytes_to_string(slice_bytes(b, p, p + n)))
+            p += n
+            i += 1
+        }
+        return (out, p)
+    }
+    if leaf.phys == 7 {
+        if leaf.type_length <= 0 {
+            throw "parquet: fixed-length byte array without type_length (column ${leaf.name})"
+        }
+        need(b, p, count * leaf.type_length, hi)
+        let mut i = 0
+        while i < count {
+            out.push(bytes_to_string(slice_bytes(b, p, p + leaf.type_length)))
+            p += leaf.type_length
+            i += 1
+        }
+        return (out, p)
+    }
+    throw "parquet: unsupported physical type ${leaf.phys}"
+}
+
+fn cell_float(cell: any) -> float {
+    if type(cell) == "int" {
+        return float(cell)
+    }
+    return cell
+}
+
+fn encode_plain(kind: string, values: list<any>, colname: string) -> list<int> {
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < len(values) {
+        let cell = values[i]
+        if kind == "int32" {
+            if cell < -2147483648 || cell > 2147483647 {
+                throw "parquet: int32 column ${colname} value out of range: ${cell}"
+            }
+            append_i32le(&mut out, cell)
+        } else if kind == "int64" {
+            append_i64le(&mut out, cell)
+        } else if kind == "float" {
+            append_i32le(&mut out, f32_bits(cell_float(cell)))
+        } else if kind == "double" {
+            let bs = f64_bytes(cell_float(cell))
+            let mut k = 0
+            while k < len(bs) {
+                out.push(bs[k])
+                k += 1
+            }
+        } else if kind == "byte_array" {
+            if type(cell) != "string" {
+                throw "parquet: byte_array column ${colname} expects string cells"
+            }
+            let bs = string_to_bytes(cell)
+            append_i32le(&mut out, len(bs))
+            let mut k = 0
+            while k < len(bs) {
+                out.push(bs[k])
+                k += 1
+            }
+        }
+        i += 1
+    }
+    if kind == "boolean" {
+        let mut byte = 0
+        let mut k = 0
+        while k < len(values) {
+            if values[k] == true {
+                byte |= 1 << (k % 8)
+            }
+            if k % 8 == 7 || k == len(values) - 1 {
+                out.push(byte & 255)
+                byte = 0
+            }
+            k += 1
+        }
+    }
+    return out
+}
+
+// ------------------------------------------------------------ reading pages
+fn decode_data_page(leaf: Leaf, page: list<int>, num_values: int, encoding: int, dict: list<any>, has_dict: bool) -> list<any> {
+    let hi = len(page)
+    let mut pos = 0
+    let mut levels: list<int> = []
+    if leaf.repetition == 1 {
+        if num_values > 0 {
+            need(page, pos, 4, hi)
+            let seglen = i32_at_le(page, pos)
+            pos += 4
+            need(page, pos, seglen, hi)
+            let seg = slice_bytes(page, pos, pos + seglen)
+            pos += seglen
+            levels = decode_hybrid(seg, 1, num_values)
+        }
+    } else {
+        let mut i = 0
+        while i < num_values {
+            levels.push(1)
+            i += 1
+        }
+    }
+    if len(levels) != num_values {
+        throw "parquet: definition levels decoded to ${len(levels)}, want ${num_values} (column ${leaf.name})"
+    }
+    let mut defined = 0
+    for lv in levels {
+        if lv == 1 {
+            defined += 1
+        }
+    }
+    let mut vals: list<any> = []
+    if encoding == 0 {
+        let (v, _) = decode_plain_at(leaf, page, pos, hi, defined)
+        vals = v
+    } else if encoding == 2 || encoding == 8 {
+        if !has_dict {
+            throw "parquet: dictionary-encoded page without a dictionary page (column ${leaf.name})"
+        }
+        need(page, pos, 1, hi)
+        let bitwidth = page[pos] & 255
+        pos += 1
+        let rest = slice_bytes(page, pos, hi)
+        let indices = decode_hybrid(rest, bitwidth, defined)
+        let mut i = 0
+        while i < len(indices) {
+            let idx = indices[i]
+            if idx < 0 || idx >= len(dict) {
+                throw "parquet: dictionary index ${idx} out of range (column ${leaf.name})"
+            }
+            vals.push(dict[idx])
+            i += 1
+        }
+    } else {
+        throw "parquet: unsupported page encoding ${encoding} (column ${leaf.name}; supported: PLAIN, PLAIN_DICTIONARY, RLE_DICTIONARY)"
+    }
+    let mut out: list<any> = []
+    let mut vi = 0
+    let mut i = 0
+    while i < len(levels) {
+        if levels[i] == 1 {
+            out.push(vals[vi])
+            vi += 1
+        } else {
+            out.push(none)
+        }
+        i += 1
+    }
+    return out
+}
+
+fn decompress_page(codec: int, raw: list<int>, uncomp_size: int, colname: string) -> list<int> {
+    if codec == 0 {
+        if len(raw) != uncomp_size {
+            throw "parquet: uncompressed page size mismatch (column ${colname})"
+        }
+        return raw
+    }
+    if codec == 1 {
+        let out = snappy_decompress(raw)
+        if len(out) != uncomp_size {
+            throw "parquet: snappy page decoded to ${len(out)} bytes, want ${uncomp_size} (column ${colname})"
+        }
+        return out
+    }
+    throw "parquet: unsupported compression codec ${codec} (column ${colname}; supported: UNCOMPRESSED, SNAPPY)"
+}
+
+fn decode_column(file: list<int>, leaf: Leaf, meta: map<int, TValue>) -> list<any> {
+    let phys = field_int(meta, 1, -1)
+    if phys != leaf.phys {
+        throw "parquet: column ${leaf.name} metadata type ${phys} != schema type ${leaf.phys}"
+    }
+    let codec = field_int(meta, 4, -1)
+    let total_comp = field_int(meta, 7, -1)
+    let mut start = field_int(meta, 9, -1)
+    let dict_off = field_int(meta, 11, -1)
+    if dict_off >= 0 && (start < 0 || dict_off < start) {
+        start = dict_off
+    }
+    if start < 0 || total_comp < 0 || start + total_comp > len(file) {
+        throw "parquet: corrupt column offsets (column ${leaf.name})"
+    }
+    let end = start + total_comp
+    let mut dict: list<any> = []
+    let mut has_dict = false
+    let mut cells: list<any> = []
+    let mut pos = start
+    while pos < end {
+        let (hdrv, after_hdr) = decode_struct_at(file, pos, end)
+        let hdr = as_struct(hdrv, "page header")
+        let page_type = field_int(hdr, 1, -1)
+        let uncomp_size = field_int(hdr, 2, -1)
+        let comp_size = field_int(hdr, 3, -1)
+        if uncomp_size < 0 || comp_size < 0 || after_hdr + comp_size > end {
+            throw "parquet: corrupt page header (column ${leaf.name})"
+        }
+        let raw_page = slice_bytes(file, after_hdr, after_hdr + comp_size)
+        let page = decompress_page(codec, raw_page, uncomp_size, leaf.name)
+        if page_type == 2 {
+            let dh = as_struct(req_field(hdr, 7, "dictionary page header"), "dictionary page header")
+            let nv = field_int(dh, 1, -1)
+            if nv < 0 {
+                throw "parquet: corrupt dictionary page (column ${leaf.name})"
+            }
+            let (dv, _) = decode_plain_at(leaf, page, 0, len(page), nv)
+            dict = dv
+            has_dict = true
+        } else if page_type == 0 {
+            let dh = as_struct(req_field(hdr, 5, "data page header"), "data page header")
+            let nv = field_int(dh, 1, -1)
+            let enc = field_int(dh, 2, -1)
+            if nv < 0 || enc < 0 {
+                throw "parquet: corrupt data page header (column ${leaf.name})"
+            }
+            let page_cells = decode_data_page(leaf, page, nv, enc, dict, has_dict)
+            let mut i = 0
+            while i < len(page_cells) {
+                cells.push(page_cells[i])
+                i += 1
+            }
+        } else if page_type == 3 {
+            throw "parquet: DATA_PAGE_V2 pages are not supported (column ${leaf.name})"
+        } else {
+            throw "parquet: unexpected page type ${page_type} (column ${leaf.name})"
+        }
+        pos = after_hdr + comp_size
+    }
+    return cells
+}
+
+fn parse_metadata(b: list<int>) -> (list<Leaf>, map<int, TValue>, list<TValue>) {
+    if len(b) < 12 {
+        throw "parquet: file too short (${len(b)} bytes)"
+    }
+    let head = bytes_to_string(slice_bytes(b, 0, 4))
+    if head != "PAR1" {
+        throw "parquet: bad magic at offset 0 (expected PAR1)"
+    }
+    let tail = bytes_to_string(slice_bytes(b, len(b) - 4, len(b)))
+    if tail != "PAR1" {
+        throw "parquet: bad magic at end of file (expected PAR1)"
+    }
+    let meta_len = i32_at_le(b, len(b) - 8)
+    if meta_len < 0 || meta_len > len(b) - 12 {
+        throw "parquet: corrupt footer metadata length ${meta_len}"
+    }
+    let meta_start = len(b) - 8 - meta_len
+    let (metav, _) = decode_struct_at(b, meta_start, len(b) - 8)
+    let meta = as_struct(metav, "file metadata")
+    let leaves = parse_leaves(meta)
+    let mut row_groups: list<TValue> = []
+    if has_field(meta, 4) {
+        row_groups = as_list(req_field(meta, 4, "row_groups"), "row_groups")
+    }
+    return (leaves, meta, row_groups)
+}
+
+/// Reads a whole Parquet file's bytes into a Table. See the package
+/// header for the supported subset.
+fn read_bytes(b: list<int>) -> Table {
+    let (leaves, meta, row_groups) = parse_metadata(b)
+    let mut cols: list<list<any>> = []
+    let mut ci = 0
+    while ci < len(leaves) {
+        cols.push([])
+        ci += 1
+    }
+    let mut rg_total = 0
+    for rgv in row_groups {
+        let rg = as_struct(rgv, "row group")
+        let chunks = as_list(req_field(rg, 1, "row group columns"), "row group columns")
+        if len(chunks) != len(leaves) {
+            throw "parquet: row group has ${len(chunks)} columns, schema has ${len(leaves)}"
+        }
+        let rg_rows = field_int(rg, 3, -1)
+        if rg_rows < 0 {
+            throw "parquet: corrupt row group row count"
+        }
+        rg_total += rg_rows
+        let mut i = 0
+        while i < len(chunks) {
+            let chunk = as_struct(chunks[i], "column chunk")
+            let cmeta = as_struct(req_field(chunk, 3, "column metadata"), "column metadata")
+            let vals = decode_column(b, leaves[i], cmeta)
+            let combined = cat_any(cols[i], vals)
+            cols[i] = combined
+            i += 1
+        }
+    }
+    let mut n = field_int(meta, 3, -1)
+    if n < 0 {
+        n = rg_total
+    }
+    let mut names: list<string> = []
+    let mut kinds: list<string> = []
+    let mut i = 0
+    while i < len(leaves) {
+        if len(cols[i]) != n {
+            throw "parquet: column ${leaves[i].name} decoded to ${len(cols[i])} cells, metadata says ${n} rows"
+        }
+        names.push(leaves[i].name)
+        kinds.push(phys_kind(leaves[i].phys))
+        i += 1
+    }
+    let mut rows: list<list<any>> = []
+    let mut r = 0
+    while r < n {
+        let mut row: list<any> = []
+        let mut c = 0
+        while c < len(leaves) {
+            row.push(cols[c][r])
+            c += 1
+        }
+        rows.push(row)
+        r += 1
+    }
+    return Table(names: names, kinds: kinds, rows: rows)
+}
+
+fn cat_any(a: list<any>, b: list<any>) -> list<any> {
+    let mut out: list<any> = []
+    let mut i = 0
+    while i < len(a) {
+        out.push(a[i])
+        i += 1
+    }
+    i = 0
+    while i < len(b) {
+        out.push(b[i])
+        i += 1
+    }
+    return out
+}
+
+/// Reads a Parquet file from disk into a Table.
+fn read_file(path: string) -> Table {
+    let mut text = ""
+    try {
+        text = io.read_file(path)
+    } catch e {
+        throw "parquet: cannot read ${path}: ${e}"
+    }
+    return read_bytes(string_to_bytes(text))
+}
+
+/// Summary of a file's footer: num_rows (int), row_groups (int),
+/// columns (list<string>), kinds (list<string>).
+fn file_info(path: string) -> map<string, any> {
+    let mut text = ""
+    try {
+        text = io.read_file(path)
+    } catch e {
+        throw "parquet: cannot read ${path}: ${e}"
+    }
+    let b = string_to_bytes(text)
+    let (leaves, meta, row_groups) = parse_metadata(b)
+    let mut names: list<string> = []
+    let mut kinds: list<string> = []
+    let mut i = 0
+    while i < len(leaves) {
+        names.push(leaves[i].name)
+        kinds.push(phys_kind(leaves[i].phys))
+        i += 1
+    }
+    let n = field_int(meta, 3, -1)
+    return {"num_rows": n, "row_groups": len(row_groups), "columns": names, "kinds": kinds}
+}
+
+// ------------------------------------------------------------ writing
+fn check_cell(kind: string, cell: any, colname: string) {
+    if cell == none {
+        return
+    }
+    let t = type(cell)
+    if kind == "int32" || kind == "int64" {
+        if t != "int" {
+            throw "parquet: column ${colname} (${kind}) expects int cells, got ${t}"
+        }
+        return
+    }
+    if kind == "float" || kind == "double" {
+        if t != "int" && t != "float" {
+            throw "parquet: column ${colname} (${kind}) expects float cells, got ${t}"
+        }
+        return
+    }
+    if kind == "boolean" {
+        if t != "bool" {
+            throw "parquet: column ${colname} (boolean) expects bool cells, got ${t}"
+        }
+        return
+    }
+    if kind == "byte_array" {
+        if t != "string" {
+            throw "parquet: column ${colname} (byte_array) expects string cells, got ${t}"
+        }
+        return
+    }
+    throw "parquet: unsupported write kind ${kind}"
+}
+
+/// Serialises a Table to Parquet bytes: one row group, PLAIN encoding,
+/// uncompressed, every column OPTIONAL (nulls via definition levels).
+fn write_bytes(t: Table) -> list<int> {
+    if len(t.names) != len(t.kinds) {
+        throw "parquet: table names/kinds length mismatch"
+    }
+    let n = len(t.rows)
+    let mut file: list<int> = []
+    let magic = string_to_bytes("PAR1")
+    let mut i = 0
+    while i < len(magic) {
+        file.push(magic[i])
+        i += 1
+    }
+    let mut offsets: list<int> = []
+    let mut uncomp_sizes: list<int> = []
+    let mut ci = 0
+    while ci < len(t.names) {
+        let kind = t.kinds[ci]
+        let phys = kind_phys(kind)
+        if phys < 0 {
+            throw "parquet: unsupported kind ${kind} (column ${t.names[ci]})"
+        }
+        let mut levels: list<int> = []
+        let mut defined: list<any> = []
+        let mut r = 0
+        while r < n {
+            if len(t.rows[r]) != len(t.kinds) {
+                throw "parquet: row ${r} has ${len(t.rows[r])} cells, want ${len(t.kinds)}"
+            }
+            let cell = t.rows[r][ci]
+            check_cell(kind, cell, t.names[ci])
+            if cell == none {
+                levels.push(0)
+            } else {
+                levels.push(1)
+                defined.push(cell)
+            }
+            r += 1
+        }
+        let body = cat_bytes([encode_levels(levels), encode_plain(kind, defined, t.names[ci])])
+        let mut dph: map<int, TValue> = {1: TValue.TEnum(n), 2: TValue.TEnum(0), 3: TValue.TEnum(3), 4: TValue.TEnum(3)}
+        let mut ph: map<int, TValue> = {1: TValue.TEnum(0), 2: TValue.TEnum(len(body)), 3: TValue.TEnum(len(body)), 5: TValue.TStruct(dph)}
+        let hdr = thrift_encode(TValue.TStruct(ph))
+        offsets.push(len(file))
+        uncomp_sizes.push(len(hdr) + len(body))
+        let mut k = 0
+        while k < len(hdr) {
+            file.push(hdr[k])
+            k += 1
+        }
+        k = 0
+        while k < len(body) {
+            file.push(body[k])
+            k += 1
+        }
+        ci += 1
+    }
+    // schema elements
+    let mut schema: list<TValue> = []
+    let mut root: map<int, TValue> = {3: TValue.TEnum(0), 4: TValue.TBytes(string_to_bytes("schema")), 5: TValue.TEnum(len(t.names))}
+    schema.push(TValue.TStruct(root))
+    ci = 0
+    while ci < len(t.names) {
+        let kind = t.kinds[ci]
+        let phys = kind_phys(kind)
+        let mut el: map<int, TValue> = {1: TValue.TEnum(phys), 3: TValue.TEnum(1), 4: TValue.TBytes(string_to_bytes(t.names[ci]))}
+        if kind == "byte_array" {
+            el[6] = TValue.TEnum(0)
+            let mut lt: map<int, TValue> = {1: TValue.TStruct({})}
+            el[10] = TValue.TStruct(lt)
+        }
+        schema.push(TValue.TStruct(el))
+        ci += 1
+    }
+    // column chunks
+    let mut chunks: list<TValue> = []
+    let mut total_bytes = 0
+    ci = 0
+    while ci < len(t.names) {
+        total_bytes += uncomp_sizes[ci]
+        let mut cmeta: map<int, TValue> = {
+            1: TValue.TEnum(kind_phys(t.kinds[ci])),
+            2: TValue.TList([TValue.TEnum(0)]),
+            3: TValue.TList([TValue.TBytes(string_to_bytes(t.names[ci]))]),
+            4: TValue.TEnum(0),
+            5: TValue.TInt(n),
+            6: TValue.TInt(uncomp_sizes[ci]),
+            7: TValue.TInt(uncomp_sizes[ci]),
+            9: TValue.TInt(offsets[ci]),
+        }
+        let mut chunk: map<int, TValue> = {2: TValue.TInt(offsets[ci]), 3: TValue.TStruct(cmeta)}
+        chunks.push(TValue.TStruct(chunk))
+        ci += 1
+    }
+    let mut rg: map<int, TValue> = {1: TValue.TList(chunks), 2: TValue.TInt(total_bytes), 3: TValue.TInt(n)}
+    let mut meta: map<int, TValue> = {
+        1: TValue.TEnum(1),
+        2: TValue.TList(schema),
+        3: TValue.TInt(n),
+        4: TValue.TList([TValue.TStruct(rg)]),
+        6: TValue.TBytes(string_to_bytes("vanta parquet 0.1.0 (plain, uncompressed)")),
+    }
+    let meta_bytes = thrift_encode(TValue.TStruct(meta))
+    let mut k = 0
+    while k < len(meta_bytes) {
+        file.push(meta_bytes[k])
+        k += 1
+    }
+    append_i32le(&mut file, len(meta_bytes))
+    let mut j = 0
+    while j < len(magic) {
+        file.push(magic[j])
+        j += 1
+    }
+    return file
+}
+
+/// Writes a Table to disk as PLAIN/uncompressed Parquet (see write_bytes).
+fn write_file(path: string, t: Table) {
+    let b = write_bytes(t)
+    try {
+        io.write_file(path, bytes_to_string(b))
+    } catch e {
+        throw "parquet: cannot write ${path}: ${e}"
+    }
+}

@@ -1,0 +1,934 @@
+// postgres — a PostgreSQL wire-protocol client over stdlib TCP (`net`).
+//
+//   import "postgres"
+//
+//   let db = postgres.connect("db.example.com", 5432, "app", "secret", "shop")
+//   let rows = db.query_maps("select id, name from t where id > 1 order by id")
+//   print(rows)                       // [{"id": "2", "name": "ada"}, ...]
+//   db.exec("insert into t (name) values ('grace')")
+//   db.close()
+//
+// or compose the address in one go:
+//
+//   let db = postgres.connect_url(postgres.from_env_url())   // $POSTGRES_URL
+//
+// The client speaks the v3 startup and Simple Query protocols with text
+// result format, mirroring the `sqlite` package's result shapes:
+// `query` returns rows of strings (NULL renders as ""), `query_maps`
+// returns one map per row, and `run` returns a QueryResult with separate
+// null masks for callers that need to tell NULL from "". Authentication
+// supports trust (no-op), cleartext and MD5 passwords, and SCRAM-SHA-256
+// (RFC 5802/7677, including server-signature verification). There is no
+// TLS: stdlib `net` is plain TCP, so put the connection behind an SSH
+// tunnel or a local proxy when the server requires sslmode=require.
+// Parameters are sent as literal SQL text from the caller — use
+// `exec`/`query` with values you have escaped yourself, or prefer
+// server-side parameterised clients elsewhere; this package sends one
+// Simple Query string exactly as given.
+import "crypto"
+import "encoding"
+import "net"
+import "os"
+import "raw"
+
+// ------------------------------------------------------------ messages
+/// One backend message: the one-byte type tag and its payload bytes
+/// (excluding the type byte and the length field).
+struct PgMessage {
+    kind: string,
+    payload: list<int>,
+}
+
+/// The result of one Simple Query run: column names of the last result
+/// set, every row's cells as text (NULL as ""), a parallel null mask,
+/// and the last command tag (e.g. "SELECT 3", "INSERT 0 1").
+struct QueryResult {
+    columns: list<string>,
+    rows: list<list<string>>,
+    nulls: list<list<bool>>,
+    tag: string,
+}
+
+/// One decoded DataRow: text cells plus the null mask.
+struct DataRow {
+    values: list<string>,
+    nulls: list<bool>,
+}
+
+/// Connection settings parsed from a postgres:// URL.
+struct PgConfig {
+    host: string,
+    port: int,
+    user: string,
+    password: string,
+    database: string,
+    params: map<string, string>,
+}
+
+// ------------------------------------------------------------ byte helpers
+fn be16_at(b: list<int>, i: int) -> int {
+    return ((b[i] & 255) << 8) | (b[i + 1] & 255)
+}
+
+fn be32_at(b: list<int>, i: int) -> int {
+    return ((b[i] & 255) << 24) | ((b[i + 1] & 255) << 16) | ((b[i + 2] & 255) << 8) | (b[i + 3] & 255)
+}
+
+fn append_be16(out: &mut list<int>, v: int) {
+    out.push((v >> 8) & 255)
+    out.push(v & 255)
+}
+
+fn append_be32(out: &mut list<int>, v: int) {
+    out.push((v >> 24) & 255)
+    out.push((v >> 16) & 255)
+    out.push((v >> 8) & 255)
+    out.push(v & 255)
+}
+
+/// Bytes of a string (UTF-8 bytes as written). Binary-safe inverse of
+/// `bytes_to_string` for values produced by `rawbuf.to_string`.
+fn string_to_bytes(s: string) -> list<int> {
+    let buf = raw.from_string(s)
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < len(buf) {
+        out.push(buf.get(i))
+        i += 1
+    }
+    return out
+}
+
+fn bytes_to_rawbuf(b: list<int>) -> rawbuf {
+    let mut buf = raw.alloc(len(b))
+    let mut i = 0
+    while i < len(b) {
+        buf.set(i, b[i] & 255)
+        i += 1
+    }
+    return buf
+}
+
+/// The string holding exactly these bytes (may contain NULs and
+/// non-UTF-8 bytes; such strings compare by byte content).
+fn bytes_to_string(b: list<int>) -> string {
+    return bytes_to_rawbuf(b).to_string()
+}
+
+fn rawbuf_to_bytes(b: any) -> list<int> {
+    let n = len(b)
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < n {
+        out.push(b.get(i))
+        i += 1
+    }
+    return out
+}
+
+fn slice_bytes(b: list<int>, lo: int, hi: int) -> list<int> {
+    let mut out: list<int> = []
+    let mut i = lo
+    while i < hi {
+        out.push(b[i])
+        i += 1
+    }
+    return out
+}
+
+/// Appends s followed by a NUL byte.
+fn append_cstr(out: &mut list<int>, s: string) {
+    let bs = string_to_bytes(s)
+    let mut i = 0
+    while i < len(bs) {
+        out.push(bs[i])
+        i += 1
+    }
+    out.push(0)
+}
+
+/// Reads a NUL-terminated string starting at index i.
+/// Returns [text, index_after_nul].
+fn read_cstr(b: list<int>, i: int) -> (string, int) {
+    let mut j = i
+    while j < len(b) && b[j] != 0 {
+        j += 1
+    }
+    if j >= len(b) {
+        throw "postgres: unterminated string in server message"
+    }
+    let text = bytes_to_string(slice_bytes(b, i, j))
+    let next = j + 1
+    return (text, next)
+}
+
+// ------------------------------------------------------------ encoders
+fn frame(kind: string, payload: list<int>) -> list<int> {
+    let mut out: list<int> = []
+    let kb = string_to_bytes(kind)
+    if len(kb) != 1 {
+        throw "postgres: internal: message kind must be one byte"
+    }
+    out.push(kb[0])
+    append_be32(&mut out, len(payload) + 4)
+    let mut i = 0
+    while i < len(payload) {
+        out.push(payload[i])
+        i += 1
+    }
+    return out
+}
+
+/// The StartupMessage bytes: protocol 3.0, then user/database and any
+/// extra parameters (sorted by key) as NUL-terminated pairs.
+fn encode_startup(user: string, database: string, extra: map<string, string>) -> list<int> {
+    let mut body: list<int> = []
+    append_be32(&mut body, 196608)
+    append_cstr(&mut body, "user")
+    append_cstr(&mut body, user)
+    append_cstr(&mut body, "database")
+    append_cstr(&mut body, database)
+    for k in extra.keys() {
+        append_cstr(&mut body, k)
+        append_cstr(&mut body, extra[k] ?? "")
+    }
+    body.push(0)
+    let mut out: list<int> = []
+    append_be32(&mut out, len(body) + 4)
+    let mut i = 0
+    while i < len(body) {
+        out.push(body[i])
+        i += 1
+    }
+    return out
+}
+
+/// A cleartext PasswordMessage ('p').
+fn encode_password(password: string) -> list<int> {
+    let mut payload: list<int> = []
+    append_cstr(&mut payload, password)
+    return frame("p", payload)
+}
+
+/// The SASLInitialResponse ('p') carrying the client-first-message.
+fn encode_sasl_initial(mechanism: string, response: string) -> list<int> {
+    let mut payload: list<int> = []
+    append_cstr(&mut payload, mechanism)
+    let rb = string_to_bytes(response)
+    append_be32(&mut payload, len(rb))
+    let mut i = 0
+    while i < len(rb) {
+        payload.push(rb[i])
+        i += 1
+    }
+    return frame("p", payload)
+}
+
+/// A SASLResponse ('p') carrying the client-final-message.
+fn encode_sasl_response(response: string) -> list<int> {
+    return frame("p", string_to_bytes(response))
+}
+
+/// A Simple Query ('Q') message.
+fn encode_query(sql: string) -> list<int> {
+    let mut payload: list<int> = []
+    append_cstr(&mut payload, sql)
+    return frame("Q", payload)
+}
+
+/// The Terminate ('X') message.
+fn encode_terminate() -> list<int> {
+    return frame("X", [])
+}
+
+// ------------------------------------------------------------ decoders
+/// Column names from a RowDescription payload.
+fn decode_row_description(payload: list<int>) -> list<string> {
+    if len(payload) < 2 {
+        throw "postgres: short RowDescription"
+    }
+    let n = be16_at(payload, 0)
+    let mut cols: list<string> = []
+    let mut pos = 2
+    let mut i = 0
+    while i < n {
+        let (name, next) = read_cstr(payload, pos)
+        pos = next
+        if pos + 18 > len(payload) {
+            throw "postgres: truncated RowDescription field"
+        }
+        pos += 18
+        cols.push(name)
+        i += 1
+    }
+    return cols
+}
+
+/// One DataRow payload decoded to text cells (NULL as "") and a null mask.
+fn decode_data_row(payload: list<int>) -> DataRow {
+    if len(payload) < 2 {
+        throw "postgres: short DataRow"
+    }
+    let n = be16_at(payload, 0)
+    let mut values: list<string> = []
+    let mut nulls: list<bool> = []
+    let mut pos = 2
+    let mut i = 0
+    while i < n {
+        if pos + 4 > len(payload) {
+            throw "postgres: truncated DataRow column length"
+        }
+        let clen = be32_at(payload, pos)
+        pos += 4
+        if clen == 4294967295 {
+            values.push("")
+            nulls.push(true)
+        } else {
+            if pos + clen > len(payload) {
+                throw "postgres: truncated DataRow value"
+            }
+            values.push(bytes_to_string(slice_bytes(payload, pos, pos + clen)))
+            nulls.push(false)
+            pos += clen
+        }
+        i += 1
+    }
+    return DataRow(values: values, nulls: nulls)
+}
+
+/// ErrorResponse (and NoticeResponse) payload to a field map:
+/// single-letter field codes to values, e.g. C=42P01, M=message.
+fn decode_error_fields(payload: list<int>) -> map<string, string> {
+    let mut fields: map<string, string> = {}
+    let mut pos = 0
+    while pos < len(payload) && payload[pos] != 0 {
+        let code = payload[pos]
+        let (value, next) = read_cstr(payload, pos + 1)
+        pos = next
+        let key = bytes_to_string([code])
+        fields[key] = value
+    }
+    return fields
+}
+
+/// Renders error fields as one structured string, e.g.
+/// `postgres: ERROR: relation "x" does not exist (sqlstate 42P01)`.
+fn format_error(fields: map<string, string>) -> string {
+    let severity = fields["V"] ?? fields["S"] ?? "ERROR"
+    let message = fields["M"] ?? "unknown error"
+    let mut out = "postgres: ${severity}: ${message}"
+    let code = fields["C"] ?? ""
+    if code != "" {
+        out += " (sqlstate ${code})"
+    }
+    let detail = fields["D"] ?? ""
+    if detail != "" {
+        out += "\nDETAIL: ${detail}"
+    }
+    let hint = fields["H"] ?? ""
+    if hint != "" {
+        out += "\nHINT: ${hint}"
+    }
+    return out
+}
+
+/// CommandComplete tag text (payload minus its terminating NUL).
+fn decode_command_tag(payload: list<int>) -> string {
+    let (text, _) = read_cstr(payload, 0)
+    return text
+}
+
+// ------------------------------------------------------------ auth: MD5
+/// The MD5 password response: "md5" + md5hex(md5hex(password+user) + salt).
+fn md5_auth_response(password: string, user: string, salt: list<int>) -> string {
+    let inner = crypto.md5_hex(password + user)
+    let mut buf = raw.from_string(inner)
+    let mut i = 0
+    while i < len(salt) {
+        buf.append_str(bytes_to_string([salt[i] & 255]))
+        i += 1
+    }
+    return "md5" + str(crypto.md5_hex(buf))
+}
+
+// ------------------------------------------------------------ auth: SCRAM-SHA-256
+fn hmac_sha256(key: list<int>, msg: string) -> list<int> {
+    let hex = str(crypto.hmac_sha256_hex(bytes_to_rawbuf(key), msg))
+    let mut d: any = encoding.hex_decode(hex)
+    return rawbuf_to_bytes(d)
+}
+
+fn sha256_bytes(data: list<int>) -> list<int> {
+    let mut d = crypto.sha256(bytes_to_rawbuf(data))
+    return rawbuf_to_bytes(d)
+}
+
+fn xor_bytes(a: list<int>, b: list<int>) -> list<int> {
+    if len(a) != len(b) {
+        throw "postgres: xor_bytes length mismatch"
+    }
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < len(a) {
+        out.push((a[i] & 255) ^ (b[i] & 255))
+        i += 1
+    }
+    return out
+}
+
+fn b64_encode(b: list<int>) -> string {
+    return str(encoding.base64_encode(bytes_to_rawbuf(b)))
+}
+
+/// The SCRAM client-first-bare message for a user name (PostgreSQL
+/// connects with an empty name; the startup user is authoritative).
+fn scram_client_first_bare(user: string, nonce: string) -> string {
+    return "n=${user},r=${nonce}"
+}
+
+/// Parses a comma-separated SCRAM attribute list (r=, s=, i=, v=, e=).
+fn scram_parse_attrs(text: string) -> map<string, string> {
+    let mut out: map<string, string> = {}
+    for part in text.split(",") {
+        if len(part) >= 2 && part[1] == "=" {
+            out[part[:1]] = part[2:]
+        }
+    }
+    return out
+}
+
+/// Runs the client side of one SCRAM exchange. Returns a map with
+/// `client_final` (the full client-final-message to send) and
+/// `server_signature` (base64, to compare against the server-final v=).
+fn scram_exchange(password: string, client_bare: string, server_first: string) -> map<string, string> {
+    let attrs = scram_parse_attrs(server_first)
+    let err = attrs["e"] ?? ""
+    if err != "" {
+        throw "postgres: SCRAM server error: ${err}"
+    }
+    let server_nonce = attrs["r"] ?? ""
+    let salt_b64 = attrs["s"] ?? ""
+    let iter_text = attrs["i"] ?? ""
+    if server_nonce == "" || salt_b64 == "" || iter_text == "" {
+        throw "postgres: malformed SCRAM server-first-message: ${server_first}"
+    }
+    let mut iterations = 0
+    try {
+        iterations = int(iter_text)
+    } catch e {
+        throw "postgres: malformed SCRAM iteration count: ${iter_text}"
+    }
+    if iterations <= 0 {
+        throw "postgres: malformed SCRAM iteration count: ${iter_text}"
+    }
+    let mut salt: any = encoding.base64_decode(salt_b64)
+    let mut salted_raw = crypto.pbkdf2(password, salt, iterations, 32)
+    let salted = rawbuf_to_bytes(salted_raw)
+    // channel binding "n,," base64, as in the RFC examples
+    let client_final_wo = "c=biws,r=${server_nonce}"
+    let auth_message = "${client_bare},${server_first},${client_final_wo}"
+    let client_key = hmac_sha256(salted, "Client Key")
+    let stored_key = sha256_bytes(client_key)
+    let client_sig = hmac_sha256(stored_key, auth_message)
+    let proof = xor_bytes(client_key, client_sig)
+    let server_key = hmac_sha256(salted, "Server Key")
+    let server_sig = hmac_sha256(server_key, auth_message)
+    let client_final = "${client_final_wo},p=${b64_encode(proof)}"
+    return {"client_final": client_final, "server_signature": b64_encode(server_sig)}
+}
+
+// ------------------------------------------------------------ URL parsing
+fn hex_value(c: string) -> int {
+    let cs = c.chars()
+    if len(cs) == 0 {
+        return -1
+    }
+    let ch = cs[0]
+    if ch >= "0" && ch <= "9" {
+        return int(ch)
+    }
+    if ch >= "a" && ch <= "f" {
+        return 10 + int(ch) - int("a")
+    }
+    if ch >= "A" && ch <= "F" {
+        return 10 + int(ch) - int("A")
+    }
+    return -1
+}
+
+fn percent_decode(s: string) -> string {
+    let mut out: list<int> = []
+    let cs = s.chars()
+    let mut i = 0
+    while i < len(cs) {
+        let c = cs[i]
+        if c == "%" {
+            if i + 2 >= len(cs) {
+                throw "postgres: bad percent-encoding in URL"
+            }
+            let hi = hex_value(cs[i + 1])
+            let lo = hex_value(cs[i + 2])
+            if hi < 0 || lo < 0 {
+                throw "postgres: bad percent-encoding in URL"
+            }
+            out.push(hi * 16 + lo)
+            i += 3
+        } else {
+            let bs = string_to_bytes(c)
+            let mut j = 0
+            while j < len(bs) {
+                out.push(bs[j])
+                j += 1
+            }
+            i += 1
+        }
+    }
+    return bytes_to_string(out)
+}
+
+fn is_digits(s: string) -> bool {
+    if s == "" {
+        return false
+    }
+    for c in s.chars() {
+        if c < "0" || c > "9" {
+            return false
+        }
+    }
+    return true
+}
+
+/// Parses postgres://user[:password]@host[:port]/database[?key=value...].
+/// The database defaults to the user name when the path is empty.
+/// Percent-encoding in user, password and database is decoded.
+fn parse_postgres_url(url: string) -> PgConfig {
+    let mut rest = url
+    if rest.starts_with("postgres://") {
+        rest = rest[11:]
+    } else if rest.starts_with("postgresql://") {
+        rest = rest[13:]
+    } else {
+        throw "postgres: URL must start with postgres:// or postgresql://"
+    }
+    let mut authority = rest
+    let mut path = ""
+    let slash = rest.find("/")
+    if slash >= 0 {
+        authority = rest[:slash]
+        path = rest[slash + 1:]
+    }
+    let mut params: map<string, string> = {}
+    let q = path.find("?")
+    if q >= 0 {
+        let query = path[q + 1:]
+        path = path[:q]
+        for pair in query.split("&") {
+            if pair == "" {
+                continue
+            }
+            let eq = pair.find("=")
+            if eq >= 0 {
+                params[percent_decode(pair[:eq])] = percent_decode(pair[eq + 1:])
+            } else {
+                params[percent_decode(pair)] = ""
+            }
+        }
+    }
+    let mut userinfo = ""
+    let mut hostport = authority
+    let at = authority.rfind("@")
+    if at >= 0 {
+        userinfo = authority[:at]
+        hostport = authority[at + 1:]
+    }
+    let mut user = ""
+    let mut password = ""
+    let colon = userinfo.find(":")
+    if colon >= 0 {
+        user = percent_decode(userinfo[:colon])
+        password = percent_decode(userinfo[colon + 1:])
+    } else {
+        user = percent_decode(userinfo)
+    }
+    let mut host = "localhost"
+    let mut port = 5432
+    if hostport.starts_with("[") {
+        let close = hostport.find("]")
+        if close < 0 {
+            throw "postgres: bad IPv6 host in URL"
+        }
+        host = hostport[1:close]
+        let tail = hostport[close + 1:]
+        if tail.starts_with(":") {
+            let p = tail[1:]
+            if !is_digits(p) {
+                throw "postgres: bad port in URL"
+            }
+            port = int(p)
+        } else if tail != "" {
+            throw "postgres: bad host in URL"
+        }
+    } else {
+        let pcolon = hostport.rfind(":")
+        if pcolon >= 0 {
+            let p = hostport[pcolon + 1:]
+            if is_digits(p) {
+                host = hostport[:pcolon]
+                port = int(p)
+            } else {
+                host = hostport
+            }
+        } else {
+            host = hostport
+        }
+    }
+    if host == "" {
+        host = "localhost"
+    }
+    if user == "" {
+        user = "postgres"
+    }
+    let mut database = percent_decode(path)
+    if database == "" {
+        database = user
+    }
+    return PgConfig(host: host, port: port, user: user, password: password, database: database, params: params)
+}
+
+/// The connection URL from $POSTGRES_URL. Throws when it is unset.
+fn from_env_url() -> string {
+    let url = os.getenv("POSTGRES_URL")
+    if url == "" {
+        throw "postgres: POSTGRES_URL is not set"
+    }
+    return url
+}
+
+// ------------------------------------------------------------ socket I/O
+fn read_exact(sock: any, n: int) -> list<int> {
+    let mut out: list<int> = []
+    while len(out) < n {
+        let want = n - len(out)
+        let chunk_size = if want > 65536 { 65536 } else { want }
+        let chunk = sock.read(chunk_size)
+        if chunk == "" {
+            throw "postgres: connection closed by server"
+        }
+        let bs = string_to_bytes(chunk)
+        let mut i = 0
+        while i < len(bs) {
+            out.push(bs[i])
+            i += 1
+        }
+    }
+    return out
+}
+
+fn write_all(sock: any, bs: list<int>) {
+    let text = bytes_to_string(bs)
+    let nw = sock.write(text)
+    if nw != len(bs) {
+        throw "postgres: short write to server (${nw} of ${len(bs)} bytes)"
+    }
+}
+
+/// Reads one backend message. A length over 256 MiB is rejected rather
+/// than trusted.
+fn read_message(sock: any) -> PgMessage {
+    let header = read_exact(sock, 5)
+    let kind = bytes_to_string([header[0]])
+    let length = be32_at(header, 1)
+    if length < 4 {
+        throw "postgres: invalid message length ${length} from server"
+    }
+    if length > 268435456 + 4 {
+        throw "postgres: oversized message from server (${length} bytes)"
+    }
+    let payload = read_exact(sock, length - 4)
+    return PgMessage(kind: kind, payload: payload)
+}
+
+// ------------------------------------------------------------ connection
+/// An open connection. `close()` sends Terminate; dropping the value
+/// closes the socket quietly.
+struct Conn {
+    sock: any,
+    params: map<string, string>,
+    pid: int,
+    secret: int,
+    status: string,
+    closed: bool,
+    notices: list<string>,
+}
+
+fn authenticate(c: &mut Conn, cfg: PgConfig) {
+    write_all(c.sock, encode_startup(cfg.user, cfg.database, cfg.params))
+    let mut scram_bare = ""
+    let mut scram_server_sig = ""
+    let mut authed = false
+    while true {
+        let msg = read_message(c.sock)
+        if msg.kind == "R" {
+            if len(msg.payload) < 4 {
+                throw "postgres: short Authentication message"
+            }
+            let code = be32_at(msg.payload, 0)
+            if code == 0 {
+                authed = true
+            } else if code == 3 {
+                write_all(c.sock, encode_password(cfg.password))
+            } else if code == 5 {
+                if len(msg.payload) < 8 {
+                    throw "postgres: short MD5 authentication request"
+                }
+                let salt = slice_bytes(msg.payload, 4, 8)
+                let resp = md5_auth_response(cfg.password, cfg.user, salt)
+                write_all(c.sock, encode_password(resp))
+            } else if code == 10 {
+                let mut mechs: list<string> = []
+                let mut pos = 4
+                while pos < len(msg.payload) {
+                    let (mech, next) = read_cstr(msg.payload, pos)
+                    pos = next
+                    if mech == "" {
+                        break
+                    }
+                    mechs.push(mech)
+                }
+                if !mechs.contains("SCRAM-SHA-256") {
+                    throw "postgres: server offers no supported SASL mechanism (got ${mechs})"
+                }
+                let mut nonce_raw = crypto.random_bytes(18)
+                let nonce = str(encoding.base64_encode(nonce_raw))
+                scram_bare = scram_client_first_bare("", nonce)
+                let first = "n,,${scram_bare}"
+                write_all(c.sock, encode_sasl_initial("SCRAM-SHA-256", first))
+            } else if code == 11 {
+                let server_first = bytes_to_string(slice_bytes(msg.payload, 4, len(msg.payload)))
+                let ex = scram_exchange(cfg.password, scram_bare, server_first)
+                scram_server_sig = ex["server_signature"] ?? ""
+                let client_final = ex["client_final"] ?? ""
+                write_all(c.sock, encode_sasl_response(client_final))
+            } else if code == 12 {
+                let server_final = bytes_to_string(slice_bytes(msg.payload, 4, len(msg.payload)))
+                let attrs = scram_parse_attrs(server_final)
+                let eerr = attrs["e"] ?? ""
+                if eerr != "" {
+                    throw "postgres: SCRAM authentication failed: ${eerr}"
+                }
+                let given = attrs["v"] ?? ""
+                if given == "" {
+                    throw "postgres: SCRAM server-final-message has no verifier"
+                }
+                if given != scram_server_sig {
+                    throw "postgres: SCRAM server signature mismatch"
+                }
+            } else {
+                throw "postgres: unsupported authentication method ${code} (supported: trust, cleartext, MD5, SCRAM-SHA-256)"
+            }
+        } else if msg.kind == "E" {
+            throw format_error(decode_error_fields(msg.payload))
+        } else if msg.kind == "Z" {
+            if len(msg.payload) >= 1 {
+                c.status = bytes_to_string([msg.payload[0]])
+            }
+            if !authed {
+                throw "postgres: server closed the handshake before authentication completed"
+            }
+            return
+        } else {
+            c.note_message(msg)
+        }
+    }
+}
+
+fn open_config(cfg: PgConfig) -> Conn {
+    if cfg.port <= 0 || cfg.port > 65535 {
+        throw "postgres: port out of range: ${cfg.port}"
+    }
+    let mut sock: any = none
+    try {
+        sock = net.dial("${cfg.host}:${cfg.port}")
+    } catch e {
+        throw "postgres: cannot connect to ${cfg.host}:${cfg.port}: ${e}"
+    }
+    let mut c = Conn(sock: sock, params: {}, pid: 0, secret: 0, status: "", closed: false, notices: [])
+    authenticate(&mut c, cfg)
+    return c
+}
+
+/// Connects to host:port (plain TCP, no TLS available in stdlib net).
+fn connect(host: string, port: int, user: string, password: string, database: string) -> Conn {
+    return open_config(PgConfig(host: host, port: port, user: user, password: password, database: database, params: {}))
+}
+
+/// Connects using a postgres:// (or postgresql://) URL. See
+/// `parse_postgres_url` for the accepted shape.
+fn connect_url(url: string) -> Conn {
+    return open_config(parse_postgres_url(url))
+}
+
+/// Connects using $POSTGRES_URL. Throws when it is unset.
+fn connect_from_env() -> Conn {
+    return connect_url(from_env_url())
+}
+
+impl Conn {
+    // Handles ParameterStatus, BackendKeyData and NoticeResponse.
+    fn note_message(self, msg: PgMessage) {
+        if msg.kind == "S" {
+            let (k, next) = read_cstr(msg.payload, 0)
+            let (v, _) = read_cstr(msg.payload, next)
+            self.params[k] = v
+        } else if msg.kind == "K" {
+            if len(msg.payload) >= 8 {
+                self.pid = be32_at(msg.payload, 0)
+                self.secret = be32_at(msg.payload, 4)
+            }
+        } else if msg.kind == "N" {
+            self.notices.push(format_error(decode_error_fields(msg.payload)))
+        }
+        return
+    }
+
+    fn drop(self) {
+        if !self.closed {
+            let mut sink = ""
+            try {
+                write_all(self.sock, encode_terminate())
+            } catch e {
+                sink = "${e}"
+            }
+            try {
+                self.sock.close()
+            } catch e {
+                sink = "${e}"
+            }
+        }
+    }
+
+    /// Sends Terminate and closes the socket. Safe to call twice.
+    fn close(self) {
+        if self.closed {
+            return
+        }
+        self.closed = true
+        let mut sink = ""
+        try {
+            write_all(self.sock, encode_terminate())
+        } catch e {
+            sink = "${e}"
+        }
+        try {
+            self.sock.close()
+        } catch e {
+            sink = "${e}"
+        }
+    }
+
+    /// Whether close() has been called on this value.
+    fn is_closed(self) -> bool {
+        return self.closed
+    }
+
+    /// Server-reported session parameters (server_version, etc.).
+    fn parameters(self) -> map<string, string> {
+        return self.params
+    }
+
+    /// Notices received so far, rendered like errors.
+    fn get_notices(self) -> list<string> {
+        return self.notices
+    }
+
+    /// Runs one Simple Query string and returns every result: rows of
+    /// the (last) result set as text, NULL rendered as "", a null mask,
+    /// and the final command tag. A server ErrorResponse is thrown
+    /// after ReadyForQuery has been consumed, so the connection stays
+    /// usable. Multiple `;`-separated statements append their rows.
+    fn run(self, sql: string) -> QueryResult {
+        if self.closed {
+            throw "postgres: connection is closed"
+        }
+        write_all(self.sock, encode_query(sql))
+        let mut columns: list<string> = []
+        let mut rows: list<list<string>> = []
+        let mut nulls: list<list<bool>> = []
+        let mut tag = ""
+        let mut pending_error = ""
+        while true {
+            let msg = read_message(self.sock)
+            if msg.kind == "T" {
+                columns = decode_row_description(msg.payload)
+            } else if msg.kind == "D" {
+                let row = decode_data_row(msg.payload)
+                rows.push(row.values)
+                nulls.push(row.nulls)
+            } else if msg.kind == "C" {
+                tag = decode_command_tag(msg.payload)
+            } else if msg.kind == "E" {
+                if pending_error == "" {
+                    pending_error = format_error(decode_error_fields(msg.payload))
+                }
+            } else if msg.kind == "Z" {
+                if len(msg.payload) >= 1 {
+                    self.status = bytes_to_string([msg.payload[0]])
+                }
+                break
+            } else if msg.kind == "S" || msg.kind == "K" || msg.kind == "N" {
+                self.note_message(msg)
+            } else if msg.kind == "G" || msg.kind == "H" || msg.kind == "W" || msg.kind == "d" || msg.kind == "c" {
+                throw "postgres: COPY protocol is not supported by this client"
+            }
+            // Other message kinds (EmptyQueryResponse, ParseComplete, ...)
+            // need no action for Simple Query.
+        }
+        if pending_error != "" {
+            throw pending_error
+        }
+        return QueryResult(columns: columns, rows: rows, nulls: nulls, tag: tag)
+    }
+
+    /// Runs a query and returns every row, each cell rendered as text
+    /// (NULL becomes "") — the same shape as sqlite's `query`.
+    fn query(self, sql: string) -> list<list<string>> {
+        return self.run(sql).rows
+    }
+
+    /// Runs a query and returns one map per row, keyed by column name
+    /// (NULL becomes ""). Duplicate column names keep the last value.
+    fn query_maps(self, sql: string) -> list<map<string, string>> {
+        let r = self.run(sql)
+        let mut out: list<map<string, string>> = []
+        for row in r.rows {
+            let mut m: map<string, string> = {}
+            let mut i = 0
+            while i < len(row) {
+                let name = r.columns[i] ?? "?"
+                m[name] = row[i]
+                i += 1
+            }
+            out.push(m)
+        }
+        return out
+    }
+
+    /// Runs a query whose first row's first column parses as an int.
+    fn query_int(self, sql: string) -> int {
+        let r = self.run(sql)
+        if len(r.rows) == 0 || len(r.rows[0]) == 0 {
+            throw "postgres: query_int: no rows"
+        }
+        let cell = r.rows[0][0]
+        if r.nulls[0][0] {
+            throw "postgres: query_int: NULL value"
+        }
+        return int(cell)
+    }
+
+    /// Runs SQL that returns no (needed) rows and returns the final
+    /// command tag, e.g. "INSERT 0 1" or "SELECT 3".
+    fn exec(self, sql: string) -> string {
+        return self.run(sql).tag
+    }
+}

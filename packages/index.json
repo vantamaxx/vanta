@@ -162,11 +162,29 @@
         }
       }
     },
+    "parquet": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/parquet",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
     "plot": {
       "latest": "0.1.0",
       "versions": {
         "0.1.0": {
           "dir": "packages/plot",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "postgres": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/postgres",
           "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }

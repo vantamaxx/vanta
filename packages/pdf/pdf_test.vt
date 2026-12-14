@@ -1,0 +1,36 @@
+import "pdf"
+
+fn test_structure_and_text() {
+    let mut d = pdf.new()
+    d = pdf.text(d, 72.0, 720.0, 14.0, "Hello (PDF) \\ world")
+    d = pdf.line(d, 72.0, 700.0, 300.0, 700.0)
+    d = pdf.rect(d, 72.0, 600.0, 100.0, 50.0, true)
+    let doc = pdf.render(d)
+    assert(doc.starts_with("%PDF-1.4\n"))
+    assert(doc.contains("/MediaBox [0 0 612.00 792.00]"))
+    assert(doc.contains("%%EOF"))
+    assert(doc.contains("Hello \\(PDF\\)"))
+    let t = pdf.extract_text(doc)
+    assert(t.contains("Hello (PDF) \\ world"))
+}
+
+fn test_multipage() {
+    let mut d = pdf.new()
+    d = pdf.text(d, 72.0, 720.0, 12.0, "page one")
+    d = pdf.add_page(d)
+    d = pdf.text(d, 72.0, 720.0, 12.0, "page two")
+    assert(pdf.page_count(d) == 2)
+    let doc = pdf.render(d)
+    assert(doc.contains("/Count 2"))
+    let t = pdf.extract_text(doc)
+    assert(t.contains("page one"))
+    assert(t.contains("page two"))
+}
+
+fn test_deterministic() {
+    let mut d = pdf.new_sized(400.0, 400.0)
+    d = pdf.color_gray(d, 0.5)
+    d = pdf.text(d, 10.0, 380.0, 10.0, "det")
+    assert(pdf.render(d) == pdf.render(d))
+    assert(pdf.page_count(pdf.add_page(d)) == 2)
+}

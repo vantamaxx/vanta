@@ -1,0 +1,36 @@
+import "docx"
+import "io"
+import "os"
+
+fn test_roundtrip() {
+    let paras = ["Hello & <world>", "Second para with \"quotes\""]
+    let bytes = docx.write_docx_bytes(paras)
+    let back = docx.docx_paragraphs(bytes)
+    assert(len(back) == 2)
+    assert(back[0] == "Hello & <world>")
+    assert(back[1] == "Second para with \"quotes\"")
+}
+
+fn test_read_python_generated() {
+    let path = "packages/docx/testdata/sample.docx"
+    let mut paras: list<string> = []
+    let mut via_path = true
+    try {
+        paras = docx.read_docx(path)
+    }
+    catch e {
+        via_path = false
+    }
+    assert(via_path)
+    assert(len(paras) == 2)
+    assert(paras[0] == "Hello & welcome")
+    assert(paras[1] == "Second para continues")
+}
+
+fn test_write_and_read_file() {
+    let path = "/tmp/vanta-docx-test.docx"
+    docx.write_docx(path, ["alpha", "beta"])
+    let back = docx.read_docx(path)
+    assert(len(back) == 2 && back[1] == "beta")
+    os.remove(path)
+}

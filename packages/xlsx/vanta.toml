@@ -1,0 +1,3 @@
+name = "xlsx"
+version = "0.1.0"
+description = "Excel .xlsx write/read: first worksheet as rows of cell strings"

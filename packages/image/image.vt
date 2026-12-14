@@ -1,0 +1,709 @@
+// image: PNG decode/encode + pixel transforms, PPM read/write.
+//
+//   import "image"
+//
+//   let img = image.read_png("photo.png")        // Image{w,h,rgba}
+//   let gray = image.grayscale(img)
+//   image.write_png(gray, "photo_gray.png")
+//   let ppm = image.read_ppm("frame.ppm")        // binary P6
+//
+// PNG support: 8-bit color types 0 (gray), 2 (RGB), 3 (palette),
+// 4 (gray+alpha), 6 (RGBA); all five scanline filters; zlib IDAT via
+// the in-package DEFLATE decoder below. Interlaced (Adam7) images and
+// 16-bit depths are rejected with a clear error. Encoding writes
+// stored-deflate zlib streams (valid PNG, deterministic, larger).
+import "io"
+import "raw"
+// ------------------------------------------------------------- inflate
+struct BitReader { data: list<int>, bitpos: int }
+fn br_bit(br: &mut BitReader) -> int {
+    if br.bitpos / 8 >= len(br.data) {
+        throw "inflate: unexpected end of input"
+    }
+    let b = br.data[br.bitpos / 8]
+    let v = b >> br.bitpos % 8 & 1
+    br.bitpos += 1
+    return v
+}
+fn br_bits(br: &mut BitReader, n: int) -> int {
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+        v += br_bit(br) << i
+        i += 1
+    }
+    return v
+}
+struct Huff { counts: list<int>, symbols: list<int> }
+fn huff_build(lengths: list<int>) -> Huff {
+    let mut counts: list<int> = []
+    for _i in 0..16 {
+        counts.push(0)
+    }
+    for l in lengths {
+        if l > 0 {
+            counts[l] += 1
+        }
+    }
+    counts[0] = 0
+    let mut offs: list<int> = []
+    for _i in 0..16 {
+        offs.push(0)
+    }
+    for len_ in 1..15 {
+        offs[len_ + 1] = offs[len_] + counts[len_]
+    }
+    let total = offs[15] + counts[15]
+    let mut symbols: list<int> = []
+    for _i in 0..total {
+        symbols.push(0)
+    }
+    for sym in 0..len(lengths) {
+        let l = lengths[sym]
+        if l > 0 {
+            symbols[offs[l]] = sym
+            offs[l] += 1
+        }
+    }
+    return Huff(counts: counts, symbols: symbols)
+}
+fn huff_decode(br: &mut BitReader, h: Huff) -> int {
+    let mut code = 0
+    let mut first = 0
+    let mut index = 0
+    for len_ in 1..16 {
+        code += br_bit(br)
+        let count = h.counts[len_]
+        if code - count < first {
+            return h.symbols[index + (code - first)]
+        }
+        index += count
+        first = first + count << 1
+        code <<= 1
+    }
+    throw "inflate: invalid huffman code"
+    return -1
+}
+fn len_base() -> list<int> {
+    return [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+}
+fn len_extra() -> list<int> {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+}
+fn dist_base() -> list<int> {
+    return [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+}
+fn dist_extra() -> list<int> {
+    return [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+}
+fn inflate_block(br: &mut BitReader, out: &mut list<int>, lit: Huff, dist: Huff) {
+    let lb = len_base()
+    let le = len_extra()
+    let db = dist_base()
+    let de = dist_extra()
+    for _guard in 0..100000000 {
+        let sym = huff_decode(br, lit)
+        if sym < 256 {
+            out.push(sym)
+        } else if sym == 256 {
+            return
+        } else {
+            let li = sym - 257
+            if li >= len(lb) {
+                throw "inflate: invalid length symbol"
+            }
+            let length = lb[li] + br_bits(br, le[li])
+            let dsym = huff_decode(br, dist)
+            if dsym >= len(db) {
+                throw "inflate: invalid distance symbol"
+            }
+            let distance = db[dsym] + br_bits(br, de[dsym])
+            if distance > len(out) {
+                throw "inflate: distance too far back"
+            }
+            let start = len(out) - distance
+            let mut k = 0
+            while k < length {
+                out.push(out[start + k])
+                k += 1
+            }
+        }
+    }
+    throw "inflate: block does not terminate"
+}
+fn inflate(data: list<int>) -> list<int> {
+    let mut br = BitReader(data: data, bitpos: 0)
+    let mut out: list<int> = []
+    let mut done = false
+    while !done {
+        let bfinal = br_bits(&mut br, 1)
+        let btype = br_bits(&mut br, 2)
+        if btype == 0 {
+            br.bitpos = (br.bitpos + 7) / 8 * 8
+            let bytepos = br.bitpos / 8
+            if bytepos + 4 > len(br.data) {
+                throw "inflate: truncated stored block"
+            }
+            let ln = br.data[bytepos] + br.data[bytepos + 1] * 256
+            let nln = br.data[bytepos + 2] + br.data[bytepos + 3] * 256
+            if ln != 65535 - nln {
+                throw "inflate: stored block LEN/NLEN mismatch"
+            }
+            br.bitpos += 32
+            let mut k = 0
+            while k < ln {
+                if br.bitpos / 8 >= len(br.data) {
+                    throw "inflate: truncated stored block"
+                }
+                out.push(br.data[br.bitpos / 8])
+                br.bitpos += 8
+                k += 1
+            }
+        } else if btype == 1 {
+            let mut litlens: list<int> = []
+            for i in 0..288 {
+                if i < 144 {
+                    litlens.push(8)
+                } else if i < 256 {
+                    litlens.push(9)
+                } else if i < 280 {
+                    litlens.push(7)
+                } else {
+                    litlens.push(8)
+                }
+            }
+            let mut distlens: list<int> = []
+            for _i in 0..30 {
+                distlens.push(5)
+            }
+            inflate_block(&mut br, &mut out, huff_build(litlens), huff_build(distlens))
+        } else if btype == 2 {
+            let hlit = br_bits(&mut br, 5) + 257
+            let hdist = br_bits(&mut br, 5) + 1
+            let hclen = br_bits(&mut br, 4) + 4
+            let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+            let mut clen: list<int> = []
+            for _i in 0..19 {
+                clen.push(0)
+            }
+            for i in 0..hclen {
+                clen[order[i]] = br_bits(&mut br, 3)
+            }
+            let chuff = huff_build(clen)
+            let total = hlit + hdist
+            let mut lens: list<int> = []
+            while len(lens) < total {
+                let sym = huff_decode(&mut br, chuff)
+                if sym < 16 {
+                    lens.push(sym)
+                } else if sym == 16 {
+                    if len(lens) == 0 {
+                        throw "inflate: repeat with no previous length"
+                    }
+                    let prev = lens[len(lens) - 1]
+                    let rep = 3 + br_bits(&mut br, 2)
+                    let mut k = 0
+                    while k < rep {
+                        lens.push(prev)
+                        k += 1
+                    }
+                } else if sym == 17 {
+                    let rep = 3 + br_bits(&mut br, 3)
+                    let mut k = 0
+                    while k < rep {
+                        lens.push(0)
+                        k += 1
+                    }
+                } else if sym == 18 {
+                    let rep = 11 + br_bits(&mut br, 7)
+                    let mut k = 0
+                    while k < rep {
+                        lens.push(0)
+                        k += 1
+                    }
+                } else {
+                    throw "inflate: bad code-length symbol"
+                }
+            }
+            let litlens2 = lens[0:hlit]
+            let distlens2 = lens[hlit:]
+            inflate_block(&mut br, &mut out, huff_build(litlens2), huff_build(distlens2))
+        } else {
+            throw "inflate: invalid block type 3"
+        }
+        if bfinal == 1 {
+            done = true
+        }
+    }
+    return out
+}
+fn adler32(data: list<int>) -> int {
+    let mut a = 1
+    let mut b = 0
+    for x in data {
+        a = (a + (x & 255)) % 65521
+        b = (b + a) % 65521
+    }
+    return b * 65536 + a
+}
+/// Decompresses a zlib stream (RFC 1950) to raw bytes. Verifies the
+/// Adler-32 trailer.
+fn zlib_inflate(data: list<int>) -> list<int> {
+    if len(data) < 6 {
+        throw "inflate: zlib stream too short"
+    }
+    let cmf = data[0]
+    let flg = data[1]
+    if (cmf * 256 + flg) % 31 != 0 {
+        throw "inflate: bad zlib header check"
+    }
+    if cmf & 15 != 8 {
+        throw "inflate: unsupported zlib compression method"
+    }
+    let payload = copy(data[2:len(data) - 4])
+    let out = inflate(payload)
+    let want = data[len(data) - 4] * 16777216 + data[len(data) - 3] * 65536 + data[len(data) - 2] * 256 + data[len(data) - 1]
+    if adler32(out) != want {
+        throw "inflate: zlib Adler-32 mismatch"
+    }
+    return out
+}
+fn zlib_store(data: list<int>) -> list<int> {
+    let mut out: list<int> = [120, 1]
+    let mut i = 0
+    while true {
+        let chunk = if i + 65535 < len(data) {
+            65535
+        } else {
+            len(data) - i
+        }
+        let last = i + chunk >= len(data)
+        out.push(if last {
+            1
+        } else {
+            0
+        })
+        out.push(chunk & 255)
+        out.push(chunk >> 8 & 255)
+        let nln = 65535 - chunk
+        out.push(nln & 255)
+        out.push(nln >> 8 & 255)
+        let mut k = 0
+        while k < chunk {
+            out.push(data[i + k] & 255)
+            k += 1
+        }
+        i += chunk
+        if last {
+            break
+        }
+    }
+    let ad = adler32(data)
+    out.push(ad >> 24 & 255)
+    out.push(ad >> 16 & 255)
+    out.push(ad >> 8 & 255)
+    out.push(ad & 255)
+    return out
+}
+// ------------------------------------------------------------- PNG
+/// An RGBA8 image (row-major, 4 bytes per pixel).
+struct Image {
+    w: int,
+    h: int,
+    rgba: list<int>,
+}
+fn crc32_byte(crc: int, byte: int) -> int {
+    let mut c = crc & 4294967295 ^ byte
+    for _k in 0..8 {
+        if c & 1 == 1 {
+            c = (c >> 1 ^ 3988292384) & 4294967295
+        } else {
+            c = c >> 1 & 4294967295
+        }
+    }
+    return c & 4294967295
+}
+fn crc32_of(bytes: list<int>) -> int {
+    let mut crc = 4294967295
+    for b in bytes {
+        crc = crc32_byte(crc, b & 255)
+    }
+    return (crc ^ 4294967295) & 4294967295
+}
+fn be32(v: int) -> list<int> {
+    let u = v & 4294967295
+    return [u >> 24 & 255, u >> 16 & 255, u >> 8 & 255, u & 255]
+}
+fn be16(v: int) -> list<int> {
+    return [v >> 8 & 255, v & 255]
+}
+fn bytes_of(s: string) -> list<int> {
+    let buf = raw.from_string(s)
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < len(buf) {
+        out.push(buf.get(i))
+        i += 1
+    }
+    return out
+}
+fn string_of(bytes: list<int>) -> string {
+    let mut buf = raw.alloc(len(bytes))
+    let mut i = 0
+    while i < len(bytes) {
+        buf.set(i, bytes[i] & 255)
+        i += 1
+    }
+    return buf.to_string()
+}
+fn paeth(a: int, b: int, c: int) -> int {
+    let p = a + b - c
+    let pa = if a - p < 0 {
+        p - a
+    } else {
+        a - p
+    }
+    let pb = if b - p < 0 {
+        p - b
+    } else {
+        b - p
+    }
+    let pc = if c - p < 0 {
+        p - c
+    } else {
+        c - p
+    }
+    if pa <= pb && pa <= pc {
+        return a
+    }
+    if pb <= pc {
+        return b
+    }
+    return c
+}
+/// Decodes an 8-bit PNG (color types 0/2/3/4/6, non-interlaced) to
+/// RGBA8. Throws a string error on unsupported/corrupt input.
+fn decode_png(data: list<int>) -> Image {
+    if len(data) < 8 || data[0] != 137 || data[1] != 80 || data[2] != 78 || data[3] != 71 || data[4] != 13 || data[5] != 10 || data[6] != 26 || data[7] != 10 {
+        throw "image.decode_png: not a PNG file"
+    }
+    let mut w = 0
+    let mut h = 0
+    let mut bitdepth = 8
+    let mut ctype = 6
+    let mut palette: list<int> = []
+    let mut idat: list<int> = []
+    let mut pos = 8
+    while pos + 12 <= len(data) {
+        let clen = data[pos] * 16777216 + data[pos + 1] * 65536 + data[pos + 2] * 256 + data[pos + 3]
+        let ctype_s = string_of(data[pos + 4:pos + 8])
+        if pos + 12 + clen > len(data) {
+            throw "image.decode_png: truncated chunk ${ctype_s}"
+        }
+        let body = data[pos + 8:pos + 8 + clen]
+        if ctype_s == "IHDR" {
+            if clen < 13 {
+                throw "image.decode_png: short IHDR"
+            }
+            w = body[0] * 16777216 + body[1] * 65536 + body[2] * 256 + body[3]
+            h = body[4] * 16777216 + body[5] * 65536 + body[6] * 256 + body[7]
+            bitdepth = body[8]
+            ctype = body[9]
+            let interlace = body[12]
+            if interlace != 0 {
+                throw "image.decode_png: interlaced (Adam7) PNGs unsupported"
+            }
+            if bitdepth != 8 {
+                throw "image.decode_png: only 8-bit depth supported (got ${bitdepth})"
+            }
+        } else if ctype_s == "PLTE" {
+            palette = body
+        } else if ctype_s == "IDAT" {
+            for b in body {
+                idat.push(b)
+            }
+        } else if ctype_s == "IEND" {
+            break
+        }
+        pos += 12 + clen
+    }
+    if w <= 0 || h <= 0 {
+        throw "image.decode_png: missing IHDR"
+    }
+    let channels = if ctype == 0 {
+        1
+    } else if ctype == 2 {
+        3
+    } else if ctype == 3 {
+        1
+    } else if ctype == 4 {
+        2
+    } else if ctype == 6 {
+        4
+    } else {
+        throw "image.decode_png: unsupported color type ${ctype}"
+        0
+    }
+    if ctype == 3 && len(palette) == 0 {
+        throw "image.decode_png: palette image without PLTE"
+    }
+    let raw = zlib_inflate(idat)
+    let stride = w * channels
+    if len(raw) < (stride + 1) * h {
+        throw "image.decode_png: truncated pixel data"
+    }
+    let mut rgba: list<int> = []
+    let mut prev: list<int> = []
+    for _i in 0..stride {
+        prev.push(0)
+    }
+    for y in 0..h {
+        let row_start = y * (stride + 1)
+        let filter = raw[row_start]
+        let mut cur: list<int> = []
+        for _i in 0..stride {
+            cur.push(0)
+        }
+        for x in 0..stride {
+            let filt = raw[row_start + 1 + x]
+            let left = if x >= channels {
+                cur[x - channels]
+            } else {
+                0
+            }
+            let up = prev[x]
+            let up_left = if x >= channels {
+                prev[x - channels]
+            } else {
+                0
+            }
+            let recon = match filter {
+                0 => filt,
+                1 => filt + left & 255,
+                2 => filt + up & 255,
+                3 => filt + (left + up) / 2 & 255,
+                4 => filt + paeth(left, up, up_left) & 255,
+                _ => {
+                    throw "image.decode_png: unknown filter ${filter}"
+                    0
+                },
+            }
+            cur[x] = recon
+        }
+        prev = cur
+        for x in 0..w {
+            if ctype == 0 {
+                let g = cur[x]
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(255)
+            } else if ctype == 2 {
+                rgba.push(cur[x * 3])
+                rgba.push(cur[x * 3 + 1])
+                rgba.push(cur[x * 3 + 2])
+                rgba.push(255)
+            } else if ctype == 3 {
+                let idx = cur[x] * 3
+                if idx + 2 >= len(palette) {
+                    throw "image.decode_png: palette index out of range"
+                }
+                rgba.push(palette[idx])
+                rgba.push(palette[idx + 1])
+                rgba.push(palette[idx + 2])
+                rgba.push(255)
+            } else if ctype == 4 {
+                let g = cur[x * 2]
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(cur[x * 2 + 1])
+            } else {
+                rgba.push(cur[x * 4])
+                rgba.push(cur[x * 4 + 1])
+                rgba.push(cur[x * 4 + 2])
+                rgba.push(cur[x * 4 + 3])
+            }
+        }
+    }
+    return Image(w: w, h: h, rgba: rgba)
+}
+fn png_chunk(typ: string, data: list<int>) -> list<int> {
+    let tb = bytes_of(typ)
+    let mut crc_data: list<int> = []
+    for b in tb {
+        crc_data.push(b)
+    }
+    for b in data {
+        crc_data.push(b)
+    }
+    return be32(len(data)) + tb + data + be32(crc32_of(crc_data))
+}
+/// Encodes an RGBA8 image as PNG (stored-deflate zlib, filter 0).
+fn encode_png(img: Image) -> string {
+    let mut rawdata: list<int> = []
+    for y in 0..img.h {
+        rawdata.push(0)
+        for x in 0..img.w * 4 {
+            rawdata.push(img.rgba[y * img.w * 4 + x] & 255)
+        }
+    }
+    let ihdr = be32(img.w) + be32(img.h) + [8, 6, 0, 0, 0]
+    let mut png: list<int> = [137, 80, 78, 71, 13, 10, 26, 10]
+    png = png + png_chunk("IHDR", ihdr)
+    png = png + png_chunk("IDAT", zlib_store(rawdata))
+    png = png + png_chunk("IEND", [])
+    return string_of(png)
+}
+/// Reads a PNG file into an Image.
+fn read_png(path: string) -> Image {
+    return decode_png(bytes_of(io.read_file(path)))
+}
+/// Writes an Image as PNG to `path`.
+fn write_png(img: Image, path: string) -> void {
+    io.write_file(path, encode_png(img))
+}
+/// Reads a binary PPM (P6, maxval 255) into an Image.
+fn read_ppm(path: string) -> Image {
+    let data = bytes_of(io.read_file(path))
+    let mut toks: list<string> = []
+    let mut i = 0
+    while len(toks) < 4 && i < len(data) {
+        let c = data[i]
+        if c == 35 {
+            while i < len(data) && data[i] != 10 {
+                i += 1
+            }
+            continue
+        }
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < len(data) && data[i] != 32 && data[i] != 9 && data[i] != 10 && data[i] != 13 {
+            i += 1
+        }
+        toks.push(string_of(data[start:i]))
+    }
+    if len(toks) < 4 || toks[0] != "P6" {
+        throw "image.read_ppm: not a binary P6 PPM"
+    }
+    let w = int(toks[1])
+    let h = int(toks[2])
+    let maxval = int(toks[3])
+    if maxval != 255 {
+        throw "image.read_ppm: only maxval 255 supported"
+    }
+    // Exactly one whitespace byte separates the header from pixels.
+    let mut idx = i
+    if idx < len(data) {
+        idx += 1
+    }
+    let mut rgba: list<int> = []
+    let mut k = idx
+    while k + 2 < len(data) && len(rgba) < w * h * 4 {
+        rgba.push(data[k])
+        rgba.push(data[k + 1])
+        rgba.push(data[k + 2])
+        rgba.push(255)
+        k += 3
+    }
+    return Image(w: w, h: h, rgba: rgba)
+}
+/// Writes an Image as binary PPM (P6, alpha dropped).
+fn write_ppm(img: Image, path: string) -> void {
+    let mut bytes: list<int> = []
+    let head = "P6\n" + str(img.w) + " " + str(img.h) + "\n255\n"
+    for b in bytes_of(head) {
+        bytes.push(b)
+    }
+    let mut i = 0
+    while i < len(img.rgba) {
+        bytes.push(img.rgba[i] & 255)
+        bytes.push(img.rgba[i + 1] & 255)
+        bytes.push(img.rgba[i + 2] & 255)
+        i += 4
+    }
+    io.write_file(path, string_of(bytes))
+}
+// ------------------------------------------------------------- transforms
+fn grayscale(img: Image) -> Image {
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < len(img.rgba) {
+        let g = int(float(img.rgba[i]) * 0.299 + float(img.rgba[i + 1]) * 0.587 + float(img.rgba[i + 2]) * 0.114)
+        out.push(g)
+        out.push(g)
+        out.push(g)
+        out.push(img.rgba[i + 3])
+        i += 4
+    }
+    return Image(w: img.w, h: img.h, rgba: out)
+}
+fn flip_h(img: Image) -> Image {
+    let mut out: list<int> = []
+    for y in 0..img.h {
+        let mut x = img.w - 1
+        while x >= 0 {
+            let o = (y * img.w + x) * 4
+            out.push(img.rgba[o])
+            out.push(img.rgba[o + 1])
+            out.push(img.rgba[o + 2])
+            out.push(img.rgba[o + 3])
+            x -= 1
+        }
+    }
+    return Image(w: img.w, h: img.h, rgba: out)
+}
+fn flip_v(img: Image) -> Image {
+    let mut out: list<int> = []
+    let mut y = img.h - 1
+    while y >= 0 {
+        for x in 0..img.w * 4 {
+            out.push(img.rgba[y * img.w * 4 + x])
+        }
+        y -= 1
+    }
+    return Image(w: img.w, h: img.h, rgba: out)
+}
+fn crop(img: Image, x: int, y: int, w: int, h: int) -> Image {
+    if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > img.w || y + h > img.h {
+        throw "image.crop: rectangle out of bounds"
+    }
+    let mut out: list<int> = []
+    for row in y..y + h {
+        let start = (row * img.w + x) * 4
+        for k in 0..w * 4 {
+            out.push(img.rgba[start + k])
+        }
+    }
+    return Image(w: w, h: h, rgba: out)
+}
+fn resize_nearest(img: Image, nw: int, nh: int) -> Image {
+    if nw <= 0 || nh <= 0 {
+        throw "image.resize_nearest: target size must be positive"
+    }
+    let mut out: list<int> = []
+    for y in 0..nh {
+        let sy = y * img.h / nh
+        for x in 0..nw {
+            let sx = x * img.w / nw
+            let o = (sy * img.w + sx) * 4
+            out.push(img.rgba[o])
+            out.push(img.rgba[o + 1])
+            out.push(img.rgba[o + 2])
+            out.push(img.rgba[o + 3])
+        }
+    }
+    return Image(w: nw, h: nh, rgba: out)
+}
+
+/// Reads a whole file as bytes (list of ints 0..255).
+fn bytes_of_file(path: string) -> list<int> {
+    return bytes_of(io.read_file(path))
+}
+/// Reads a whole file as a string.
+fn read_text_file(path: string) -> string {
+    return io.read_file(path)
+}

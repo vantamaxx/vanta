@@ -1,0 +1,3 @@
+name = "docx"
+version = "0.1.0"
+description = "Word .docx write/read: paragraphs as text (stored ZIP writer, deflate reader)"

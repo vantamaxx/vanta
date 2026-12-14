@@ -1,0 +1,15 @@
+import "pdf"
+
+fn main() {
+    let mut d = pdf.new()
+    d = pdf.text(d, 72.0, 720.0, 16.0, "Quarterly report")
+    d = pdf.line(d, 72.0, 700.0, 540.0, 700.0)
+    d = pdf.text(d, 72.0, 660.0, 11.0, "Revenue grew 12% year over year.")
+    d = pdf.color_gray(d, 0.85)
+    d = pdf.rect(d, 72.0, 600.0, 200.0, 40.0, true)
+    d = pdf.color_gray(d, 0.0)
+    d = pdf.text(d, 80.0, 615.0, 11.0, "highlighted figure")
+    pdf.write(d, "/tmp/pdf-report.pdf")
+    print(pdf.extract_text(pdf.read("/tmp/pdf-report.pdf")))
+}
+main()

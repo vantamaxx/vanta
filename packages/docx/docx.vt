@@ -1,0 +1,741 @@
+// docx: minimal Word .docx write/read (stored ZIP, paragraphs as text).
+//
+//   import "docx"
+//
+//   docx.write_docx("out.docx", ["Hello", "World & <friends>"])
+//   let paras = docx.read_docx("out.docx")   // -> list<string>
+//
+// Writer emits stored (uncompressed) entries; reader accepts stored
+// and deflated (method 8) entries via the in-package inflate below.
+import "io"
+import "raw"
+struct ZipEntry {
+    name: string,
+    data: list<int>,
+    is_dir: bool,
+}
+fn string_to_bytes(s: string) -> list<int> {
+    let buf = raw.from_string(s)
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < len(buf) {
+        out.push(buf.get(i))
+        i += 1
+    }
+    return out
+}
+const LFH_SIG = 67324752
+const CDH_SIG = 33639248
+const EOCD_SIG = 101010256
+const DOS_DATE = 33
+const DOS_TIME = 0
+/// Serializes entries as a stored-method ZIP archive (deterministic).
+/// Directory entries (is_dir, or names ending `/`) are written with
+/// empty data. Throws on empty names or archives too large for
+/// non-ZIP64 fields (>65535 entries).
+// ----- CRC-32 ---------------------------------------------------------------------
+/// CRC-32 (IEEE, as used by ZIP) of `data`, as an unsigned 32-bit value
+/// in a (signed 64-bit) int: 0..4294967295.
+fn crc32(data: list<int>) -> int {
+    let mut crc = 4294967295
+    for b in data {
+        crc = crc ^ b & 255
+        let mut k = 0
+        while k < 8 {
+            if crc & 1 != 0 {
+                crc = crc >> 1 ^ 3988292384
+            } else {
+                crc = crc >> 1
+            }
+            k += 1
+        }
+        crc = crc & 4294967295
+    }
+    return (crc ^ 4294967295) & 4294967295
+}
+// ----- little-endian helpers ---------------------------------------------------------
+fn put_u16(out: &mut list<int>, v: int) {
+    out.push(v & 255)
+    out.push(v >> 8 & 255)
+}
+fn put_u32(out: &mut list<int>, v: int) {
+    out.push(v & 255)
+    out.push(v >> 8 & 255)
+    out.push(v >> 16 & 255)
+    out.push(v >> 24 & 255)
+}
+fn le_u16(bytes: list<int>, i: int) -> int {
+    return (bytes[i] & 255) + (bytes[i + 1] & 255) * 256
+}
+fn le_u32(bytes: list<int>, i: int) -> int {
+    return (bytes[i] & 255) + (bytes[i + 1] & 255) * 256 + (bytes[i + 2] & 255) * 65536 + (bytes[i + 3] & 255) * 16777216
+}
+fn need(bytes: list<int>, pos: int, n: int, what: string) {
+    if pos < 0 || pos + n > len(bytes) {
+        throw "truncated zip: ${what} runs past the end of the data"
+    }
+}
+fn write_zip(entries: list<ZipEntry>) -> list<int> {
+    if len(entries) > 65535 {
+        throw "zip: too many entries for a non-ZIP64 archive (${len(entries)})"
+    }
+    let mut out: list<int> = []
+    let mut centrals: list<list<int>> = []
+    for e in entries {
+        let name = if e.is_dir && !e.name.ends_with("/") {
+            e.name + "/"
+        } else {
+            e.name
+        }
+        if name == "" {
+            throw "zip: entry with an empty name"
+        }
+        let is_dir = e.is_dir || name.ends_with("/")
+        let data: list<int> = if is_dir {
+            []
+        } else {
+            e.data
+        }
+        let name_bytes = string_to_bytes(name)
+        if len(name_bytes) > 65535 {
+            throw "zip: entry name too long: ${name}"
+        }
+        let crc = crc32(data)
+        let size = len(data)
+        let offset = len(out)
+        put_u32(&mut out, LFH_SIG)
+        put_u16(&mut out, 20)
+        put_u16(&mut out, 2048)
+        put_u16(&mut out, 0)
+        put_u16(&mut out, DOS_TIME)
+        put_u16(&mut out, DOS_DATE)
+        put_u32(&mut out, crc)
+        put_u32(&mut out, size)
+        put_u32(&mut out, size)
+        put_u16(&mut out, len(name_bytes))
+        put_u16(&mut out, 0)
+        for b in name_bytes {
+            out.push(b)
+        }
+        for b in data {
+            out.push(b & 255)
+        }
+        let mut cen: list<int> = []
+        put_u32(&mut cen, CDH_SIG)
+        put_u16(&mut cen, 788)
+        put_u16(&mut cen, 20)
+        put_u16(&mut cen, 2048)
+        put_u16(&mut cen, 0)
+        put_u16(&mut cen, DOS_TIME)
+        put_u16(&mut cen, DOS_DATE)
+        put_u32(&mut cen, crc)
+        put_u32(&mut cen, size)
+        put_u32(&mut cen, size)
+        put_u16(&mut cen, len(name_bytes))
+        put_u16(&mut cen, 0)
+        put_u16(&mut cen, 0)
+        put_u16(&mut cen, 0)
+        put_u16(&mut cen, 0)
+        if is_dir {
+            put_u32(&mut cen, 1106051072)
+        } else {
+            put_u32(&mut cen, 2175008768)
+        }
+        put_u32(&mut cen, offset)
+        for b in name_bytes {
+            cen.push(b)
+        }
+        centrals.push(cen)
+    }
+    let cd_offset = len(out)
+    for cen in centrals {
+        for b in cen {
+            out.push(b)
+        }
+    }
+    let cd_size = len(out) - cd_offset
+    put_u32(&mut out, EOCD_SIG)
+    put_u16(&mut out, 0)
+    put_u16(&mut out, 0)
+    put_u16(&mut out, len(entries))
+    put_u16(&mut out, len(entries))
+    put_u32(&mut out, cd_size)
+    put_u32(&mut out, cd_offset)
+    put_u16(&mut out, 0)
+    return out
+}
+/// Writes entries to a file as a stored ZIP (binary-safe).
+fn write_file(path: string, entries: list<ZipEntry>) {
+    io.write_file(path, bytes_to_string(write_zip(entries)))
+}
+// ----- reading --------------------------------------------------------------------------
+fn find_eocd(bytes: list<int>) -> int {
+    if len(bytes) < 22 {
+        return -1
+    }
+    let mut lo = len(bytes) - 22 - 65535
+    if lo < 0 {
+        lo = 0
+    }
+    let mut i = len(bytes) - 22
+    while i >= lo {
+        if le_u32(bytes, i) == EOCD_SIG {
+            let comment_len = le_u16(bytes, i + 20)
+            if i + 22 + comment_len == len(bytes) {
+                return i
+            }
+        }
+        i -= 1
+    }
+    return -1
+}
+fn slice_bytes(bytes: list<int>, start: int, n: int) -> list<int> {
+    let mut out: list<int> = []
+    let mut i = 0
+    while i < n {
+        out.push(bytes[start + i] & 255)
+        i += 1
+    }
+    return out
+}
+fn string_of(bytes: list<int>) -> string {
+    let mut buf = raw.alloc(len(bytes))
+    let mut i = 0
+    while i < len(bytes) {
+        buf.set(i, bytes[i] & 255)
+        i += 1
+    }
+    return buf.to_string()
+}
+// ------------------------------------------------------------- inflate
+struct BitReader { data: list<int>, bitpos: int }
+fn br_bit(br: &mut BitReader) -> int {
+    if br.bitpos / 8 >= len(br.data) {
+        throw "inflate: unexpected end of input"
+    }
+    let b = br.data[br.bitpos / 8]
+    let v = b >> br.bitpos % 8 & 1
+    br.bitpos += 1
+    return v
+}
+fn br_bits(br: &mut BitReader, n: int) -> int {
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+        v += br_bit(br) << i
+        i += 1
+    }
+    return v
+}
+struct Huff { counts: list<int>, symbols: list<int> }
+fn huff_build(lengths: list<int>) -> Huff {
+    let mut counts: list<int> = []
+    for _i in 0..16 {
+        counts.push(0)
+    }
+    for l in lengths {
+        if l > 0 {
+            counts[l] += 1
+        }
+    }
+    counts[0] = 0
+    let mut offs: list<int> = []
+    for _i in 0..16 {
+        offs.push(0)
+    }
+    for len_ in 1..15 {
+        offs[len_ + 1] = offs[len_] + counts[len_]
+    }
+    let total = offs[15] + counts[15]
+    let mut symbols: list<int> = []
+    for _i in 0..total {
+        symbols.push(0)
+    }
+    for sym in 0..len(lengths) {
+        let l = lengths[sym]
+        if l > 0 {
+            symbols[offs[l]] = sym
+            offs[l] += 1
+        }
+    }
+    return Huff(counts: counts, symbols: symbols)
+}
+fn huff_decode(br: &mut BitReader, h: Huff) -> int {
+    let mut code = 0
+    let mut first = 0
+    let mut index = 0
+    for len_ in 1..16 {
+        code += br_bit(br)
+        let count = h.counts[len_]
+        if code - count < first {
+            return h.symbols[index + (code - first)]
+        }
+        index += count
+        first = first + count << 1
+        code <<= 1
+    }
+    throw "inflate: invalid huffman code"
+    return -1
+}
+fn len_base() -> list<int> {
+    return [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+}
+fn len_extra() -> list<int> {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+}
+fn dist_base() -> list<int> {
+    return [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+}
+fn dist_extra() -> list<int> {
+    return [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+}
+fn inflate_block(br: &mut BitReader, out: &mut list<int>, lit: Huff, dist: Huff) {
+    let lb = len_base()
+    let le = len_extra()
+    let db = dist_base()
+    let de = dist_extra()
+    for _guard in 0..100000000 {
+        let sym = huff_decode(br, lit)
+        if sym < 256 {
+            out.push(sym)
+        } else if sym == 256 {
+            return
+        } else {
+            let li = sym - 257
+            if li >= len(lb) {
+                throw "inflate: invalid length symbol"
+            }
+            let length = lb[li] + br_bits(br, le[li])
+            let dsym = huff_decode(br, dist)
+            if dsym >= len(db) {
+                throw "inflate: invalid distance symbol"
+            }
+            let distance = db[dsym] + br_bits(br, de[dsym])
+            if distance > len(out) {
+                throw "inflate: distance too far back"
+            }
+            let start = len(out) - distance
+            let mut k = 0
+            while k < length {
+                out.push(out[start + k])
+                k += 1
+            }
+        }
+    }
+    throw "inflate: block does not terminate"
+}
+fn inflate(data: list<int>) -> list<int> {
+    let mut br = BitReader(data: data, bitpos: 0)
+    let mut out: list<int> = []
+    let mut done = false
+    while !done {
+        let bfinal = br_bits(&mut br, 1)
+        let btype = br_bits(&mut br, 2)
+        if btype == 0 {
+            br.bitpos = (br.bitpos + 7) / 8 * 8
+            let bytepos = br.bitpos / 8
+            if bytepos + 4 > len(br.data) {
+                throw "inflate: truncated stored block"
+            }
+            let ln = br.data[bytepos] + br.data[bytepos + 1] * 256
+            let nln = br.data[bytepos + 2] + br.data[bytepos + 3] * 256
+            if ln != 65535 - nln {
+                throw "inflate: stored block LEN/NLEN mismatch"
+            }
+            br.bitpos += 32
+            let mut k = 0
+            while k < ln {
+                if br.bitpos / 8 >= len(br.data) {
+                    throw "inflate: truncated stored block"
+                }
+                out.push(br.data[br.bitpos / 8])
+                br.bitpos += 8
+                k += 1
+            }
+        } else if btype == 1 {
+            let mut litlens: list<int> = []
+            for i in 0..288 {
+                if i < 144 {
+                    litlens.push(8)
+                } else if i < 256 {
+                    litlens.push(9)
+                } else if i < 280 {
+                    litlens.push(7)
+                } else {
+                    litlens.push(8)
+                }
+            }
+            let mut distlens: list<int> = []
+            for _i in 0..30 {
+                distlens.push(5)
+            }
+            inflate_block(&mut br, &mut out, huff_build(litlens), huff_build(distlens))
+        } else if btype == 2 {
+            let hlit = br_bits(&mut br, 5) + 257
+            let hdist = br_bits(&mut br, 5) + 1
+            let hclen = br_bits(&mut br, 4) + 4
+            let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+            let mut clen: list<int> = []
+            for _i in 0..19 {
+                clen.push(0)
+            }
+            for i in 0..hclen {
+                clen[order[i]] = br_bits(&mut br, 3)
+            }
+            let chuff = huff_build(clen)
+            let total = hlit + hdist
+            let mut lens: list<int> = []
+            while len(lens) < total {
+                let sym = huff_decode(&mut br, chuff)
+                if sym < 16 {
+                    lens.push(sym)
+                } else if sym == 16 {
+                    if len(lens) == 0 {
+                        throw "inflate: repeat with no previous length"
+                    }
+                    let prev = lens[len(lens) - 1]
+                    let rep = 3 + br_bits(&mut br, 2)
+                    let mut k = 0
+                    while k < rep {
+                        lens.push(prev)
+                        k += 1
+                    }
+                } else if sym == 17 {
+                    let rep = 3 + br_bits(&mut br, 3)
+                    let mut k = 0
+                    while k < rep {
+                        lens.push(0)
+                        k += 1
+                    }
+                } else if sym == 18 {
+                    let rep = 11 + br_bits(&mut br, 7)
+                    let mut k = 0
+                    while k < rep {
+                        lens.push(0)
+                        k += 1
+                    }
+                } else {
+                    throw "inflate: bad code-length symbol"
+                }
+            }
+            let litlens2 = lens[0:hlit]
+            let distlens2 = lens[hlit:]
+            inflate_block(&mut br, &mut out, huff_build(litlens2), huff_build(distlens2))
+        } else {
+            throw "inflate: invalid block type 3"
+        }
+        if bfinal == 1 {
+            done = true
+        }
+    }
+    return out
+}
+fn adler32(data: list<int>) -> int {
+    let mut a = 1
+    let mut b = 0
+    for x in data {
+        a = (a + (x & 255)) % 65521
+        b = (b + a) % 65521
+    }
+    return b * 65536 + a
+}
+/// Decompresses a zlib stream (RFC 1950) to raw bytes. Verifies the
+/// Adler-32 trailer.
+fn zlib_inflate(data: list<int>) -> list<int> {
+    if len(data) < 6 {
+        throw "inflate: zlib stream too short"
+    }
+    let cmf = data[0]
+    let flg = data[1]
+    if (cmf * 256 + flg) % 31 != 0 {
+        throw "inflate: bad zlib header check"
+    }
+    if cmf & 15 != 8 {
+        throw "inflate: unsupported zlib compression method"
+    }
+    let payload = copy(data[2:len(data) - 4])
+    let out = inflate(payload)
+    let want = data[len(data) - 4] * 16777216 + data[len(data) - 3] * 65536 + data[len(data) - 2] * 256 + data[len(data) - 1]
+    if adler32(out) != want {
+        throw "inflate: zlib Adler-32 mismatch"
+    }
+    return out
+}
+fn zlib_store(data: list<int>) -> list<int> {
+    let mut out: list<int> = [120, 1]
+    let mut i = 0
+    while true {
+        let chunk = if i + 65535 < len(data) {
+            65535
+        } else {
+            len(data) - i
+        }
+        let last = i + chunk >= len(data)
+        out.push(if last {
+            1
+        } else {
+            0
+        })
+        out.push(chunk & 255)
+        out.push(chunk >> 8 & 255)
+        let nln = 65535 - chunk
+        out.push(nln & 255)
+        out.push(nln >> 8 & 255)
+        let mut k = 0
+        while k < chunk {
+            out.push(data[i + k] & 255)
+            k += 1
+        }
+        i += chunk
+        if last {
+            break
+        }
+    }
+    let ad = adler32(data)
+    out.push(ad >> 24 & 255)
+    out.push(ad >> 16 & 255)
+    out.push(ad >> 8 & 255)
+    out.push(ad & 255)
+    return out
+}
+// ------------------------------------------------------------ zip reader (central directory)
+fn bytes_of_file(path: string) -> list<int> {
+    return string_to_bytes(io.read_file(path))
+}
+fn bytes_to_string(bytes: list<int>) -> string {
+    return string_of(bytes)
+}
+fn zip_read_entries(data: list<int>) -> list<ZipEntry> {
+    let mut eocd = -1
+    let mut i = len(data) - 22
+    while i >= 0 {
+        if le_u32(data, i) == EOCD_SIG {
+            eocd = i
+            break
+        }
+        i -= 1
+    }
+    if eocd < 0 {
+        throw "zip: end of central directory not found"
+    }
+    let count = le_u16(data, eocd + 10)
+    let mut pos = le_u32(data, eocd + 16)
+    let mut out: list<ZipEntry> = []
+    for _n in 0..count {
+        need(data, pos, 46, "central directory")
+        let method = le_u16(data, pos + 10)
+        let csize = le_u32(data, pos + 20)
+        let nlen = le_u16(data, pos + 28)
+        let elen = le_u16(data, pos + 30)
+        let clen = le_u16(data, pos + 32)
+        let lhoff = le_u32(data, pos + 42)
+        need(data, pos + 46, nlen, "central directory name")
+        let name = string_of(data[pos + 46:pos + 46 + nlen])
+        need(data, lhoff, 30, "local file header")
+        let lnlen = le_u16(data, lhoff + 26)
+        let lelen = le_u16(data, lhoff + 28)
+        let start = lhoff + 30 + lnlen + lelen
+        need(data, start, csize, "entry data")
+        let comp = copy(data[start:start + csize])
+        let mut content: list<int> = []
+        if method == 0 {
+            content = comp
+        } else if method == 8 {
+            content = inflate(comp)
+        } else {
+            throw "zip: unsupported compression method ${method} for \"${name}\""
+        }
+        out.push(ZipEntry(name: name, data: content, is_dir: name.ends_with("/")))
+        pos += 46 + nlen + elen + clen
+    }
+    return out
+}
+fn zip_entry(entries: list<ZipEntry>, name: string) -> list<int> {
+    for e in entries {
+        if e.name == name {
+            return e.data
+        }
+    }
+    throw "zip: entry not found: ${name}"
+    return []
+}
+fn xml_escape(s: string) -> string {
+    let a = s.replace("&", "&amp;")
+    let b = a.replace("<", "&lt;")
+    let c = b.replace(">", "&gt;")
+    return c.replace("\"", "&quot;")
+}
+fn index_of(s: string, sub: string, from: int) -> int {
+    let mut i = from
+    while i + len(sub) <= len(s) {
+        if s[i:i + len(sub)] == sub {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+fn xml_unescape(s: string) -> string {
+    let mut out = ""
+    let mut i = 0
+    while i < len(s) {
+        if s[i] == "&" {
+            let semi = index_of(s, ";", i)
+            if semi > i && semi - i <= 10 {
+                let ent = s[i + 1:semi]
+                match ent {
+                    "amp" => {
+                        out += "&"
+                    },
+                    "lt" => {
+                        out += "<"
+                    },
+                    "gt" => {
+                        out += ">"
+                    },
+                    "quot" => {
+                        out += "\""
+                    },
+                    "apos" => {
+                        out += "'"
+                    },
+                    _ => {
+                        if len(ent) > 1 && ent[0] == "#" {
+                            let mut code = 0
+                            let mut ok = true
+                            let mut k = 1
+                            while k < len(ent) {
+                                let d = ord_of(ent[k])
+                                if d < 0 {
+                                    ok = false
+                                    break
+                                }
+                                code = code * 10 + d
+                                k += 1
+                            }
+                            if ok && code > 0 && code < 128 {
+                                out += chr_small(code)
+                            } else {
+                                out += s[i:semi + 1]
+                            }
+                        } else {
+                            out += s[i:semi + 1]
+                        }
+                    },
+                }
+                i = semi + 1
+                continue
+            }
+        }
+        out += s[i]
+        i += 1
+    }
+    return out
+}
+fn ord_of(c: string) -> int {
+    match c {
+        "0" => {
+            return 0
+        },
+        "1" => {
+            return 1
+        },
+        "2" => {
+            return 2
+        },
+        "3" => {
+            return 3
+        },
+        "4" => {
+            return 4
+        },
+        "5" => {
+            return 5
+        },
+        "6" => {
+            return 6
+        },
+        "7" => {
+            return 7
+        },
+        "8" => {
+            return 8
+        },
+        "9" => {
+            return 9
+        },
+        _ => {
+            return -1
+        },
+    }
+}
+fn chr_small(code: int) -> string {
+    let mut b = raw.alloc(1)
+    b.set(0, code)
+    return b.to_string()
+}
+// ------------------------------------------------------------ docx
+fn docx_document_xml(paragraphs: list<string>) -> string {
+    let mut body = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
+    for p in paragraphs {
+        body += "<w:p><w:r><w:t xml:space=\"preserve\">" + xml_escape(p) + "</w:t></w:r></w:p>"
+    }
+    body += "<w:sectPr/></w:body></w:document>"
+    return body
+}
+fn docx_content_types() -> string {
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>"
+}
+fn docx_rels() -> string {
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>"
+}
+/// Serializes paragraphs as a .docx (stored ZIP) byte list.
+fn write_docx_bytes(paragraphs: list<string>) -> list<int> {
+    let entries = [ZipEntry(name: "[Content_Types].xml", data: string_to_bytes(docx_content_types()), is_dir: false), ZipEntry(name: "_rels/.rels", data: string_to_bytes(docx_rels()), is_dir: false), ZipEntry(name: "word/document.xml", data: string_to_bytes(docx_document_xml(paragraphs)), is_dir: false)]
+    return write_zip(entries)
+}
+/// Writes paragraphs as a .docx file at `path`.
+fn write_docx(path: string, paragraphs: list<string>) -> void {
+    io.write_file(path, string_of(write_docx_bytes(paragraphs)))
+}
+fn extract_wt(chunk: string) -> string {
+    let mut out = ""
+    let mut i = 0
+    while true {
+        let s = index_of(chunk, "<w:t", i)
+        if s < 0 {
+            break
+        }
+        let gt = index_of(chunk, ">", s)
+        if gt < 0 {
+            break
+        }
+        let e = index_of(chunk, "</w:t>", gt)
+        if e < 0 {
+            break
+        }
+        out += xml_unescape(chunk[gt + 1:e])
+        i = e + 6
+    }
+    return out
+}
+/// Reads a .docx (stored or deflated entries) into paragraphs.
+fn read_docx(path: string) -> list<string> {
+    return docx_paragraphs(bytes_of_file(path))
+}
+/// Paragraphs from .docx bytes.
+fn docx_paragraphs(data: list<int>) -> list<string> {
+    let entries = zip_read_entries(data)
+    let xml = string_of(zip_entry(entries, "word/document.xml"))
+    let mut out: list<string> = []
+    let mut rest = xml
+    while true {
+        let e = rest.find("</w:p>")
+        if e < 0 {
+            break
+        }
+        out.push(extract_wt(rest[0:e]))
+        rest = rest[e + 6:]
+    }
+    return out
+}

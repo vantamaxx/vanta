@@ -389,6 +389,16 @@ Metal-accelerated f32 matmul via a small ObjC shim (`packages/gpu`),
 `--opt` only, f32-rounded by design (Apple GPUs have no FP64).
 Build with `packages/gpu/build.sh`; see `docs/gpu-kernels.md`.
 
+## pdf / docx / xlsx / image
+
+Documents and media (Roadmap §05/P2): `pdf` minimal writer + text
+extraction (uncompressed streams), `docx` paragraphs via stored-ZIP
+write / stored+deflated read, `xlsx` first-sheet rows (shared strings
++ inlineStr + numbers), `image` PNG decode/encode (in-package DEFLATE
+decoder; 8-bit types 0/2/3/4/6), PPM IO, and pixel transforms
+(grayscale/flip/crop/resize). See docs/everyday-databases.md for the
+database status table.
+
 ## inference (documentation only, not registered)
 
 There is no `import "inference"` module. `packages/inference/README.md`

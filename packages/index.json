@@ -54,6 +54,15 @@
         }
       }
     },
+    "docx": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/docx",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
     "eval": {
       "latest": "0.1.0",
       "versions": {
@@ -104,6 +113,15 @@
       "versions": {
         "0.1.0": {
           "dir": "packages/html",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "image": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/image",
           "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
@@ -203,6 +221,15 @@
       "versions": {
         "0.1.0": {
           "dir": "packages/parquet",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "pdf": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/pdf",
           "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }
@@ -338,6 +365,15 @@
       "versions": {
         "0.1.0": {
           "dir": "packages/websocket",
+          "vcs": "https://github.com/vantamaxx/vanta.git"
+        }
+      }
+    },
+    "xlsx": {
+      "latest": "0.1.0",
+      "versions": {
+        "0.1.0": {
+          "dir": "packages/xlsx",
           "vcs": "https://github.com/vantamaxx/vanta.git"
         }
       }

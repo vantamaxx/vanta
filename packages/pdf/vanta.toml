@@ -1,0 +1,3 @@
+name = "pdf"
+version = "0.1.0"
+description = "Minimal PDF writer (text/lines/rects, uncompressed streams) and text extraction"

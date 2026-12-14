@@ -23,7 +23,7 @@ import (
 // All of them pass on interp, VM and native; linalg also runs under --opt.
 // (packages/inference is documentation-only and intentionally unlisted;
 // packages/blas and packages/sqlite are not registered.)
-var officialPackages = []string{"agent", "archive", "autodiff", "cli", "csv", "dataframe", "eval", "fft", "files", "html", "gpu", "graph", "linalg", "llm", "log", "mcp", "mltrain", "ndarray", "numbertheory", "ode", "onnx", "optimize", "parquet", "plot", "postgres", "redis", "python", "router", "sandbox", "schema", "science", "stats", "symbolic", "tensor", "testkit", "toml", "vector", "websocket", "xml", "yaml"}
+var officialPackages = []string{"agent", "archive", "autodiff", "cli", "csv", "dataframe", "docx", "eval", "fft", "files", "html", "image", "gpu", "graph", "linalg", "llm", "log", "mcp", "mltrain", "ndarray", "numbertheory", "ode", "onnx", "optimize", "parquet", "pdf", "plot", "postgres", "redis", "python", "router", "sandbox", "schema", "science", "stats", "symbolic", "tensor", "testkit", "toml", "vector", "websocket", "xml", "xlsx", "yaml"}
 
 var vantaTestSummary = regexp.MustCompile(`ok: (\d+) passed, (\d+) failed`)
 

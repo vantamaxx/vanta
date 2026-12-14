@@ -1,0 +1,255 @@
+// pdf: minimal PDF writer and text extractor.
+//
+//   import "pdf"
+//
+//   let mut doc = pdf.new()
+//   doc = pdf.text(doc, 72.0, 720.0, 14.0, "Hello, PDF")
+//   doc = pdf.line(doc, 72.0, 700.0, 300.0, 700.0)
+//   pdf.write(doc, "out.pdf")
+//   let text = pdf.extract_text(pdf.read("out.pdf"))   // Result<string,string>? no: string
+//
+// Coordinates are PDF points from the bottom-left (612x792 Letter by
+// default). Content streams are uncompressed (deterministic bytes).
+// extract_text understands exactly what this writer emits (plus other
+// uncompressed streams with literal Tj strings); compressed streams
+// (FlateDecode) yield an empty string rather than an error — see README.
+import "io"
+struct Pdf {
+    width: float,
+    height: float,
+    pages: list<string>,
+}
+fn new() -> Pdf {
+    return Pdf(width: 612.0, height: 792.0, pages: [""])
+}
+fn new_sized(width: float, height: float) -> Pdf {
+    return Pdf(width: width, height: height, pages: [""])
+}
+fn page_count(d: Pdf) -> int {
+    return len(d.pages)
+}
+fn add_page(d: Pdf) -> Pdf {
+    let mut pages = copy(d.pages)
+    pages.push("")
+    return Pdf(width: d.width, height: d.height, pages: pages)
+}
+fn fmt2(x: float) -> string {
+    let neg = x < 0.0
+    let ax = if neg {
+        -x
+    } else {
+        x
+    }
+    let scaled = int(ax * 100.0 + 0.5)
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let fs = if frac < 10 {
+        "0" + str(frac)
+    } else {
+        str(frac)
+    }
+    return (if neg {
+        "-"
+    } else {
+        ""
+    }) + str(whole) + "." + fs
+}
+fn escape(s: string) -> string {
+    let mut out = ""
+    for c in s.chars() {
+        if c == "\\" {
+            out += "\\\\"
+        } else if c == "(" {
+            out += "\\("
+        } else if c == ")" {
+            out += "\\)"
+        } else if c == "\n" || c == "\r" || c == "\t" {
+            out += " "
+        } else if len(c) == 1 && c >= " " && c <= "~" {
+            out += c
+        } else {
+            out += "?"
+        }
+    }
+    return out
+}
+fn with_op(d: Pdf, op: string) -> Pdf {
+    let mut pages = copy(d.pages)
+    let last = len(pages) - 1
+    pages[last] = pages[last] + op + "\n"
+    return Pdf(width: d.width, height: d.height, pages: pages)
+}
+/// Appends a text-showing op at (x, y) baseline, `size`pt Helvetica.
+fn text(d: Pdf, x: float, y: float, size: float, s: string) -> Pdf {
+    return with_op(d, "BT /F1 " + fmt2(size) + " Tf 0 g 1 0 0 1 " + fmt2(x) + " " + fmt2(y) + " Tm (" + escape(s) + ") Tj ET")
+}
+/// Appends a stroked line from (x0,y0) to (x1,y1) in the current gray
+/// (default black); use color_gray first to change it.
+fn line(d: Pdf, x0: float, y0: float, x1: float, y1: float) -> Pdf {
+    return with_op(d, fmt2(x0) + " " + fmt2(y0) + " m " + fmt2(x1) + " " + fmt2(y1) + " l S")
+}
+/// Appends a rectangle (fill=true fills with current gray, else strokes).
+fn rect(d: Pdf, x: float, y: float, w: float, h: float, fill: bool) -> Pdf {
+    let op = if fill {
+        " f"
+    } else {
+        " S"
+    }
+    return with_op(d, fmt2(x) + " " + fmt2(y) + " " + fmt2(w) + " " + fmt2(h) + " re" + op)
+}
+/// Sets the current nonstroking+stroking gray (0 black .. 1 white).
+fn color_gray(d: Pdf, g: float) -> Pdf {
+    let gg = if g < 0.0 {
+        0.0
+    } else if g > 1.0 {
+        1.0
+    } else {
+        g
+    }
+    return with_op(d, fmt2(gg) + " g " + fmt2(gg) + " G")
+}
+/// Sets line width (points) for subsequent strokes.
+fn line_width(d: Pdf, w: float) -> Pdf {
+    return with_op(d, fmt2(w) + " w")
+}
+fn build(d: Pdf) -> string {
+    let npages = len(d.pages)
+    let nkids = npages * 2 + 3
+    let mut kidstr = ""
+    for i in 0..npages {
+        kidstr += str(3 + i * 2) + " 0 R "
+    }
+    let mut objs: list<string> = []
+    objs.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.push("<< /Type /Pages /Kids [" + kidstr + "] /Count " + str(npages) + " >>")
+    for i in 0..npages {
+        let content_obj = 4 + i * 2
+        objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + fmt2(d.width) + " " + fmt2(d.height) + "] /Resources << /Font << /F1 " + str(nkids - 1) + " 0 R /F2 " + str(nkids) + " 0 R >> >> /Contents " + str(content_obj) + " 0 R >>")
+        objs.push("<< /Length " + str(len(d.pages[i])) + " >>\nstream\n" + d.pages[i] + "endstream")
+    }
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+    let mut out = "%PDF-1.4\n"
+    let mut offsets: list<int> = []
+    for i in 0..len(objs) {
+        offsets.push(len(out))
+        out += str(i + 1) + " 0 obj\n" + objs[i] + "\nendobj\n"
+    }
+    let xref_pos = len(out)
+    out += "xref\n0 " + str(len(objs) + 1) + "\n0000000000 65535 f \n"
+    for off in offsets {
+        let mut os = str(off)
+        while len(os) < 10 {
+            os = "0" + os
+        }
+        out += os + " 00000 n \n"
+    }
+    out += "trailer\n<< /Size " + str(len(objs) + 1) + " /Root 1 0 R >>\nstartxref\n" + str(xref_pos) + "\n%%EOF\n"
+    return out
+}
+/// Renders the document to PDF bytes (as a string; write with io.write_file).
+fn render(d: Pdf) -> string {
+    return build(d)
+}
+/// Writes the document to `path`.
+fn write(d: Pdf, path: string) -> void {
+    io.write_file(path, build(d))
+}
+/// Reads a PDF file's bytes as a string.
+fn read(path: string) -> string {
+    return io.read_file(path)
+}
+fn index_of(s: string, sub: string, from: int) -> int {
+    let mut i = from
+    while i + len(sub) <= len(s) {
+        if s[i:i + len(sub)] == sub {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+fn unescape_pdf(s: string) -> string {
+    let mut out = ""
+    let mut i = 0
+    while i < len(s) {
+        let c = s[i]
+        if c == "\\" && i + 1 < len(s) {
+            let n = s[i + 1]
+            if n == "n" {
+                out += "\n"
+            } else if n == "r" {
+                out += "\r"
+            } else if n == "t" {
+                out += "\t"
+            } else {
+                out += n
+            }
+            i += 2
+        } else {
+            out += c
+            i += 1
+        }
+    }
+    return out
+}
+/// Extracts text from uncompressed content streams: every literal
+/// `(...) Tj` string, unescaped, joined with newlines. Compressed
+/// (FlateDecode) streams contribute nothing (documented limit).
+fn extract_text(pdf_bytes: string) -> string {
+    let mut out: list<string> = []
+    let mut i = 0
+    let n = len(pdf_bytes)
+    while i < n {
+        let si = index_of(pdf_bytes, "stream\n", i)
+        if si < 0 {
+            break
+        }
+        let start = si + 7
+        let ei = index_of(pdf_bytes, "endstream", start)
+        if ei < 0 {
+            break
+        }
+        let stream = pdf_bytes[start:ei]
+        // Skip streams whose dict used FlateDecode: their bytes are not
+        // literal text ops. Heuristic: a stream containing "Tj" with a
+        // preceding "(" is treated as content; binary garbage simply
+        // yields no "("...")" Tj matches.
+        let mut j = 0
+        while j < len(stream) {
+            let p = index_of(stream, "(", j)
+            if p < 0 {
+                break
+            }
+            let mut k = p + 1
+            let mut depth = 1
+            let mut lit = ""
+            while k < len(stream) && depth > 0 {
+                let c = stream[k]
+                if c == "\\" && k + 1 < len(stream) {
+                    lit += stream[k:k + 2]
+                    k += 2
+                    continue
+                }
+                if c == "(" {
+                    depth += 1
+                } else if c == ")" {
+                    depth -= 1
+                    if depth == 0 {
+                        break
+                    }
+                }
+                lit += c
+                k += 1
+            }
+            let after = stream[k + 1:]
+            let trimmed = after.trim_left()
+            if trimmed.starts_with("Tj") {
+                out.push(unescape_pdf(lit))
+            }
+            j = k + 1
+        }
+        i = ei + 9
+    }
+    return out.join("\n")
+}

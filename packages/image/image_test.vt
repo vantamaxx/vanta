@@ -1,0 +1,95 @@
+import "image"
+
+fn approx(a: int, b: int) -> bool {
+    return a == b
+}
+
+fn test_inflate_vectors() {
+    let hello = image.zlib_inflate(image.bytes_of_file("packages/image/testdata/hello.zlib"))
+    assert(len(hello) == 620)
+    assert(hello[0] == 72 && hello[1] == 101 && hello[5] == 32)
+    let rand = image.zlib_inflate(image.bytes_of_file("packages/image/testdata/rand.zlib"))
+    assert(len(rand) == 5000)
+    let mut ok = true
+    for i in 0..5000 {
+        if rand[i] != (i * 37 + 11) % 256 {
+            ok = false
+        }
+    }
+    assert(ok)
+    // stored-block round trip through our own zlib_store
+    let payload = image.bytes_of("stored-only payload for zlib_store round trip........")
+    let back = image.zlib_inflate(image.zlib_store(payload))
+    assert(back == payload)
+}
+
+fn test_decode_rgb() {
+    let img = image.decode_png(image.bytes_of_file("packages/image/testdata/rgb.png"))
+    assert(img.w == 4 && img.h == 2)
+    assert(img.rgba[0] == 0 && img.rgba[1] == 0 && img.rgba[2] == 0 && img.rgba[3] == 255)
+    // pixel (3,1): (180, 100, 120)
+    let o = (1 * 4 + 3) * 4
+    assert(img.rgba[o] == 180 && img.rgba[o + 1] == 100 && img.rgba[o + 2] == 120)
+}
+
+fn test_decode_filtered() {
+    let img = image.decode_png(image.bytes_of_file("packages/image/testdata/filtered.png"))
+    assert(img.w == 3 && img.h == 3)
+    // row1 col0 = (15,25,35) via Paeth; row2 col2 = (7,8,9) via Sub
+    let o1 = (1 * 3 + 0) * 4
+    assert(img.rgba[o1] == 15 && img.rgba[o1 + 1] == 25 && img.rgba[o1 + 2] == 35)
+    let o2 = (2 * 3 + 2) * 4
+    assert(img.rgba[o2] == 7 && img.rgba[o2 + 1] == 8 && img.rgba[o2 + 2] == 9)
+}
+
+fn test_decode_palette_and_gray() {
+    let pal = image.decode_png(image.bytes_of_file("packages/image/testdata/palette.png"))
+    assert(pal.rgba[0] == 255 && pal.rgba[1] == 0 && pal.rgba[2] == 0)
+    assert(pal.rgba[4] == 0 && pal.rgba[5] == 255 && pal.rgba[6] == 0)
+    let gray = image.decode_png(image.bytes_of_file("packages/image/testdata/gray.png"))
+    assert(gray.rgba[0] == 10 && gray.rgba[1] == 10 && gray.rgba[2] == 10)
+    assert(gray.rgba[4] == 200 && gray.rgba[7] == 255)
+}
+
+fn test_encode_roundtrip() {
+    let img = image.Image(w: 3, h: 2, rgba: [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 255])
+    let bytes = image.bytes_of(image.encode_png(img))
+    let back = image.decode_png(bytes)
+    assert(back.w == 3 && back.h == 2)
+    assert(back.rgba == img.rgba)
+}
+
+fn test_transforms() {
+    let img = image.Image(w: 2, h: 2, rgba: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255])
+    let g = image.grayscale(img)
+    assert(g.rgba[0] == 76 && g.rgba[1] == 76)
+    assert(g.rgba[4] == 149)
+    let fh = image.flip_h(img)
+    assert(fh.rgba[0] == 0 && fh.rgba[1] == 255)
+    let fv = image.flip_v(img)
+    assert(fv.rgba[0] == 0 && fv.rgba[1] == 0 && fv.rgba[2] == 255)
+    let c = image.crop(img, 1, 0, 1, 2)
+    assert(c.w == 1 && c.h == 2 && c.rgba[0] == 0 && c.rgba[1] == 255)
+    let r = image.resize_nearest(img, 4, 4)
+    assert(r.w == 4 && r.h == 4 && len(r.rgba) == 64)
+    assert(r.rgba[0] == 255 && r.rgba[3] == 255)
+    let mut threw = false
+    try {
+        image.crop(img, 1, 0, 5, 1)
+    }
+    catch e {
+        threw = true
+    }
+    assert(threw)
+}
+
+fn test_bad_png_throws() {
+    let mut threw = false
+    try {
+        image.decode_png(image.bytes_of("not a png at all"))
+    }
+    catch e {
+        threw = true
+    }
+    assert(threw)
+}

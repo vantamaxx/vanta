@@ -1,0 +1,10 @@
+import "docx"
+
+fn main() {
+    let paras = ["Memo: ship it", "Numbers & dates <inside> text."]
+    docx.write_docx("/tmp/memo.docx", paras)
+    for p in docx.read_docx("/tmp/memo.docx") {
+        print("para:", p)
+    }
+}
+main()

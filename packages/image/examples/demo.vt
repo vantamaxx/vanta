@@ -1,0 +1,14 @@
+import "image"
+import "io"
+
+fn main() {
+    let img = image.Image(w: 4, h: 2, rgba: [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+        0, 255, 255, 255, 255, 0, 255, 255, 0, 0, 0, 255, 128, 128, 128, 255,
+    ])
+    image.write_png(img, "/tmp/image-demo.png")
+    let back = image.read_png("/tmp/image-demo.png")
+    print("roundtrip:", back.w, "x", back.h, "first px:", back.rgba[0], back.rgba[1], back.rgba[2])
+    print("gray[0]:", image.grayscale(img).rgba[0])
+}
+main()

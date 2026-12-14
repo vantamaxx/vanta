@@ -1,0 +1,31 @@
+import "xlsx"
+import "os"
+
+fn test_roundtrip() {
+    let rows: list<list<string>> = [["name", "score"], ["ada", "9.5"], ["bob", "7"]]
+    let bytes = xlsx.write_xlsx_bytes(rows)
+    let back = xlsx.xlsx_rows(bytes)
+    assert(len(back) == 3)
+    assert(back[0][0] == "name" && back[0][1] == "score")
+    assert(back[1][0] == "ada" && back[1][1] == "9.5")
+    assert(back[2][1] == "7")
+}
+
+fn test_read_python_generated() {
+    let rows = xlsx.read_xlsx("packages/xlsx/testdata/sample.xlsx")
+    assert(len(rows) == 2)
+    assert(rows[0][0] == "name")
+    assert(rows[0][1] == "ada & co")
+    assert(rows[0][2] == "42")
+    assert(rows[1][0] == "x")
+    assert(rows[1][1] == "")
+    assert(rows[1][2] == "3.5")
+}
+
+fn test_write_and_read_file() {
+    let path = "/tmp/vanta-xlsx-test.xlsx"
+    xlsx.write_xlsx(path, [["a", "1"], ["b", "2"]])
+    let back = xlsx.read_xlsx(path)
+    assert(len(back) == 2 && back[1][1] == "2")
+    os.remove(path)
+}

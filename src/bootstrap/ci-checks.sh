@@ -147,6 +147,18 @@ fi
 run_step race-concurrency \
   go test -race -short -run '^(TestConcurrencyStress|TestFiberPrograms|TestFiberConcurrentPrints)$' -count=1 -timeout "$TIMEOUT" -v .
 
+# 8. WASM deployment smoke: build the hello example and verify the
+# artifacts (magic bytes + host page). Execution under node is
+# covered by TestBuildWasm when node is present.
+run_step wasm-deploy bash -c '
+  set -eu
+  go build -o "$WORK/vanta" .
+  "$WORK/vanta" build --wasm examples/wasm/hello.vt -o "$WORK/hello.wasm"
+  test -s "$WORK/hello.wasm"
+  test -s "$WORK/hello.html"
+  head -c 4 "$WORK/hello.wasm" | od -An -tx1 | grep -q "00 61 73 6d"
+'
+
 echo "ci-checks: $PASSED passed, $FAILED failed, $SKIPPED skipped"
 if [ "$FAILED" -ne 0 ]; then
   exit 1

@@ -1,0 +1,10 @@
+import "xlsx"
+
+fn main() {
+    let rows: list<list<string>> = [["region", "units"], ["north", "42"], ["south", "17"]]
+    xlsx.write_xlsx("/tmp/sales.xlsx", rows)
+    for row in xlsx.read_xlsx("/tmp/sales.xlsx") {
+        print(row)
+    }
+}
+main()

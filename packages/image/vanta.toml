@@ -1,0 +1,3 @@
+name = "image"
+version = "0.1.0"
+description = "PNG decode/encode, PPM IO, and pixel transforms (pure Vanta DEFLATE)"

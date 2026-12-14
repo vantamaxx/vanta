@@ -227,6 +227,8 @@ func buildBackendFuncSandbox(name string, sb *SandboxConfig) func([]string, io.W
 	switch name {
 	case "opt":
 		return func(a []string, o, e io.Writer) buildOutcome { return cmdBuildOptModeSandbox(a, o, e, sb) }
+	case "wasm":
+		return func(a []string, o, e io.Writer) buildOutcome { return cmdBuildWasmModeSandbox(a, o, e, sb) }
 	case "native":
 		return func(a []string, o, e io.Writer) buildOutcome { return cmdBuildNativeModeSandbox(a, o, e, sb) }
 	default:
@@ -236,8 +238,10 @@ func buildBackendFuncSandbox(name string, sb *SandboxConfig) func([]string, io.W
 
 // cmdBuildMode is cmdBuild with --json/--backend/--no-fallback support.
 //
-// --backend=<opt|native|bytecode> (or --opt/--native/--bytecode) selects
-// exactly one backend. With no selection the chain is opt -> native ->
+// --backend=<opt|native|bytecode|wasm> (or --opt/--native/--bytecode/
+// --wasm) selects exactly one backend. --wasm is never part of the
+// fallback chain: it either builds (GOOS=js GOARCH=wasm) or fails.
+// With no selection the chain is opt -> native ->
 // bytecode (native -> bytecode with --target=), unless --no-fallback is
 // given, in which case only the first chain backend is tried. A fallback
 // emits the existing human notice plus the stable line
@@ -275,7 +279,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			writeJSONReport(stderr, rep)
 			return exitUsage
 		}
-		fmt.Fprintf(stderr, "%s\n\nUsage: vanta build [--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--target=<triple|goos/goarch>] [--reproducible] [--lto|--vec|--pgo-generate=<dir>|--pgo-use=<profdata>] <file.vt> [-o <prog>]\n", msg)
+		fmt.Fprintf(stderr, "%s\n\nUsage: vanta build [--opt|--native|--bytecode|--wasm] [--backend=<opt|native|bytecode|wasm>] [--no-fallback] [--json] [--target=<triple|goos/goarch>] [--reproducible] [--lto|--vec|--pgo-generate=<dir>|--pgo-use=<profdata>] <file.vt> [-o <prog>]\n", msg)
 		return exitUsage
 	}
 	setSelected := func(v string) bool {
@@ -307,7 +311,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			continue
 		}
 		switch a {
-		case "--native", "--opt", "--bytecode":
+		case "--native", "--opt", "--bytecode", "--wasm":
 			v := strings.TrimPrefix(a, "--")
 			if !setSelected(v) {
 				return usageErr(fmt.Sprintf("vanta build: conflicting backend flags (%s and --%s)", selected, v))
@@ -331,7 +335,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			continue
 		}
 		if a == "--backend" && i+1 >= len(args) {
-			return usageErr("vanta build: --backend requires a value (opt|native|bytecode)")
+			return usageErr("vanta build: --backend requires a value (opt|native|bytecode|wasm)")
 		}
 		if _, next, isBackend := backendFlagValue(args, i); isBackend {
 			v := args[i]
@@ -340,8 +344,8 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			} else {
 				v = args[i+1]
 			}
-			if !validBackend(v, "opt", "native", "bytecode") {
-				return usageErr(fmt.Sprintf("vanta build: invalid --backend %q (want opt|native|bytecode)", v))
+			if !validBackend(v, "opt", "native", "bytecode", "wasm") {
+				return usageErr(fmt.Sprintf("vanta build: invalid --backend %q (want opt|native|bytecode|wasm)", v))
 			}
 			if !setSelected(v) {
 				return usageErr(fmt.Sprintf("vanta build: conflicting backend flags (%s and --backend=%s)", selected, v))
@@ -356,7 +360,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 			return usageErr(msg)
 		}
 		if selected != "" && selected != "opt" {
-			return usageErr("vanta build: --lto/--vec/--pgo-* are --opt flags (cannot be combined with --native/--bytecode)")
+			return usageErr("vanta build: --lto/--vec/--pgo-* are --opt flags (cannot be combined with --native/--bytecode/--wasm)")
 		}
 		if selected == "" {
 			// Tuning flags imply --opt, exactly like --python below:
@@ -384,7 +388,7 @@ func cmdBuildMode(args []string, stdout, stderr io.Writer, mode cliMode) int {
 		}
 	}
 	if python && selected != "" && selected != "opt" {
-		return usageErr("vanta build: --python is an --opt mode (cannot be combined with --native/--bytecode)")
+		return usageErr("vanta build: --python is an --opt mode (cannot be combined with --native/--bytecode/--wasm)")
 	}
 	if python && selected == "" {
 		// --python implies --opt --lib; its failures are final (no

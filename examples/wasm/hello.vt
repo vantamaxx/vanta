@@ -1,0 +1,11 @@
+// hello.vt — smallest WebAssembly program. Build it with:
+//
+//   vanta build --wasm examples/wasm/hello.vt -o hello.wasm
+//
+// then serve the output directory (see README.md in this folder) and
+// open hello.html. The generated program prints and exits.
+
+print("hello from Vanta (wasm)")
+
+let answer = 21 * 2
+print("answer = ${answer}")

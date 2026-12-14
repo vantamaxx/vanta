@@ -47,6 +47,30 @@ for the checkable subset (see `agent_bundle_test.go`).
 | Deadlock detection (all fibers blocked → exit 2) | ✅ (+ Go goroutine dump on stderr) | ✅ (+ dump) | ? (not probed; shared runtime expected) | ✅ (clean one-line message) | — |
 | Native-only restrictions: `return`/`break` inside `if` expr as call arg | ✅ (allowed) | ✅ | ❌ compile error (`use --fast`) | ✅ | ? |
 
+## WebAssembly (`build --wasm`) — additional rows
+
+`vanta build --wasm` (see [web-targets.md](web-targets.md)) is **not** a
+column above: it reuses the `--native` Go transpiler and builds with
+`GOOS=js GOARCH=wasm`. Only the hello program (`print` + arithmetic, run
+under node) was executed in this audit; everything else below is
+inferred from Go's `js/wasm` platform support and is marked `?` until
+probed. Treat the whole wasm column as `?` unless a row says otherwise.
+
+| Feature | wasm (`--wasm`) | Notes |
+|---|---|---|
+| Core language (functions, arithmetic, `print`) | ✅ for the probed hello (`examples/wasm/hello.vt` prints and exits under node); rest ? | Same transpiler/prelude as `--native`; comprehensions, enums, ownership etc. not probed under wasm. |
+| Checked `int` arithmetic, `bigint`/`decimal`, `re`, `crypto`/`url`/`datetime`/`strings`/`json`/`encoding` | ? | Mostly pure Go stdlib (available in principle on js/wasm); not probed in wasm. |
+| Fibers/channels, generators, `par for`, `defer`/`try`, contracts | ? | Go goroutines/channels exist on js/wasm, but the generated `main()` returning exits the instance (see below); nothing was probed. |
+| `net` (TCP listen/dial/accept/read/write) | ❌ at run time | Go's js/wasm `net` is stubbed (no dial/listen). Programs may compile (the prelude imports `net`) and fail when run. |
+| `http` client/server, `https` client | ❌ server; ❌/◐ client (unverified) | No listening sockets on js/wasm; a client would need a `net` stack or a future `fetch` bridge. No TLS endpoint was probed. |
+| `proc` (`run`/`run_shell`), `os`/`io` filesystem writes, process spawning | ❌ | `os/exec` and real filesystem mutation do not exist on js/wasm; the browser FS is virtual/limited. |
+| `os`/`time`/`random` (non-FS parts) | ? | Expected to degrade to Go's js/wasm stubs; not probed. |
+| FFI: `extern fn` with Vanta body | ? | Transpiles like a normal function (as on `--native`); not probed under wasm. |
+| FFI: bodiless `extern fn` (calls C) | ❌ | No cgo on js/wasm and a project `ffi.go` is not copied into wasm builds. |
+| DOM / browser APIs (`document`, canvas, events, `fetch`) | ❌ | No bindings today. Only stdout/stderr reach the page (host page captures `console.log` into a `<pre>`). A future `syscall/js` bridge in the generated prelude is a design note in web-targets.md, not implemented. |
+| Long-running / event-driven programs (timers, handlers after top level) | ❌ | The generated `main()` returning exits the wasm instance. A blocking keep-alive (`select {}` in generated Go) is **not** injected today. |
+| Build caching | — (uncached) | Like `--native`: fresh transpile + `go build` per invocation (Go's own package cache may still help). |
+
 ## Notes (divergences an agent must not trip over)
 
 - **`should use --native` set (opt only):** free `keys`/`values`/`split`/
@@ -93,3 +117,9 @@ for the checkable subset (see `agent_bundle_test.go`).
 - **Checker must pass for native/opt builds:** there is no `--no-check`
   equivalent for `build --native`/`--opt` or `run --opt` (verified:
   `run --opt --no-check` still reports the type error).
+- **WebAssembly (`build --wasm`):** transpiles like `--native` and then
+  builds with `GOOS=js GOARCH=wasm`; `--wasm` is mutually exclusive with
+  `--opt`/`--native`/`--bytecode` (usage error, exit 2) and never falls
+  back. See the wasm rows above and [web-targets.md](web-targets.md) —
+  in particular, the generated `main()` returning exits the instance,
+  so event-driven programs do not stay alive today.

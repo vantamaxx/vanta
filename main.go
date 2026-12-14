@@ -136,7 +136,7 @@ Usage:
   vanta fix [--dry-run|--apply] [--json] [--expect-sha256 <hash>] <file.vt>
                               structured automatic repairs (dry-run default;
                               --apply writes hash-guarded, rechecked patches)
-  vanta build [--strict] [--opt|--native|--bytecode|--backend=<opt|native|bytecode>] [--no-fallback] [--json] [--debug|--lib|--freestanding] [--target=<triple|goos/goarch>] [--reproducible] [--lto|--vec|--pgo-generate=<dir>|--pgo-use=<profdata>] <file.vanta> -o <out>
+  vanta build [--strict] [--opt|--native|--bytecode|--wasm|--backend=<opt|native|bytecode|wasm>] [--no-fallback] [--json] [--debug|--lib|--freestanding] [--target=<triple|goos/goarch>] [--reproducible] [--lto|--vec|--pgo-generate=<dir>|--pgo-use=<profdata>] <file.vanta> -o <out>
                               (default: tries --opt, then --native, then bytecode;
                                --opt results are cached under $VANTA_CACHE_DIR or
                                <cache>/vanta/optcache — VANTA_NO_CACHE=1 disables;
@@ -145,6 +145,14 @@ Usage:
                                via Go; --opt --reproducible / SOURCE_DATE_EPOCH
                                gives byte-identical artifacts — see
                                docs/reproducible-builds.md)
+  vanta build --wasm <file.vt> -o <out.wasm>
+                              WebAssembly via the --native transpiler built
+                              with GOOS=js GOARCH=wasm; writes a sibling
+                              <out>.html host page (and copies wasm_exec.js
+                              next to it when found under GOROOT) — see
+                              docs/web-targets.md. Never falls back and is
+                              mutually exclusive with --opt/--native/
+                              --bytecode (usage error, exit 2).
   vanta build --opt --lib --python <file.vt> -o <module>
                               build a CPython extension module (see docs/python-interop.md)
   vanta profile [--trace out.json] <file.vanta>   profile function hotspots (+ Chrome Trace)

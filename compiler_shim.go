@@ -513,3 +513,5 @@ var (
 	SetBoundsOracle     = compiler.SetBoundsOracle
 	unwrapRef           = compiler.UnwrapRef
 )
+
+var SetSecHTTPMaxBody = compiler.SetSecHTTPMaxBody

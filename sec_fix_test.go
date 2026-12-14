@@ -801,8 +801,8 @@ func TestSecHTTPModuleLimits(t *testing.T) {
 		t.Fatalf("http client timeout = %s, want 30s", secHTTPClient.Timeout)
 	}
 	old := secHTTPMaxBody
-	secHTTPMaxBody = 1024
-	defer func() { secHTTPMaxBody = old }()
+	SetSecHTTPMaxBody(1024)
+	defer func() { SetSecHTTPMaxBody(old) }()
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/big" {

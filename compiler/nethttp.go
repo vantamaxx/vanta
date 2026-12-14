@@ -19,6 +19,11 @@ import (
 // A variable only so tests can lower it.
 var SecHTTPMaxBody int64 = 64 << 20
 
+// SetSecHTTPMaxBody adjusts the body-size cap (tests/frontends in
+// package main reach the compiler-package variable through this setter;
+// a shim var copy would silently diverge).
+func SetSecHTTPMaxBody(n int64) { SecHTTPMaxBody = n }
+
 // SecHTTPClient is used for http.get/http.post: unlike http.DefaultClient it
 // gives up on a stalled server instead of hanging the program forever.
 var SecHTTPClient = &http.Client{Timeout: 30 * time.Second}

@@ -36,6 +36,9 @@
 // feed it trusted code, and run under an OS sandbox/container when
 // the Python side is not fully trusted.
 import "crypto"
+import "array"
+import "encoding"
+import "raw"
 import "io"
 import "json"
 import "net"
@@ -310,6 +313,60 @@ fn call(module: string, func: string, args: list<any>) -> any {
     let id = _next_id
     _next_id = _next_id + 1
     return round_trip(build_call_request(id, module, func, args), id)
+}
+// ------------------------------------------------------------ typed buffers
+/// Encodes an f64 array as little-endian bytes (base64) for the
+/// worker's {"__f64b64": ...} marker.
+fn f64_to_b64(xs: array<f64>) -> string {
+    let mut buf = raw.alloc(len(xs) * 8)
+    for i in 0..len(xs) {
+        buf.put_f64(i * 8, xs[i])
+    }
+    return encoding.base64_encode(buf)
+}
+/// Decodes a {"__f64b64": ...} marker (or a plain JSON number list)
+/// back into an f64 array.
+fn b64_to_f64(v: any) -> array<f64> {
+    if type(v) == "map" {
+        let b64v = v["__f64b64"] ?? none
+        if b64v == none {
+            throw "python: buffer result map has no __f64b64"
+        }
+        let buf = encoding.base64_decode(str(b64v))
+        let mut out: list<float> = []
+        let mut i = 0
+        while i + 8 <= len(buf) {
+            out.push(buf.f64_at(i))
+            i += 8
+        }
+        return array.f64(out)
+    }
+    if type(v) == "list" {
+        let ll: list<float> = v
+        return array.f64(ll)
+    }
+    throw "python: unexpected buffer result shape"
+}
+/// Calls func(module) with one f64 array argument; the result crosses
+/// back as raw little-endian f64 bytes (base64) instead of a JSON
+/// number list — the efficient path for numpy-scale data. Falls back
+/// to list conversion when the result is a plain JSON list.
+fn call_f64(module: string, func: string, xs: array<f64>) -> array<f64> {
+    ensure_started()
+    let id = _next_id
+    _next_id = _next_id + 1
+    let args: list<any> = [{"__f64b64": f64_to_b64(xs)}]
+    let res = round_trip(build_call_request(id, module, func, args), id)
+    return b64_to_f64(res)
+}
+/// Two-buffer variant (e.g. dot/matmul-style binary kernels).
+fn call_f64_2(module: string, func: string, xs: array<f64>, ys: array<f64>) -> array<f64> {
+    ensure_started()
+    let id = _next_id
+    _next_id = _next_id + 1
+    let args: list<any> = [{"__f64b64": f64_to_b64(xs)}, {"__f64b64": f64_to_b64(ys)}]
+    let res = round_trip(build_call_request(id, module, func, args), id)
+    return b64_to_f64(res)
 }
 /// Evaluates expr in the worker session: the session globals are
 /// the globals, vars are the locals. Returns the JSON value.

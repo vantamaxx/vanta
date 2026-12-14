@@ -56,6 +56,8 @@ mode); diagnostics go to stderr.
 """
 
 import argparse
+import array as _pyarray
+import base64
 import importlib
 import json
 import math
@@ -108,6 +110,44 @@ def convert(obj, depth=0):
                     % type(obj).__name__)
 
 
+
+def _decode_buffers(obj, depth=0):
+    """Decode {"__f64b64": ...} markers in request args into float64 arrays
+    (numpy when available, else array.array('d')). Other values pass
+    through recursively (lists/dicts)."""
+    if depth > MAX_DEPTH:
+        raise TypeError("python worker: request nested too deeply")
+    if isinstance(obj, dict) and len(obj) == 1 and "__f64b64" in obj:
+        raw = base64.b64decode(obj["__f64b64"])
+        try:
+            import numpy as _np
+            return _np.frombuffer(raw, dtype="<f8").copy()
+        except ImportError:
+            a = _pyarray.array("d")
+            a.frombytes(raw)
+            return a
+    if isinstance(obj, list):
+        return [_decode_buffers(v, depth + 1) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _decode_buffers(v, depth + 1) for k, v in obj.items()}
+    return obj
+
+
+def _encode_result(obj):
+    """Top-level result encoding: float64 buffers cross as
+    {"__f64b64": ...} (raw little-endian bytes, base64) instead of a
+    JSON number list; everything else goes through convert()."""
+    mod = type(obj).__module__ or ""
+    if mod == "numpy" or mod.startswith("numpy."):
+        import numpy as _np
+        arr = _np.asarray(obj)
+        if arr.dtype == _np.float64:
+            return {"__f64b64": base64.b64encode(arr.tobytes()).decode("ascii")}
+    if isinstance(obj, _pyarray.array) and obj.typecode == "d":
+        return {"__f64b64": base64.b64encode(obj.tobytes()).decode("ascii")}
+    return convert(obj)
+
+
 class Worker:
     def __init__(self):
         # Session globals: exec() mutations here persist across requests.
@@ -129,7 +169,7 @@ class Worker:
             else:
                 raise ValueError("python worker: unknown op %r (want "
                                  "call|eval|exec|shutdown)" % (op,))
-            return {"id": rid, "ok": True, "result": convert(result)}
+            return {"id": rid, "ok": True, "result": _encode_result(result)}
         except BaseException as exc:  # keep serving after called-code errors
             return {"id": rid, "ok": False,
                     "error": {"type": type(exc).__name__,
@@ -151,7 +191,7 @@ class Worker:
         obj = importlib.import_module(module_name)
         for part in func.split("."):
             obj = getattr(obj, part)
-        return obj(*args)
+        return obj(*_decode_buffers(args))
 
     def _eval(self, req):
         expr = req.get("expr")
@@ -160,7 +200,7 @@ class Worker:
         vars_ = req.get("vars") or {}
         if not isinstance(vars_, dict):
             raise TypeError("python.eval: vars must be an object/map")
-        return eval(expr, self.globals, dict(vars_))
+        return eval(expr, self.globals, _decode_buffers(dict(vars_)))
 
     def _exec(self, req):
         code = req.get("code")

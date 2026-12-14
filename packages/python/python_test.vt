@@ -1,3 +1,5 @@
+import "array"
+import "math"
 import "python"
 import "json"
 import "os"
@@ -206,4 +208,30 @@ fn test_example_bridge() {
     assert(out.contains("ZeroDivisionError"))
     assert(out.contains("after respawn: 42"))
     assert(out.ends_with("done\n"))
+}
+
+fn test_typed_buffer_roundtrip() {
+    if !py_ready() {
+        return
+    }
+    let mut ok_np = true
+    try {
+        python.exec("import numpy as _bnp")
+    }
+    catch e {
+        ok_np = false
+    }
+    if !ok_np {
+        return // numpy not installed: skip-guard
+    }
+    let xs = array.f64([1.0, 2.0, 3.0, 4.0])
+    let ys = python.call_f64("numpy", "sin", xs)
+    assert(len(ys) == 4)
+    assert(math.abs(ys[0] - 0.8414709848078965) < 1e-12)
+    assert(math.abs(ys[1] - 0.9092974268256817) < 1e-12)
+    let dot = python.call_f64_2("numpy", "dot", xs, xs)
+    assert(len(dot) == 1 && math.abs(dot[0] - 30.0) < 1e-9)
+    let big = python.call_f64("numpy", "cumsum", xs)
+    assert(len(big) == 4)
+    assert(math.abs(big[3] - 10.0) < 1e-12)
 }

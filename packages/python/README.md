@@ -138,6 +138,16 @@ one connection. If the connect step fails (e.g. `--allow-net`
 missing), a spawned worker can be left blocked in `accept()`; it
 holds no state and exits when killed.
 
+## Typed buffers (`call_f64`)
+
+`python.call_f64(module, func, xs)` / `call_f64_2` exchange
+`array<f64>` arguments and results as raw little-endian bytes
+(base64) instead of JSON number lists: bit-exact (non-finite values
+survive; JSON cannot represent them), ~3x smaller on the wire.
+Measured overhead vs JSON is in `docs/python-bridge-perf.md` —
+the Vanta-side per-element conversion currently dominates, so
+buffers are not yet faster end-to-end (bulk conversion is future work).
+
 ## Limits
 
 - **Subprocess, not embedding.** Values are copied across a JSON

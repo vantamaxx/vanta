@@ -1,0 +1,36 @@
+import "array"
+import "math"
+import "../packages/python/python.vt" as python
+import "time"
+
+fn bench_json(n: int) -> float {
+    let mut xs: list<any> = []
+    for i in 0..n {
+        xs.push(float(i))
+    }
+    let t0 = time.time()
+    let r = python.call("numpy", "sin", [xs])
+    let dt = time.time() - t0
+    print("json  n=", n, " ms=", dt * 1000.0)
+    return dt
+}
+fn bench_buf(n: int) -> float {
+    let mut xs: list<float> = []
+    for i in 0..n {
+        xs.push(float(i))
+    }
+    let arr = array.f64(xs)
+    let t0 = time.time()
+    let r = python.call_f64("numpy", "sin", arr)
+    let dt = time.time() - t0
+    print("buf   n=", n, " result_len=", len(r), " ms=", dt * 1000.0)
+    return dt
+}
+fn main() {
+    python.exec("import numpy")
+    bench_json(1000)
+    bench_buf(1000)
+    bench_json(100000)
+    bench_buf(100000)
+}
+main()

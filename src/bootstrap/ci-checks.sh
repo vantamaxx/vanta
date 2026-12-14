@@ -152,11 +152,12 @@ run_step race-concurrency \
 # covered by TestBuildWasm when node is present.
 run_step wasm-deploy bash -c '
   set -eu
+  WORK=$(mktemp -d)
   go build -o "$WORK/vanta" .
   "$WORK/vanta" build --wasm examples/wasm/hello.vt -o "$WORK/hello.wasm"
   test -s "$WORK/hello.wasm"
   test -s "$WORK/hello.html"
-  head -c 4 "$WORK/hello.wasm" | od -An -tx1 | grep -q "00 61 73 6d"
+  head -c 4 "$WORK/hello.wasm" | od -An -tx1 | tr -s " " | grep -q " 00 61 73 6d"
 '
 
 echo "ci-checks: $PASSED passed, $FAILED failed, $SKIPPED skipped"

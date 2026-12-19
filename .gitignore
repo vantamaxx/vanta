@@ -13,3 +13,9 @@
 *.swp
 *~
 libvantagpu.dylib
+
+# Outputs written by package examples when tests run them
+packages/archive/examples/bundle.zip
+packages/plot/examples/animated.html
+packages/plot/examples/dashboard.html
+packages/plot/examples/multipanel.svg

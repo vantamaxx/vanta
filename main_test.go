@@ -927,6 +927,19 @@ func TestFmtRoundTrip(t *testing.T) {
 	}
 }
 
+// `for (a, b) in xs` formats back to itself, not to the parser's
+// `for __for_tup_L_C in xs { let (a, b) = ... }` desugaring.
+func TestFmtForTupleDestructuring(t *testing.T) {
+	src := "for (k, v) in {\"x\": 1}.entries() {\n    print(k, v)\n}\npar for (a, b) in [(1, 2)] {\n    print(a + b)\n}\n"
+	prog, err := ParseSource(src, "test.vt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := FormatProgram(prog); got != src {
+		t.Fatalf("fmt changed the loop:\n got: %q\nwant: %q", got, src)
+	}
+}
+
 // ---------- defer / generators / FFI / get tests ----------
 
 func TestDeferAndGenerators(t *testing.T) {

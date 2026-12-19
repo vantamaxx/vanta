@@ -3102,6 +3102,23 @@
       }
     },
     {
+      "name": "tally",
+      "qualified": "list.tally",
+      "kind": "method",
+      "receiver": "list",
+      "signature": "list.tally() -\u003e map\u003cint, int\u003e",
+      "params": [],
+      "return": "map\u003cint, int\u003e",
+      "effects": [],
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
       "name": "accept",
       "qualified": "listener.accept",
       "kind": "method",
@@ -6938,6 +6955,23 @@
       "return": "string",
       "effects": [],
       "exampleRef": "strings-methods",
+      "backends": {
+        "freestanding": true,
+        "interp": true,
+        "native": true,
+        "opt": true,
+        "vm": true
+      }
+    },
+    {
+      "name": "words",
+      "qualified": "string.words",
+      "kind": "method",
+      "receiver": "string",
+      "signature": "string.words() -\u003e list\u003cstring\u003e",
+      "params": [],
+      "return": "list\u003cstring\u003e",
+      "effects": [],
       "backends": {
         "freestanding": true,
         "interp": true,

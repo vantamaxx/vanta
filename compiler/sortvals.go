@@ -77,3 +77,23 @@ func floatsSortableUnstable(elems []Value) bool {
 	}
 	return true
 }
+
+// tallyValues counts each distinct element: list.tally() -> map<T, int>.
+// Elements must be int, string or bool (the hashable kinds every backend
+// keys maps by).
+func tallyValues(elems []Value) (*VDict, error) {
+	counts := make(map[interface{}]int64, 64)
+	for _, e := range elems {
+		switch e.(type) {
+		case int64, string, bool:
+			counts[e]++
+		default:
+			return nil, RtErr(Span{}, "tally() needs int, string or bool elements, got %s", typeNameOf(e))
+		}
+	}
+	d := &VDict{M: make(map[interface{}]Value, len(counts))}
+	for k, n := range counts {
+		d.M[k] = n
+	}
+	return d, nil
+}

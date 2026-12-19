@@ -9054,6 +9054,23 @@ func (g *optCodegen) genCall(ex *CallExpr, span Span) string {
 				return acc
 			case "join":
 				return fmt.Sprintf("v_vec_str_join(%s, %s)", recvVal(), g.genExpr(ex.Args[0]))
+			case "tally":
+				// xs.tally(): map<T, int> of element counts, one probe per element.
+				if rt.Kind != "list" || rt.Elem == nil || (rt.Elem.Kind != "int" && rt.Elem.Kind != "string" && rt.Elem.Kind != "bool") {
+					g.fail(span, "tally() on %s is not supported in --opt (use --native)", rt)
+				}
+				mt := mapOf(rt.Elem, tInt)
+				mc := g.cType(mt, span)
+				kct := g.cType(rt.Elem, span)
+				lT, mT, iT, kT, fT, sT := g.temp(), g.temp(), g.temp(), g.temp(), g.temp(), g.temp()
+				kv := fmt.Sprintf("%s.data[%s]", lT, iT)
+				if rt.Elem.Kind == "bool" {
+					kv = "(" + kv + " != 0)"
+				}
+				g.emit(fmt.Sprintf("    %s %s = %s; %s %s = %s_new();", ct, lT, recvVal(), mc, mT, mc))
+				g.emit(fmt.Sprintf("    for (int64_t %s = 0; %s < %s.len; %s++) { %s %s = %s; bool %s; int64_t %s = %s_slot(&%s, %s, &%s); if (%s) %s.vals[%s]++; else %s_fill(&%s, %s, %s, 1); }",
+					iT, iT, lT, iT, kct, kT, kv, fT, sT, mc, mT, kT, fT, fT, mT, sT, mc, mT, sT, kT))
+				return mT
 			case "sum":
 				if ct == "VVec_f64" {
 					return fmt.Sprintf("v_vec_f64_sum(%s)", recvVal())

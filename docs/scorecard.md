@@ -14,21 +14,23 @@ go run ./src/tools/scorecard -vanta ./vanta -small                    # smoke te
 Sources: [src/tools/scorecard/programs](../src/tools/scorecard/programs).
 Raw data: [docs/scorecard-data](scorecard-data).
 
-## Run of 2026-12-19, second pass (Apple M5, macOS, median of 3 after a warm-up)
+## Run of 2026-12-19, third pass (Apple M5, macOS, median of 3 after a warm-up)
 
 Each cell shows wall time and peak RSS. Bold marks the fastest. This run
-is after the VM work described below; the `--opt` and other-language
-columns match the first pass within noise. Raw data:
-[scorecard-20261219T194232Z](scorecard-data/scorecard-20261219T194232Z.md)
-(first pass: [scorecard-20261219T103044Z](scorecard-data/scorecard-20261219T103044Z.md)).
+follows the `words()`/`tally()` and `--opt` loop changes described below.
+The other languages' columns match the earlier passes within host noise:
+Python's wordfreq measured 350–449 ms across runs. Raw data:
+[scorecard-20261219T202045Z](scorecard-data/scorecard-20261219T202045Z.md)
+(second pass: [scorecard-20261219T194232Z](scorecard-data/scorecard-20261219T194232Z.md),
+first pass: [scorecard-20261219T103044Z](scorecard-data/scorecard-20261219T103044Z.md)).
 
 | workload (home turf) | Vanta --opt | Vanta VM | C (clang -O3) | C++ (clang++ -O3) | Rust (-O) | Python | Ruby (YJIT) | R |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Sieve of Eratosthenes, n=50000000 (C) | 173 ms · 51 MB | 4.42 s · 3170 MB | **116 ms** · 49 MB | 153 ms · 8 MB | 124 ms · 50 MB | 235 ms · 150 MB | 2.82 s · 399 MB | 665 ms · 973 MB |
-| Generate + sort 5000000 ints (C++) | **37 ms** · 80 MB | 889 ms · 316 MB | 356 ms · 40 MB | 98 ms · 40 MB | 68 ms · 40 MB | 1.54 s · 252 MB | 551 ms · 114 MB | 488 ms · 236 MB |
-| Mandelbrot 1024x640, 200 iters (Rust) | 60 ms · 2 MB | 1.67 s · 14 MB | **53 ms** · 2 MB | 59 ms · 2 MB | 61 ms · 2 MB | 1.90 s · 9 MB | 881 ms · 18 MB | 747 ms · 257 MB |
-| Word frequencies, 5000000 words (Python / Ruby) | 104 ms · 43 MB | 761 ms · 120 MB | **70 ms** · 36 MB | 199 ms · 132 MB | 82 ms · 37 MB | 350 ms · 373 MB | 554 ms · 310 MB | 578 ms · 408 MB |
-| Mean, sd, OLS slope over a 1000000-row CSV (R) | 51 ms · 100 MB | 456 ms · 286 MB | 85 ms · 17 MB | 54 ms · 32 MB | **28 ms** · 39 MB | 365 ms · 102 MB | 327 ms · 110 MB | 412 ms · 198 MB |
+| Sieve of Eratosthenes, n=50000000 (C) | 142 ms · 49 MB | 4.53 s · 3095 MB | **117 ms** · 49 MB | 153 ms · 8 MB | 125 ms · 50 MB | 234 ms · 151 MB | 2.87 s · 399 MB | 676 ms · 973 MB |
+| Generate + sort 5000000 ints (C++) | **37 ms** · 80 MB | 888 ms · 330 MB | 356 ms · 40 MB | 98 ms · 40 MB | 68 ms · 40 MB | 1.56 s · 251 MB | 545 ms · 114 MB | 487 ms · 236 MB |
+| Mandelbrot 1024x640, 200 iters (Rust) | 61 ms · 2 MB | 1.65 s · 14 MB | **52 ms** · 2 MB | 59 ms · 2 MB | 61 ms · 2 MB | 1.89 s · 9 MB | 883 ms · 18 MB | 751 ms · 256 MB |
+| Word frequencies, 5000000 words (Python / Ruby) | 101 ms · 113 MB | 262 ms · 373 MB | **74 ms** · 36 MB | 201 ms · 132 MB | 82 ms · 37 MB | 449 ms · 373 MB | 604 ms · 310 MB | 601 ms · 408 MB |
+| Mean, sd, OLS slope over a 1000000-row CSV (R) | 53 ms · 100 MB | 444 ms · 271 MB | 82 ms · 17 MB | 54 ms · 32 MB | **28 ms** · 39 MB | 377 ms · 103 MB | 329 ms · 110 MB | 424 ms · 198 MB |
 
 Source lines (non-blank, non-comment):
 
@@ -37,33 +39,34 @@ Source lines (non-blank, non-comment):
 | sieve | 19 | 17 | 14 | 18 | 10 | 15 | 7 |
 | sort | 9 | 16 | 13 | 11 | 9 | 9 | 10 |
 | mandel | 22 | 22 | 20 | 22 | 15 | 16 | 17 |
-| wordfreq | 21 | 62 | 26 | 14 | 6 | 4 | 8 |
+| wordfreq | 12 | 62 | 26 | 14 | 6 | 4 | 8 |
 | stats | 28 | 26 | 29 | 23 | 15 | 20 | 5 |
 
 ## What it says
 
 - **Vanta `--opt` beats Python, Ruby and R on every row.** That includes
-  R and Python on their own turf: statistics in 50 ms against R's 419 ms,
-  and word counting in 104 ms against Python's 344 ms.
-- **Against C, C++ and Rust, `--opt` ranges from fastest to 1.8× slower.**
+  R and Python on their own turf: statistics in 53 ms against R's 424 ms,
+  and word counting in 101 ms against Python's 449 ms.
+- **Against C, C++ and Rust, `--opt` ranges from fastest to 1.9× slower.**
   - Fastest at sorting: radix sort for `list<int>`, 1.8× ahead of Rust.
-  - Within 15% of the fastest on Mandelbrot.
-  - 1.3–1.5× slower on the sieve and word counting.
-  - 1.8× slower than Rust on CSV statistics.
+  - Within 20% of the fastest on Mandelbrot and the sieve.
+  - 1.4× slower than C on word counting.
+  - 1.9× slower than Rust on CSV statistics.
 
   Every integer operation and index is still checked; none of the C,
   C++ or Rust programs check overflow.
-- **The VM (what `vanta run` uses by default) is now CPython-class.**
-  It beats Python on sorting (889 ms against 1.54 s) and Mandelbrot
-  (1.67 s against 1.90 s). It is 1.2–2.2× slower than Python on the CSV
-  statistics and word counting, where Python's split and `Counter` run in C.
-  It is still the slowest column on the sieve: 4.4 s and 3.2 GB, because
-  each list element is a 16-byte boxed value that the Go GC must scan.
-  Use `vanta build` (which tries `--opt` first) for anything
+- **The VM (what `vanta run` uses by default) now beats CPython on three
+  of five rows:** sorting (888 ms against 1.56 s), Mandelbrot (1.65 s
+  against 1.89 s) and word counting (262 ms against 449 ms; Ruby 604 ms,
+  R 602 ms). It is 1.2× slower than Python on the CSV statistics. It is
+  still the slowest column on the sieve: 4.5 s and 3.1 GB, because each
+  list element is a 16-byte boxed value that the Go GC must scan. Use
+  `vanta build` (which tries `--opt` first) for anything
   performance-sensitive.
-- **Vanta is not the most concise.** Python, Ruby and R need fewer lines on
-  the text and statistics workloads, mostly because of `Counter`, `table` and
-  `lm`. Vanta's line counts sit with C and Rust.
+- **Conciseness: closer, not ahead.** `text.words().tally()` brought the
+  word counter from 21 lines to 12 (Python 6, Ruby 4, Rust 14, C 62).
+  Python, Ruby and R still need fewer lines on the text and statistics
+  workloads; R's `lm` and vectorized arithmetic are hard to beat there.
 
 ## What changed to get here (same date)
 
@@ -132,3 +135,44 @@ compared through `float64` in sorting, `==` on lists, `in`, `min` and `max`,
 so `9007199254740993 == 9007199254740992` was true and `sort` left such
 values out of order. Only `--opt` had been right. The tests are in
 `vmperf_test.go`.
+
+## Third pass: `words()` and `tally()`
+
+Python and Ruby won the word counter on brevity and Python won it on VM
+speed, because `split()` and `Counter`/`tally` run in C there. Vanta now
+has both as built-ins on every backend:
+
+- `s.words()` splits on runs of Unicode whitespace and drops empty pieces
+  (Go's `strings.Fields`, Python's `split()`).
+- `xs.tally()` counts a `list<int|string|bool>` into `map<T, int>` (Ruby's
+  `tally`, Python's `Counter`).
+
+The scorecard program is now:
+
+```vanta
+let words = io.read_file(args[0]).words()
+let counts = words.tally()
+```
+
+followed by the max-by-count loop.
+
+| wordfreq | before | after |
+|---|---:|---:|
+| VM | 761 ms | 262 ms |
+| `--opt` | 104 ms · 43 MB | 101 ms · 113 MB |
+| lines | 21 | 12 |
+
+Under `--opt`, `words()` classifies 8 ASCII bytes at a time and walks the
+word boundaries with `ctz`. That is 4× faster than a byte loop, which
+mispredicts at every boundary. The words list is materialized, so peak
+memory rose to 113 MB (5M × 16-byte string slices). The old line-by-line
+loop still runs at 43 MB when memory matters more than lines.
+
+`--opt` also got three loop rewrites, measured on the sieve (173 → 142 ms):
+
+- a `push` of a literal over a range becomes one fill;
+- `if c { x += 1 }` becomes a branch-free add;
+- `..=` loops use a trip count instead of a per-iteration overflow check.
+
+The pass also fixed `vanta fmt`, which printed `for (k, v) in xs` as the
+parser's internal desugaring (`for __for_tup_6_1 in xs { let (k, v) = … }`).

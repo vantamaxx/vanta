@@ -3379,6 +3379,8 @@ func (c *Checker) MethodTypeOn(rt *VType, name string) *VType {
 			return FnType(nil, elem)
 		case "last":
 			return FnType(nil, elem)
+		case "tally":
+			return FnType(nil, MapOf(elem, TInt))
 		}
 	case "string":
 		switch name {
@@ -3409,6 +3411,8 @@ func (c *Checker) MethodTypeOn(rt *VType, name string) *VType {
 		case "len":
 			return FnType(nil, TInt)
 		case "chars":
+			return FnType(nil, ListOf(TString))
+		case "words":
 			return FnType(nil, ListOf(TString))
 		case "repeat":
 			return FnType([]*VType{TInt}, TString)
@@ -3877,6 +3881,13 @@ func (c *Checker) fieldTypeOn(ot *VType, name string, span Span) *VType {
 		c.errAt(span, "cannot access '%s' on optional type %s (use '?.' or unwrap first)", name, ot)
 		return TAny
 	case "list", "string", "map", "fiber", "chan", "result", "set", "regex", "listener", "conn", "http-server", "bigint", "decimal", "array", "rawbuf", "fixedarray", "rawptr", "arena":
+		if ot.Kind == "list" && name == "tally" && ot.Elem != nil {
+			switch ot.Elem.Kind {
+			case "int", "string", "bool", "any", "typevar":
+			default:
+				c.errAt(span, "tally() needs a list of int, string or bool, got %s", ot)
+			}
+		}
 		if mt := c.MethodTypeOn(ot, name); mt != nil {
 			return mt
 		}
@@ -3897,11 +3908,11 @@ func (c *Checker) fieldTypeOn(ot *VType, name string, span Span) *VType {
 func BuiltinMemberNames(kind string) []string {
 	switch kind {
 	case "list":
-		return []string{"push", "append", "pop", "len", "map", "filter", "reduce", "sum", "join", "contains", "index", "slice", "split_at_mut", "reverse", "sort", "sorted", "first", "last"}
+		return []string{"push", "append", "pop", "len", "map", "filter", "reduce", "sum", "join", "contains", "index", "slice", "split_at_mut", "reverse", "sort", "sorted", "first", "last", "tally"}
 	case "chan":
 		return []string{"close"}
 	case "string":
-		return []string{"upper", "lower", "trim", "trim_left", "ltrim", "trim_right", "rtrim", "split", "join", "contains", "starts_with", "ends_with", "replace", "len", "chars", "repeat", "find", "rfind", "count"}
+		return []string{"upper", "lower", "trim", "trim_left", "ltrim", "trim_right", "rtrim", "split", "join", "contains", "starts_with", "ends_with", "replace", "len", "chars", "repeat", "find", "rfind", "count", "words"}
 	case "map":
 		return []string{"len", "keys", "values", "entries", "get", "has", "delete", "remove"}
 	case "option":

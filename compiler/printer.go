@@ -680,8 +680,18 @@ func (p *Printer) Stmt(st Stmt) {
 		if d.Gpu {
 			pfx = "@gpu " + pfx
 		}
-		p.Sb.WriteString(p.indent() + pfx + "for " + d.Var + " in " + p.Expr(d.Iter, 0) + " ")
-		p.blockAt(d.Body, d.Pos.Line, d.Pos.Col)
+		loopVar, body := d.Var, d.Body
+		// `for (a, b) in xs` parses as `for __for_tup_L_C in xs { let (a, b) = __for_tup_L_C ... }`;
+		// print the source form back.
+		if strings.HasPrefix(d.Var, "__for_tup_") && len(d.Body) > 0 {
+			if lt, ok := d.Body[0].(*LetTupleStmt); ok {
+				if ve, ok := lt.Value.(*VarExpr); ok && ve.Name == d.Var {
+					loopVar, body = "("+strings.Join(lt.Names, ", ")+")", d.Body[1:]
+				}
+			}
+		}
+		p.Sb.WriteString(p.indent() + pfx + "for " + loopVar + " in " + p.Expr(d.Iter, 0) + " ")
+		p.blockAt(body, d.Pos.Line, d.Pos.Col)
 		p.Sb.WriteString("\n")
 	case *BreakStmt:
 		p.line("break")

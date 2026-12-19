@@ -169,3 +169,44 @@ print(ok, si[0], si[1000], si[1999], ints[0])
 `
 	assertAllFourBackends(t, src, "[-9007199254740993, -9007199254740992, 1, 9007199254740992, 9007199254740993]\n[9007199254740992, 9007199254740993]\n9007199254740992 9007199254740993\nfalse false false\n[\"\", \"Zed\", \"apple\", \"apple\", \"fig\", \"pear\"] [\"a\", \"b\"]\n[-7.75, -1, 0.5, 2.5, 2.5, 3.25]\ntrue -499 15 499 397\n")
 }
+
+// string.words() is Go's strings.Fields (Unicode White_Space, empty pieces
+// dropped); list.tally() counts elements into map<T, int>. Same on all
+// backends, including non-ASCII spaces (U+0085, U+00A0, U+2003, U+3000;
+// U+200B is not White_Space).
+func TestWordsAndTally(t *testing.T) {
+	src := `
+print("".words(), "   ".words(), " a ".words())
+print("x\xc2\x85y\xc2\xa0z\xe2\x80\x83w\xe3\x80\x80v\xe2\x80\x8bu\r\n\x0b\x0cq".words())
+print("héllo wörld  héllo".words().tally()["héllo"])
+let c = "b a c a b a".words().tally()
+print(len(c), c["a"], c["b"], c["c"], c["d"])
+for (w, n) in c.entries() { print(w, n) }
+let empty: list<int> = []
+print(len(empty.tally()), [5, -1, 5].tally()[5], [true, true, false].tally()[false])
+// Long mixed text: words cross 8-byte chunk boundaries, with a non-ASCII
+// space and letters mid-stream; compare with a char-by-char reference.
+let seps = [" ", "\t", "  ", "\n", "\r\n", "\xc2\xa0", " \x0b\x0c "]
+let wordsl = ["a", "bb", "ccccccc", "dddddddd", "eeeeeeeeeeeee", "\xc3\xa9t\xc3\xa9", "f"]
+let mut text = " "
+let mut x = 11
+for i in 0..400 {
+    x = x * 48271 % 2147483647
+    text = text + wordsl[x % 7] + seps[(x / 7) % 7]
+}
+let mut ref: list<string> = []
+let mut cur = ""
+for ch in text.chars() {
+    if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "\x0b" || ch == "\x0c" || ch == "\xc2\xa0" {
+        if cur != "" { ref.push(cur) }
+        cur = ""
+    } else {
+        cur = cur + ch
+    }
+}
+if cur != "" { ref.push(cur) }
+let got = text.words()
+print(len(got), got == ref)
+`
+	assertAllFourBackends(t, src, "[] [] [\"a\"]\n[\"x\", \"y\", \"z\", \"w\", \"v\\u200bu\", \"q\"]\n2\n3 3 2 1 none\na 3\nb 2\nc 1\n0 2 1\n400 true\n")
+}

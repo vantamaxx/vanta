@@ -918,12 +918,13 @@ var ListMethods = map[string]bool{
 	"push": true, "append": true, "pop": true, "len": true, "map": true,
 	"filter": true, "reduce": true, "sum": true, "join": true, "contains": true,
 	"index": true, "slice": true, "reverse": true, "sort": true, "sorted": true, "first": true, "last": true,
+	"tally": true,
 }
 var StringMethods = map[string]bool{
 	"upper": true, "lower": true, "trim": true, "trim_left": true, "trim_right": true,
 	"ltrim": true, "rtrim": true, "split": true, "join": true, "contains": true,
 	"starts_with": true, "ends_with": true, "replace": true, "len": true, "chars": true, "repeat": true,
-	"find": true, "rfind": true, "count": true,
+	"find": true, "rfind": true, "count": true, "words": true,
 }
 var MapMethods = map[string]bool{
 	"len": true, "keys": true, "values": true, "entries": true, "get": true, "has": true, "delete": true, "remove": true,
@@ -1153,6 +1154,12 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 				return nil, true, nil
 			}
 			return v, true, nil
+		case "tally":
+			out, err := tallyValues(r.Snapshot())
+			if err != nil {
+				return nil, true, err
+			}
+			return out, true, nil
 		}
 	case string:
 		s := r
@@ -1175,9 +1182,20 @@ func callBuiltinMethod(recv Value, name string, args []Value, ctx *CallCtx, it *
 			if err != nil {
 				return nil, true, err
 			}
-			out := &VList{}
-			for _, p := range strings.Split(s, sep) {
-				out.Elems = append(out.Elems, p)
+			parts := strings.Split(s, sep)
+			out := &VList{Elems: make([]Value, len(parts))}
+			for i, p := range parts {
+				out.Elems[i] = p
+			}
+			return out, true, nil
+		case "words":
+			if err := needArgs(name, args, 0); err != nil {
+				return nil, true, err
+			}
+			parts := strings.Fields(s)
+			out := &VList{Elems: make([]Value, len(parts))}
+			for i, p := range parts {
+				out.Elems[i] = p
 			}
 			return out, true, nil
 		case "join":

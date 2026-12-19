@@ -384,11 +384,12 @@ home turf, with every answer checked.
 - `--opt` beats Python, Ruby and R on every row, including statistics (R)
   and word counting (Python).
 - It is the fastest of all seven languages at sorting 5M ints.
-- Against C, C++ and Rust it is within 1.0–1.8×, while still checking
+- Against C, C++ and Rust it is within 1.0–1.9×, while still checking
   every overflow and index.
-- The VM (default `vanta run`) beats CPython on sorting and Mandelbrot. It
-  is 1.2–2.2× slower than Python on CSV and word counting, and still
-  memory-heavy on large lists (3.2 GB for the 50M-element sieve).
+- The VM (default `vanta run`) beats CPython on sorting, Mandelbrot and
+  word counting (`text.words().tally()`). It is 1.2× slower than Python on
+  CSV statistics, and still memory-heavy on large lists (3.1 GB for the
+  50M-element sieve).
 
 ## Built-in Language Server (`vanta lsp`)
 

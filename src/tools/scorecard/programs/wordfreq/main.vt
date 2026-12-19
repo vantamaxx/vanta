@@ -1,15 +1,6 @@
 import "io"
-let text = io.read_file(args[0])
-let mut counts: map<string, int> = {}
-let mut total = 0
-for line in text.split("\n") {
-    for w in line.split(" ") {
-        if w != "" {
-            counts[w] = (counts[w] ?? 0) + 1
-            total += 1
-        }
-    }
-}
+let words = io.read_file(args[0]).words()
+let counts = words.tally()
 let mut best = ""
 let mut best_n = 0
 for (w, c) in counts.entries() {
@@ -18,4 +9,4 @@ for (w, c) in counts.entries() {
         best_n = c
     }
 }
-print(total, len(counts), best, best_n)
+print(len(words), len(counts), best, best_n)

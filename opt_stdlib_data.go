@@ -676,7 +676,7 @@ func (g *optCodegen) dataStringMethod(ex *CallExpr) (string, bool) {
 		return "", false
 	}
 	switch fe.Name {
-	case "repeat", "split", "join", "replace", "trim_left", "ltrim", "trim_right", "rtrim", "chars":
+	case "repeat", "split", "join", "replace", "trim_left", "ltrim", "trim_right", "rtrim", "chars", "words":
 	default:
 		return "", false
 	}
@@ -698,6 +698,11 @@ func (g *optCodegen) dataStringMethod(ex *CallExpr) (string, bool) {
 		return "v_strs_trim_right(" + recv + ")", true
 	case "chars":
 		return fmt.Sprintf("v_strs_split(%s, %s)", recv, empty), true
+	case "words":
+		if c, bad := g.dataArity(ex, "words", 0, "VVec_str_new()"); bad {
+			return c, true
+		}
+		return "v_strs_words(" + recv + ")", true
 	case "split":
 		if c, bad := g.dataArity(ex, "split", 1, "VVec_str_new()"); bad {
 			return c, true

@@ -47,9 +47,11 @@ marked ⚠ without reading the note.
   `contains(v)`, `index(v)` (first index or `none`), `slice(lo, hi)`
   (end-exclusive), `reverse()`, `sort()` (in place; returns the receiver
   list), `sorted()` (new list),
-  `first() -> T?`, `last() -> T?`.
+  `first() -> T?`, `last() -> T?`, `tally() -> map<T, int>` (element
+  counts; list of int, string or bool).
 - **string**: `upper()`, `lower()`, `trim()`, `trim_left()`/`ltrim()`,
-  `trim_right()`/`rtrim()`, `split(sep)`, `contains(sub)`,
+  `trim_right()`/`rtrim()`, `split(sep)`, `words() -> list<string>`
+  (split on runs of Unicode whitespace, no empty pieces), `contains(sub)`,
   `starts_with(p)`, `ends_with(p)`, `replace(old, new)`, `len()` (runes),
   `chars()`, `repeat(n)`, `find(sub) -> int` (rune index, `-1` if absent),
   `rfind(sub) -> int` (last index), `count(sub) -> int` (non-overlapping;

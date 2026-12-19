@@ -2099,6 +2099,21 @@ func vCallMethod(recv any, name string, args ...any) any {
 				return nil
 			}
 			return r.Elems[len(r.Elems)-1]
+		case "tally":
+			counts := make(map[any]int64, 64)
+			for _, e := range r.Elems {
+				switch e.(type) {
+				case int64, string, bool:
+					counts[e]++
+				default:
+					vThrowf("tally() needs int, string or bool elements, got %s", vTypeName(e))
+				}
+			}
+			d := &VDict{M: make(map[any]any, len(counts))}
+			for k, n := range counts {
+				d.M[k] = n
+			}
+			return d
 		}
 	case string:
 		switch name {
@@ -2145,6 +2160,13 @@ func vCallMethod(recv any, name string, args ...any) any {
 			out := &VList{}
 			for _, ch := range r {
 				out.Elems = append(out.Elems, string(ch))
+			}
+			return out
+		case "words":
+			parts := strings.Fields(r)
+			out := &VList{Elems: make([]any, len(parts))}
+			for i, p := range parts {
+				out.Elems[i] = p
 			}
 			return out
 		case "repeat":

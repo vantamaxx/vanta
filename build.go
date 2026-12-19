@@ -735,7 +735,8 @@ func cmdBuildNativeModeSandbox(args []string, stdout, stderr io.Writer, sb *Sand
 		return ioFail(err)
 	}
 	goFile := filepath.Join(dir, "main.go")
-	if ffiData, ferr := os.ReadFile(filepath.Join(fileDirOf(file), "ffi.go")); ferr == nil {
+	ffiData, ffiErr := os.ReadFile(filepath.Join(fileDirOf(file), "ffi.go"))
+	if ffiErr == nil {
 		os.WriteFile(filepath.Join(dir, "ffi.go"), ffiData, 0644)
 	}
 	keepNative := os.Getenv("VANTA_KEEP_NATIVE") != ""
@@ -754,14 +755,14 @@ func cmdBuildNativeModeSandbox(args []string, stdout, stderr io.Writer, sb *Sand
 	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module vanta_native\n\ngo 1.23\n"), 0644)
 	cmd := exec.Command(goBin, "build", "-o", absOut(out), ".")
 	cmd.Dir = dir
+	env := nativeBuildEnv(ffiData)
 	if target != "" {
 		parts := strings.SplitN(target, "/", 2)
-		env := os.Environ()
 		if len(parts) == 2 {
 			env = append(env, "GOOS="+parts[0], "GOARCH="+parts[1])
 		}
-		cmd.Env = env
 	}
+	cmd.Env = env
 	goOut, runErr := cmd.CombinedOutput()
 	if runErr != nil {
 		io.WriteString(stderr, string(goOut))
@@ -963,4 +964,17 @@ func absOut(out string) string {
 		return abs
 	}
 	return out
+}
+
+// nativeBuildEnv is the environment for `go build` of a --native program:
+// CGO_ENABLED=0 unless the project's ffi.go imports "C" or the user set
+// CGO_ENABLED. A cgo-linked binary on Linux keeps an extra M that Go's
+// deadlock detector counts as running, so a channel deadlock would hang
+// instead of exiting 2 like the other backends; it is also not static.
+func nativeBuildEnv(ffiData []byte) []string {
+	env := os.Environ()
+	if os.Getenv("CGO_ENABLED") != "" || bytes.Contains(ffiData, []byte(`import "C"`)) {
+		return env
+	}
+	return append(env, "CGO_ENABLED=0")
 }

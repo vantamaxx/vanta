@@ -148,7 +148,8 @@ semantics on all backends. Do not carry those workarounds forward.
    not supported … (use --fast)`). Hoist to a variable first.
 7. **Bodiless `extern fn`**: calls C under `--opt`; errors at run time on
    VM/interpreter, and on `--native` builds without an `Ext_<name>` in a
-   project-local `ffi.go`. An `extern fn` **with a Vanta body** runs
+   project-local `ffi.go`. `--native` builds use `CGO_ENABLED=0` unless that
+   `ffi.go` imports "C" (or you set `CGO_ENABLED` yourself). An `extern fn` **with a Vanta body** runs
    everywhere. See docs/bindgen.md.
 8. **Freestanding (`--opt --freestanding`)** cleanly rejects generators,
    fibers/channels, `defer`, `net`/`http`/`json`, case conversion, and

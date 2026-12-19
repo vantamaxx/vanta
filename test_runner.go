@@ -402,12 +402,14 @@ func runNativeTests(prog []Stmt, file string, tests []string, stdout, stderr io.
 	defer os.RemoveAll(tmp)
 	os.WriteFile(filepath.Join(tmp, "main.go"), []byte(src), 0644)
 	os.WriteFile(filepath.Join(tmp, "go.mod"), []byte("module vanta_native\n\ngo 1.24\n"), 0644)
-	if ffiData, ferr := os.ReadFile(filepath.Join(fileDirOf(file), "ffi.go")); ferr == nil {
+	ffiData, ffiErr := os.ReadFile(filepath.Join(fileDirOf(file), "ffi.go"))
+	if ffiErr == nil {
 		os.WriteFile(filepath.Join(tmp, "ffi.go"), ffiData, 0644)
 	}
 	bin := filepath.Join(tmp, "prog")
 	build := exec.Command(goBin, "build", "-o", bin, ".")
 	build.Dir = tmp
+	build.Env = nativeBuildEnv(ffiData)
 	if out, err := build.CombinedOutput(); err != nil {
 		fmt.Fprintf(stderr, "FAIL %s: native build: %v\n%s\n", file, err, string(out))
 		return 0, len(tests)

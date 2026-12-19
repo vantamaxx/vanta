@@ -151,7 +151,10 @@ func fiberNative(t *testing.T, src string) fiberRun {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(dir, "prog")
-	if out, err := exec.Command(goBin, "build", "-o", bin, mainGo).CombinedOutput(); err != nil {
+	// Same environment as `vanta build --native` (CGO_ENABLED=0 here).
+	build := exec.Command(goBin, "build", "-o", bin, mainGo)
+	build.Env = nativeBuildEnv(nil)
+	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	return fiberExec(t, nil, bin)

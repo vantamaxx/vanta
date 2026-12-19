@@ -550,6 +550,7 @@ func buildNativeForBench(src, dir string) string {
 	}
 	bin := filepath.Join(sub, "prog")
 	cmd := exec.Command(goBin, "build", "-o", bin, goFile)
+	cmd.Env = nativeBuildEnv(nil)
 	cmd.Stderr = nil
 	if err := cmd.Run(); err != nil {
 		return ""

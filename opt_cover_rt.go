@@ -334,6 +334,40 @@ static void vrt_msort(void* data, int64_t n, size_t sz, int (*cmp)(const void*, 
     vrt_msort_rec((char*)data, tmp, n, sz, cmp);
     free(tmp);
 }
+// vrt_msort specialised to doubles: the same algorithm step for step (so
+// the same order, including -0.0/0.0 and NaN placement), with the
+// comparison inlined instead of called through a pointer.
+static void vrt_msort_f64_rec(double* a, double* tmp, int64_t n) {
+    if (n < 2) return;
+    if (n <= 12) {
+        for (int64_t i = 1; i < n; i++) {
+            double x = a[i];
+            int64_t j = i;
+            while (j > 0 && vrt_cmp_f64v(a[j - 1], x) > 0) { a[j] = a[j - 1]; j--; }
+            a[j] = x;
+        }
+        return;
+    }
+    int64_t h = n / 2;
+    vrt_msort_f64_rec(a, tmp, h);
+    vrt_msort_f64_rec(a + h, tmp, n - h);
+    if (vrt_cmp_f64v(a[h - 1], a[h]) <= 0) return;
+    memcpy(tmp, a, (size_t)n * sizeof(double));
+    int64_t i = 0, j = h, k = 0;
+    while (i < h && j < n) {
+        if (vrt_cmp_f64v(tmp[j], tmp[i]) < 0) a[k++] = tmp[j++];
+        else a[k++] = tmp[i++];
+    }
+    while (i < h) a[k++] = tmp[i++];
+    while (j < n) a[k++] = tmp[j++];
+}
+static void vrt_msort_f64(double* data, int64_t n) {
+    if (n < 2) return;
+    double* tmp = (double*)malloc((size_t)n * sizeof(double));
+    if (!tmp) vrt_die("out of memory");
+    vrt_msort_f64_rec(data, tmp, n);
+    free(tmp);
+}
 `
 
 // optCovQuoteC: Go's strconv.Quote (quoted strings in printed lists, maps,
@@ -441,8 +475,10 @@ static double vrt_s2f(VStr s) {
     if (buf[i] == '+' || buf[i] == '-') i++;
     const char* rest = buf + i;
     bool special = false;
-    if (strcasecmp(rest, "inf") == 0 || strcasecmp(rest, "infinity") == 0) special = true;
-    else if (strcasecmp(rest, "nan") == 0 && i == 0) special = true;
+    if (rest[0] == 'i' || rest[0] == 'I' || rest[0] == 'n' || rest[0] == 'N') {
+        if (strcasecmp(rest, "inf") == 0 || strcasecmp(rest, "infinity") == 0) special = true;
+        else if (strcasecmp(rest, "nan") == 0 && i == 0) special = true;
+    }
     if (!special) {
         bool hex = rest[0] == '0' && (rest[1] == 'x' || rest[1] == 'X');
         int64_t digits = 0;
@@ -473,6 +509,40 @@ static double vrt_s2f(VStr s) {
                 while (buf[i] >= '0' && buf[i] <= '9') i++;
             }
             if (buf[i]) vrt_conv_fail(s.data, s.len, "float");
+            // Exact fast path (Clinger): at most 15 significant digits and
+            // a power of ten within 10^±22 are both exact doubles, so one
+            // IEEE multiply or divide is correctly rounded, as strtod and
+            // Go's ParseFloat are.
+            static const double vcov_p10[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                              1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+            int64_t j = 0;
+            bool neg = buf[0] == '-';
+            if (buf[0] == '+' || buf[0] == '-') j++;
+            uint64_t m = 0;
+            int nd = 0;
+            int64_t e10 = 0;
+            bool seen_dot = false, fast = true;
+            for (; buf[j] && buf[j] != 'e' && buf[j] != 'E'; j++) {
+                char c = buf[j];
+                if (c == '.') { seen_dot = true; continue; }
+                if (seen_dot) e10--;
+                if (m == 0 && c == '0') continue;
+                if (++nd > 15) { fast = false; break; }
+                m = m * 10 + (uint64_t)(c - '0');
+            }
+            if (fast && buf[j]) {
+                j++;
+                bool eneg = buf[j] == '-';
+                if (buf[j] == '+' || buf[j] == '-') j++;
+                int64_t ev = 0;
+                for (; buf[j]; j++) { if (ev < 100000) ev = ev * 10 + (buf[j] - '0'); }
+                e10 += eneg ? -ev : ev;
+            }
+            if (fast && (m == 0 || (e10 >= -22 && e10 <= 22))) {
+                double d = (double)m;
+                if (m != 0) d = e10 < 0 ? d / vcov_p10[-e10] : d * vcov_p10[e10];
+                return neg ? -d : d;
+            }
         }
     }
     double d = strtod(buf, NULL);

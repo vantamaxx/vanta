@@ -377,6 +377,18 @@ How to read this:
 Reproduce with `vanta bench`; redraw the chart with
 `vanta run examples/bench_chart.vt`.
 
+**Cross-language scorecard.** [docs/scorecard.md](docs/scorecard.md) runs
+Vanta against C, C++, Rust, Python, Ruby and R, each on a workload from its
+home turf, with every answer checked.
+
+- `--opt` beats Python, Ruby and R on every row, including statistics (R)
+  and word counting (Python).
+- It is the fastest of all seven languages at sorting 5M ints.
+- Against C, C++ and Rust it is within 1.0–1.8×, while still checking
+  every overflow and index.
+- The VM is the weak spot: slower than Ruby, and memory-heavy on large
+  lists.
+
 ## Built-in Language Server (`vanta lsp`)
 
 Run `vanta lsp` from any editor supporting LSP (VS Code, Neovim, Zed, Helix, Emacs) over JSON-RPC 2.0 stdio:

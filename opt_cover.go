@@ -436,8 +436,22 @@ func (g *optCodegen) covSort(listC string, lt *VType, span Span) string {
 		ec = "uint8_t"
 	}
 	g.emit(fmt.Sprintf("    %s %s = %s;", ct, out, listC))
-	g.emit(fmt.Sprintf("    vrt_msort(%s.data, %s.len, sizeof(%s), %s_q);", out, out, ec, cmp))
+	g.emit("    " + covSortCall(out, ec, cmp) + ";")
 	return out
+}
+
+// covSortCall sorts list header out in place. Ints use the radix sort
+// (equal ints are indistinguishable, so stability is moot); floats use a
+// typed copy of the stable merge sort (same order, no indirect calls);
+// everything else the generic stable merge sort with a comparator.
+func covSortCall(out, ec, cmp string) string {
+	switch {
+	case ec == "int64_t" && cmp == "vrt_cmp_i64v":
+		return fmt.Sprintf("v_sort_i64(%s.data, %s.len)", out, out)
+	case ec == "double" && cmp == "vrt_cmp_f64v":
+		return fmt.Sprintf("vrt_msort_f64(%s.data, %s.len)", out, out)
+	}
+	return fmt.Sprintf("vrt_msort(%s.data, %s.len, sizeof(%s), %s_q)", out, out, ec, cmp)
 }
 
 // covSorted returns a sorted copy of a list (the receiver is not modified).
@@ -457,7 +471,7 @@ func (g *optCodegen) covSorted(listC string, lt *VType, span Span) string {
 		ec = "uint8_t"
 	}
 	g.emit(fmt.Sprintf("    %s %s = %s_slice(%s, 0, 0, false, false);", ct, out, ct, listC))
-	g.emit(fmt.Sprintf("    vrt_msort(%s.data, %s.len, sizeof(%s), %s_q);", out, out, ec, cmp))
+	g.emit("    " + covSortCall(out, ec, cmp) + ";")
 	return out
 }
 

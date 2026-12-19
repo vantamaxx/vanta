@@ -1,0 +1,578 @@
+{
+  "cpus": 10,
+  "generated": "2026-12-19T10:30:44Z",
+  "goarch": "arm64",
+  "goos": "darwin",
+  "reps": 3,
+  "rows": [
+    {
+      "workload": "sieve",
+      "title": "Sieve of Eratosthenes, n=50000000",
+      "home_turf": "C",
+      "answer": "3001134",
+      "cells": [
+        {
+          "lang": "vanta",
+          "status": "ok",
+          "output": "3001134",
+          "median_ms": 178.053,
+          "runs_ms": [
+            212.337,
+            178.053,
+            173.879
+          ],
+          "peak_rss_bytes": 53968896,
+          "lines": 19
+        },
+        {
+          "lang": "vanta-vm",
+          "status": "ok",
+          "output": "3001134",
+          "median_ms": 9303.592,
+          "runs_ms": [
+            9303.592,
+            9302.253,
+            9550.205
+          ],
+          "peak_rss_bytes": 3490037760,
+          "lines": 19
+        },
+        {
+          "lang": "c",
+          "status": "ok",
+          "output": "3001134",
+          "median_ms": 119.31,
+          "runs_ms": [
+            119.31,
+            122.062,
+            117.331
+          ],
+          "peak_rss_bytes": 51740672,
+          "lines": 17
+        },
+        {
+          "lang": "cpp",
+          "status": "ok",
+          "output": "3001134",
+          "median_ms": 153.492,
+          "runs_ms": [
+            153.492,
+            153.872,
+            152.799
+          ],
+          "peak_rss_bytes": 7995392,
+          "lines": 14
+        },
+        {
+          "lang": "rust",
+          "status": "ok",
+          "output": "3001134",
+          "median_ms": 126.076,
+          "runs_ms": [
+            127.75,
+            123.653,
+            126.076
+          ],
+          "peak_rss_bytes": 51937280,
+          "lines": 18
+        },
+        {
+          "lang": "python",
+          "status": "ok",
+          "output": "3001134",
+          "median_ms": 242.889,
+          "runs_ms": [
+            243.449,
+            242.889,
+            242.545
+          ],
+          "peak_rss_bytes": 158400512,
+          "lines": 10
+        },
+        {
+          "lang": "ruby",
+          "status": "ok",
+          "output": "3001134",
+          "median_ms": 2762.273,
+          "runs_ms": [
+            2762.273,
+            2770.116,
+            2760.923
+          ],
+          "peak_rss_bytes": 418889728,
+          "lines": 15
+        },
+        {
+          "lang": "r",
+          "status": "ok",
+          "output": "3001134",
+          "median_ms": 671.616,
+          "runs_ms": [
+            671.616,
+            666.445,
+            672.686
+          ],
+          "peak_rss_bytes": 1020772352,
+          "lines": 7
+        }
+      ]
+    },
+    {
+      "workload": "sort",
+      "title": "Generate + sort 5000000 ints",
+      "home_turf": "C++",
+      "answer": "527 536737859 1074452804 2147481883",
+      "cells": [
+        {
+          "lang": "vanta",
+          "status": "ok",
+          "output": "527 536737859 1074452804 2147481883",
+          "median_ms": 37.205,
+          "runs_ms": [
+            38.009,
+            36.912,
+            37.205
+          ],
+          "peak_rss_bytes": 84049920,
+          "lines": 9
+        },
+        {
+          "lang": "vanta-vm",
+          "status": "ok",
+          "output": "527 536737859 1074452804 2147481883",
+          "median_ms": 5246.941,
+          "runs_ms": [
+            5284.303,
+            5246.941,
+            5182.521
+          ],
+          "peak_rss_bytes": 331988992,
+          "lines": 9
+        },
+        {
+          "lang": "c",
+          "status": "ok",
+          "output": "527 536737859 1074452804 2147481883",
+          "median_ms": 370.989,
+          "runs_ms": [
+            374.304,
+            361.897,
+            370.989
+          ],
+          "peak_rss_bytes": 41746432,
+          "lines": 16
+        },
+        {
+          "lang": "cpp",
+          "status": "ok",
+          "output": "527 536737859 1074452804 2147481883",
+          "median_ms": 98.598,
+          "runs_ms": [
+            98.552,
+            98.73,
+            98.598
+          ],
+          "peak_rss_bytes": 41762816,
+          "lines": 13
+        },
+        {
+          "lang": "rust",
+          "status": "ok",
+          "output": "527 536737859 1074452804 2147481883",
+          "median_ms": 67.76,
+          "runs_ms": [
+            67.788,
+            67.76,
+            67.62
+          ],
+          "peak_rss_bytes": 41959424,
+          "lines": 11
+        },
+        {
+          "lang": "python",
+          "status": "ok",
+          "output": "527 536737859 1074452804 2147481883",
+          "median_ms": 1577.324,
+          "runs_ms": [
+            1602.263,
+            1577.324,
+            1550.101
+          ],
+          "peak_rss_bytes": 263634944,
+          "lines": 9
+        },
+        {
+          "lang": "ruby",
+          "status": "ok",
+          "output": "527 536737859 1074452804 2147481883",
+          "median_ms": 555.754,
+          "runs_ms": [
+            555.069,
+            562.385,
+            555.754
+          ],
+          "peak_rss_bytes": 119668736,
+          "lines": 9
+        },
+        {
+          "lang": "r",
+          "status": "ok",
+          "output": "527 536737859 1074452804 2147481883",
+          "median_ms": 494.78,
+          "runs_ms": [
+            494.78,
+            492.5,
+            496.165
+          ],
+          "peak_rss_bytes": 247447552,
+          "lines": 10
+        }
+      ]
+    },
+    {
+      "workload": "mandel",
+      "title": "Mandelbrot 1024x640, 200 iters",
+      "home_turf": "Rust",
+      "answer": "34434237",
+      "cells": [
+        {
+          "lang": "vanta",
+          "status": "ok",
+          "output": "34434237",
+          "median_ms": 59.873,
+          "runs_ms": [
+            60.748,
+            59.851,
+            59.873
+          ],
+          "peak_rss_bytes": 1736704,
+          "lines": 22
+        },
+        {
+          "lang": "vanta-vm",
+          "status": "ok",
+          "output": "34434237",
+          "median_ms": 4364.088,
+          "runs_ms": [
+            4364.088,
+            4359.332,
+            4365.698
+          ],
+          "peak_rss_bytes": 14548992,
+          "lines": 22
+        },
+        {
+          "lang": "c",
+          "status": "ok",
+          "output": "34434237",
+          "median_ms": 52.394,
+          "runs_ms": [
+            52.919,
+            52.394,
+            52.293
+          ],
+          "peak_rss_bytes": 1720320,
+          "lines": 22
+        },
+        {
+          "lang": "cpp",
+          "status": "ok",
+          "output": "34434237",
+          "median_ms": 59.454,
+          "runs_ms": [
+            59.419,
+            59.454,
+            59.66
+          ],
+          "peak_rss_bytes": 1720320,
+          "lines": 20
+        },
+        {
+          "lang": "rust",
+          "status": "ok",
+          "output": "34434237",
+          "median_ms": 61.104,
+          "runs_ms": [
+            61.503,
+            61.104,
+            60.986
+          ],
+          "peak_rss_bytes": 1916928,
+          "lines": 22
+        },
+        {
+          "lang": "python",
+          "status": "ok",
+          "output": "34434237",
+          "median_ms": 1886.223,
+          "runs_ms": [
+            1886.223,
+            1883.815,
+            1899.136
+          ],
+          "peak_rss_bytes": 9846784,
+          "lines": 15
+        },
+        {
+          "lang": "ruby",
+          "status": "ok",
+          "output": "34434237",
+          "median_ms": 881.729,
+          "runs_ms": [
+            881.091,
+            882.641,
+            881.729
+          ],
+          "peak_rss_bytes": 19202048,
+          "lines": 16
+        },
+        {
+          "lang": "r",
+          "status": "ok",
+          "output": "34434237",
+          "median_ms": 752.614,
+          "runs_ms": [
+            754.264,
+            752.614,
+            744.755
+          ],
+          "peak_rss_bytes": 268550144,
+          "lines": 17
+        }
+      ]
+    },
+    {
+      "workload": "wordfreq",
+      "title": "Word frequencies, 5000000 words",
+      "home_turf": "Python / Ruby",
+      "answer": "5000000 19765 fxhtzg 184288",
+      "cells": [
+        {
+          "lang": "vanta",
+          "status": "ok",
+          "output": "5000000 19765 fxhtzg 184288",
+          "median_ms": 103.659,
+          "runs_ms": [
+            102.565,
+            103.66,
+            103.659
+          ],
+          "peak_rss_bytes": 45236224,
+          "lines": 21
+        },
+        {
+          "lang": "vanta-vm",
+          "status": "ok",
+          "output": "5000000 19765 fxhtzg 184288",
+          "median_ms": 1220.403,
+          "runs_ms": [
+            1239.164,
+            1220.403,
+            1220.391
+          ],
+          "peak_rss_bytes": 126205952,
+          "lines": 21
+        },
+        {
+          "lang": "c",
+          "status": "ok",
+          "output": "5000000 19765 fxhtzg 184288",
+          "median_ms": 70.662,
+          "runs_ms": [
+            70.233,
+            70.729,
+            70.662
+          ],
+          "peak_rss_bytes": 38191104,
+          "lines": 62
+        },
+        {
+          "lang": "cpp",
+          "status": "ok",
+          "output": "5000000 19765 fxhtzg 184288",
+          "median_ms": 196.287,
+          "runs_ms": [
+            194.59,
+            196.353,
+            196.287
+          ],
+          "peak_rss_bytes": 138838016,
+          "lines": 26
+        },
+        {
+          "lang": "rust",
+          "status": "ok",
+          "output": "5000000 19765 fxhtzg 184288",
+          "median_ms": 81.669,
+          "runs_ms": [
+            82.166,
+            81.669,
+            81.139
+          ],
+          "peak_rss_bytes": 38551552,
+          "lines": 14
+        },
+        {
+          "lang": "python",
+          "status": "ok",
+          "output": "5000000 19765 fxhtzg 184288",
+          "median_ms": 344.48,
+          "runs_ms": [
+            344.826,
+            344.48,
+            338.603
+          ],
+          "peak_rss_bytes": 422969344,
+          "lines": 6
+        },
+        {
+          "lang": "ruby",
+          "status": "ok",
+          "output": "5000000 19765 fxhtzg 184288",
+          "median_ms": 555.4,
+          "runs_ms": [
+            555.4,
+            556.245,
+            552.896
+          ],
+          "peak_rss_bytes": 325730304,
+          "lines": 4
+        },
+        {
+          "lang": "r",
+          "status": "ok",
+          "output": "5000000 19765 fxhtzg 184288",
+          "median_ms": 578.076,
+          "runs_ms": [
+            579.784,
+            576.116,
+            578.076
+          ],
+          "peak_rss_bytes": 428294144,
+          "lines": 8
+        }
+      ]
+    },
+    {
+      "workload": "stats",
+      "title": "Mean, sd, OLS slope over a 1000000-row CSV",
+      "home_turf": "R",
+      "answer": "1000000 49992653 86849737 3000111",
+      "cells": [
+        {
+          "lang": "vanta",
+          "status": "ok",
+          "output": "1000000 49992653 86849737 3000111",
+          "median_ms": 50.201,
+          "runs_ms": [
+            50.201,
+            49.878,
+            50.575
+          ],
+          "peak_rss_bytes": 104513536,
+          "lines": 28
+        },
+        {
+          "lang": "vanta-vm",
+          "status": "ok",
+          "output": "1000000 49992653 86849737 3000111",
+          "median_ms": 590.592,
+          "runs_ms": [
+            581.803,
+            590.592,
+            592.152
+          ],
+          "peak_rss_bytes": 300793856,
+          "lines": 28
+        },
+        {
+          "lang": "c",
+          "status": "ok",
+          "output": "1000000 49992653 86849737 3000111",
+          "median_ms": 84.577,
+          "runs_ms": [
+            84.577,
+            87.744,
+            82.818
+          ],
+          "peak_rss_bytes": 17793024,
+          "lines": 26
+        },
+        {
+          "lang": "cpp",
+          "status": "ok",
+          "output": "1000000 49992653 86849737 3000111",
+          "median_ms": 54.317,
+          "runs_ms": [
+            53.875,
+            54.353,
+            54.317
+          ],
+          "peak_rss_bytes": 33374208,
+          "lines": 29
+        },
+        {
+          "lang": "rust",
+          "status": "ok",
+          "output": "1000000 49992653 86849737 3000111",
+          "median_ms": 27.747,
+          "runs_ms": [
+            29.953,
+            27.732,
+            27.747
+          ],
+          "peak_rss_bytes": 40550400,
+          "lines": 23
+        },
+        {
+          "lang": "python",
+          "status": "ok",
+          "output": "1000000 49992653 86849737 3000111",
+          "median_ms": 371.555,
+          "runs_ms": [
+            372.706,
+            371.555,
+            365.837
+          ],
+          "peak_rss_bytes": 108969984,
+          "lines": 15
+        },
+        {
+          "lang": "ruby",
+          "status": "ok",
+          "output": "1000000 49992653 86849737 3000111",
+          "median_ms": 329.744,
+          "runs_ms": [
+            329.744,
+            326.195,
+            331.246
+          ],
+          "peak_rss_bytes": 115556352,
+          "lines": 20
+        },
+        {
+          "lang": "r",
+          "status": "ok",
+          "output": "1000000 49992653 86849737 3000111",
+          "median_ms": 418.63,
+          "runs_ms": [
+            419.121,
+            417.779,
+            418.63
+          ],
+          "peak_rss_bytes": 207306752,
+          "lines": 5
+        }
+      ]
+    }
+  ],
+  "small": false,
+  "versions": {
+    "R": "Rscript (R) version 4.6.1 (2026-06-24)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "python3": "Python 3.13.13",
+    "ruby": "ruby 4.0.9 (2026-10-23 revision 3e93b23afc) +PRISM [arm64-darwin27]",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "vanta": "vanta 1.1.0"
+  }
+}

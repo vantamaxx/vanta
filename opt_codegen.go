@@ -1272,8 +1272,48 @@ static int v_cmp_f64(const void* a, const void* b) {
     double x = *(const double*)a, y = *(const double*)b;
     return (x > y) - (x < y);
 }
+// Integers sort by LSD radix (8 byte passes, skipping passes where every
+// key shares the byte): equal ints are indistinguishable, so the result
+// is exactly what any comparison sort gives, in O(n) instead of qsort's
+// O(n log n) indirect comparator calls. Small inputs use insertion sort;
+// if the scratch buffer cannot be allocated, qsort.
+static void v_sort_i64(int64_t* a, int64_t n) {
+    if (n < 2) return;
+    if (n < 64) {
+        for (int64_t i = 1; i < n; i++) {
+            int64_t x = a[i], j = i - 1;
+            while (j >= 0 && a[j] > x) { a[j + 1] = a[j]; j--; }
+            a[j + 1] = x;
+        }
+        return;
+    }
+    uint64_t* tmp = (uint64_t*)malloc((size_t)n * sizeof(uint64_t));
+    if (!tmp) { qsort(a, (size_t)n, sizeof(int64_t), v_cmp_i64); return; }
+    static _Thread_local size_t cnt[8][256];
+    memset(cnt, 0, sizeof cnt);
+    const uint64_t flip = (uint64_t)1 << 63; // signed order = unsigned order of k ^ flip
+    uint64_t* from = (uint64_t*)a;
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t k = from[i] ^ flip;
+        for (int b = 0; b < 8; b++) cnt[b][(k >> (8 * b)) & 255]++;
+    }
+    uint64_t* to = tmp;
+    for (int b = 0; b < 8; b++) {
+        size_t* c = cnt[b];
+        if (c[((from[0] ^ flip) >> (8 * b)) & 255] == (size_t)n) continue; // byte constant
+        size_t off = 0;
+        for (int d = 0; d < 256; d++) { size_t t = c[d]; c[d] = off; off += t; }
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t v = from[i];
+            to[c[((v ^ flip) >> (8 * b)) & 255]++] = v;
+        }
+        uint64_t* s = from; from = to; to = s;
+    }
+    if (from != (uint64_t*)a) memcpy(a, from, (size_t)n * sizeof(uint64_t));
+    free(tmp);
+}
 static inline VVec_i64 v_vec_i64_sort(VVec_i64 v) {
-    if (v.len > 1) qsort(v.data, (size_t)v.len, sizeof(int64_t), v_cmp_i64);
+    v_sort_i64(v.data, v.len);
     return v;
 }
 static inline VVec_f64 v_vec_f64_sort(VVec_f64 v) {
@@ -1441,6 +1481,23 @@ static inline void NAME##_set(NAME* m, K k, V v) { \
         idx = (idx + 1) & mask; \
     } \
 } \
+/* slot: k's index (*found = true), or the free slot inserting k would \
+   use (room is made first), for a read-modify-write with one probe. */ \
+static inline int64_t NAME##_slot(NAME* m, K k, bool* found) { \
+    if ((m->len + 1) * 10 >= m->cap * 7) NAME##_rehash(m, m->cap ? m->cap * 2 : 16); \
+    uint64_t mask = (uint64_t)(m->cap - 1); \
+    uint64_t idx = HASH(k) & mask; \
+    int64_t tomb = -1; \
+    for (;;) { \
+        if (m->states[idx] == 0) { *found = false; return tomb >= 0 ? tomb : (int64_t)idx; } \
+        if (m->states[idx] == 1 && EQ(m->keys[idx], k)) { *found = true; return (int64_t)idx; } \
+        if (m->states[idx] == 2 && tomb < 0) tomb = (int64_t)idx; \
+        idx = (idx + 1) & mask; \
+    } \
+} \
+static inline void NAME##_fill(NAME* m, int64_t i, K k, V v) { \
+    m->keys[i] = k; m->vals[i] = v; m->states[i] = 1; m->len++; \
+} \
 static inline bool NAME##_has(NAME m, K k) { \
     if (m.cap == 0) return false; \
     uint64_t mask = (uint64_t)(m.cap - 1); \
@@ -1529,10 +1586,15 @@ type optTryFrame struct {
 }
 
 type optCodegen struct {
-	prog     []Stmt
-	types    map[Expr]*VType
-	patTypes map[Pattern]*VType
-	chk      *Checker
+	// upsertNode/upsertC: while compiling the value of a counting update
+	// (see mapUpsert), the `m[k] ?? d` node and the C for its value read
+	// from the already-probed slot.
+	upsertNode *BinaryExpr
+	upsertC    string
+	prog       []Stmt
+	types      map[Expr]*VType
+	patTypes   map[Pattern]*VType
+	chk        *Checker
 
 	typeDecls  strings.Builder
 	fnDecls    strings.Builder
@@ -6668,6 +6730,14 @@ func (g *optCodegen) genStmt(st Stmt) {
 		idxTmp := g.temp()
 		vecC := g.cType(itT, span)
 		iterC := g.genExpr(d.Iter)
+		// `for w in s.split(sep)`: the list is a fresh allocation that only
+		// this loop can reach (its strings point into s, not into the list),
+		// so it is freed when the loop ends normally. Without this a
+		// per-line split leaks every line's list for the whole run.
+		ownsIter := false
+		if _, isCall := d.Iter.(*CallExpr); isCall && strings.HasPrefix(iterC, "v_strs_split(") && !optIsPlace(d.Iter) {
+			ownsIter = true
+		}
 		if optIsPlace(d.Iter) {
 			g.emit(fmt.Sprintf("    { %s* %s = &(%s);", vecC, vecTmp, iterC))
 		} else {
@@ -6685,7 +6755,11 @@ func (g *optCodegen) genStmt(st Stmt) {
 				g.defineVar(d.Var, &optVar{cName: cn, typ: elemT})
 			}
 		})
-		g.emit("    } }")
+		if ownsIter {
+			g.emit(fmt.Sprintf("    }\n    free(%s_v.data); }", vecTmp))
+		} else {
+			g.emit("    } }")
+		}
 	case *BreakStmt:
 		g.emitTryUnwind(g.loopBase())
 		g.emitLoopDropPops()
@@ -7129,6 +7203,105 @@ func optIsPlace(e Expr) bool {
 
 // optPure reports whether evaluating e twice is indistinguishable from
 // evaluating it once (no calls, no assignments), so its C text may be repeated.
+// optSimpleOperand reports a literal or a variable: evaluating it cannot
+// fail or change anything.
+func optSimpleOperand(e Expr) bool {
+	switch e.(type) {
+	case *IntLit, *FloatLit, *BoolLit, *StringLit, *VarExpr:
+		return true
+	}
+	return false
+}
+
+// optSameSimple reports two simple operands that denote the same value.
+func optSameSimple(a, b Expr) bool {
+	switch x := a.(type) {
+	case *VarExpr:
+		y, ok := b.(*VarExpr)
+		return ok && x.Name == y.Name
+	case *IntLit:
+		y, ok := b.(*IntLit)
+		return ok && x.Val == y.Val
+	case *StringLit:
+		y, ok := b.(*StringLit)
+		return ok && x.Val == y.Val
+	}
+	return false
+}
+
+// mapUpsert compiles the counting idiom `m[k] = (m[k] ?? d) op e` (m a
+// map<K, int|float> variable; k, d, e literals or variables other than
+// m; op + - *) with one hash probe instead of three. The new value is
+// computed before anything is inserted, so an overflow leaves the map
+// unchanged, as in the interpreter.
+func (g *optCodegen) mapUpsert(ae *AssignExpr, tgt *IndexExpr, span Span) bool {
+	if ae.Op != "=" || g.upsertNode != nil {
+		return false
+	}
+	mv, ok := tgt.Obj.(*VarExpr)
+	if !ok || !optSimpleOperand(tgt.Index) {
+		return false
+	}
+	be, ok := ae.Value.(*BinaryExpr)
+	if !ok || (be.Op != "+" && be.Op != "-" && be.Op != "*") {
+		return false
+	}
+	co, ok := be.Left.(*BinaryExpr)
+	if !ok || co.Op != "??" {
+		return false
+	}
+	ie, ok := co.Left.(*IndexExpr)
+	if !ok {
+		return false
+	}
+	if iv, ok := ie.Obj.(*VarExpr); !ok || iv.Name != mv.Name || !optSameSimple(ie.Index, tgt.Index) {
+		return false
+	}
+	for _, op := range []Expr{co.Right, be.Right} {
+		if !optSimpleOperand(op) {
+			return false
+		}
+		if v, ok := op.(*VarExpr); ok && v.Name == mv.Name {
+			return false
+		}
+	}
+	if v, ok := tgt.Index.(*VarExpr); ok && v.Name == mv.Name {
+		return false
+	}
+	ot := g.refAwareType(tgt.Obj)
+	isRef := ot != nil && ot.Kind == "ref"
+	if isRef {
+		ot = ot.Elem
+	}
+	if ot == nil || ot.Kind != "map" || ot.Val == nil || (ot.Val.Kind != "int" && ot.Val.Kind != "float") {
+		return false
+	}
+	for _, op := range []Expr{co.Right, be.Right} {
+		if t := g.typeOf(op); t == nil || t.Kind != ot.Val.Kind {
+			return false
+		}
+	}
+	mc := g.cType(ot, span)
+	oc := g.genExpr(tgt.Obj)
+	mapPtr := "(&" + oc + ")"
+	if isRef {
+		mapPtr = "(" + oc + ")"
+	}
+	kct := g.cType(g.mapKeyType(ot), span)
+	kc := g.convertC(g.genExpr(tgt.Index), g.typeOf(tgt.Index), g.mapKeyType(ot), span)
+	kt, found, slot := g.temp(), g.temp(), g.temp()
+	g.emit(fmt.Sprintf("    { %s %s = %s; bool %s; int64_t %s = %s_slot(%s, %s, &%s);", kct, kt, kc, found, slot, mc, mapPtr, kt, found))
+	dc := g.convertC(g.genExpr(co.Right), g.typeOf(co.Right), ot.Val, span)
+	g.upsertNode = co
+	g.upsertC = fmt.Sprintf("(%s ? %s->vals[%s] : (%s))", found, mapPtr, slot, dc)
+	val := g.genExprAs(ae.Value, ot.Val, span)
+	g.upsertNode, g.upsertC = nil, ""
+	nv := g.temp()
+	g.emit(fmt.Sprintf("    %s %s = %s;", g.cType(ot.Val, span), nv, val))
+	g.emit(fmt.Sprintf("    if (%s) %s->vals[%s] = %s; else %s_fill(%s, %s, %s, %s); }", found, mapPtr, slot, nv, mc, mapPtr, slot, kt, nv))
+	return true
+}
+
 func optPure(e Expr) bool {
 	switch ex := e.(type) {
 	case *IntLit, *FloatLit, *BoolLit, *StringLit, *VarExpr:
@@ -7427,6 +7600,9 @@ func (g *optCodegen) genAssign(ae *AssignExpr) {
 			return
 		}
 	case *IndexExpr:
+		if g.mapUpsert(ae, tgt, span) {
+			return
+		}
 		val := g.genExpr(ae.Value)
 		ot := g.refAwareType(tgt.Obj)
 		oc := g.genExpr(tgt.Obj)
@@ -8385,6 +8561,9 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 		return tmp
 	}
 	if ex.Op == "??" {
+		if ex == g.upsertNode {
+			return g.upsertC
+		}
 		// m[k] ?? d on a typed map: the default applies when the key is absent.
 		if ie, ok := ex.Left.(*IndexExpr); ok {
 			mt := g.typeOf(ie.Obj)
@@ -8405,6 +8584,11 @@ func (g *optCodegen) genBinary(ex *BinaryExpr, span Span) string {
 					return fmt.Sprintf("(%s.some ? %s.val : (%s))", oTmp, oTmp, g.genExprAs(ex.Right, mt.Val.Elem, span))
 				}
 				dc := g.convertC(g.genExpr(ex.Right), rt, mt.Val, span)
+				if optSimpleOperand(ex.Right) {
+					// A literal or variable default is safe to evaluate
+					// eagerly: one probe instead of has + get.
+					return fmt.Sprintf("%s_get(%s, %s, %s)", mc, mTmp, kTmp, dc)
+				}
 				return fmt.Sprintf("(%s_has(%s, %s) ? %s_get(%s, %s, %s) : (%s))", mc, mTmp, kTmp, mc, mTmp, kTmp, g.zeroC(mt.Val, span), dc)
 			}
 		}

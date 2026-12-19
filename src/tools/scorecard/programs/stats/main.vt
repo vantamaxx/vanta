@@ -1,0 +1,28 @@
+import "io"
+import "math"
+let lines = io.read_file(args[0]).split("\n")
+let mut xs: list<float> = []
+let mut ys: list<float> = []
+for line in lines[1:] {
+    if line != "" {
+        let f = line.split(",")
+        xs.push(float(f[0]))
+        ys.push(float(f[1]))
+    }
+}
+let n = len(xs)
+let mx = xs.sum() / float(n)
+let my = ys.sum() / float(n)
+let mut sxx = 0.0
+let mut sxy = 0.0
+let mut syy = 0.0
+for i in 0..n {
+    let dx = xs[i] - mx
+    let dy = ys[i] - my
+    sxx += dx * dx
+    sxy += dx * dy
+    syy += dy * dy
+}
+let sd = math.sqrt(syy / float(n - 1))
+fn micro(v: float) -> int { return math.floor(v * 1000000.0 + 0.5) }
+print(n, micro(mx), micro(sd), micro(sxy / sxx))

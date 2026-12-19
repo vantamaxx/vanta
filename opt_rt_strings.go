@@ -151,10 +151,26 @@ static VStr v_strs_reverse(VStr s) {
 }
 static int64_t v_strs_index(VStr s, VStr sub, int64_t from) {
     if (sub.len == 0) return from;
-    for (int64_t i = from; i + sub.len <= s.len; i++) {
-        if (s.data[i] == sub.data[0] && memcmp(s.data + i, sub.data, (size_t)sub.len) == 0) return i;
+    if (from + sub.len > s.len) return -1;
+    const char* base = s.data;
+    const char* p = base + from;
+    const char* last = base + s.len - sub.len;
+    while (p <= last) {
+        p = (const char*)memchr(p, (unsigned char)sub.data[0], (size_t)(last - p + 1));
+        if (!p) return -1;
+        if (sub.len == 1 || memcmp(p + 1, sub.data + 1, (size_t)sub.len - 1) == 0) return p - base;
+        p++;
     }
     return -1;
+}
+// vrt_eqmask8: 0x80 in each byte of the 8 at p that equals the byte
+// replicated in pat, 0 elsewhere (exact: no borrow crosses bytes).
+static inline uint64_t vrt_eqmask8(const char* p, uint64_t pat) {
+    uint64_t x;
+    memcpy(&x, p, 8);
+    x ^= pat;
+    uint64_t y = (x & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL;
+    return ~(y | x | 0x7F7F7F7F7F7F7F7FULL);
 }
 // strings.Split(s, sep): an empty sep splits into UTF-8 sequences.
 static VVec_str v_strs_split(VStr s, VStr sep) {
@@ -169,14 +185,58 @@ static VVec_str v_strs_split(VStr s, VStr sep) {
         }
         return out;
     }
+    if (sep.len == 1) {
+        // One-byte separator (",", " ", "\n"): scan 8 bytes at a time for
+        // separator bytes (SWAR) and walk the matches with ctz; avoids a
+        // memchr call or a mispredicted branch per piece.
+        const char c = sep.data[0];
+        const char* d = s.data;
+        int64_t n = s.len, pieces = 1, i = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        const uint64_t pat = 0x0101010101010101ULL * (uint8_t)c;
+        for (; i + 8 <= n; i += 8) pieces += __builtin_popcountll(vrt_eqmask8(d + i, pat));
+#endif
+        for (; i < n; i++) pieces += d[i] == c;
+        out.data = (VStr*)v_lsan_malloc((size_t)pieces * sizeof(VStr));
+        if (!out.data) vrt_die("out of memory");
+        out.cap = pieces;
+        int64_t start = 0;
+        i = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        for (; i + 8 <= n; i += 8) {
+            uint64_t m = vrt_eqmask8(d + i, pat);
+            while (m) {
+                int64_t at = i + (__builtin_ctzll(m) >> 3);
+                out.data[out.len++] = v_str_lit(d + start, at - start);
+                start = at + 1;
+                m &= m - 1;
+            }
+        }
+#endif
+        for (; i < n; i++) {
+            if (d[i] == c) {
+                out.data[out.len++] = v_str_lit(d + start, i - start);
+                start = i + 1;
+            }
+        }
+        out.data[out.len++] = v_str_lit(d + start, n - start);
+        return out;
+    }
+    // Count the pieces first so the list is allocated exactly once at its
+    // final size (a 2-field CSV line costs 32 bytes, not a 16-slot vector).
+    int64_t pieces = 1;
+    for (int64_t j = v_strs_index(s, sep, 0); j >= 0; j = v_strs_index(s, sep, j + sep.len)) pieces++;
+    out.data = (VStr*)v_lsan_malloc((size_t)pieces * sizeof(VStr));
+    if (!out.data) vrt_die("out of memory");
+    out.cap = pieces;
     int64_t start = 0;
     for (;;) {
         int64_t j = v_strs_index(s, sep, start);
         if (j < 0) break;
-        VVec_str_push(&out, v_str_lit(s.data + start, j - start));
+        out.data[out.len++] = v_str_lit(s.data + start, j - start);
         start = j + sep.len;
     }
-    VVec_str_push(&out, v_str_lit(s.data + start, s.len - start));
+    out.data[out.len++] = v_str_lit(s.data + start, s.len - start);
     return out;
 }
 // strings.ReplaceAll.

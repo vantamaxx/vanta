@@ -7,6 +7,11 @@ and its companion GPU probe (`src/tools/gpbench`, evaluated in
 no pass bar, and the trade-offs section at the end is part of the
 evidence, not an apology appended to it.
 
+For the cross-language comparison at realistic sizes (C, C++, Rust,
+Python, Ruby, R), see [scorecard.md](scorecard.md). The ComputeBench
+cells below are reduced-size and were run on a loaded host; for instance,
+at full size `--opt` ties Rust on Mandelbrot.
+
 Re-run any time:
 
 ```

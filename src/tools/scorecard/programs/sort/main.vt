@@ -1,0 +1,9 @@
+let n = int(args[0])
+let mut xs: list<int> = []
+let mut x = 42
+for _ in 0..n {
+    x = x * 48271 % 2147483647
+    xs.push(x)
+}
+xs.sort()
+print(xs[0], xs[n / 4], xs[n / 2], xs[n - 1])

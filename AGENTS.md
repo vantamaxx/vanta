@@ -181,6 +181,8 @@ semantics on all backends. Do not carry those workarounds forward.
 - [docs/api.md](docs/api.md) — stdlib + package signatures (checker-derived).
 - [docs/capability-matrix.md](docs/capability-matrix.md) — backend × feature,
   probe-verified at this commit.
+- [docs/scorecard.md](docs/scorecard.md) — measured Vanta vs C/C++/Rust/Python/Ruby/R
+  on each language's home-turf workload (`go run ./src/tools/scorecard`).
 - [docs/http2.md](docs/http2.md) — HTTP/2/HTTP/3 per backend (verified
   server-side; `--opt` is HTTP/1.1-only).
 - [docs/bindgen.md](docs/bindgen.md) — calling C (`extern`, `@header`/`@link`, `vanta bindgen`).

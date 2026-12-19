@@ -50,6 +50,13 @@ fn withdraw(bal: int, amt: int) -> int            // Design-by-Contract (all 4 b
     ensures result >= 0
 { return bal - amt }
 
+@verified                                          // every check inside must be PROVEN at compile time
+fn at(xs: list<int>, i: int) -> int                // (bounds, overflow, shift, contracts; VANTA022 if
+    requires i >= 0 && i < len(xs)                 // not), and every direct caller must prove `requires`.
+{ return xs[i] }                                   // --opt then drops this bounds check. `@verified(bounds,
+                                                   // contract)` limits the kinds. Not covered: termination,
+                                                   // pop/unwrap/throw failures, calls via fn values/modules.
+
 memo fn fib(n: int) -> int {                      // automatic memoization (all 4 backends)
     if n < 2 { return n }
     return fib(n - 1) + fib(n - 2)

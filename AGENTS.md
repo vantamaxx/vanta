@@ -113,6 +113,12 @@ fallback is not an error.
 - Errors: `throw "msg"` / `try { … } catch e { … } finally { … }`;
   `defer f()` runs LIFO on every exit; contracts `requires`/`ensures
   result …` throw catchable `contract violation in f: requires failed: …`.
+- `@verified fn f(...)` makes the verifier's checks mandatory: every bounds/
+  overflow/shift/contract obligation in `f` must be proven at compile time
+  (else VANTA022, exit 1), and each direct caller must prove `f`'s `requires`.
+  Add `requires` clauses or use `wrapping_add` etc. to discharge them.
+  `@verified(bounds, contract)` limits the kinds. Lengths of struct fields
+  (`self.items`) are not tracked yet, so index them from a list parameter.
 
 ## Pitfalls (each re-verified 2026-12-13 — see docs/capability-matrix.md)
 

@@ -762,7 +762,16 @@ func (p *Parser) parseImplDecl() Stmt {
 		if p.match(T_SEMI) {
 			continue
 		}
-		m := p.parseFnDecl()
+		var m Stmt
+		if p.at(T_AT) {
+			// Function attributes (@verified, @memo, @cname) on a method.
+			m = p.parseAttribute()
+			if _, ok := m.(*FnDecl); !ok {
+				p.fail(p.peek(), "only function attributes may appear inside an impl block")
+			}
+		} else {
+			m = p.parseFnDecl()
+		}
 		if fd, ok := m.(*FnDecl); ok {
 			d.Methods = append(d.Methods, fd)
 		}
@@ -1960,6 +1969,34 @@ func (p *Parser) parseAttribute() Stmt {
 		s := &LinkDirectiveStmt{Kind: nameTok.Lit, Value: strTok.Lit}
 		s.Pos = atTok.Span
 		return s
+	case "verified":
+		var kinds []string
+		if p.match(T_LPAREN) {
+			for !p.at(T_RPAREN) {
+				kt := p.expect(T_IDENT, "obligation kind (bounds, contract, overflow, shift)")
+				switch kt.Lit {
+				case "bounds", "contract", "overflow", "shift":
+					kinds = append(kinds, kt.Lit)
+				default:
+					p.fail(kt, "unknown @verified kind %q (expected bounds, contract, overflow, or shift)", kt.Lit)
+				}
+				if !p.match(T_COMMA) {
+					break
+				}
+			}
+			p.expect(T_RPAREN, "')'")
+			if len(kinds) == 0 {
+				p.fail(nameTok, "@verified() needs at least one obligation kind; omit the parentheses for all kinds")
+			}
+		}
+		st := p.parseStatement()
+		fd, ok := st.(*FnDecl)
+		if !ok {
+			p.fail(nameTok, "@verified must precede a function declaration")
+		}
+		fd.Verified = true
+		fd.VerifiedKinds = kinds
+		return fd
 	case "cname":
 		p.expect(T_LPAREN, "'('")
 		strTok := p.expect(T_STRING, "C symbol name string")

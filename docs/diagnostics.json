@@ -82,6 +82,12 @@
       "fixable": false
     },
     {
+      "code": "VANTA022",
+      "title": "unproven obligation in @verified function",
+      "category": "proof",
+      "fixable": false
+    },
+    {
       "code": "VANTA030",
       "title": "parse error",
       "category": "parse",

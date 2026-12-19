@@ -144,9 +144,18 @@ func (g *optCodegen) optIndexC(ix *IndexExpr, ot *VType, oc, ic string) string {
 	if ot.Kind == "list" || ot.Kind == "array" || ot.Kind == "fixedarray" {
 		// A parameter (or a let alias of one) may share storage with a
 		// caller container mutated during the call, invalidating the
-		// verifier's length facts: keep the check there.
+		// verifier's length facts: keep the check there — except for a
+		// direct, unboxed `p[i]`. A list/array parameter is a by-value
+		// VVec struct, so `p.len` is this frame's own snapshot: only code
+		// in this function (which the verifier sees) can change it, and the
+		// runtime check would compare against that same snapshot. This is
+		// what lets a `requires i < len(xs)` contract remove the callee's
+		// check (the contract is proven at every call site or checked at
+		// entry). Nested reads (`p[i][j]` loads an inner header from shared
+		// storage) and boxed parameters (a closure may mutate them) keep it.
 		if ve := rootVarOf(ix.Obj); ve != nil {
-			if v := g.lookupVar(ve.Name); v != nil && v.paramRoot && (v.typ == nil || v.typ.Kind != "ref") {
+			_, direct := ix.Obj.(*VarExpr)
+			if v := g.lookupVar(ve.Name); v != nil && v.paramRoot && (v.typ == nil || v.typ.Kind != "ref") && (!direct || v.boxed) {
 				bceRecord(g.chk.Verify, ix, "container is a parameter (may alias caller state)")
 				return fmt.Sprintf("vrt_idx(%s, %s.len, %d)", ic, oc, optIdxKind(ot))
 			}

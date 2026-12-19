@@ -144,6 +144,12 @@ type ProofObligation struct {
 	Span        Span             `json:"-"`
 	Detail      string           `json:"detail"`
 	Explanation ProofExplanation `json:"explanation"`
+
+	// owner is the named function whose body contains the site; callee
+	// the function whose requires clause a contract obligation checks
+	// (verified.go). Unexported: not part of the JSON schema.
+	owner  *FnDecl
+	callee *FnDecl
 }
 
 // ProofSummary counts obligations by status. Its JSON form is
@@ -387,7 +393,7 @@ func (v *staticVerifier) buildProofObligations() {
 				expl.Assumptions = append([]string{la}, expl.Assumptions...)
 			}
 		}
-		out = append(out, ProofObligation{Kind: ProofKindBounds, Status: status, Span: ix.GetSpan(), Detail: detail, Explanation: expl})
+		out = append(out, ProofObligation{Kind: ProofKindBounds, Status: status, Span: ix.GetSpan(), Detail: detail, Explanation: expl, owner: v.owner[ix]})
 	}
 
 	for key, st := range v.reqClauseSt {
@@ -410,7 +416,7 @@ func (v *staticVerifier) buildProofObligations() {
 		}
 		expl := explanationFor(status, ProofDerivContractRequires, info.explain, "runtime contract check retained")
 		expl.Callee = fnName
-		out = append(out, ProofObligation{Kind: ProofKindContract, Status: status, Span: key.call.GetSpan(), Detail: detail, Explanation: expl})
+		out = append(out, ProofObligation{Kind: ProofKindContract, Status: status, Span: key.call.GetSpan(), Detail: detail, Explanation: expl, owner: v.owner[key], callee: info.decl})
 	}
 
 	for _, d := range v.ensuresFns {
@@ -428,7 +434,7 @@ func (v *staticVerifier) buildProofObligations() {
 			}
 			expl := explanationFor(status, ProofDerivContractEnsures, v.ensExplain[key], "runtime contract check retained")
 			expl.Callee = d.Name
-			out = append(out, ProofObligation{Kind: ProofKindContract, Status: status, Span: ens.GetSpan(), Detail: detail, Explanation: expl})
+			out = append(out, ProofObligation{Kind: ProofKindContract, Status: status, Span: ens.GetSpan(), Detail: detail, Explanation: expl, owner: d})
 		}
 	}
 
@@ -457,7 +463,7 @@ func (v *staticVerifier) buildProofObligations() {
 			retained = "runtime shift check retained"
 		}
 		expl := explanationFor(status, ProofDerivInterval, v.arithExplain[node], retained)
-		out = append(out, ProofObligation{Kind: kind, Status: status, Span: node.GetSpan(), Detail: detail, Explanation: expl})
+		out = append(out, ProofObligation{Kind: kind, Status: status, Span: node.GetSpan(), Detail: detail, Explanation: expl, owner: v.owner[node]})
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {
@@ -624,6 +630,7 @@ func (v *staticVerifier) recordArithResult(node Expr, kind string, proven bool, 
 		}
 		v.arithExplain[node] = info
 	}
+	v.noteOwner(node)
 	if _, ok := v.arithKind[node]; !ok {
 		v.arithKind[node] = kind
 	}

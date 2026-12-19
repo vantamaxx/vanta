@@ -732,6 +732,13 @@ func (p *Printer) Stmt(st Stmt) {
 }
 
 func (p *Printer) writeFnDecl(d *FnDecl) {
+	if d.Verified {
+		if len(d.VerifiedKinds) > 0 {
+			p.line("@verified(" + strings.Join(d.VerifiedKinds, ", ") + ")")
+		} else {
+			p.line("@verified")
+		}
+	}
 	if d.CName != "" {
 		p.line("@cname(" + strconv.Quote(d.CName) + ")")
 	}

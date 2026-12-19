@@ -57,6 +57,12 @@ type VerifyInfo struct {
 	EnsuresProved  int
 	RequiresTotal  int
 	RequiresProved int
+	// verifiedGaps and analyzed back the @verified check (verified.go):
+	// unanalyzable direct calls of @verified functions with requires, and
+	// the function declarations whose bodies the verifier analyzed.
+	verifiedGaps []ProofObligation
+	analyzed     map[*FnDecl]bool
+
 	// Aborted is set when the program was too large to analyse within the
 	// verifier's budget; nothing is proved then.
 	Aborted bool
@@ -123,6 +129,15 @@ type svFn struct {
 type staticVerifier struct {
 	chk  *Checker
 	info *VerifyInfo
+
+	// @verified support (verified.go): owner maps each obligation site
+	// (*IndexExpr, reqClauseKey, arithmetic Expr) to the innermost named
+	// function whose body contains it (closures belong to their enclosing
+	// function); verifiedGaps are direct calls of @verified functions with
+	// requires clauses that the verifier could not line up with the callee.
+	curOwner     *FnDecl
+	owner        map[interface{}]*FnDecl
+	verifiedGaps []ProofObligation
 
 	// program-wide facts from the pre-pass
 	topFns      map[string]*FnDecl // nil value: ambiguous name
@@ -200,6 +215,7 @@ func runStaticVerifier(prog []Stmt, chk *Checker) *VerifyInfo {
 		boundsViol:  map[*IndexExpr]string{},
 		reqClauseSt: map[reqClauseKey]int8{}, reqInfo: map[reqClauseKey]reqClauseInfo{}, reqViol: map[reqClauseKey]string{},
 		ensViol: map[ensClauseKey]string{},
+		owner:   map[interface{}]*FnDecl{},
 		arithSt: map[Expr]int8{}, arithKind: map[Expr]string{}, arithViol: map[Expr]string{},
 		boundsExplain: map[*IndexExpr]*proofExplainInfo{},
 		ensExplain:    map[ensClauseKey]*proofExplainInfo{},
@@ -281,6 +297,13 @@ func runStaticVerifier(prog []Stmt, chk *Checker) *VerifyInfo {
 		}
 	}
 	v.buildProofObligations()
+	info.verifiedGaps = v.verifiedGaps
+	info.analyzed = map[*FnDecl]bool{}
+	for k := range v.fnDone {
+		if d, ok := k.(*FnDecl); ok {
+			info.analyzed[d] = true
+		}
+	}
 	sort.Strings(info.StaticViolations)
 	return info
 }
@@ -828,6 +851,10 @@ func (v *staticVerifier) analyzeClosure(params []Param, body []Stmt, key interfa
 func (v *staticVerifier) analyzeBody(params []Param, body []Stmt, decl *FnDecl) {
 	savedFn, savedLoops, savedTries, savedFin := v.fn, v.loops, v.tries, v.finallies
 	savedRec, savedNoShared := v.rec, v.noShared
+	savedOwner := v.curOwner
+	if decl != nil {
+		v.curOwner = decl
+	}
 	v.loops, v.tries, v.finallies = nil, nil, nil
 	v.rec = true
 	v.noShared = 0
@@ -877,6 +904,7 @@ func (v *staticVerifier) analyzeBody(params []Param, body []Stmt, decl *FnDecl) 
 	v.popScope(env)
 	v.fn, v.loops, v.tries, v.finallies = savedFn, savedLoops, savedTries, savedFin
 	v.rec, v.noShared = savedRec, savedNoShared
+	v.curOwner = savedOwner
 }
 
 // ensuresAnalyzable: the verifier evaluates a postcondition in the state at
@@ -2231,12 +2259,34 @@ func (v *staticVerifier) pureVal(e Expr, env *vEnv) aval {
 		}
 		if n, ok := v.lenTarget(ex); ok {
 			if v.trackLen(env, n) {
+				// Record the container kind as call() does: a requires
+				// clause such as len(a) == len(b) may be the only place
+				// len(b) appears, and havocCall forgets the length of a
+				// container of unknown kind after every call.
+				v.noteLenKind(ex, n, env)
 				return aval{r: env.get(lenTerm(n)), sym: lenTerm(n)}
 			}
 			return avRange(itv{0, vPosInf})
 		}
 	}
 	return avTop()
+}
+
+// noteLenKind records the static container kind of n (the target of the
+// len call ce) the first time its length is tracked.
+func (v *staticVerifier) noteLenKind(ce *CallExpr, n string, env *vEnv) {
+	if _, has := env.kind[n]; has {
+		return
+	}
+	var tv Expr
+	if fv, ok := ce.Fn.(*VarExpr); ok && fv.Name == "len" {
+		tv = ce.Args[0]
+	} else {
+		tv = ce.Fn.(*FieldExpr).Obj
+	}
+	if k := contKind(v.typeOf(tv)); k != 0 {
+		env.kind[n] = k
+	}
 }
 
 // lenTarget recognises len(x) / x.len() of a list or array variable.
@@ -2472,6 +2522,7 @@ func (v *staticVerifier) index(ix *IndexExpr, env *vEnv, _ bool) {
 			}
 			v.boundsExplain[ix] = info
 		}
+		v.noteOwner(ix)
 		recordAnd(v.boundsSt, ix, proven)
 		if known && !proven {
 			if env.proveLE(lenV, idx, 0) {
@@ -2762,17 +2813,7 @@ func (v *staticVerifier) call(ce *CallExpr, env *vEnv) aval {
 	if n, ok := v.lenTarget(ce); ok {
 		if v.trackLen(env, n) {
 			lt := lenTerm(n)
-			if _, has := env.kind[n]; !has {
-				var tv Expr
-				if fv, ok2 := ce.Fn.(*VarExpr); ok2 && fv.Name == "len" {
-					tv = ce.Args[0]
-				} else {
-					tv = ce.Fn.(*FieldExpr).Obj
-				}
-				if k := contKind(v.typeOf(tv)); k != 0 {
-					env.kind[n] = k
-				}
-			}
+			v.noteLenKind(ce, n, env)
 			return aval{r: env.get(lt), sym: lt}
 		}
 		return avRange(itv{0, vPosInf})
@@ -3039,11 +3080,19 @@ func (v *staticVerifier) containerMethod(ce *CallExpr, fe *FieldExpr, kind strin
 // ---- contracts at call sites ----
 
 func (v *staticVerifier) checkRequires(ce *CallExpr, decl *FnDecl, args []aval, env *vEnv) {
-	if len(decl.Requires) == 0 || len(ce.Args) != len(decl.Params) || env.dead || !v.rec {
+	if len(decl.Requires) == 0 || env.dead || !v.rec {
+		return
+	}
+	if len(ce.Args) != len(decl.Params) {
+		v.verifiedGap(ce, decl, "argument count does not match the parameters")
 		return
 	}
 	sub := v.contractSubEnv(ce, decl, args, env)
-	if sub == nil || sub.dead {
+	if sub == nil {
+		v.verifiedGap(ce, decl, "arguments could not be mapped onto the parameters")
+		return
+	}
+	if sub.dead {
 		return
 	}
 	all := 1
@@ -3053,6 +3102,7 @@ func (v *staticVerifier) checkRequires(ce *CallExpr, decl *FnDecl, args []aval, 
 			all = 0
 		}
 		key := reqClauseKey{call: ce, idx: i}
+		v.noteOwner(key)
 		if _, ok := v.reqInfo[key]; !ok {
 			iv, has, as := v.clauseExplain(decl, req, sub, false)
 			v.reqInfo[key] = reqClauseInfo{

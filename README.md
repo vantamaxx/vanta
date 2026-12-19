@@ -120,7 +120,16 @@ or an integer operation that always traps (overflow, division by zero,
 or a shift count outside `0..63`). Obligations the verifier can neither
 prove nor disprove are *not* rejected — they keep their runtime checks
 and fail at run time exactly as without `--strict` — and programs the
-verifier proves safe pass unchanged. The per-site verdicts are exposed
+verifier proves safe pass unchanged.
+
+`@verified fn` upgrades that to a guarantee for the functions that opt in:
+every obligation inside the body must be *proven* (an unproven one is a
+compile error, VANTA022, on every command and backend), and every direct
+call must prove the function's `requires`. Callers carry the proof, so the
+callee needs no check: with `requires i < len(xs)`, `--opt` emits `xs[i]`
+as a plain load. `@verified(bounds, contract)` restricts the kinds checked.
+It does not prove termination, and failures with no recorded obligation
+(`pop` on an empty list, unwrapping `none`, `throw`) are outside it. The per-site verdicts are exposed
 structurally as `VerifyInfo.ProofObligations()` (kinds `bounds`,
 `contract`, `overflow`, `shift`; statuses `proven`, `violated`,
 `unknown`) with `ProofSummaryJSON` / `ProofObligationJSON` helpers

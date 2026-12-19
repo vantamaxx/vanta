@@ -150,6 +150,12 @@ __attribute__((noinline, cold, noreturn))
 static void vrt_contract_fail(const char* msg, int64_t len) { vrt_raise(v_str_lit(msg, len), ""); }
 __attribute__((noinline, cold, noreturn))
 static void vrt_die(const char* msg) {
+#ifdef VRT_SANDBOX_MEM_BYTES
+    // Under --sandbox --mem-limit an allocation failure IS the limit: where
+    // the kernel enforces RLIMIT_AS (Linux) malloc/mmap fail before the
+    // arena accounting trips, so report it with the sandbox's own message.
+    if (strcmp(msg, "out of memory") == 0) msg = "sandbox: memory limit exceeded";
+#endif
     fflush(stdout);
     fprintf(stderr, "%s\n", msg);
     exit(1);

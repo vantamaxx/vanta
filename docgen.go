@@ -503,6 +503,7 @@ var diagCatalog = []diagRecord{
 	{"VANTA013", "break/continue/return outside loop/function", "flow", false},
 	{"VANTA020", "static bounds violation", "proof", false},
 	{"VANTA021", "static contract violation", "proof", false},
+	{"VANTA022", "unproven obligation in @verified function", "proof", false},
 	{"VANTA030", "parse error", "parse", false},
 	{"VANTA040", "borrow conflict", "borrow", false},
 	{"VANTA041", "move/ownership", "ownership", false},

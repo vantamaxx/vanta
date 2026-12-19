@@ -63,7 +63,9 @@ param          = ident [ ":" typeExpr ] ;
 attributeStmt  = "@memo" [ "(" memoOption { "," memoOption } ")" ] fnDecl
                | "@gpu" [ "par" ] forCore
                | ( "@link" | "@header" | "@include" ) "(" STRING_LIT ")"
-               | "@cname" "(" STRING_LIT ")" fnDecl ;
+               | "@cname" "(" STRING_LIT ")" fnDecl
+               | "@verified" [ "(" proofKind { "," proofKind } ")" ] fnDecl ;
+proofKind      = "bounds" | "contract" | "overflow" | "shift" ;
 
 structDecl     = "struct" ident [ generics ]
                  "{" [ fieldDecl { "," fieldDecl } ] "}" ;
@@ -76,7 +78,7 @@ variantDecl    = ident [ "(" typeExpr { "," typeExpr } ")" ] ;
 interfaceDecl  = "interface" ident "{" { interfaceMethod } "}" ;
 interfaceMethod = "fn" ident [ generics ] params [ "->" typeExpr ] [ ";" ] ;
 
-implDecl       = "impl" ident [ generics ] "{" { fnDecl } "}" ;
+implDecl       = "impl" ident [ generics ] "{" { fnDecl | attributeStmt } "}" ;  (* function attributes only *)
 
 importDecl     = "import" STRING_LIT [ "as" ident ] [ ";" ] ;
 

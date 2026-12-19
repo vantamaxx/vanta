@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -41,20 +41,34 @@ type fiberRun struct {
 // bug shows up as a test failure instead of a hung suite.
 func fiberExec(t *testing.T, env []string, bin string, args ...string) fiberRun {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
 	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.Command(bin, args...)
 	cmd.Stdin = strings.NewReader("")
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if env != nil {
-		cmd.Env = append(os.Environ(), env...)
+	// GOTRACEBACK=system: if the program hangs, the SIGQUIT below makes a
+	// Go binary dump every goroutine, runtime ones included, so a CI-only
+	// hang is diagnosable from the log alone.
+	cmd.Env = append(append(os.Environ(), "GOTRACEBACK=system"), env...)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("running %s: %v", bin, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(120 * time.Second):
+		cmd.Process.Signal(syscall.SIGQUIT)
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			cmd.Process.Kill()
+			<-done
+		}
+		t.Fatalf("%s timed out (hang?); sent SIGQUIT\nstdout: %s\nstderr: %s", bin, stdout.String(), stderr.String())
 	}
 	code := 0
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			t.Fatalf("%s timed out (hang?)\nstdout: %s\nstderr: %s", bin, stdout.String(), stderr.String())
-		}
+	if err != nil {
 		ee, ok := err.(*exec.ExitError)
 		if !ok {
 			t.Fatalf("running %s: %v", bin, err)

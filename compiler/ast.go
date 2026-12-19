@@ -357,14 +357,21 @@ type FnDecl struct {
 	MemoLimit  int    // bounded cache capacity (0 = unbounded unless arena policy clears)
 	MemoPolicy string // "", "lru", or "arena"
 	CName      string // optional C symbol override from @cname("...")
-	Name       string
-	NamePos    Span // span of the declared name token (semantic edits)
-	Params     []Param
-	RetType    *TypeExpr
-	Generics   []string
-	Requires   []Expr // precondition contracts (`requires <cond>`)
-	Ensures    []Expr // postcondition contracts (`ensures <cond>`, may reference `result`)
-	Body       []Stmt
+	// Verified: declared `@verified` / `@verified(kinds)`. Every proof
+	// obligation the static verifier records inside the body (and the
+	// requires clauses at each analyzed direct call site) must be proven,
+	// or checking fails (VANTA022). VerifiedKinds restricts the obligation
+	// kinds (bounds, contract, overflow, shift); nil means all of them.
+	Verified      bool
+	VerifiedKinds []string
+	Name          string
+	NamePos       Span // span of the declared name token (semantic edits)
+	Params        []Param
+	RetType       *TypeExpr
+	Generics      []string
+	Requires      []Expr // precondition contracts (`requires <cond>`)
+	Ensures       []Expr // postcondition contracts (`ensures <cond>`, may reference `result`)
+	Body          []Stmt
 	// BodyOpen/BodyClose span the `{`/`}` tokens of a block body (zero for
 	// arrow bodies and bodiless externs); ArrowPos spans the `=>` token of
 	// an arrow body. Recorded for `vanta edit replace-fn` span splicing.

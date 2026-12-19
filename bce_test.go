@@ -454,3 +454,97 @@ func TestBCEDifferentialRandomPrograms(t *testing.T) {
 		t.Fatalf("no bounds check was eliminated: the test is vacuous")
 	}
 }
+
+// TestBCEContractParam: a direct `p[i]` on an unboxed list parameter whose
+// range follows from a `requires` clause (Rattle-style: callers prove the
+// index, the callee drops its check) is eliminated, because the parameter
+// is a by-value VVec whose length only this frame can change. Every way of
+// changing that length inside the callee, and nested reads through shared
+// storage, must keep the check and fail exactly like the interpreter.
+func TestBCEContractParam(t *testing.T) {
+	bceNeedCC(t)
+	cases := []struct {
+		name, src, want string
+	}{
+		{"requires", `
+fn at(xs: list<int>, i: int) -> int
+    requires i >= 0 && i < len(xs)
+{
+    return xs[i]
+}
+let mut s = 0
+let ys = [1, 2, 3]
+for i in 0..len(ys) { s += at(ys, i) }
+print(s)
+`, "xs[i]: bounds check eliminated"},
+		{"pop", `
+fn f(xs: list<int>, i: int) -> int
+    requires i >= 0 && i < len(xs)
+{
+    xs.pop()
+    return xs[i]
+}
+try { print(f([1, 2, 3], 2)) } catch e { print("caught", e) }
+`, "xs[i]: check kept"},
+		{"mutref", `
+fn shrink(ys: &mut list<int>) { ys.pop() }
+fn f(xs: list<int>, i: int) -> int
+    requires i >= 0 && i < len(xs)
+{
+    shrink(&mut xs)
+    return xs[i]
+}
+try { print(f([1, 2, 3], 2)) } catch e { print("caught", e) }
+`, "xs[i]: check kept"},
+		{"reassign", `
+fn f(xs: list<int>, i: int) -> int
+    requires i >= 0 && i < len(xs)
+{
+    xs = [9]
+    return xs[i]
+}
+try { print(f([1, 2, 3], 2)) } catch e { print("caught", e) }
+`, "xs[i]: check kept"},
+		{"boxed", `
+fn f(xs: list<int>, i: int) -> int
+    requires i >= 0 && i < len(xs)
+{
+    let g = fn() { xs.pop() }
+    g()
+    return xs[i]
+}
+try { print(f([1, 2, 3], 2)) } catch e { print("caught", e) }
+`, "xs[i]: check kept"},
+		{"nested", `
+fn f(g: list<list<int>>, j: int) -> int
+    requires len(g) > 0 && j >= 0 && j < len(g[0])
+{
+    return g[0][j]
+}
+print(f([[1, 2]], 1))
+`, "g[0][j]: check kept"},
+	}
+	dir := t.TempDir()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, rep, err := bceTranspile(t, tc.src, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(rep, tc.want) {
+				t.Errorf("report lacks %q; report:\n%s", tc.want, rep)
+			}
+			bin, err := bceCompileC(c, dir, tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := bceRunBin(bin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := bceInterp(t, tc.src); got != want {
+				t.Errorf("--opt %+v, interpreter %+v", got, want)
+			}
+		})
+	}
+}

@@ -474,6 +474,7 @@ func CheckAndCollect(prog []Stmt, file string) ([]string, map[Expr]*VType, map[P
 	c.finishOwnership()
 	if len(c.errors) == 0 {
 		c.Verify = runStaticVerifier(prog, c)
+		c.enforceVerified(prog)
 	}
 	c.resolveElemConds(prog)
 	return c.errors, c.types, c.patTypes, c.taints, c
@@ -511,6 +512,9 @@ func CheckProgramSeeded(prog []Stmt, file string, seeds map[string]*VType) []str
 	global.owner = c
 	c.checkStmts(prog, global, true)
 	c.finishOwnership()
+	if hasVerifiedFns(prog) {
+		c.enforceVerified(prog)
+	}
 	c.resolveElemConds(prog)
 	return c.errors
 }
@@ -1928,6 +1932,7 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 				c.mergeExternTypes(sub)
 				sub.checkTopLevelInitOrder(prog)
 				sub.finishOwnership()
+				sub.enforceVerified(prog)
 				sub.resolveElemConds(prog)
 				c.mutDirty = true
 				c.errors = append(c.errors, sub.errors...)

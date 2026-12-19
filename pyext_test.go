@@ -72,7 +72,8 @@ func TestPyExtExample(t *testing.T) {
 	}
 
 	var drvOut, drvErr bytes.Buffer
-	cmd := exec.Command(py, filepath.Join("examples", "pyext", "driver.py"), dir)
+	// -X faulthandler: a crash in the extension prints the Python stack.
+	cmd := exec.Command(py, "-X", "faulthandler", filepath.Join("examples", "pyext", "driver.py"), dir)
 	cmd.Stdout, cmd.Stderr = &drvOut, &drvErr
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("python driver failed: %v\nstdout:\n%s\nstderr:\n%s", err, drvOut.String(), drvErr.String())

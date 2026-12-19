@@ -256,6 +256,10 @@ func validBackend(v string, allowed ...string) bool {
 // generic type-mismatch and expected/got rules they also match.
 func diagCodeForMessage(msg string) string {
 	switch {
+	case strings.Contains(msg, "@verified"):
+		// Before the static-violation rules: a @verified error may quote a
+		// violated obligation's detail.
+		return "VANTA022"
 	case strings.Contains(msg, "static index out of bounds"),
 		strings.Contains(msg, "static negative index out of bounds"):
 		return "VANTA020"

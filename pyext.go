@@ -1809,6 +1809,10 @@ static inline int vpy_numeric_from_py(PyObject* vpy_obj, void** vpy_data, int64_
         }
         vpy_view_drop(vpy_ctx);
     } else {
+        // No buffer (a plain list, say): give the slot back unreleased.
+        // It was never filled, so cleanup must not PyBuffer_Release it
+        // (its garbage obj pointer segfaulted on Linux).
+        vpy_ctx->nviews--;
         PyErr_Clear();
     }
     PyObject* vpy_seq = PySequence_Fast(vpy_obj, "");

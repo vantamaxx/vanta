@@ -1782,8 +1782,74 @@ func (v *staticVerifier) binary(ex *BinaryExpr, env *vEnv) aval {
 	if v.mutatedBetween(ex.Right) {
 		l = l.plain() // the right operand may have changed what l's symbols name
 	}
+	if m, ok := v.midpoint(ex, l, env); ok {
+		return m
+	}
 	v.recordArith(ex, ex.Op, l, r, env)
 	return v.arith(ex.Op, l, r)
+}
+
+// midpoint recognizes the overflow-safe midpoint a + (b - a) / k (k >= 2
+// a constant, a the same int variable on both sides, b pure). When the
+// state proves 0 <= a <= b, the result lies in [a, b] -- and in [a, b)
+// when a < b -- so the addition cannot overflow, and the result keeps
+// zone edges to a and b (binary search indexes xs[mid] with
+// 0 <= lo <= mid < hi <= len(xs)). The operands were already evaluated
+// (and their own obligations recorded) by the caller. The classic
+// (a + b) / 2 is deliberately not matched: a + b can overflow.
+func (v *staticVerifier) midpoint(ex *BinaryExpr, a aval, env *vEnv) (aval, bool) {
+	if ex.Op != "+" || env.dead {
+		return aval{}, false
+	}
+	av, ok := ex.Left.(*VarExpr)
+	if !ok || !v.isInt(av) {
+		return aval{}, false
+	}
+	div, ok := ex.Right.(*BinaryExpr)
+	if !ok || div.Op != "/" {
+		return aval{}, false
+	}
+	k, ok := div.Right.(*IntLit)
+	if !ok || k.Val < 2 {
+		return aval{}, false
+	}
+	sub, ok := div.Left.(*BinaryExpr)
+	if !ok || sub.Op != "-" {
+		return aval{}, false
+	}
+	if a2, ok := sub.Right.(*VarExpr); !ok || a2.Name != av.Name {
+		return aval{}, false
+	}
+	if mutatedBetweenAny(sub.Left) || !v.isInt(sub.Left) {
+		return aval{}, false
+	}
+	b := v.pureVal(sub.Left, env)
+	ba, bb := env.bounds(a), env.bounds(b)
+	if a.sym == "" || b.sym == "" || ba.lo < 0 || !env.proveLE(a, b, 0) {
+		return aval{}, false
+	}
+	res := aval{r: itv{ba.lo, bb.hi}}
+	res.lb = []tbound{{t: a.sym, w: a.off}} // a <= res
+	strict := env.proveLE(a, b, 1)
+	if strict {
+		res.ub = []tbound{{t: b.sym, w: 1 - b.off}} // res + 1 <= b
+		if bb.hi != vPosInf {
+			res.r.hi = bb.hi - 1
+		}
+	} else {
+		res.ub = []tbound{{t: b.sym, w: -b.off}} // res <= b
+	}
+	if v.rec {
+		rel := "<="
+		if strict {
+			rel = "<"
+		}
+		v.recordArithResult(ex, ProofKindOverflow, true, "", &proofExplainInfo{
+			interval: res.r, hasInterval: true,
+			assumptions: []string{fmt.Sprintf("midpoint %s + (b - %s) / %d with 0 <= %s %s b stays in [%s, b]", av.Name, av.Name, k.Val, av.Name, rel, av.Name)},
+		})
+	}
+	return res, true
 }
 
 // mutatedBetween reports whether evaluating e may change any variable (so

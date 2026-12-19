@@ -144,6 +144,48 @@ fn f(a: list<int>, b: list<int>) -> int
     return s
 }
 `, []string{"contract obligation not proved in @verified fn f"}},
+		// Midpoint rule + path-aware join: the classic binary search
+		// verifies completely (0 <= lo <= mid < hi <= len(xs)).
+		{"binary search", `
+@verified
+fn search(xs: list<int>, target: int) -> int {
+    let mut lo = 0
+    let mut hi = len(xs)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if xs[mid] < target { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+`, nil},
+		// (lo + hi) / 2 can overflow: it must stay unproven.
+		{"overflowing midpoint", `
+@verified(overflow)
+fn mid(lo: int, hi: int) -> int
+    requires lo >= 0 && lo <= hi
+{
+    return (lo + hi) / 2
+}
+`, []string{"overflow obligation not proved in @verified fn mid"}},
+		// Without lo >= 0, hi - lo can overflow and the rule must not fire.
+		{"midpoint needs lo >= 0", `
+@verified(overflow)
+fn mid(lo: int, hi: int) -> int
+    requires lo <= hi
+{
+    return lo + (hi - lo) / 2
+}
+`, []string{"overflow obligation not proved in @verified fn mid", "overflow obligation not proved in @verified fn mid"}},
+		// hi may exceed len(xs): xs[mid] keeps its obligation.
+		{"midpoint past the end", `
+@verified(bounds)
+fn f(xs: list<int>, hi: int) -> int
+    requires hi > 0
+{
+    let mid = 0 + (hi - 0) / 2
+    return xs[mid]
+}
+`, []string{"bounds obligation not proved in @verified fn f"}},
 		{"unverified fn untouched", `
 fn pick(xs: list<int>, i: int) -> int { return xs[i] }
 `, nil},

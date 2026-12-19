@@ -15,7 +15,9 @@ LDFLAGS := -s -w \
 all: build
 
 build:
-	go build -trimpath -ldflags "$(LDFLAGS)" -o vanta .
+	# CGO_ENABLED=0: static binary, and Go's deadlock detector (channel
+	# deadlock -> exit 2) does not fire in cgo-linked binaries on Linux.
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o vanta .
 
 install: build
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(MANDIR)"

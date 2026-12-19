@@ -542,6 +542,10 @@ func (v *staticVerifier) arithEdgeProven(op string, l, r aval, env *vEnv) (strin
 			}
 		}
 	case "-":
+		// Two non-negative int64s: x - y lies in [-MaxInt64, MaxInt64].
+		if bx, by := env.bounds(l), env.bounds(r); bx.lo >= 0 && by.lo >= 0 {
+			return "both operands >= 0, so the difference lies in [-MaxInt64, MaxInt64]", true
+		}
 		if r.r.isConst() && r.r.lo >= 0 {
 			bx := env.bounds(l)
 			if bx.lo != vNegInf {

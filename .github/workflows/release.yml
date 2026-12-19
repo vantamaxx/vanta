@@ -33,7 +33,7 @@ jobs:
             GOARCH="${pair#*/}"
             STAGE="dist/vanta-${VERSION}-${GOOS}-${GOARCH}"
             mkdir -p "${STAGE}"
-            GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags "${LDFLAGS}" -o "${STAGE}/vanta" .
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags "${LDFLAGS}" -o "${STAGE}/vanta" .
             cp LICENSE README.md VANTA_SPEC.md docs/vanta.1 "${STAGE}/"
             tar -czf "dist/vanta-${VERSION}-${GOOS}-${GOARCH}.tar.gz" -C dist "vanta-${VERSION}-${GOOS}-${GOARCH}"
             rm -rf "${STAGE}"

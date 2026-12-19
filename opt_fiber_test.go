@@ -110,7 +110,12 @@ func fiberVanta(t *testing.T) string {
 			return
 		}
 		fiberVantaBin = filepath.Join(dir, "vanta")
-		out, err := exec.Command(goBin, "build", "-o", fiberVantaBin, ".").CombinedOutput()
+		// CGO_ENABLED=0 like the release build: a cgo-linked binary on Linux
+		// keeps an extra M that Go's deadlock detector counts as running,
+		// so the interpreter's "all goroutines are asleep" never fired.
+		cmd := exec.Command(goBin, "build", "-o", fiberVantaBin, ".")
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		out, err := cmd.CombinedOutput()
 		if err != nil {
 			fiberVantaErr = err
 			fiberVantaBin = string(out)

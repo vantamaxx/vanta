@@ -824,11 +824,27 @@ func vJoin(a, b *vEnv) *vEnv {
 		}
 	}
 	joinEdges := func(x, y *vEnv) {
+		// y's facts are not kept transitively closed: s + w <= t may hold
+		// in y only through a path (hi <= mid, mid + 1 <= len(xs) after
+		// hi = mid in one branch of an if). Use the strongest of the
+		// direct edge, the longest path, and the interval bound -- each
+		// is implied by y, so the joined edge stays sound.
+		paths := map[string]map[string]int64{}
 		for s, m := range x.ed {
 			for t, wx := range m {
 				wy, ok := y.edge(s, t)
-				if !ok {
-					wy, ok = y.implied(s, t)
+				if s != t {
+					pd, seen := paths[s]
+					if !seen {
+						pd = y.longest(s)
+						paths[s] = pd
+					}
+					if w, has := pd[t]; has && (!ok || w > wy) {
+						wy, ok = w, true
+					}
+				}
+				if w, has := y.implied(s, t); has && (!ok || w > wy) {
+					wy, ok = w, true
 				}
 				if !ok {
 					continue

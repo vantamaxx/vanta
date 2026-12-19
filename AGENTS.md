@@ -119,6 +119,8 @@ fallback is not an error.
   Add `requires` clauses or use `wrapping_add` etc. to discharge them.
   `@verified(bounds, contract)` limits the kinds. Lengths of struct fields
   (`self.items`) are not tracked yet, so index them from a list parameter.
+  Write midpoints as `lo + (hi - lo) / 2` (proven) — `(lo + hi) / 2` can
+  overflow and stays unproven; a binary search written that way verifies.
 
 ## Pitfalls (each re-verified 2026-12-13 — see docs/capability-matrix.md)
 

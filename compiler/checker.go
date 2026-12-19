@@ -1624,7 +1624,7 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 					c.registerFn(d, sy.Typ, "")
 				}
 			}
-			c.checkFnContracts(d, retT, s)
+			c.checkFnContracts(d, d.Params, retT, s)
 		}
 		return TVoid
 	case *StructDecl:
@@ -1658,7 +1658,8 @@ func (c *Checker) checkStmt(st Stmt, s *scope) *VType {
 					}
 				}
 			}
-			c.checkFnContracts(m, retT, s)
+			// typed self, as for the body: requires len(self.items) > i
+			c.checkFnContracts(m, c.typedSelfParams(d, m), retT, s)
 		}
 		return TVoid
 	case *ImportStmt:
@@ -1952,7 +1953,7 @@ func (c *Checker) checkImport(d *ImportStmt, s *scope) {
 	s.define(alias, &sym{Typ: &VType{Kind: "module", Name: alias, Members: map[string]*VType{}}, DeclPos: d.AliasPos})
 }
 
-func (c *Checker) checkFnContracts(d *FnDecl, retT *VType, outer *scope) {
+func (c *Checker) checkFnContracts(d *FnDecl, params []Param, retT *VType, outer *scope) {
 	if len(d.Requires) == 0 && len(d.Ensures) == 0 {
 		return
 	}
@@ -1965,7 +1966,7 @@ func (c *Checker) checkFnContracts(d *FnDecl, retT *VType, outer *scope) {
 	for _, g := range d.Generics {
 		ps.define(g, &sym{Typ: &VType{Kind: "typevar", Name: g}})
 	}
-	for _, prm := range d.Params {
+	for _, prm := range params {
 		var pt *VType = TAny
 		if prm.Type != nil {
 			pt = c.ResolveType(prm.Type)

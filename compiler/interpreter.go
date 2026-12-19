@@ -80,6 +80,7 @@ func (e *Env) Snapshot() map[string]Value {
 
 type IFunc struct {
 	Name        string
+	Owner       string // impl type name for methods; contract messages say "Owner.Name"
 	Params      []string
 	Body        []Stmt
 	Requires    []Expr
@@ -482,7 +483,7 @@ func (it *Interpreter) execStmt(st Stmt, env *Env) Value {
 			if m.Name == "drop" {
 				it.hasDropTypes.Store(true)
 			}
-			fn := &IFunc{Name: m.Name, Body: fnBody(VoidBody(m.Body, m.RetType), m.Extern), Requires: m.Requires, Ensures: m.Ensures, Memo: m.Memo, MemoLimit: m.MemoLimit, MemoPolicy: m.MemoPolicy, Env: env, Span: m.GetSpan(), IsGenerator: ContainsYield(m.Body)}
+			fn := &IFunc{Name: m.Name, Owner: d.TypeName, Body: fnBody(VoidBody(m.Body, m.RetType), m.Extern), Requires: m.Requires, Ensures: m.Ensures, Memo: m.Memo, MemoLimit: m.MemoLimit, MemoPolicy: m.MemoPolicy, Env: env, Span: m.GetSpan(), IsGenerator: ContainsYield(m.Body)}
 			if m.Memo {
 				fn.MemoCache = NewVMemoCache(m.MemoLimit, m.MemoPolicy)
 			}
@@ -2153,7 +2154,7 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 		}
 		for _, req := range curFn.Requires {
 			if !truthy(it.evalExpr(req, callEnv)) {
-				panic(RtErr(req.GetSpan(), "contract violation in %s: requires failed: %s", fnDisplayName(curFn), ContractExprText(req)))
+				panic(RtErr(req.GetSpan(), "contract violation in %s: requires failed: %s", contractFnName(curFn), ContractExprText(req)))
 			}
 		}
 		var panicVal interface{}
@@ -2202,7 +2203,7 @@ func (it *Interpreter) callIFuncInner(f *IFunc, args []Value, self Value, hasSel
 			ensEnv.define("result", result)
 			for _, ens := range curFn.Ensures {
 				if !truthy(it.evalExpr(ens, ensEnv)) {
-					panicVal = RtErr(ens.GetSpan(), "contract violation in %s: ensures failed: %s", fnDisplayName(curFn), ContractExprText(ens))
+					panicVal = RtErr(ens.GetSpan(), "contract violation in %s: ensures failed: %s", contractFnName(curFn), ContractExprText(ens))
 					break
 				}
 			}
@@ -2252,6 +2253,15 @@ func fnDisplayName(f *IFunc) string {
 		return f.Name
 	}
 	return "<anonymous>"
+}
+
+// contractFnName names f in contract-violation messages: "Type.method"
+// for methods, as the --opt and --native backends do.
+func contractFnName(f *IFunc) string {
+	if f.Owner != "" && f.Name != "" {
+		return f.Owner + "." + f.Name
+	}
+	return fnDisplayName(f)
 }
 
 // ---------- Match ----------

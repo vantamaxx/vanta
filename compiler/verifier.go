@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 )
 
 // VerifyInfo stores facts proved by the static contract & bounds verifier.
@@ -385,6 +386,12 @@ func (v *staticVerifier) trackLen(env *vEnv, name string) bool {
 	if v.neverTrack[name] {
 		return false
 	}
+	if root, _, isPath := strings.Cut(name, "."); isPath {
+		// A field path x.f is tracked only while x itself could be.
+		if v.neverTrack[root] || (v.noSharedMode() && v.escaped[root]) {
+			return false
+		}
+	}
 	if v.noSharedMode() && (v.escaped[name] || !v.isFresh(env, name)) {
 		return false
 	}
@@ -409,6 +416,45 @@ func (v *staticVerifier) havocName(env *vEnv, name string) {
 	env.project(lenTerm(name))
 	delete(env.fresh, name)
 	delete(env.kind, name)
+	v.havocPaths(env, name)
+}
+
+// havocPaths forgets the lengths tracked for field paths under root
+// (root.f, root.f.g): root was reassigned, mutated by a method, passed
+// as &mut, or may have been changed by a call.
+func (v *staticVerifier) havocPaths(env *vEnv, root string) {
+	prefix := root + "."
+	for _, n := range v.lenNames(env) {
+		if strings.HasPrefix(n, prefix) {
+			env.project(lenTerm(n))
+			delete(env.fresh, n)
+			delete(env.kind, n)
+		}
+	}
+}
+
+// fieldPath names a list/array field of a struct variable, x.f, so the
+// verifier can track its length like a variable's. Only one level, only
+// a plain (non-reference) struct variable: every way x.f's length can
+// change -- assigning x or x.f, a method call on x, &mut x, a call that
+// reaches x (escaped), push/pop on x.f -- goes through havocName /
+// havocPaths or the container-method rules.
+func (v *staticVerifier) fieldPath(e Expr) (string, bool) {
+	fe, ok := e.(*FieldExpr)
+	if !ok {
+		return "", false
+	}
+	root, ok := fe.Obj.(*VarExpr)
+	if !ok {
+		return "", false
+	}
+	if rt := v.typeOf(root); rt == nil || rt.Kind != "struct" {
+		return "", false
+	}
+	if k := contKind(v.typeOf(fe)); k != 'l' && k != 'a' {
+		return "", false
+	}
+	return root.Name + "." + fe.Name, true
 }
 
 func (v *staticVerifier) havocAll(env *vEnv) {
@@ -2363,6 +2409,9 @@ func (v *staticVerifier) lenTarget(ce *CallExpr) (string, bool) {
 	} else if fe, ok := ce.Fn.(*FieldExpr); ok && fe.Name == "len" && len(ce.Args) == 0 {
 		target = fe.Obj
 	}
+	if p, ok := v.fieldPath(target); ok {
+		return p, true
+	}
 	tv, ok := target.(*VarExpr)
 	if !ok {
 		return "", false
@@ -2545,6 +2594,9 @@ func (v *staticVerifier) index(ix *IndexExpr, env *vEnv, _ bool) {
 		objName = ve.Name
 	} else {
 		v.expr(ix.Obj, env)
+		if p, ok := v.fieldPath(ix.Obj); ok {
+			objName = p
+		}
 	}
 	ot := v.typeOf(ix.Obj)
 	ck := contKind(ot)
@@ -2679,6 +2731,13 @@ func (v *staticVerifier) lenOf(e Expr, env *vEnv) (aval, bool) {
 			return aval{r: env.get(lt), sym: lt}, false
 		}
 		return unknown, false
+	case *FieldExpr:
+		v.expr(ex, env) // shares it
+		if p, ok := v.fieldPath(ex); ok && v.trackLen(env, p) {
+			lt := lenTerm(p)
+			return aval{r: env.get(lt), sym: lt}, false
+		}
+		return unknown, false
 	case *CallExpr:
 		if fv, ok := ex.Fn.(*VarExpr); ok && fv.Name == "copy" && len(ex.Args) == 1 && v.isBuiltin("copy") {
 			if av, ok2 := ex.Args[0].(*VarExpr); ok2 {
@@ -2792,8 +2851,26 @@ func (v *staticVerifier) assign(ae *AssignExpr, env *vEnv) {
 		v.index(t, env, true)
 		v.mutated(env)
 	case *FieldExpr:
+		if p, ok := v.fieldPath(t); ok && ae.Op == "=" {
+			// x.f = <list>: x.f now has the value's length (storage
+			// possibly shared, so never fresh).
+			l, _ := v.lenOf(ae.Value, env)
+			if env.dead {
+				return
+			}
+			v.place(t.Obj, env)
+			v.havocName(env, p)
+			v.bindCont(env, p, contKind(v.typeOf(t)), l, false)
+			v.mutated(env)
+			return
+		}
 		v.expr(ae.Value, env)
 		v.place(t.Obj, env)
+		// Any other write under a struct variable (x.f += ..., x.s.g = ...,
+		// x.s = ...) forgets the field lengths tracked beneath it.
+		if root := rootVarOfExpr(t); root != "" {
+			v.havocPaths(env, root)
+		}
 		v.mutated(env)
 	case *UnaryExpr:
 		v.expr(ae.Value, env)
@@ -2928,6 +3005,10 @@ func (v *staticVerifier) call(ce *CallExpr, env *vEnv) aval {
 		v.exprObj(fn.Obj, env)
 		_, mutRefs, _ := v.args(ce.Args, env, true)
 		v.havocCall(env, mutRefs)
+		// A method may mutate its receiver in place (self.items.push).
+		if root := rootVarOfExpr(fn.Obj); root != "" {
+			v.havocPaths(env, root)
+		}
 		return avTop()
 	}
 	v.expr(ce.Fn, env)
@@ -2951,6 +3032,15 @@ func (v *staticVerifier) args(list []Expr, env *vEnv, share bool) ([]aval, []str
 				}
 				vals[i] = avTop()
 				continue
+			}
+			// &mut x.f (or deeper): the callee may change anything under x.
+			if _, isField := u.Expr.(*FieldExpr); isField && u.Op == "&mut" {
+				if root := rootVarOfExpr(u.Expr); root != "" {
+					v.expr(u.Expr, env)
+					mutRefs = append(mutRefs, root)
+					vals[i] = avTop()
+					continue
+				}
 			}
 		}
 		if t := v.typeOf(a); t != nil && t.Kind == "fn" {
@@ -3077,9 +3167,16 @@ func maxI(a, b int64) int64 {
 }
 
 func (v *staticVerifier) containerMethod(ce *CallExpr, fe *FieldExpr, kind string, env *vEnv) aval {
+	recvName := ""
 	recv, isVar := fe.Obj.(*VarExpr)
-	if !isVar {
+	if isVar {
+		recvName = recv.Name
+	} else {
 		v.expr(fe.Obj, env)
+		// self.items.push(x): track the field path like a variable.
+		if p, ok := v.fieldPath(fe.Obj); ok {
+			recvName, isVar = p, true
+		}
 	}
 	method := fe.Name
 	share := !(lenPreserving[method] && method != "first" && method != "last" && method != "get")
@@ -3089,7 +3186,7 @@ func (v *staticVerifier) containerMethod(ce *CallExpr, fe *FieldExpr, kind strin
 		return avTop()
 	}
 	if method == "split_at_mut" && isVar {
-		delete(env.fresh, recv.Name) // the halves share its storage
+		delete(env.fresh, recvName) // the halves share its storage
 	}
 	if callbacks || len(mutRefs) > 0 {
 		v.havocCall(env, mutRefs)
@@ -3097,22 +3194,22 @@ func (v *staticVerifier) containerMethod(ce *CallExpr, fe *FieldExpr, kind strin
 	if lenPreserving[method] || method == "split_at_mut" {
 		return avTop()
 	}
-	freshRecv := isVar && v.isFresh(env, recv.Name)
+	freshRecv := isVar && v.isFresh(env, recvName)
 	switch {
 	case (method == "push" || method == "append") && len(ce.Args) == 1:
-		if isVar && v.trackLen(env, recv.Name) {
-			env.shift(lenTerm(recv.Name), 1)
+		if isVar && v.trackLen(env, recvName) {
+			env.shift(lenTerm(recvName), 1)
 		}
 		if !freshRecv {
 			except := ""
 			if isVar {
-				except = recv.Name
+				except = recvName
 			}
 			v.sharedLenChange(env, except, true)
 		}
 	case method == "pop" && len(ce.Args) == 0:
-		if isVar && v.trackLen(env, recv.Name) {
-			lt := lenTerm(recv.Name)
+		if isVar && v.trackLen(env, recvName) {
+			lt := lenTerm(recvName)
 			if env.termBounds(lt).lo >= 1 {
 				env.shift(lt, -1)
 			} else {
@@ -3127,13 +3224,13 @@ func (v *staticVerifier) containerMethod(ce *CallExpr, fe *FieldExpr, kind strin
 		if !freshRecv {
 			except := ""
 			if isVar {
-				except = recv.Name
+				except = recvName
 			}
 			v.sharedLenChange(env, except, false)
 		}
 	default:
 		if isVar {
-			env.project(lenTerm(recv.Name))
+			env.project(lenTerm(recvName))
 		}
 		if !freshRecv {
 			v.sharedLenChange(env, "", false)
@@ -3230,9 +3327,15 @@ func (v *staticVerifier) contractSubEnv(ce *CallExpr, decl *FnDecl, args []aval,
 				ms = append(ms, mapped{args[i], p.Name})
 			}
 		}
+		argName := ""
 		if ve, ok := a.(*VarExpr); ok {
-			if k := contKind(v.typeOf(ve)); (k == 'l' || k == 'a') && contKind(pt) == k && v.trackLen(env, ve.Name) {
-				lt := lenTerm(ve.Name)
+			argName = ve.Name
+		} else if fp, ok := v.fieldPath(a); ok {
+			argName = fp
+		}
+		if argName != "" {
+			if k := contKind(v.typeOf(a)); (k == 'l' || k == 'a') && contKind(pt) == k && v.trackLen(env, argName) {
+				lt := lenTerm(argName)
 				la := aval{r: env.get(lt), sym: lt}
 				sub.meetItv(lenTerm(p.Name), env.bounds(la))
 				ms = append(ms, mapped{la, lenTerm(p.Name)})
@@ -3461,4 +3564,21 @@ func (v *staticVerifier) paramType(decl *FnDecl, i int) *VType {
 		return fi.sig.Params[i]
 	}
 	return nil
+}
+
+// rootVarOfExpr returns the variable at the root of a field/index chain
+// (x for x.f, x.f.g, x.f[i]), or "".
+func rootVarOfExpr(e Expr) string {
+	for {
+		switch x := e.(type) {
+		case *VarExpr:
+			return x.Name
+		case *FieldExpr:
+			e = x.Obj
+		case *IndexExpr:
+			e = x.Obj
+		default:
+			return ""
+		}
+	}
 }

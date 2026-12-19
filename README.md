@@ -127,7 +127,11 @@ every obligation inside the body must be *proven* (an unproven one is a
 compile error, VANTA022, on every command and backend), and every direct
 call must prove the function's `requires`. Callers carry the proof, so the
 callee needs no check: with `requires i < len(xs)`, `--opt` emits `xs[i]`
-as a plain load. `@verified(bounds, contract)` restricts the kinds checked.
+as a plain load. Struct-field lengths count too: an `@verified` method
+with `requires i < len(self.items)` proves `self.items[i]` (Rattle's
+`Vec::at` shape), and anything that could shrink the field afterwards
+(pop, reassignment, `&mut`, method calls, closures) makes it unproven
+again. `@verified(bounds, contract)` restricts the kinds checked.
 It does not prove termination, and failures with no recorded obligation
 (`pop` on an empty list, unwrapping `none`, `throw`) are outside it. The per-site verdicts are exposed
 structurally as `VerifyInfo.ProofObligations()` (kinds `bounds`,

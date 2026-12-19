@@ -253,3 +253,84 @@ func TestVerifiedImportedModule(t *testing.T) {
 		t.Fatalf("errors: %v", errs)
 	}
 }
+
+// Struct-field lengths: `len(b.items)` in requires lets @verified code
+// index b.items, until anything that could shrink the field happens.
+func TestVerifiedFieldPaths(t *testing.T) {
+	const pre = `
+struct Buf { items: list<int> }
+fn shrink(ys: &mut list<int>) { ys.pop() }
+fn shrinkb(b: &mut Buf) { b.items.pop() }
+impl Buf {
+    fn drop1(self) { self.items.pop() }
+}
+
+@verified(bounds)
+fn f(b: Buf, c: Buf, i: int) -> int
+    requires i >= 0 && i < len(b.items)
+{
+`
+	ok := map[string]string{
+		"plain":    `return b.items[i]`,
+		"push":     "b.items.push(5)\nreturn b.items[i]",
+		"loop":     "let mut s = 0\nfor j in 0..len(b.items) { s = wrapping_add(s, b.items[j]) }\nreturn wrapping_add(s, b.items[i])",
+		"read_len": "let n = len(b.items)\nreturn b.items[i] + 0 * n",
+	}
+	bad := map[string]string{
+		"pop":            "b.items.pop()\nreturn b.items[i]",
+		"loop_pop":       "let mut k = 0\nwhile k < 2 { b.items.pop(); k = k + 1 }\nreturn b.items[i]",
+		"reassign_field": "b.items = []\nreturn b.items[i]",
+		"reassign_root":  "b = Buf(items: [])\nreturn b.items[i]",
+		"method":         "b.drop1()\nreturn b.items[i]",
+		"mutref_field":   "shrink(&mut b.items)\nreturn b.items[i]",
+		"mutref_root":    "shrinkb(&mut b)\nreturn b.items[i]",
+		"closure":        "let g = fn() { b.items.pop() }\ng()\nreturn b.items[i]",
+		"shadow":         "if i > 0 {\nlet b = Buf(items: [])\nreturn b.items[i]\n}\nreturn 0",
+		"other_var":      "return c.items[i]",
+	}
+	for name, body := range ok {
+		t.Run("ok/"+name, func(t *testing.T) {
+			if errs := verifiedErrs(t, pre+body+"\n}\n"); len(errs) != 0 {
+				t.Fatalf("want clean, got:\n%s", strings.Join(errs, "\n"))
+			}
+		})
+	}
+	for name, body := range bad {
+		t.Run("bad/"+name, func(t *testing.T) {
+			errs := verifiedErrs(t, pre+body+"\n}\n")
+			if len(errs) != 1 || !strings.Contains(errs[0], "bounds obligation not proved in @verified fn f") {
+				t.Fatalf("want one unproven bounds obligation, got:\n%s", strings.Join(errs, "\n"))
+			}
+		})
+	}
+}
+
+// A Vec::at-style @verified method on a struct field, run on every backend:
+// same output, and the same "Type.method" name in contract violations.
+const verifiedStack = `
+struct Stack { items: list<int> }
+impl Stack {
+    @verified
+    fn at(self, i: int) -> int
+        requires i >= 0 && i < len(self.items)
+    {
+        return self.items[i]
+    }
+    @verified
+    fn top(self) -> int
+        requires len(self.items) > 0
+    {
+        return self.items[len(self.items) - 1]
+    }
+}
+let s = Stack(items: [3, 9, 4])
+print(s.at(1), s.top())
+try { print(s.at(7)) } catch e { print("caught", e) }
+`
+
+func TestVerifiedStackBackends(t *testing.T) {
+	if errs := verifiedErrs(t, verifiedStack); len(errs) != 0 {
+		t.Fatalf("check: %s", strings.Join(errs, "\n"))
+	}
+	assertAllFourBackends(t, verifiedStack, "9 4\ncaught contract violation in Stack.at: requires failed: i >= 0 && i < len(self.items)\n")
+}

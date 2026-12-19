@@ -153,6 +153,13 @@ func (g *optCodegen) optIndexC(ix *IndexExpr, ot *VType, oc, ic string) string {
 		// check (the contract is proven at every call site or checked at
 		// entry). Nested reads (`p[i][j]` loads an inner header from shared
 		// storage) and boxed parameters (a closure may mutate them) keep it.
+		// A struct field (`self.items[i]`): the verifier proves it against
+		// the field's length, but the struct's storage may be shared with
+		// the caller or another alias, so the --opt check stays for now.
+		if _, field := ix.Obj.(*FieldExpr); field {
+			bceRecord(g.chk.Verify, ix, "container is a struct field (may alias)")
+			return fmt.Sprintf("vrt_idx(%s, %s.len, %d)", ic, oc, optIdxKind(ot))
+		}
 		if ve := rootVarOf(ix.Obj); ve != nil {
 			_, direct := ix.Obj.(*VarExpr)
 			if v := g.lookupVar(ve.Name); v != nil && v.paramRoot && (v.typ == nil || v.typ.Kind != "ref") && (!direct || v.boxed) {
@@ -236,6 +243,9 @@ func (t *transpiler) nativeVerify() *VerifyInfo {
 func (t *transpiler) nativeIndexRead(ix *IndexExpr, oc, ic, elem string) string {
 	if elem != "i64" && elem != "f64" && elem != "u8" {
 		return ""
+	}
+	if _, field := ix.Obj.(*FieldExpr); field {
+		return "" // struct field: keep the check, as --opt does
 	}
 	if !bceDecide(t.nativeVerify(), ix) {
 		return ""

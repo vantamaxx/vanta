@@ -553,11 +553,13 @@ func (c *Compiler) compileFunction(params []string, body []Stmt, name string, sp
 	return c.compileFunctionMode(params, body, name, span, 0)
 }
 
-func (c *Compiler) compileFunctionContracts(params []string, body []Stmt, name string, span Span, reqs, enss []Expr) *VMFunction {
+// contractName is the name contract-violation messages use: "Type.method"
+// for methods (matching --opt and --native), the plain name otherwise.
+func (c *Compiler) compileFunctionContracts(params []string, body []Stmt, name, contractName string, span Span, reqs, enss []Expr) *VMFunction {
 	child := newCompiler(c.program, c, fnFunction, name, span, c.prefix, c.file, c.dir)
 	child.curRequires = reqs
 	child.curEnsures = enss
-	child.curFnName = name
+	child.curFnName = contractName
 	child.ensResultSlot = -1
 	child.beginScope()
 	child.addLocal("") // slot 0
@@ -1192,7 +1194,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 			params[i] = p.Name
 		}
 		slot := c.declareVar(d.Name)
-		fn := c.compileFunctionContracts(params, VoidBody(d.Body, d.RetType), d.Name, span, d.Requires, d.Ensures)
+		fn := c.compileFunctionContracts(params, VoidBody(d.Body, d.RetType), d.Name, d.Name, span, d.Requires, d.Ensures)
 		fn.Memo = d.Memo
 		fn.MemoLimit = d.MemoLimit
 		fn.MemoPolicy = d.MemoPolicy
@@ -1234,7 +1236,7 @@ func (c *Compiler) compileStmt(st Stmt) {
 			for i, p := range m.Params {
 				params[i] = p.Name
 			}
-			fn := c.compileFunctionContracts(params, VoidBody(m.Body, m.RetType), m.Name, m.GetSpan(), m.Requires, m.Ensures)
+			fn := c.compileFunctionContracts(params, VoidBody(m.Body, m.RetType), m.Name, d.TypeName+"."+m.Name, m.GetSpan(), m.Requires, m.Ensures)
 			c.program.Methods[d.TypeName][m.Name] = fn
 		}
 	case *ImportStmt:

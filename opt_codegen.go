@@ -6610,9 +6610,15 @@ func (g *optCodegen) genStmt(st Stmt) {
 					g.genParRange(d, lo, hi, ve.Name == "__range_incl", span)
 					return
 				}
+				if !g.opts.Freestanding && g.optRangePushFill(d, lo, hi, ve.Name == "__range_incl", span) {
+					return
+				}
 				if ve.Name == "__range_incl" {
-					doneTmp := g.temp()
-					g.emit(fmt.Sprintf("    { int64_t %s = %s; bool %s = false; for (int64_t %s = %s; %s <= %s && !%s; (%s == %s ? (void)(%s = true) : (void)(%s++))) {", hiTmp, hi, doneTmp, cn, lo, cn, hiTmp, doneTmp, cn, hiTmp, doneTmp, cn))
+					// Count k = 0..(hi-lo) in uint64 so hi == INT64_MAX needs no
+					// end flag (the old form kept one, which blocked
+					// vectorization); the loop variable is immutable.
+					loTmp, kTmp, lastTmp := g.temp(), g.temp(), g.temp()
+					g.emit(fmt.Sprintf("    { int64_t %s = %s; int64_t %s = %s; uint64_t %s = (uint64_t)%s - (uint64_t)%s; if (%s <= %s) for (uint64_t %s = 0; %s <= %s; %s++) { int64_t %s = (int64_t)((uint64_t)%s + %s);", hiTmp, hi, loTmp, lo, lastTmp, hiTmp, loTmp, loTmp, hiTmp, kTmp, kTmp, lastTmp, kTmp, cn, loTmp, kTmp))
 				} else {
 					g.emit(fmt.Sprintf("    { int64_t %s = %s; for (int64_t %s = %s; %s < %s; %s++) {", hiTmp, hi, cn, lo, cn, hiTmp, cn))
 				}
@@ -7547,6 +7553,9 @@ func (g *optCodegen) genParRange(d *ForStmt, lo, hi string, incl bool, span Span
 
 func (g *optCodegen) genIfStmt(ie *IfExpr) {
 	if g.covStaticIf(ie) {
+		return
+	}
+	if g.optCondIncrement(ie) {
 		return
 	}
 	g.emit("    if (" + g.genCond(ie.Cond) + ") {")

@@ -149,3 +149,77 @@ print(len(m), m["0"], m["1233"], m["17"])
 	}
 	assertAllFourBackends(t, src, want)
 }
+
+// --opt compiles `for _ in lo..hi { xs.push(LIT) }` as one exact-size
+// grow plus a fill loop: empty and reversed ranges, inclusive ranges,
+// existing elements, int/float/bool/negative literals, push and append,
+// locals and globals must give the interpreter's list. A non-literal push
+// (`a.push(i)`) keeps the general inclusive loop.
+func TestOptRangeFill(t *testing.T) {
+	src := `
+let mut a: list<int> = [7]
+for _ in 0..3 { a.push(-2) }
+for i in 5..=6 { a.append(9) }
+for i in 3..1 { a.push(100) }
+for i in 2..=1 { a.push(200) }
+print(a, len(a))
+let mut b = []
+for i in -2..=2 { b.push(true) }
+b[1] = false
+print(b)
+let mut f: list<float> = []
+for _ in 0..4 { f.push(1.5) }
+for _ in 0..0 { f.push(2.5) }
+f.push(-0.5)
+print(f, f.sum())
+fn build(n: int) -> list<int> {
+    let mut out: list<int> = []
+    for i in 0..n { out.push(0) }
+    out.push(n)
+    return out
+}
+print(build(3), len(build(1000)), build(0))
+let mut big: list<bool> = []
+for i in 0..=99999 { big.push(false) }
+big[99999] = true
+print(len(big), big[0], big[99999])
+let mut lo = 3
+let mut hi = 5
+for i in lo..=hi { a.push(i) }
+print(a)
+`
+	assertAllFourBackends(t, src, "[7, -2, -2, -2, 9, 9] 6\n[true, false, true, true, true]\n[1.5, 1.5, 1.5, 1.5, -0.5] 5.5\n[0, 0, 0, 3] 1001 [0]\n100000 false true\n[7, -2, -2, -2, 9, 9, 3, 4, 5]\n")
+}
+
+// --opt compiles `if c { x += 1 }` branch-free as x + (int64_t)c with the
+// same overflow check: the counts, a caught overflow (and the value left
+// behind), and a skipped increment at INT64_MAX must match the interpreter.
+func TestOptCondIncrement(t *testing.T) {
+	src := `
+let xs = [true, false, true, true, false]
+let mut n = 0
+for p in xs { if p { n += 1 } }
+print(n)
+let mut evens = 0
+for i in 0..10 { if i % 2 == 0 { evens += 1 } }
+print(evens)
+fn near_max(k: int) -> string {
+    let mut x = 9223372036854775806
+    try {
+        for i in 0..k { if i >= 0 { x += 1 } }
+        return str(x)
+    } catch e {
+        return "caught " + str(e) + " at x=" + str(x)
+    }
+}
+print(near_max(1), near_max(2), near_max(0))
+let mut skipped = 9223372036854775807
+for i in 0..3 { if i > 5 { skipped += 1 } }
+print(skipped)
+let mut c2 = 0
+let flags = [false, false]
+for f in flags { if f { c2 += 1 } else { c2 += 0 } }
+print(c2)
+`
+	assertAllFourBackends(t, src, "3\n5\n9223372036854775807 caught integer overflow at x=9223372036854775807 9223372036854775806\n9223372036854775807\n0\n")
+}

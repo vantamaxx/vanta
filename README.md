@@ -386,8 +386,9 @@ home turf, with every answer checked.
 - It is the fastest of all seven languages at sorting 5M ints.
 - Against C, C++ and Rust it is within 1.0–1.8×, while still checking
   every overflow and index.
-- The VM is the weak spot: slower than Ruby, and memory-heavy on large
-  lists.
+- The VM (default `vanta run`) beats CPython on sorting and Mandelbrot. It
+  is 1.2–2.2× slower than Python on CSV and word counting, and still
+  memory-heavy on large lists (3.2 GB for the 50M-element sieve).
 
 ## Built-in Language Server (`vanta lsp`)
 

@@ -1230,6 +1230,11 @@ func valuesEqual(a, b Value) bool {
 		br, bok := toRatValue(b)
 		return aok && bok && ar.Cmp(br) == 0
 	}
+	if ai, ok := a.(int64); ok {
+		if bi, ok := b.(int64); ok {
+			return ai == bi // exact above 2^53
+		}
+	}
 	if isNum(a) && isNum(b) {
 		af, _ := toFloat(a)
 		bf, _ := toFloat(b)
@@ -1394,6 +1399,16 @@ func cmpFloats(af, bf float64) int {
 	return 0
 }
 
+func cmpInt64(a, b int64) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
 func compareVals(a, b Value) (int, bool) {
 	if isBigOrDec(a) || isBigOrDec(b) {
 		if _, isF := a.(float64); isF {
@@ -1418,6 +1433,12 @@ func compareVals(a, b Value) (int, bool) {
 			return 0, false
 		}
 		return ar.Cmp(br), true
+	}
+	if ai, ok := a.(int64); ok {
+		if bi, ok := b.(int64); ok {
+			// exact: ints above 2^53 must not collapse to the same float
+			return cmpInt64(ai, bi), true
+		}
 	}
 	if isNum(a) && isNum(b) {
 		af, _ := toFloat(a)

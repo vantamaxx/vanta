@@ -976,6 +976,11 @@ func vEqual(a, b any) bool {
 		br, bok := vRatOf(b)
 		return aok && bok && ar.Cmp(br) == 0
 	}
+	if ai, ok := a.(int64); ok {
+		if bi, ok := b.(int64); ok {
+			return ai == bi // exact above 2^53
+		}
+	}
 	if vIsNum(a) && vIsNum(b) {
 		return vToFloat(a) == vToFloat(b)
 	}
@@ -1159,6 +1164,17 @@ func vCompare(a, b any) int {
 			vThrowf("cannot compare %s with %s", vTypeName(a), vTypeName(b))
 		}
 		return ar.Cmp(br)
+	}
+	if ai, ok := a.(int64); ok {
+		if bi, ok := b.(int64); ok {
+			if ai < bi {
+				return -1
+			}
+			if ai > bi {
+				return 1
+			}
+			return 0
+		}
 	}
 	if vIsNum(a) && vIsNum(b) {
 		af, bf := vToFloat(a), vToFloat(b)

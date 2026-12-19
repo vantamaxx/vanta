@@ -1049,10 +1049,16 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 	ip := f.IP
 	sbInstr := 0 // sandbox limit checks every 8192 instructions (no-op without a sandbox)
 	for {
+		if fastOps[code[ip].Op] {
+			var ran int
+			ip, ran = vm.runFast(code, consts, slots, ip, 4096, noConc)
+			sbInstr += ran
+		}
 		instr := code[ip]
 		ip++
 		sbInstr++
-		if sbInstr%8192 == 0 {
+		if sbInstr >= 8192 {
+			sbInstr = 0
 			if err := vm.ctx.checkLimitsNow(); err != nil {
 				panic(err)
 			}
@@ -1354,6 +1360,81 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 			}
 			f.IP = ip
 			vm.stack[n-2] = toVMVal(vm.binaryOp(instr.Op, a.toValue(), b.toValue(), vm.spanAtIP(f, ip)))
+		case OpBinLL:
+			a := vm.stack[slots+int(instr.Arg2)]
+			b := vm.stack[slots+int(instr.Arg3)]
+			r, ok := vmBinFast(Opcode(instr.Arg), a, b)
+			if !ok {
+				r = vm.vmBinSlow(Opcode(instr.Arg), a, b, f, ip)
+			}
+			vm.PushVal(r)
+		case OpBinLK:
+			a := vm.stack[slots+int(instr.Arg2)]
+			b := consts[int(instr.Arg3)]
+			r, ok := vmBinFast(Opcode(instr.Arg), a, b)
+			if !ok {
+				r = vm.vmBinSlow(Opcode(instr.Arg), a, b, f, ip)
+			}
+			vm.PushVal(r)
+		case OpBinKL:
+			a := consts[int(instr.Arg2)]
+			b := vm.stack[slots+int(instr.Arg3)]
+			r, ok := vmBinFast(Opcode(instr.Arg), a, b)
+			if !ok {
+				r = vm.vmBinSlow(Opcode(instr.Arg), a, b, f, ip)
+			}
+			vm.PushVal(r)
+		case OpBinTL:
+			a := vm.stack[len(vm.stack)-1]
+			b := vm.stack[slots+int(instr.Arg2)]
+			r, ok := vmBinFast(Opcode(instr.Arg), a, b)
+			if !ok {
+				r = vm.vmBinSlow(Opcode(instr.Arg), a, b, f, ip)
+			}
+			vm.stack[len(vm.stack)-1] = r
+		case OpBinTK:
+			a := vm.stack[len(vm.stack)-1]
+			b := consts[int(instr.Arg2)]
+			r, ok := vmBinFast(Opcode(instr.Arg), a, b)
+			if !ok {
+				r = vm.vmBinSlow(Opcode(instr.Arg), a, b, f, ip)
+			}
+			vm.stack[len(vm.stack)-1] = r
+		case OpCmpJumpTL, OpCmpJumpTK:
+			a := vm.stack[len(vm.stack)-1]
+			var b vmVal
+			if instr.Op == OpCmpJumpTL {
+				b = vm.stack[slots+int(instr.Arg2)]
+			} else {
+				b = consts[int(instr.Arg2)]
+			}
+			r, ok := vmBinFast(Opcode(instr.Arg), a, b)
+			if !ok {
+				r = vm.vmBinSlow(Opcode(instr.Arg), a, b, f, ip)
+			}
+			vm.stack = vm.stack[:len(vm.stack)-1]
+			if !vmTruthy(r) {
+				ip += int(instr.Arg3)
+			}
+		case OpIterNextLocal:
+			it := vm.stack[slots+int(instr.Arg)].obj.(*vmIterator)
+			if it.list != nil && it.list.arena == nil && noConc {
+				if it.idx < len(it.list.Elems) {
+					v := it.list.Elems[it.idx]
+					it.idx++
+					vm.push(v)
+				} else {
+					ip += int(instr.Arg2)
+				}
+				break
+			}
+			f.IP = ip
+			nv := it.next()
+			if nv == nil {
+				ip += int(instr.Arg2)
+				break
+			}
+			vm.push(nv.(*VOption).Val)
 		case OpLocalAddConst:
 			cur := vm.stack[slots+int(instr.Arg)]
 			delta := int64(instr.Arg2)
@@ -2379,6 +2460,19 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 					break
 				}
 			}
+			if objV.tag == vtObj && noConc {
+				// map[k] with a scalar key: one hash lookup, none when missing
+				if d, ok := objV.obj.(*VDict); ok && d.arena == nil && (idxV.tag != vtObj || isStringVal(idxV.obj)) {
+					v, found := d.M[idxV.toValue()]
+					vm.stack = vm.stack[:n-1]
+					if found {
+						vm.stack[n-2] = toVMVal(v)
+					} else {
+						vm.stack[n-2] = vmVal{}
+					}
+					break
+				}
+			}
 			vm.stack = vm.stack[:n-2]
 			f.IP = ip
 			vm.push(indexValue(objV.toValue(), idxV.toValue(), vm.spanAtIP(f, ip)))
@@ -2436,6 +2530,14 @@ func (vm *VM) dispatch(stopFrames int) (result Value, thrown *VantaError, comple
 						panic(RtErr(vm.spanAtIP(f, ip), "list index out of range (len %d)", nl))
 					}
 					lst.Elems[i] = valV.toValue()
+					vm.stack = vm.stack[:n-2]
+					vm.stack[n-3] = valV
+					break
+				}
+			}
+			if objV.tag == vtObj && noConc {
+				if d, ok := objV.obj.(*VDict); ok && d.arena == nil && (idxV.tag != vtObj || isStringVal(idxV.obj)) {
+					d.M[idxV.toValue()] = valV.toValue()
 					vm.stack = vm.stack[:n-2]
 					vm.stack[n-3] = valV
 					break

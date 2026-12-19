@@ -332,7 +332,7 @@ fn describe(d: Drawable) { return d.draw() }
 |---|---|---|
 | **Zero-GC LLVM/Clang (`-O3`)** | `build --opt` / `run --opt` (default for `build`) | zero-GC C11 -> `clang -O3 -mcpu=native` (`-march=native` on x86); checked int64 overflow & `.unwrap()`, recursion guard, stack structs/enums/tuples, bump-arena strings, hardware SIMD, RAII drops; matches or beats `rustc -O` |
 | Native (transpiled Go) | `build --native` | full stdlib + fibers + generics -> Go machine code with checked arithmetic & runtime arena checks |
-| Bytecode VM | `--fast` (default for `run`) | unboxed scalar stack (`vmVal`), super-instructions, parallel `par for`, closures, `try/catch` handlers, TCO |
+| Bytecode VM | `--fast` (default for `run`) | unboxed scalar stack (`vmVal`), super-instructions and fused local/constant-operand arithmetic, a separate register-friendly inner loop for simple instructions, allocation-free `for … in`, typed sorts, parallel `par for`, closures, `try/catch` handlers, TCO |
 | Tree-walking interpreter | `--interp` | reference semantics; REPL |
 
 All backends share one semantics (the test suite verifies identical output across backends). Plain `vanta build` tries `--opt` first, then `--native`, then the bytecode binary; `--bytecode` selects the bytecode binary directly.

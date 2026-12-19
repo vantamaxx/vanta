@@ -142,6 +142,14 @@ const (
 	OpMakeIndexRef   // arg=mut; pop index, pop container, push *VRef to the element
 	OpMatchFail      // pop scrutinee; throw "match is non-exhaustive: no pattern matched <v>"
 	OpMakeFieldRef   // arg=(nameConst<<1)|mut; pop obj, push *VRef to the named field
+	OpBinLL          // arg=binary op, arg2/arg3=local slots; push local op local (vm_fused.go)
+	OpBinLK          // arg=binary op, arg2=local slot, arg3=const idx; push local op const
+	OpBinKL          // arg=binary op, arg2=const idx, arg3=local slot; push const op local
+	OpBinTL          // arg=binary op, arg2=local slot; top = top op local
+	OpBinTK          // arg=binary op, arg2=const idx; top = top op const
+	OpIterNextLocal  // arg=iterator slot, arg2=exit offset; push next element or jump when exhausted
+	OpCmpJumpTL      // arg=compare op, arg2=local slot, arg3=offset; pop left, jump if !(left op local)
+	OpCmpJumpTK      // arg=compare op, arg2=const idx, arg3=offset; pop left, jump if !(left op const)
 )
 
 // ---------- Program ----------
@@ -1109,6 +1117,9 @@ func (c *Compiler) compileCondJumpFalse(cond Expr, span Span) []condJump {
 			}
 		}
 	}
+	if j, ok := c.tryFusedCmpJump(cond, span); ok {
+		return []condJump{j}
+	}
 	c.compileExpr(cond)
 	return []condJump{{idx: c.emitJump(OpJumpIfFalse, span)}}
 }
@@ -1388,25 +1399,22 @@ func (c *Compiler) compileFor(d *ForStmt, span Span) {
 	c.locals[iterSlot].Depth = c.scopeDepth
 
 	start := c.here()
-	c.emit(OpGetLocal, iterSlot, span)
-	c.emit(OpIterNext, 0, span)
-	exitJump := c.emitJump(OpJumpIfNone, span)
+	// OpIterNextLocal pushes the next element (it lands directly in the var
+	// slot) or jumps to the exit when the iterator is exhausted.
+	exitJump := c.emit3(OpIterNextLocal, iterSlot, 0, 0, span)
 	// loop var lives in the per-iteration body scope so closures capture a
 	// fresh binding each iteration (closed by endScope below).
 	bodyCount := len(c.locals)
 	c.beginScope()
 	varSlot := c.addLocal(d.Var)
 	c.locals[varSlot].Depth = c.scopeDepth
-	// the unwrapped value lands directly in the var slot
-	c.emit(OpUnwrapOpt, 0, span)
 	ctx := &loopCtx{startIP: start, entryCount: entryCount, bodyCount: bodyCount, scopeDepth: c.scopeDepth, isFor: false}
 	c.loops = append(c.loops, ctx)
 	c.compileStmts(d.Body)
 	c.loops = c.loops[:len(c.loops)-1]
 	c.endScope(span)
 	c.emitLoop(start, span)
-	c.patchJump(exitJump)
-	c.emit(OpPop, 0, span) // discard the none option
+	c.chunk().Code[exitJump].Arg2 = int32(c.here() - (exitJump + 1))
 	c.endScope(span)
 	for _, b := range ctx.breaks {
 		c.patchJump(b)
@@ -2108,6 +2116,9 @@ func (c *Compiler) compileBinary(ex *BinaryExpr, span Span) {
 				}
 			}
 		}
+	}
+	if c.tryFusedBinary(ex, span) {
+		return
 	}
 	c.compileExpr(ex.Left)
 	c.compileExpr(ex.Right)

@@ -255,8 +255,12 @@ func optCacheKey(cSrc, hdrSrc string, opts optBuildOpts, kind, cc, ccVersion str
 		nativeArch = optNativeArchFlag(runtime.GOARCH)
 	}
 	optCacheWriteField(h, nativeArch)
-	fmt.Fprintf(h, "debug=%v lib=%v freestanding=%v tsan=%v\x00",
-		opts.Debug, opts.Lib, opts.Freestanding, os.Getenv("VANTA_OPT_TSAN") != "")
+	// Every sanitizer selector changes the compile flags (optSanitizerArgs):
+	// keying only TSan served an ASan binary to a later UBSan run (whose
+	// leak detection is on), failing CI with spurious LeakSanitizer reports.
+	fmt.Fprintf(h, "debug=%v lib=%v freestanding=%v tsan=%v asan=%v ubsan=%v\x00",
+		opts.Debug, opts.Lib, opts.Freestanding, os.Getenv("VANTA_OPT_TSAN") != "",
+		os.Getenv("VANTA_OPT_ASAN") != "", os.Getenv("VANTA_OPT_UBSAN") != "")
 	// Measured tuning flags (opt_flags.go): presence, resolved spelling
 	// when known, PGO paths, and the PGO profile *content* hash — a
 	// retrained profile must never be served a stale artifact.

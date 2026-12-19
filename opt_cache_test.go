@@ -325,3 +325,26 @@ func TestOptCacheConcurrentBuilds(t *testing.T) {
 		}
 	}
 }
+
+// TestOptCacheKeySanitizers: every sanitizer selector changes the compile
+// flags, so each must change the key. Keying only TSan once served an ASan
+// binary to the following UBSan CI step (spurious LeakSanitizer failures).
+func TestOptCacheKeySanitizers(t *testing.T) {
+	envs := []string{"VANTA_OPT_TSAN", "VANTA_OPT_ASAN", "VANTA_OPT_UBSAN"}
+	key := func() string {
+		return optCacheKey("int main(void){return 0;}", "", optBuildOpts{}, "exe", "/usr/bin/clang", "clang version 17", nil, nil)
+	}
+	for _, e := range envs {
+		t.Setenv(e, "")
+	}
+	seen := map[string]string{key(): "none"}
+	for _, e := range envs {
+		t.Setenv(e, "1")
+		k := key()
+		if prev, dup := seen[k]; dup {
+			t.Fatalf("%s produces the same cache key as %s", e, prev)
+		}
+		seen[k] = e
+		t.Setenv(e, "")
+	}
+}

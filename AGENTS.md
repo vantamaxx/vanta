@@ -10,9 +10,11 @@ here was verified against the CLI at this commit. For language rules use
 
 ## Build the `vanta` binary (from this repo)
 
-Requirements: a Go toolchain (the repo builds with `go build`; `go.mod`
-pins the language version). A C compiler (`clang`, else `cc`) is only
-needed for the `--opt` backend — check with `vanta version --verbose`
+Requirements: Go 1.27+ (`go.mod` sets `toolchain go1.27.0`; older Go
+downloads it automatically). Regex semantics follow Go 1.27's
+`regexp/syntax` (e.g. `\p{ASCII}`, case-insensitive class names), which
+the `--opt` engine ports, so an older toolchain would make backends disagree.
+A C compiler (`clang`, else `cc`) is only needed for the `--opt` backend — check with `vanta version --verbose`
 (it prints `opt-cc:`).
 
 ```sh
